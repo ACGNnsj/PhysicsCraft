@@ -119,7 +119,7 @@ pub fn write_elmer_case(
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("无法创建导出目录: {e}"))?;
     write_elmer_mesh(mesh, dir)?;
-    let sif = build_sif(project, params, mesh);
+    let sif = build_sif(project, params, mesh)?;
     let sif_path = dir.join("case.sif");
     std::fs::write(&sif_path, sif).map_err(|e| format!("写入 case.sif 失败: {e}"))?;
     std::fs::write(dir.join("ELMERSOLVER_STARTINFO"), "case.sif\n")
@@ -292,12 +292,15 @@ pub fn expr_to_matc(ast: &Expr, params: &HashMap<String, f64>) -> Result<String,
             let lname = name.to_ascii_lowercase();
             match lname.as_str() {
                 "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh"
-                | "exp" | "ln" | "sqrt" | "abs" | "floor" | "ceil" if margs.len() == 1 => {
+                | "exp" | "sqrt" | "abs" | "floor" | "ceil" if margs.len() == 1 => {
                     Ok(format!("{lname}({})", margs[0]))
                 }
+                // In Elmer MATC, `log(x)` is the natural logarithm (`ln` does not exist).
+                // In crate::expr, `ln` is natural log while `log`/`log10` are base-10.
+                "ln" if margs.len() == 1 => Ok(format!("log({})", margs[0])),
                 "exp2" if margs.len() == 1 => Ok(format!("(2 ^ ({}))", margs[0])),
-                "log" | "log10" if margs.len() == 1 => Ok(format!("(ln({}) / ln(10))", margs[0])),
-                "log2" if margs.len() == 1 => Ok(format!("(ln({}) / ln(2))", margs[0])),
+                "log" | "log10" if margs.len() == 1 => Ok(format!("(log({}) / log(10))", margs[0])),
+                "log2" if margs.len() == 1 => Ok(format!("(log({}) / log(2))", margs[0])),
                 "pow" if margs.len() == 2 => Ok(format!("(({}) ^ ({}))", margs[0], margs[1])),
                 "hypot" if margs.len() == 2 => {
                     Ok(format!("sqrt((({}) ^ 2) + (({}) ^ 2))", margs[0], margs[1]))
@@ -306,7 +309,7 @@ pub fn expr_to_matc(ast: &Expr, params: &HashMap<String, f64>) -> Result<String,
                     "exp((-((({}) ^ 2) / (2 * (({}) ^ 2)))))",
                     margs[0], margs[1]
                 )),
-                "step" if margs.len() == 1 => Ok(format!("(if ({} >= 0) 1 else 0)", margs[0])),
+                "step" if margs.len() == 1 => Ok(format!("(if ({} >= 0) 1; else 0;)", margs[0])),
                 _ => Err(format!("MATC 暂不支持函数 {name}({} args)", margs.len())),
             }
         }
@@ -315,30 +318,38 @@ pub fn expr_to_matc(ast: &Expr, params: &HashMap<String, f64>) -> Result<String,
 
 /// Format a volumetric heat source expression `Q` [W/m³] into an Elmer SIF
 /// `Heat Source` clause (specific per-mass source `Q / rho` [W/kg]).
-fn format_heat_source_sif(expr_str: &str, params: &HashMap<String, f64>, rho: f64) -> String {
+fn format_heat_source_sif(
+    expr_str: &str,
+    params: &HashMap<String, f64>,
+    rho: f64,
+) -> Result<String, String> {
     let trimmed = expr_str.trim();
     if trimmed.is_empty() {
-        return "  Heat Source = Real 0.0\n".to_owned();
+        return Ok("  Heat Source = Real 0.0\n".to_owned());
     }
-    if let Ok(ast) = crate::expr::parse(trimmed) {
-        if uses_spatial_coords(&ast) {
-            if let Ok(matc) = expr_to_matc(&ast, params) {
-                let scaled = if rho.abs() > 0.0 {
-                    format!("({matc}) / {}", fmt(rho))
-                } else {
-                    matc
-                };
-                return format!("  Heat Source = Variable Coordinate\n    Real MATC \"{scaled}\"\n");
-            }
-        }
+    let ast = crate::expr::parse(trimmed).map_err(|e| format!("热源表达式解析失败: {e}"))?;
+    if uses_spatial_coords(&ast) {
+        let matc = expr_to_matc(&ast, params)?;
+        let scaled = if rho.abs() > 0.0 {
+            format!("({matc}) / {}", fmt(rho))
+        } else {
+            matc
+        };
+        return Ok(format!(
+            "  Heat Source = Variable Coordinate\n    Real MATC \"{scaled}\"\n"
+        ));
     }
     let q = eval_or(params, trimmed, 0.0);
     let q_mass = if rho.abs() > 0.0 { q / rho } else { q };
-    format!("  Heat Source = Real {}\n", fmt(q_mass))
+    Ok(format!("  Heat Source = Real {}\n", fmt(q_mass)))
 }
 
 /// Build the ElmerSolver input deck for a steady heat-transfer project.
-fn build_sif(project: &Project, params: &HashMap<String, f64>, mesh: &MeshData) -> String {
+fn build_sif(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+) -> Result<String, String> {
     let heat: &HeatPhysics = &project.physics.heat;
     let t0 = eval_or(
         params,
@@ -422,7 +433,7 @@ fn build_sif(project: &Project, params: &HashMap<String, f64>, mesh: &MeshData) 
         // Elmer's `Heat Source` is a specific (per-mass) source: the equation's
         // right-hand side is rho * Heat Source, so a volumetric source Q [W/m³]
         // must be divided by the density to match the internal solver.
-        let hs = format_heat_source_sif(expr_str, params, rho);
+        let hs = format_heat_source_sif(expr_str, params, rho)?;
         s.push_str(&format!("Body Force {d}\n{hs}End\n\n"));
     }
     for d in 1..=n_domains {
@@ -484,7 +495,7 @@ fn build_sif(project: &Project, params: &HashMap<String, f64>, mesh: &MeshData) 
         ));
         bc_no += 1;
     }
-    s
+    Ok(s)
 }
 
 fn eval_or(params: &HashMap<String, f64>, expr: &str, default: f64) -> f64 {
@@ -749,6 +760,10 @@ pub fn spawn_elmer_solver(
                     std::thread::sleep(Duration::from_millis(25));
                 }
                 Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     let _ = tx.send(SolverMsg::Failed {
                         message: format!("等待 ElmerSolver 进程失败: {e}"),
                     });
@@ -919,6 +934,36 @@ mod tests {
         assert!(matc.contains("exp("));
         assert!(matc.contains("40000000"));
         assert!(matc.contains("0.016"));
+
+        let ln_ast = crate::expr::parse("ln(x + 1)").unwrap();
+        assert_eq!(expr_to_matc(&ln_ast, &params).unwrap(), "log((tx(0) + 1))");
+
+        let log_ast = crate::expr::parse("log(x + 1)").unwrap();
+        assert_eq!(
+            expr_to_matc(&log_ast, &params).unwrap(),
+            "(log((tx(0) + 1)) / log(10))"
+        );
+
+        let log2_ast = crate::expr::parse("log2(x + 1)").unwrap();
+        assert_eq!(
+            expr_to_matc(&log2_ast, &params).unwrap(),
+            "(log((tx(0) + 1)) / log(2))"
+        );
+
+        let step_ast = crate::expr::parse("step(x)").unwrap();
+        assert_eq!(
+            expr_to_matc(&step_ast, &params).unwrap(),
+            "(if (tx(0) >= 0) 1; else 0;)"
+        );
+    }
+
+    #[test]
+    fn unsupported_spatial_source_returns_error() {
+        let (mut project, params, mesh) = demo_case();
+        project.physics.heat.domain_sources[0].expression = "min(x, 1)".into();
+        let dir = std::env::temp_dir().join("physiccraft_elmer_unsupported_src");
+        let err = write_elmer_case(&project, &params, &mesh, &dir).unwrap_err();
+        assert!(err.contains("MATC"));
     }
 
     #[test]
@@ -994,26 +1039,33 @@ mod tests {
         assert!(find_latest_vtu(&dir, "other").is_none());
     }
 
-    /// Run the exported case through the real ElmerSolver and compare its nodal
-    /// temperatures with the internal solver. Skipped when Elmer is not installed.
-    #[test]
-    fn elmer_solver_matches_the_internal_solve() {
-        let Ok(solver) = find_elmer_solver() else {
-            eprintln!("skip: ElmerSolver not installed");
-            return;
-        };
+    fn require_elmer_solver() -> Option<String> {
+        match find_elmer_solver() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                let required = std::env::var("REQUIRE_ELMER")
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                if required {
+                    panic!("REQUIRE_ELMER is set but ElmerSolver was not found: {e}");
+                }
+                eprintln!("skip: {e} (set REQUIRE_ELMER=1 to fail instead of skipping)");
+                None
+            }
+        }
+    }
+
+    fn run_elmer_and_internal(project: &Project, tag: &str) -> Option<(f64, f64, f64, f64)> {
+        let solver = require_elmer_solver()?;
         use crate::fem::solve_case;
         use crate::geometry::resolve_features;
         use crate::mesh::generate_mesh;
-        use crate::model::{MeshPreset, Project};
-        let mut project = Project::demo();
-        project.mesh.preset = MeshPreset::Coarser;
         let params = project.param_map();
-        let features = resolve_features(&project, &params).unwrap();
-        let mesh = generate_mesh(&project, &params).unwrap();
-        let dir = std::env::temp_dir().join("physiccraft_elmer_run");
+        let features = resolve_features(project, &params).unwrap();
+        let mesh = generate_mesh(project, &params).unwrap();
+        let dir = std::env::temp_dir().join(format!("physiccraft_elmer_{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
-        write_elmer_case(&project, &params, mesh.as_ref(), &dir).unwrap();
+        write_elmer_case(project, &params, mesh.as_ref(), &dir).unwrap();
         let status = std::process::Command::new(&solver)
             .arg("case.sif")
             .current_dir(&dir)
@@ -1029,7 +1081,7 @@ mod tests {
             .expect("ResultOutputSolver wrote a VTU");
         let elmer = read_vtu_scalar(&vtu, "temperature", mesh.nodes.len()).expect("read Temperature");
         let internal = solve_case(
-            &project,
+            project,
             &params,
             mesh.as_ref(),
             &features,
@@ -1040,16 +1092,42 @@ mod tests {
         let (min_e, max_e) = elmer
             .iter()
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
-        let delta_int = (internal.0.max - internal.0.min).max(1.0);
+        Some((min_e, max_e, internal.0.min, internal.0.max))
+    }
+
+    /// Run a constant-source case through ElmerSolver and assert tight (< 1e-3 K)
+    /// agreement with the internal solver (exact quadrature match on linear tets).
+    #[test]
+    fn elmer_solver_matches_internal_constant_source() {
+        let mut project = Project::demo();
+        project.mesh.preset = MeshPreset::Coarser;
+        project.physics.heat.domain_sources[0].expression = "Q0 * 0.1".into();
+        let Some((min_e, max_e, min_i, max_i)) = run_elmer_and_internal(&project, "const") else {
+            return;
+        };
+        assert!(max_e > min_e + 0.5, "Elmer returned a flat field: {min_e}..{max_e}");
         assert!(
-            max_e > min_e + 0.5,
-            "Elmer returned a flat field: min={min_e}, max={max_e}"
+            (min_e - min_i).abs() < 1e-3 && (max_e - max_i).abs() < 1e-3,
+            "constant-source min/max differ: elmer {min_e}/{max_e} vs internal {min_i}/{max_i}"
         );
+    }
+
+    /// Run the spatial Gaussian demo case through ElmerSolver. Because the
+    /// internal solver integrates `Q(x,y,z)` at tet centroids while Elmer uses
+    /// higher-order Gauss quadrature, a coarser mesh exhibits a small quadrature
+    /// delta on the peak temperature.
+    #[test]
+    fn elmer_solver_matches_the_internal_solve() {
+        let mut project = Project::demo();
+        project.mesh.preset = MeshPreset::Coarser;
+        let Some((min_e, max_e, min_i, max_i)) = run_elmer_and_internal(&project, "demo") else {
+            return;
+        };
+        let delta_i = (max_i - min_i).max(1.0);
+        assert!(max_e > min_e + 0.5, "Elmer returned a flat field: {min_e}..{max_e}");
         assert!(
-            (min_e - internal.0.min).abs() < 1e-2 && (max_e - internal.0.max).abs() / delta_int < 0.05,
-            "min/max differ: elmer {min_e}/{max_e} vs internal {}/{}",
-            internal.0.min,
-            internal.0.max
+            (min_e - min_i).abs() < 1e-3 && (max_e - max_i).abs() / delta_i < 0.05,
+            "spatial demo min/max differ: elmer {min_e}/{max_e} vs internal {min_i}/{max_i}"
         );
     }
 }

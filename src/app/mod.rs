@@ -1868,19 +1868,7 @@ impl WorkbenchApp {
             cancel.clone(),
         ) {
             Ok(()) => {
-                self.cancel = cancel;
-                self.solver_rx = Some(rx);
-                self.solving = true;
-                self.solve_is_external = true;
-                self.solution = None;
-                self.sweep_plot.clear();
-                self.live_convergence.clear();
-                self.live_case = (0, 1);
-                self.live_iter = 0;
-                self.live_max_iter = 0;
-                self.live_residual = 1.0;
-                self.live_param_value = None;
-                self.invalidate_results();
+                self.begin_external_solve(rx, cancel, 0);
                 self.push_log(
                     LogLevel::Success,
                     format!("已导出 job.json: {}", abs_job.display()),
@@ -1890,6 +1878,22 @@ impl WorkbenchApp {
             }
             Err(e) => self.push_log(LogLevel::Error, format!("启动外部求解器失败: {e}")),
         }
+    }
+
+    fn begin_external_solve(&mut self, rx: Receiver<SolverMsg>, cancel: Arc<AtomicBool>, max_iter: u32) {
+        self.cancel = cancel;
+        self.solver_rx = Some(rx);
+        self.solving = true;
+        self.solve_is_external = true;
+        self.solution = None;
+        self.sweep_plot.clear();
+        self.live_convergence.clear();
+        self.live_case = (0, 1);
+        self.live_iter = 0;
+        self.live_max_iter = max_iter;
+        self.live_residual = 1.0;
+        self.live_param_value = None;
+        self.invalidate_results();
     }
 
     pub fn start_elmer_solve(&mut self, ctx: &egui::Context) {
@@ -1904,10 +1908,8 @@ impl WorkbenchApp {
                 return;
             }
         };
-        if self.mesh.is_none() || self.mesh_stale {
-            if !self.do_generate_mesh() {
-                return;
-            }
+        if (self.mesh.is_none() || self.mesh_stale) && !self.do_generate_mesh() {
+            return;
         }
         let Some(mesh) = self.mesh.clone() else { return };
         let features = self.features.clone();
@@ -1937,19 +1939,7 @@ impl WorkbenchApp {
             cancel.clone(),
         ) {
             Ok(()) => {
-                self.cancel = cancel;
-                self.solver_rx = Some(rx);
-                self.solving = true;
-                self.solve_is_external = true;
-                self.solution = None;
-                self.sweep_plot.clear();
-                self.live_convergence.clear();
-                self.live_case = (0, 1);
-                self.live_iter = 0;
-                self.live_max_iter = 1000;
-                self.live_residual = 1.0;
-                self.live_param_value = None;
-                self.invalidate_results();
+                self.begin_external_solve(rx, cancel, 1000);
                 self.push_log(
                     LogLevel::Success,
                     format!("已导出 Elmer 案例: {}", sif_path.display()),
