@@ -189,6 +189,7 @@ impl Palette {
         }
     }
 
+    /// Hue of a real COMSOL 16/32 px icon — see `widgets::icon_hue`.
     pub fn for_mode(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Dark => Self::dark(),

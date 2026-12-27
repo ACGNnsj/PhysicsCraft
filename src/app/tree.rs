@@ -1,6 +1,6 @@
 //! Model Builder tree panel (left dock).
 
-use super::widgets::{draw_icon, panel_header, with_alpha, Icon};
+use super::widgets::{draw_icon, icon_hue, panel_header, with_alpha, Icon};
 use super::*;
 use crate::geometry::Shape;
 use crate::model::GeometryKind;
@@ -25,6 +25,7 @@ fn tree_row(
     right_text: Option<&str>,
 ) -> RowOut {
     let width = ui.available_width().max(80.0);
+    let icon_color = icon_hue(icon).unwrap_or(icon_color);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 27.0), egui::Sense::click());
     let hovered = response.hovered();
     let painter = ui.painter();
@@ -70,11 +71,11 @@ fn tree_row(
         x += 17.0;
     }
 
-    // Soft tinted icon tile gives every node a crisp anchor.
+    // Soft tinted icon tile gives every node a crisp anchor. Real COMSOL icons
+    // are full-colour glyphs on a flat row, so the tile stays very faint.
     let tile = egui::Rect::from_center_size(Pos2::new(x + 9.5, rect.center().y), Vec2::splat(19.0));
-    let tile_alpha = if selected || depth == 0 { 0x33 } else { 0x22 };
-    painter.rect_filled(tile, egui::CornerRadius::same(5), with_alpha(icon_color, tile_alpha));
-    draw_icon(painter, tile.center(), 13.5, icon, icon_color);
+    let _ = tile;
+    draw_icon(painter, Pos2::new(x + 9.5, rect.center().y), 17.0, icon, icon_color);
     x += 24.0;
 
     // Right-side badge / secondary text.
