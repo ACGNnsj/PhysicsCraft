@@ -27,6 +27,7 @@ pub(super) enum RibbonAction {
     AddVariable,
     Measure,
     Query,
+    Array,
     OpenLibrary,
     AddBox,
     AddCylinder,
@@ -326,6 +327,9 @@ impl WorkbenchApp {
                     btn(ui, Icon::Sigma, "变量", true, false, false, "打开组件变量（组件 1 › 定义 › 变量）", RibbonAction::OpenVariables);
                     btn(ui, Icon::Add, "添加变量", true, false, false, "添加一个由参数推导的变量", RibbonAction::AddVariable);
                 });
+                group(ui, pal, "建模操作", |ui| {
+                    btn(ui, Icon::Cube, "阵列", true, false, false, "将当前几何图元复制成 X / Y / Z 方向阵列", RibbonAction::Array);
+                });
                 group(ui, pal, "测量", |ui| {
                     btn(ui, Icon::Search, "测量", true, false, false, "测量几何：包围盒尺寸、表面积与体积", RibbonAction::Measure);
                     btn(ui, Icon::Search, "查询", true, false, false, "按域查询：材料、包围盒、表面积与体积", RibbonAction::Query);
@@ -484,6 +488,10 @@ impl WorkbenchApp {
             }
             RibbonAction::Measure => self.action_measure(),
             RibbonAction::Query => self.action_query(),
+            RibbonAction::Array => {
+                self.active_ribbon = RibbonTab::Definitions;
+                self.show_array = true;
+            }
             RibbonAction::OpenLibrary => {
                 self.selection = Selection::MaterialLibrary;
                 self.active_ribbon = RibbonTab::Materials;

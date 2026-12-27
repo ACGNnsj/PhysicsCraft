@@ -353,6 +353,13 @@ pub struct WorkbenchApp {
     pub measure: Option<Measurements>,
     pub show_query: bool,
     pub query_domains: Vec<DomainMeasure>,
+    pub show_array: bool,
+    pub array_nx: usize,
+    pub array_ny: usize,
+    pub array_nz: usize,
+    pub array_dx: String,
+    pub array_dy: String,
+    pub array_dz: String,
 }
 
 impl WorkbenchApp {
@@ -426,6 +433,13 @@ impl WorkbenchApp {
             measure: None,
             show_query: false,
             query_domains: Vec::new(),
+            show_array: false,
+            array_nx: 2,
+            array_ny: 1,
+            array_nz: 1,
+            array_dx: "0.02".into(),
+            array_dy: "0".into(),
+            array_dz: "0".into(),
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -559,6 +573,11 @@ impl WorkbenchApp {
                     app.auto_solve_pending = false;
                     app.active_ribbon = RibbonTab::Definitions;
                     app.action_query();
+                }
+                "array" => {
+                    app.auto_solve_pending = false;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.show_array = true;
                 }
                 _ => {}
             }
@@ -1297,6 +1316,69 @@ impl WorkbenchApp {
         self.show_query = true;
     }
 
+    /// Definitions › 阵列: duplicate the source feature (the selected geometry
+    /// feature, or the first one) into an nx × ny × nz array with the given
+    /// spacing. Each copy becomes its own geometry domain.
+    pub fn action_array(&mut self, nx: usize, ny: usize, nz: usize, dx: &str, dy: &str, dz: &str) {
+        if self.project.geometry.is_empty() {
+            self.push_log(LogLevel::Warn, "阵列: 当前没有可复制的几何图元。".to_owned());
+            return;
+        }
+        let src = match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => i,
+            _ => 0,
+        };
+        let nx = nx.max(1);
+        let ny = ny.max(1);
+        let nz = nz.max(1);
+        let total = nx.saturating_mul(ny).saturating_mul(nz);
+        if total <= 1 {
+            self.push_log(LogLevel::Warn, "阵列: 数量至少有一个方向大于 1。".to_owned());
+            return;
+        }
+        if total > 13 {
+            self.push_log(LogLevel::Warn, format!("阵列: 共 {total} 个副本，超过上限 13；请减少数量。"));
+            return;
+        }
+        let base = self.project.geometry[src].clone();
+        let mut added = 0usize;
+        for k in 0..nx {
+            for j in 0..ny {
+                for l in 0..nz {
+                    if k == 0 && j == 0 && l == 0 {
+                        continue;
+                    }
+                    let mut copy = base.clone();
+                    copy.name = format!("{} ({},{},{})", base.name, k + 1, j + 1, l + 1);
+                    let off = |axis: usize, n: usize, d: &str| -> String {
+                        if n == 0 {
+                            base.position[axis].clone()
+                        } else {
+                            format!("({})+({})*{}", base.position[axis], d, n)
+                        }
+                    };
+                    copy.position = [
+                        off(0, k, dx.trim()),
+                        off(1, j, dy.trim()),
+                        off(2, l, dz.trim()),
+                    ];
+                    let idx = self.project.geometry.len();
+                    self.project.geometry.push(copy);
+                    self.project.add_domain_defaults(idx);
+                    added += 1;
+                }
+            }
+        }
+        self.selection = Selection::Geometry;
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(
+            LogLevel::Success,
+            format!("阵列: 由“{}”生成了 {added} 个副本（共 {} 个域）", base.name, self.project.geometry.len()),
+        );
+    }
+
     pub fn action_set_physics(&mut self, kind: PhysicsKind) {
         if self.project.physics.kind != kind {
             self.project.physics.kind = kind;
@@ -1833,6 +1915,7 @@ impl eframe::App for WorkbenchApp {
         self.ui_help_window(&ctx);
         self.ui_measure_window(&ctx);
         self.ui_query_window(&ctx);
+        self.ui_array_window(&ctx);
 
         if self.screenshot.is_some() {
             ctx.request_repaint();
@@ -1842,6 +1925,100 @@ impl eframe::App for WorkbenchApp {
 }
 
 impl WorkbenchApp {
+    fn ui_array_window(&mut self, ctx: &egui::Context) {
+        if !self.show_array {
+            return;
+        }
+        let mut open = self.show_array;
+        let mut close_clicked = false;
+        let mut apply_clicked = false;
+        let pal = self.pal;
+        let src = match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => i,
+            _ => 0,
+        };
+        let src_name = self
+            .project
+            .geometry
+            .get(src)
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| "（无几何）".into());
+        let mono = egui::FontId::monospace(12.5);
+        egui::Window::new("阵列")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.stroke_strong))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("阵列").size(15.0).strong().color(pal.text));
+                ui.label(RichText::new(format!("定义 › 建模操作 › 阵列 · 沿 X / Y / Z 复制“{src_name}”，每个副本成为一个独立域")).size(11.5).color(pal.text_muted));
+                ui.add_space(6.0);
+                egui::Grid::new("array_grid").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
+                    ui.label(RichText::new("方向").size(12.0).color(pal.text_muted));
+                    ui.label(RichText::new("数量").size(12.0).color(pal.text_muted));
+                    ui.label(RichText::new("间距 [m]").size(12.0).color(pal.text_muted));
+                    ui.label(RichText::new("").size(12.0));
+                    ui.end_row();
+                    for (label, n, d) in [
+                        ("X", &mut self.array_nx, &mut self.array_dx),
+                        ("Y", &mut self.array_ny, &mut self.array_dy),
+                        ("Z", &mut self.array_nz, &mut self.array_dz),
+                    ] {
+                        ui.label(RichText::new(label).size(12.5).font(mono.clone()).color(pal.text));
+                        ui.add(egui::DragValue::new(n).range(1..=13).speed(0.1));
+                        ui.add(
+                            egui::TextEdit::singleline(d)
+                                .id_salt(format!("arr_d{label}"))
+                                .font(mono.clone())
+                                .desired_width(90.0)
+                                .text_color(pal.text)
+                                .background_color(pal.input_bg),
+                        );
+                        ui.label(RichText::new("").size(12.0));
+                        ui.end_row();
+                    }
+                });
+                let total = self.array_nx.max(1) * self.array_ny.max(1) * self.array_nz.max(1);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "将新增 {} 个副本（总计 {} 个域）",
+                        total.saturating_sub(1),
+                        self.project.geometry.len() + total.saturating_sub(1)
+                    ))
+                    .size(11.5)
+                    .color(if total > 13 { pal.error } else { pal.text_muted }),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("生成阵列").clicked() {
+                        apply_clicked = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        if close_clicked {
+            open = false;
+        }
+        if apply_clicked {
+            let (nx, ny, nz) = (self.array_nx, self.array_ny, self.array_nz);
+            let (dx, dy, dz) = (self.array_dx.clone(), self.array_dy.clone(), self.array_dz.clone());
+            self.action_array(nx, ny, nz, &dx, &dy, &dz);
+            open = false;
+        }
+        self.show_array = open;
+    }
+
     fn ui_query_window(&mut self, ctx: &egui::Context) {
         if !self.show_query {
             return;
