@@ -23,6 +23,8 @@ pub(super) enum RibbonAction {
     OpenParameters,
     OpenFunctions,
     AddFunction,
+    OpenVariables,
+    AddVariable,
     OpenLibrary,
     AddBox,
     AddCylinder,
@@ -319,6 +321,8 @@ impl WorkbenchApp {
                 group(ui, pal, "定义", |ui| {
                     btn(ui, Icon::Sigma, "函数", true, false, false, "打开用户自定义函数（全局定义 › 函数）", RibbonAction::OpenFunctions);
                     btn(ui, Icon::Add, "添加函数", true, false, false, "添加一个用户自定义函数 f(x1, x2, …)", RibbonAction::AddFunction);
+                    btn(ui, Icon::Sigma, "变量", true, false, false, "打开组件变量（组件 1 › 定义 › 变量）", RibbonAction::OpenVariables);
+                    btn(ui, Icon::Add, "添加变量", true, false, false, "添加一个由参数推导的变量", RibbonAction::AddVariable);
                 });
                 group(ui, pal, "材料", |ui| {
                     btn(ui, Icon::Library, "材料库", true, false, false, "查看内置材料库（铜 / 铝 / 水 / 空气 / 硅 / 玻璃）", RibbonAction::OpenLibrary);
@@ -462,6 +466,15 @@ impl WorkbenchApp {
             RibbonAction::AddFunction => {
                 self.expanded.insert("functions".into());
                 self.action_add_function();
+            }
+            RibbonAction::OpenVariables => {
+                self.selection = Selection::Variables;
+                self.active_ribbon = RibbonTab::Definitions;
+                self.expanded.insert("variables".into());
+            }
+            RibbonAction::AddVariable => {
+                self.expanded.insert("variables".into());
+                self.action_add_variable();
             }
             RibbonAction::OpenLibrary => {
                 self.selection = Selection::MaterialLibrary;

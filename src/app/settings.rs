@@ -118,6 +118,7 @@ fn icon_for_selection(sel: Selection) -> Icon {
     match sel {
         Selection::Parameters => Icon::Sigma,
         Selection::Functions => Icon::Sigma,
+        Selection::Variables => Icon::Sigma,
         Selection::MaterialLibrary => Icon::Library,
         Selection::Geometry => Icon::Cube,
         Selection::GeometryFeature(_) => Icon::Cube,
@@ -152,6 +153,7 @@ impl WorkbenchApp {
                         match self.selection {
                             Selection::Parameters => self.settings_parameters(ui, &pal),
                             Selection::Functions => self.settings_functions(ui, &pal),
+                            Selection::Variables => self.settings_variables(ui, &pal),
                             Selection::MaterialLibrary => self.settings_material_library(ui, &pal),
                             Selection::Geometry => self.settings_geometry(ui, &pal),
                             Selection::GeometryFeature(i) => self.settings_geometry_feature(ui, &pal, i),
@@ -170,6 +172,7 @@ impl WorkbenchApp {
         match self.selection {
             Selection::Parameters => ("参数 1".into(), "全局定义 · 表达式实时求值".into()),
             Selection::Functions => ("函数".into(), "全局定义 · 用户自定义函数".into()),
+            Selection::Variables => ("变量 1".into(), "组件 1 · 定义 · 由参数与函数推导的变量".into()),
             Selection::MaterialLibrary => ("材料库".into(), "全局定义 · 内置材料".into()),
             Selection::Geometry => ("几何 1".into(), "组件 1 · 参数化图元".into()),
             Selection::GeometryFeature(i) => {
@@ -457,6 +460,103 @@ impl WorkbenchApp {
             if i < self.project.functions.len() {
                 let name = self.project.functions.remove(i).name;
                 self.push_log(LogLevel::Info, format!("已删除函数: {name}"));
+                changed = true;
+            }
+        }
+        if changed {
+            self.recompute_model(false);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Variables (组件 1 › 定义 › 变量)
+    // -----------------------------------------------------------------------
+
+    fn settings_variables(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        hint_card(
+            ui,
+            pal,
+            "变量在全局参数与函数之后求值，可引用参数（如 T_amb）、函数（如 k_T(T)）和前面的变量。求值后的变量与参数一样可用于热源、材料、边界条件和扫描取值。",
+        );
+        let evals = evaluate_variables(&self.project.variables, &self.params);
+        let mut changed = false;
+        let mut delete_idx: Option<usize> = None;
+        let mut add_clicked = false;
+        let n = self.project.variables.len();
+        for i in 0..n {
+            ui.push_id(("var_row", i), |ui| {
+                ui.horizontal(|ui| {
+                    let v = &mut self.project.variables[i];
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut v.name)
+                            .id_salt("vname")
+                            .font(egui::FontId::monospace(12.5))
+                            .desired_width(84.0)
+                            .hint_text("名称")
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                    changed |= resp.changed();
+                    ui.label(RichText::new("=").size(13.0).color(pal.text_muted));
+                    let w = (ui.available_width() - 22.0).max(90.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut v.expression)
+                            .id_salt("vexpr")
+                            .font(egui::FontId::monospace(12.5))
+                            .desired_width(w)
+                            .hint_text("例如 T_amb + 50")
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                    changed |= resp.changed();
+                    let del = ui.add(egui::Button::new(RichText::new("×").size(14.0).color(pal.text_muted)).frame(false));
+                    if del.on_hover_text("删除变量").clicked() {
+                        delete_idx = Some(i);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    match evals.get(i) {
+                        Some(pe) if pe.error.is_none() => {
+                            ui.label(RichText::new(format!("= {}", fmt_smart(pe.value.unwrap_or(f64::NAN)))).size(12.0).color(pal.success));
+                        }
+                        Some(pe) => {
+                            ui.label(RichText::new(format!("错误：{}", pe.error.clone().unwrap_or_default())).size(12.0).color(pal.error));
+                        }
+                        None => {}
+                    }
+                    let v = &mut self.project.variables[i];
+                    let w = (ui.available_width() - 4.0).max(80.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut v.description)
+                            .id_salt("vdesc")
+                            .font(egui::FontId::proportional(11.5))
+                            .desired_width(w)
+                            .hint_text("描述（可选）")
+                            .text_color(pal.text_muted)
+                            .background_color(pal.input_bg),
+                    );
+                    changed |= resp.changed();
+                });
+                let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(sep, 0.0, pal.stroke.gamma_multiply(0.55));
+                ui.add_space(2.0);
+            });
+        }
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            if ui.button("＋ 添加变量").clicked() {
+                add_clicked = true;
+            }
+            ui.label(RichText::new(format!("共 {} 个变量", self.project.variables.len())).size(12.0).color(pal.text_muted));
+        });
+        if add_clicked {
+            self.action_add_variable();
+            return;
+        }
+        if let Some(i) = delete_idx {
+            if i < self.project.variables.len() {
+                let name = self.project.variables.remove(i).name;
+                self.push_log(LogLevel::Info, format!("已删除变量: {name}"));
                 changed = true;
             }
         }

@@ -86,7 +86,38 @@ pub fn evaluate_project_parameters(project: &Project) -> (HashMap<String, f64>, 
         .map(|f| (f.name.clone(), f.args.clone(), f.expression.clone()))
         .collect();
     expr::set_user_functions(&funcs);
-    evaluate_parameters(&project.parameters)
+    let (mut map, evals) = evaluate_parameters(&project.parameters);
+    for v in &project.variables {
+        let name = v.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Ok(val) = expr::eval(&v.expression, &map) {
+            map.insert(name.to_owned(), val);
+        }
+    }
+    (map, evals)
+}
+
+/// Evaluate the user-defined variables against an already resolved parameter
+/// map (each variable sees the parameters, the functions and earlier variables).
+pub fn evaluate_variables(vars: &[VariableDef], base: &HashMap<String, f64>) -> Vec<ParamEval> {
+    let mut work = base.clone();
+    let mut out = Vec::with_capacity(vars.len());
+    for v in vars {
+        if v.name.trim().is_empty() {
+            out.push(ParamEval { value: None, error: Some("变量名为空".into()) });
+            continue;
+        }
+        match expr::eval(&v.expression, &work) {
+            Ok(val) => {
+                work.insert(v.name.trim().to_owned(), val);
+                out.push(ParamEval { value: Some(val), error: None });
+            }
+            Err(e) => out.push(ParamEval { value: None, error: Some(e) }),
+        }
+    }
+    out
 }
 
 fn resolve_param(
@@ -770,6 +801,22 @@ impl FunctionDef {
     }
 }
 
+/// A user-defined variable (COMSOL 组件 › 定义 › 变量): name = expression,
+/// evaluated after the global parameters and functions.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VariableDef {
+    pub name: String,
+    pub expression: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+impl VariableDef {
+    pub fn new(name: &str, expression: &str, description: &str) -> Self {
+        Self { name: name.into(), expression: expression.into(), description: description.into() }
+    }
+}
+
 /// User-defined functions (COMSOL 全局定义 › 函数).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
@@ -779,6 +826,8 @@ pub struct Project {
     pub parameters: Vec<Parameter>,
     #[serde(default)]
     pub functions: Vec<FunctionDef>,
+    #[serde(default)]
+    pub variables: Vec<VariableDef>,
     pub geometry: Vec<GeometryFeature>,
     pub materials: Vec<MaterialDef>,
     pub physics: PhysicsConfig,
@@ -864,6 +913,7 @@ impl Project {
             name: "未命名模型".into(),
             parameters: Self::default_parameters(),
             functions: Self::default_functions(),
+            variables: vec![VariableDef::new("T_max", "T_amb + 50", "示例：由参数推导出的温度上限 [K]")],
             geometry: vec![GeometryFeature::box_feature("金属块", "L", "W", "H", 1)],
             materials,
             physics: PhysicsConfig {
@@ -932,6 +982,10 @@ impl Project {
             functions: vec![
                 FunctionDef::new("f", &["x"], "x^2*exp(-x^2)", "示例：单变量解析函数 f(x)"),
                 FunctionDef::new("k_T", &["T"], "205 - 0.1*(T - 293.15)", "示例：随温度变化的导热系数 k(T) [W/(m·K)]"),
+            ],
+            variables: vec![
+                VariableDef::new("T_max", "T_amb + 50", "示例：由参数推导出的温度上限 [K]"),
+                VariableDef::new("Q_avg", "Q0/2", "示例：高斯热源的平均功率密度 [W/m³]"),
             ],
             geometry: vec![GeometryFeature::box_feature("散热块 (铝)", "L", "W", "H", 1)],
             materials,
@@ -1113,6 +1167,23 @@ mod tests {
         assert_eq!(map.get("a"), Some(&6.0));
         assert_eq!(map.get("b"), Some(&3.0));
         assert!(evals[2].error.is_some());
+    }
+
+    #[test]
+    fn variables_see_parameters_and_functions() {
+        let demo = Project::demo();
+        let (map, _) = evaluate_project_parameters(&demo);
+        assert!((map["T_max"] - 343.15).abs() < 1e-9);
+        assert!((map["Q_avg"] - 2.0e7).abs() < 1e-3);
+        let vars = vec![
+            VariableDef::new("a", "T_amb + 1", ""),
+            VariableDef::new("b", "a*2", ""),
+            VariableDef::new("c", "k_T(T_amb + 100)", ""),
+        ];
+        let evals = evaluate_variables(&vars, &map);
+        assert!(evals.iter().all(|e| e.error.is_none()), "{evals:?}");
+        assert!((evals[1].value.unwrap() - 588.3).abs() < 1e-6);
+        assert!((evals[2].value.unwrap() - 195.0).abs() < 1e-6);
     }
 
     #[test]

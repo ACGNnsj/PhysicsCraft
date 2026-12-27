@@ -441,6 +441,37 @@ impl WorkbenchApp {
             }
         }
 
+        // 变量 (组件 1 › 定义 › 变量)
+        let vars_open = is_expanded(&self.expanded, "variables");
+        let var_badge = format!("{}", self.project.variables.len());
+        let out = tree_row(
+            ui,
+            pal,
+            1,
+            Icon::Sigma,
+            pal.cat_blue,
+            "变量 1",
+            self.selection == Selection::Variables,
+            Some(vars_open),
+            Some((&var_badge, pal.text_muted)),
+            None,
+        );
+        if out.arrow_clicked {
+            toggle_set(&mut self.expanded, "variables");
+        } else if out.clicked {
+            self.expanded.insert("variables".into());
+            self.select_node(Selection::Variables, RibbonTab::Definitions);
+        }
+        if vars_open {
+            let names: Vec<String> = self.project.variables.iter().map(|v| v.name.clone()).collect();
+            for name in names {
+                let out = tree_row(ui, pal, 2, Icon::Sigma, pal.cat_blue, &name, false, None, None, None);
+                if out.clicked {
+                    self.select_node(Selection::Variables, RibbonTab::Definitions);
+                }
+            }
+        }
+
         // 材料
         let mats_open = is_expanded(&self.expanded, "materials");
         let mat_badge = format!("{} 种", self.project.materials.len());
@@ -720,6 +751,7 @@ impl WorkbenchApp {
         let mut entries: Vec<Entry> = vec![
             ("参数 1".into(), Icon::Sigma, pal.cat_blue, Selection::Parameters, RibbonTab::Definitions, Some("global"), None),
             ("函数".into(), Icon::Sigma, pal.cat_blue, Selection::Functions, RibbonTab::Definitions, Some("global"), None),
+            ("变量 1".into(), Icon::Sigma, pal.cat_blue, Selection::Variables, RibbonTab::Definitions, Some("variables"), None),
             ("材料库".into(), Icon::Library, pal.cat_amber, Selection::MaterialLibrary, RibbonTab::Materials, Some("global"), None),
             ("组件 1 (comp1)".into(), Icon::Component, pal.cat_blue, Selection::Geometry, RibbonTab::Geometry, Some("component"), None),
             ("几何 1".into(), Icon::Cube, pal.cat_orange, Selection::Geometry, RibbonTab::Geometry, Some("geometry"), None),
@@ -748,6 +780,9 @@ impl WorkbenchApp {
         }
         for f in &self.project.functions {
             entries.push((f.name.clone(), Icon::Sigma, pal.cat_blue, Selection::Functions, RibbonTab::Definitions, Some("functions"), None));
+        }
+        for v in &self.project.variables {
+            entries.push((v.name.clone(), Icon::Sigma, pal.cat_blue, Selection::Variables, RibbonTab::Definitions, Some("variables"), None));
         }
         let matches: Vec<&Entry> = entries
             .iter()

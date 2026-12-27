@@ -16,8 +16,8 @@ use crate::geometry::{
 };
 use crate::mesh::{generate_mesh, MeshData};
 use crate::model::{
-    evaluate_project_parameters, DisplayMode, FunctionDef, GeometryFeature, GeometryKind, ParamEval, Parameter,
-    PhysicsKind, Project, StudyKind,
+    evaluate_project_parameters, evaluate_variables, DisplayMode, FunctionDef, GeometryFeature, GeometryKind, ParamEval, Parameter,
+    PhysicsKind, Project, StudyKind, VariableDef,
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
@@ -91,6 +91,7 @@ pub enum ResultView {
 pub enum Selection {
     Parameters,
     Functions,
+    Variables,
     MaterialLibrary,
     Geometry,
     GeometryFeature(usize),
@@ -106,6 +107,7 @@ impl Selection {
         match self {
             Selection::Parameters => "参数",
             Selection::Functions => "函数",
+            Selection::Variables => "变量",
             Selection::MaterialLibrary => "材料库",
             Selection::Geometry => "几何",
             Selection::GeometryFeature(_) => "几何图元",
@@ -533,6 +535,12 @@ impl WorkbenchApp {
                     app.selection = Selection::Functions;
                     app.active_ribbon = RibbonTab::Definitions;
                     app.expanded.insert("functions".into());
+                }
+                "variables" => {
+                    app.auto_solve_pending = false;
+                    app.selection = Selection::Variables;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.expanded.insert("variables".into());
                 }
                 _ => {}
             }
@@ -1187,6 +1195,28 @@ impl WorkbenchApp {
             .functions
             .push(FunctionDef::new(&name, &["x"], "x", "新函数"));
         self.selection = Selection::Functions;
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(false);
+    }
+
+    pub fn action_add_variable(&mut self) {
+        let mut n = self.project.variables.len() + 1;
+        let name = loop {
+            let candidate = format!("v{n}");
+            if !self
+                .project
+                .variables
+                .iter()
+                .any(|v| v.name.eq_ignore_ascii_case(&candidate))
+            {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.project
+            .variables
+            .push(VariableDef::new(&name, "1", "新变量"));
+        self.selection = Selection::Variables;
         self.active_ribbon = RibbonTab::Definitions;
         self.recompute_model(false);
     }
