@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -226,6 +226,96 @@ fn parse_progress_line(line: &str) -> Option<(usize, f64, u32)> {
     Some((iter.unwrap_or(0), residual.unwrap_or(1.0), max_iter))
 }
 
+pub(crate) enum ChildOutcome {
+    Exited(ExitStatus),
+    Cancelled,
+    WaitError(String),
+}
+
+/// Spawn a child process with piped stdout/stderr, null stdin, optional working
+/// directory, and hidden console window on Windows.
+pub(crate) fn spawn_piped_command(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    label: &str,
+) -> Result<(Child, ChildStdout, ChildStderr), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("无法启动{label} '{program}': {e}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("无法读取{label} stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("无法读取{label} stderr"))?;
+    Ok((child, stdout, stderr))
+}
+
+/// Forward non-empty lines from a child's stderr into `SolverMsg::Log`.
+pub(crate) fn spawn_stderr_forwarder(
+    stderr: ChildStderr,
+    tx: Sender<SolverMsg>,
+    prefix: &'static str,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            let line = line.trim();
+            if !line.is_empty() {
+                let _ = tx.send(SolverMsg::Log(format!("{prefix} {line}")));
+            }
+        }
+    })
+}
+
+/// Poll `child.try_wait()` until exit, cancellation, or error; always reaps the
+/// child and joins both reader threads before returning.
+pub(crate) fn wait_child_cancellable(
+    mut child: Child,
+    cancel: &AtomicBool,
+    stdout_handle: std::thread::JoinHandle<()>,
+    stderr_handle: std::thread::JoinHandle<()>,
+) -> ChildOutcome {
+    let outcome = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break ChildOutcome::Exited(status),
+            Ok(None) => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break ChildOutcome::Cancelled;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break ChildOutcome::WaitError(e.to_string());
+            }
+        }
+    };
+    let _ = stdout_handle.join();
+    let _ = stderr_handle.join();
+    outcome
+}
+
 /// Spawn the external CLI solver in a worker thread. Progress and results are
 /// reported through the same `SolverMsg` channel as the internal solver.
 #[allow(clippy::too_many_arguments)]
@@ -242,22 +332,7 @@ pub fn spawn_external_solver(
     let (program, args) = build_command(command, job_path)?;
     let job_path: PathBuf = job_path.to_path_buf();
     let default_result: PathBuf = default_result.to_path_buf();
-    let mut cmd = Command::new(&program);
-    cmd.args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动外部求解器 '{program}': {e}"))?;
-    let stdout = child.stdout.take().ok_or("无法读取外部求解器 stdout")?;
-    let stderr = child.stderr.take().ok_or("无法读取外部求解器 stderr")?;
+    let (child, stdout, stderr) = spawn_piped_command(&program, &args, None, "外部求解器")?;
     let result_override: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let tx_out = tx.clone();
     let override_out = result_override.clone();
@@ -340,47 +415,17 @@ pub fn spawn_external_solver(
             let _ = tx_out.send(SolverMsg::Log(format!("[外部] {line}")));
         }
     });
-    let tx_err = tx.clone();
-    let stderr_handle = std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines().map_while(Result::ok) {
-            let line = line.trim();
-            if !line.is_empty() {
-                let _ = tx_err.send(SolverMsg::Log(format!("[外部 stderr] {line}")));
-            }
-        }
-    });
+    let stderr_handle = spawn_stderr_forwarder(stderr, tx.clone(), "[外部 stderr]");
 
     let worker = std::thread::spawn(move || {
-        let mut cancelled = false;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if cancel.load(Ordering::Relaxed) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        cancelled = true;
-                        break None;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(e) => {
-                    let _ = tx.send(SolverMsg::Failed { message: format!("等待外部求解器失败: {e}") });
-                    return;
-                }
-            }
-        };
-        let _ = stdout_handle.join();
-        let _ = stderr_handle.join();
-        if cancelled {
-            let _ = tx.send(SolverMsg::Cancelled);
-            return;
-        }
-        let status = match status {
-            Some(s) => s,
-            None => {
+        let status = match wait_child_cancellable(child, &cancel, stdout_handle, stderr_handle) {
+            ChildOutcome::Exited(s) => s,
+            ChildOutcome::Cancelled => {
                 let _ = tx.send(SolverMsg::Cancelled);
+                return;
+            }
+            ChildOutcome::WaitError(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: format!("等待外部求解器失败: {e}") });
                 return;
             }
         };

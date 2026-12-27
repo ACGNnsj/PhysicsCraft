@@ -19,6 +19,9 @@
 //! Manual and ElmerGrid Manual.
 
 use crate::expr::{BinOp, Expr};
+use crate::external::{
+    spawn_piped_command, spawn_stderr_forwarder, wait_child_cancellable, ChildOutcome,
+};
 use crate::fem::{CaseSolution, ConvergencePoint, FieldResult, SolveStats, SolverMsg};
 use crate::geometry::ResolvedFeature;
 use crate::mesh::MeshData;
@@ -26,11 +29,10 @@ use crate::model::{HeatBcKind, HeatPhysics, PhysicsKind, Project};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// One parsed line of Elmer's `scalar_results` summary: `<name> <value>`.
 #[derive(Clone, Debug, PartialEq)]
@@ -672,24 +674,10 @@ pub fn spawn_elmer_solver(
     clear_stale_vtu(&case_dir, "case");
     clear_stale_vtu(&case_dir.join("mesh"), "case");
 
-    let mut cmd = Command::new(solver_path);
-    cmd.arg("case.sif")
-        .current_dir(&case_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
     let started = Instant::now();
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动 ElmerSolver '{solver_path}': {e}"))?;
-    let stdout = child.stdout.take().ok_or("无法读取 ElmerSolver stdout")?;
-    let stderr = child.stderr.take().ok_or("无法读取 ElmerSolver stderr")?;
+    let args = vec!["case.sif".to_owned()];
+    let (child, stdout, stderr) =
+        spawn_piped_command(solver_path, &args, Some(&case_dir), "ElmerSolver")?;
 
     let stats = Arc::new(Mutex::new(ElmerRunStats::default()));
     let tx_out = tx.clone();
@@ -734,52 +722,21 @@ pub fn spawn_elmer_solver(
         }
     });
 
-    let tx_err = tx.clone();
-    let stderr_handle = std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines().map_while(Result::ok) {
-            let line = line.trim();
-            if !line.is_empty() {
-                let _ = tx_err.send(SolverMsg::Log(format!("[Elmer stderr] {line}")));
-            }
-        }
-    });
+    let stderr_handle = spawn_stderr_forwarder(stderr, tx.clone(), "[Elmer stderr]");
 
     let worker = std::thread::spawn(move || {
-        let mut cancelled = false;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) => {
-                    if cancel.load(Ordering::Relaxed) {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        cancelled = true;
-                        break None;
-                    }
-                    std::thread::sleep(Duration::from_millis(25));
-                }
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    let _ = tx.send(SolverMsg::Failed {
-                        message: format!("等待 ElmerSolver 进程失败: {e}"),
-                    });
-                    return;
-                }
+        let status = match wait_child_cancellable(child, &cancel, stdout_handle, stderr_handle) {
+            ChildOutcome::Exited(s) => s,
+            ChildOutcome::Cancelled => {
+                let _ = tx.send(SolverMsg::Cancelled);
+                return;
             }
-        };
-        let _ = stdout_handle.join();
-        let _ = stderr_handle.join();
-        if cancelled {
-            let _ = tx.send(SolverMsg::Cancelled);
-            return;
-        }
-        let Some(status) = status else {
-            let _ = tx.send(SolverMsg::Cancelled);
-            return;
+            ChildOutcome::WaitError(e) => {
+                let _ = tx.send(SolverMsg::Failed {
+                    message: format!("等待 ElmerSolver 进程失败: {e}"),
+                });
+                return;
+            }
         };
         if !status.success() {
             let _ = tx.send(SolverMsg::Failed {
