@@ -11,8 +11,8 @@ use crate::external::{spawn_external_solver, write_job_file};
 use crate::fem::{run_study, CaseSolution, ConvergencePoint, SolverMsg};
 use crate::fonts;
 use crate::geometry::{
-    build_preview, features_bbox, geometry_signature, import_mesh_file, measure_preview, resolve_features, Bounds,
-    Measurements, PreviewScene, ResolvedFeature, SurfaceTri,
+    build_preview, features_bbox, geometry_signature, import_mesh_file, measure_domains, measure_preview, resolve_features, Bounds,
+    DomainMeasure, Measurements, PreviewScene, ResolvedFeature, SurfaceTri,
 };
 use crate::mesh::{generate_mesh, MeshData};
 use crate::model::{
@@ -351,6 +351,8 @@ pub struct WorkbenchApp {
     pub show_help: bool,
     pub show_measure: bool,
     pub measure: Option<Measurements>,
+    pub show_query: bool,
+    pub query_domains: Vec<DomainMeasure>,
 }
 
 impl WorkbenchApp {
@@ -422,6 +424,8 @@ impl WorkbenchApp {
             show_help: false,
             show_measure: false,
             measure: None,
+            show_query: false,
+            query_domains: Vec::new(),
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -550,6 +554,11 @@ impl WorkbenchApp {
                     app.auto_solve_pending = false;
                     app.active_ribbon = RibbonTab::Definitions;
                     app.action_measure();
+                }
+                "query" => {
+                    app.auto_solve_pending = false;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.action_query();
                 }
                 _ => {}
             }
@@ -1253,6 +1262,41 @@ impl WorkbenchApp {
         self.show_measure = true;
     }
 
+    /// Definitions › 查询: list each domain with its material, bounding box,
+    /// surface area and volume.
+    pub fn action_query(&mut self) {
+        match &self.preview {
+            Some(p) => {
+                let rows = measure_domains(p);
+                self.push_log(
+                    LogLevel::Info,
+                    format!("查询: 共 {} 个域", rows.len()),
+                );
+                for r in &rows {
+                    let name = self
+                        .features
+                        .iter()
+                        .find(|f| f.index == r.domain as usize)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_else(|| format!("域 {}", r.domain));
+                    self.push_log(
+                        LogLevel::Info,
+                        format!(
+                            "  域 {} ({}) · 表面积 {:.6e} m² · 体积 {:.6e} m³",
+                            r.domain, name, r.area, r.volume
+                        ),
+                    );
+                }
+                self.query_domains = rows;
+            }
+            None => {
+                self.query_domains.clear();
+                self.push_log(LogLevel::Warn, "查询: 当前没有几何域。".to_owned());
+            }
+        }
+        self.show_query = true;
+    }
+
     pub fn action_set_physics(&mut self, kind: PhysicsKind) {
         if self.project.physics.kind != kind {
             self.project.physics.kind = kind;
@@ -1788,6 +1832,7 @@ impl eframe::App for WorkbenchApp {
 
         self.ui_help_window(&ctx);
         self.ui_measure_window(&ctx);
+        self.ui_query_window(&ctx);
 
         if self.screenshot.is_some() {
             ctx.request_repaint();
@@ -1797,6 +1842,79 @@ impl eframe::App for WorkbenchApp {
 }
 
 impl WorkbenchApp {
+    fn ui_query_window(&mut self, ctx: &egui::Context) {
+        if !self.show_query {
+            return;
+        }
+        let mut open = self.show_query;
+        let mut close_clicked = false;
+        let mut recompute_clicked = false;
+        let pal = self.pal;
+        let mono = egui::FontId::monospace(12.0);
+        egui::Window::new("查询")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.stroke_strong))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("域查询").size(15.0).strong().color(pal.text));
+                ui.label(RichText::new("定义 › 建模操作 › 查询 · 每个几何域的材料、包围盒、表面积与体积").size(11.5).color(pal.text_muted));
+                ui.add_space(6.0);
+                if self.query_domains.is_empty() {
+                    ui.label(RichText::new("当前没有几何域。").size(12.5).color(pal.text_muted));
+                } else {
+                    egui::ScrollArea::vertical().max_height(320.0).id_salt("query_scroll").show(ui, |ui| {
+                        egui::Grid::new("query_grid").num_columns(5).spacing([12.0, 5.0]).striped(true).show(ui, |ui| {
+                            for h in ["域", "名称 / 材料", "包围盒尺寸 [m]", "表面积 [m²]", "体积 [m³]"] {
+                                ui.label(RichText::new(h).size(11.5).color(pal.text_muted));
+                            }
+                            ui.end_row();
+                            for r in &self.query_domains {
+                                let feat = self.features.iter().find(|f| f.index == r.domain as usize);
+                                let name = feat.map(|f| f.name.clone()).unwrap_or_else(|| "—".into());
+                                let mat = feat
+                                    .and_then(|f| self.project.materials.get(f.material))
+                                    .map(|m| m.name.clone())
+                                    .unwrap_or_else(|| "—".into());
+                                let size = r.bbox.extents();
+                                ui.label(RichText::new(format!("{}", r.domain)).size(12.0).font(mono.clone()).color(pal.text));
+                                ui.label(RichText::new(format!("{name} · {mat}")).size(12.0).color(pal.text));
+                                ui.label(RichText::new(format!("{:.4} × {:.4} × {:.4}", size.x, size.y, size.z)).size(12.0).font(mono.clone()).color(pal.text));
+                                ui.label(RichText::new(format!("{:.4e}", r.area)).size(12.0).font(mono.clone()).color(pal.text));
+                                ui.label(RichText::new(format!("{:.4e}", r.volume)).size(12.0).font(mono.clone()).color(pal.text));
+                                ui.end_row();
+                            }
+                        });
+                    });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("重新查询").clicked() {
+                        recompute_clicked = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        if close_clicked {
+            open = false;
+        }
+        if recompute_clicked {
+            self.action_query();
+            open = true;
+        }
+        self.show_query = open;
+    }
+
     fn ui_measure_window(&mut self, ctx: &egui::Context) {
         if !self.show_measure {
             return;

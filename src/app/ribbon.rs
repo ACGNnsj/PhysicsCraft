@@ -26,6 +26,7 @@ pub(super) enum RibbonAction {
     OpenVariables,
     AddVariable,
     Measure,
+    Query,
     OpenLibrary,
     AddBox,
     AddCylinder,
@@ -327,6 +328,7 @@ impl WorkbenchApp {
                 });
                 group(ui, pal, "测量", |ui| {
                     btn(ui, Icon::Search, "测量", true, false, false, "测量几何：包围盒尺寸、表面积与体积", RibbonAction::Measure);
+                    btn(ui, Icon::Search, "查询", true, false, false, "按域查询：材料、包围盒、表面积与体积", RibbonAction::Query);
                 });
                 group(ui, pal, "材料", |ui| {
                     btn(ui, Icon::Library, "材料库", true, false, false, "查看内置材料库（铜 / 铝 / 水 / 空气 / 硅 / 玻璃）", RibbonAction::OpenLibrary);
@@ -481,6 +483,7 @@ impl WorkbenchApp {
                 self.action_add_variable();
             }
             RibbonAction::Measure => self.action_measure(),
+            RibbonAction::Query => self.action_query(),
             RibbonAction::OpenLibrary => {
                 self.selection = Selection::MaterialLibrary;
                 self.active_ribbon = RibbonTab::Materials;

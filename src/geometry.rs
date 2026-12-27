@@ -180,6 +180,45 @@ pub fn measure_preview(scene: &PreviewScene) -> Measurements {
     m
 }
 
+/// Per-domain measurements reported by the Definitions › 查询 dialog.
+#[derive(Clone, Debug)]
+pub struct DomainMeasure {
+    pub domain: u32,
+    pub area: f64,
+    pub volume: f64,
+    pub bbox: Bounds,
+}
+
+/// Measure each domain (by the domain id stored on the preview triangles):
+/// bounding box, surface area and signed volume of its closed surface.
+pub fn measure_domains(scene: &PreviewScene) -> Vec<DomainMeasure> {
+    let mut map: std::collections::BTreeMap<u32, DomainMeasure> = std::collections::BTreeMap::new();
+    for t in &scene.tris {
+        if t.boundary_id == 0 {
+            continue;
+        }
+        let p0 = DVec3::new(t.p[0][0] as f64, t.p[0][1] as f64, t.p[0][2] as f64);
+        let p1 = DVec3::new(t.p[1][0] as f64, t.p[1][1] as f64, t.p[1][2] as f64);
+        let p2 = DVec3::new(t.p[2][0] as f64, t.p[2][1] as f64, t.p[2][2] as f64);
+        let e = map.entry(t.domain).or_insert_with(|| DomainMeasure {
+            domain: t.domain,
+            area: 0.0,
+            volume: 0.0,
+            bbox: Bounds::empty(),
+        });
+        e.area += 0.5 * (p1 - p0).cross(p2 - p0).length();
+        e.volume += p0.dot(p1.cross(p2)) / 6.0;
+        e.bbox.union_point(p0);
+        e.bbox.union_point(p1);
+        e.bbox.union_point(p2);
+    }
+    map.into_values().map(|mut m| {
+        m.volume = m.volume.abs();
+        m
+    })
+    .collect()
+}
+
 impl Default for Bounds {
     fn default() -> Self {
         Bounds::empty()
