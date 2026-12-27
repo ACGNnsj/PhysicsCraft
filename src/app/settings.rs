@@ -119,6 +119,7 @@ fn icon_for_selection(sel: Selection) -> Icon {
         Selection::Parameters => Icon::Sigma,
         Selection::Functions => Icon::Sigma,
         Selection::Variables => Icon::Sigma,
+        Selection::EquationView => Icon::Info,
         Selection::MaterialLibrary => Icon::Library,
         Selection::Geometry => Icon::Cube,
         Selection::GeometryFeature(_) => Icon::Cube,
@@ -154,6 +155,7 @@ impl WorkbenchApp {
                             Selection::Parameters => self.settings_parameters(ui, &pal),
                             Selection::Functions => self.settings_functions(ui, &pal),
                             Selection::Variables => self.settings_variables(ui, &pal),
+                            Selection::EquationView => self.settings_equation_view(ui, &pal),
                             Selection::MaterialLibrary => self.settings_material_library(ui, &pal),
                             Selection::Geometry => self.settings_geometry(ui, &pal),
                             Selection::GeometryFeature(i) => self.settings_geometry_feature(ui, &pal, i),
@@ -173,6 +175,7 @@ impl WorkbenchApp {
             Selection::Parameters => ("参数 1".into(), "全局定义 · 表达式实时求值".into()),
             Selection::Functions => ("函数".into(), "全局定义 · 用户自定义函数".into()),
             Selection::Variables => ("变量 1".into(), "组件 1 · 定义 · 由参数与函数推导的变量".into()),
+            Selection::EquationView => ("方程视图".into(), "全局定义 · 控制方程与已代入的模型数据".into()),
             Selection::MaterialLibrary => ("材料库".into(), "全局定义 · 内置材料".into()),
             Selection::Geometry => ("几何 1".into(), "组件 1 · 参数化图元".into()),
             Selection::GeometryFeature(i) => {
@@ -562,6 +565,136 @@ impl WorkbenchApp {
         }
         if changed {
             self.recompute_model(false);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Equation view (全局定义 › 方程视图)
+    // -----------------------------------------------------------------------
+
+    fn settings_equation_view(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        hint_card(
+            ui,
+            pal,
+            "方程视图显示当前求解的偏微分方程、弱形式，以及代入到方程中的材料属性、源项和边界条件表达式（随参数、函数和变量实时更新）。",
+        );
+        let mono = |ui: &mut egui::Ui, text: &str, color: Color32| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text).font(egui::FontId::monospace(12.5)).color(color),
+                )
+                .wrap(),
+            );
+        };
+        let val = |e: &str, params: &HashMap<String, f64>| -> String {
+            match crate::expr::eval(e, params) {
+                Ok(v) => format!("{e}  (= {})", fmt_smart(v)),
+                Err(err) => format!("{e}  (错误: {err})"),
+            }
+        };
+        let kind = self.project.physics.kind;
+        let (title, pde, weak) = match kind {
+            PhysicsKind::HeatTransfer => (
+                "固体传热 (ht · 稳态)",
+                "−∇·( k ∇T ) = Q(x, y, z)    in Ω",
+                "∫Ω k ∇T·∇v dΩ = ∫Ω Q v dΩ + ∫∂Ω q_n v dS",
+            ),
+            PhysicsKind::Electrostatics => (
+                "静电场 (es · 稳态)",
+                "−∇·( ε0 εr ∇V ) = ρ(x, y, z)    in Ω",
+                "∫Ω ε0 εr ∇V·∇v dΩ = ∫Ω ρ v dΩ + ∫∂Ω D_n v dS",
+            ),
+        };
+        ui.label(RichText::new(title).size(13.5).strong().color(pal.accent));
+        ui.add_space(4.0);
+        mono(ui, "控制方程", pal.text_muted);
+        mono(ui, pde, pal.text);
+        ui.add_space(4.0);
+        mono(ui, "弱形式", pal.text_muted);
+        mono(ui, weak, pal.text);
+        ui.add_space(8.0);
+        mono(ui, "域与材料", pal.text_muted);
+        let n = self.project.geometry.len();
+        for i in 0..n {
+            let g = &self.project.geometry[i];
+            let mat = self.project.materials.get(g.material);
+            let (mat_txt, prop_txt) = match mat {
+                Some(m) => {
+                    let prop = match kind {
+                        PhysicsKind::HeatTransfer => format!("k = {}", val(&m.k, &self.params)),
+                        PhysicsKind::Electrostatics => format!("εr = {}", val(&m.eps_r, &self.params)),
+                    };
+                    (m.name.clone(), prop)
+                }
+                None => ("—".to_owned(), "未指派材料".to_owned()),
+            };
+            let src = match kind {
+                PhysicsKind::HeatTransfer => self
+                    .project
+                    .physics
+                    .heat
+                    .domain_sources
+                    .iter()
+                    .find(|c| c.domain == i)
+                    .map(|c| format!("Q = {}", val(&c.expression, &self.params))),
+                PhysicsKind::Electrostatics => self
+                    .project
+                    .physics
+                    .electro
+                    .domain_sources
+                    .iter()
+                    .find(|c| c.domain == i)
+                    .map(|c| format!("ρ = {}", val(&c.expression, &self.params))),
+            }
+            .unwrap_or_else(|| "源项 = 0".to_owned());
+            mono(
+                ui,
+                &format!("域 {} · {} · 材料 {}", i, g.name, mat_txt),
+                pal.text,
+            );
+            mono(ui, &format!("    {prop_txt}"), pal.text_muted);
+            mono(ui, &format!("    {src}"), pal.text_muted);
+        }
+        ui.add_space(8.0);
+        mono(ui, "边界条件", pal.text_muted);
+        match kind {
+            PhysicsKind::HeatTransfer => {
+                for b in &self.project.physics.heat.boundaries {
+                    let txt = match b.kind {
+                        HeatBcKind::Temperature => format!("边界 {}: T = {}", b.boundary, val(&b.value, &self.params)),
+                        HeatBcKind::HeatFlux => format!("边界 {}: q_n = {}", b.boundary, val(&b.value, &self.params)),
+                        HeatBcKind::Convection => format!(
+                            "边界 {}: q_n = h (T∞ − T), h = {}, T∞ = {}",
+                            b.boundary,
+                            val(&b.h, &self.params),
+                            val(&b.t_inf, &self.params)
+                        ),
+                    };
+                    mono(ui, &format!("    {txt}"), pal.text);
+                }
+                if self.project.physics.heat.boundaries.is_empty() {
+                    mono(ui, "    （未显式设置，其余边界默认绝热）", pal.text_muted);
+                }
+            }
+            PhysicsKind::Electrostatics => {
+                for b in &self.project.physics.electro.boundaries {
+                    let txt = match b.kind {
+                        crate::model::ElectroBcKind::Ground => format!("边界 {}: V = 0（接地）", b.boundary),
+                        crate::model::ElectroBcKind::Potential => format!("边界 {}: V = {}", b.boundary, val(&b.value, &self.params)),
+                        crate::model::ElectroBcKind::SurfaceCharge => format!("边界 {}: D_n = {}", b.boundary, val(&b.value, &self.params)),
+                    };
+                    mono(ui, &format!("    {txt}"), pal.text);
+                }
+                if self.project.physics.electro.boundaries.is_empty() {
+                    mono(ui, "    （未显式设置，其余边界默认零电荷）", pal.text_muted);
+                }
+            }
+        }
+        ui.add_space(8.0);
+        mono(ui, "常数", pal.text_muted);
+        match kind {
+            PhysicsKind::HeatTransfer => mono(ui, "    k —— 材料导热系数 [W/(m·K)]；Q —— 体热源 [W/m³]", pal.text_muted),
+            PhysicsKind::Electrostatics => mono(ui, "    ε0 = 8.8541878e-12 F/m；εr —— 相对介电常数；ρ —— 体电荷密度 [C/m³]", pal.text_muted),
         }
     }
 

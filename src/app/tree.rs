@@ -361,6 +361,21 @@ impl WorkbenchApp {
             if out.clicked {
                 self.select_node(Selection::MaterialLibrary, RibbonTab::Materials);
             }
+            let out = tree_row(
+                ui,
+                pal,
+                1,
+                Icon::Info,
+                pal.cat_gray,
+                "方程视图",
+                self.selection == Selection::EquationView,
+                None,
+                None,
+                None,
+            );
+            if out.clicked {
+                self.select_node(Selection::EquationView, RibbonTab::Definitions);
+            }
         }
 
         tree_divider(ui, pal);
@@ -752,6 +767,7 @@ impl WorkbenchApp {
             ("参数 1".into(), Icon::Sigma, pal.cat_blue, Selection::Parameters, RibbonTab::Definitions, Some("global"), None),
             ("函数".into(), Icon::Sigma, pal.cat_blue, Selection::Functions, RibbonTab::Definitions, Some("global"), None),
             ("变量 1".into(), Icon::Sigma, pal.cat_blue, Selection::Variables, RibbonTab::Definitions, Some("variables"), None),
+            ("方程视图".into(), Icon::Info, pal.cat_gray, Selection::EquationView, RibbonTab::Definitions, Some("global"), None),
             ("材料库".into(), Icon::Library, pal.cat_amber, Selection::MaterialLibrary, RibbonTab::Materials, Some("global"), None),
             ("组件 1 (comp1)".into(), Icon::Component, pal.cat_blue, Selection::Geometry, RibbonTab::Geometry, Some("component"), None),
             ("几何 1".into(), Icon::Cube, pal.cat_orange, Selection::Geometry, RibbonTab::Geometry, Some("geometry"), None),

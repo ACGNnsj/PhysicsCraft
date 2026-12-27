@@ -92,6 +92,7 @@ pub enum Selection {
     Parameters,
     Functions,
     Variables,
+    EquationView,
     MaterialLibrary,
     Geometry,
     GeometryFeature(usize),
@@ -108,6 +109,7 @@ impl Selection {
             Selection::Parameters => "参数",
             Selection::Functions => "函数",
             Selection::Variables => "变量",
+            Selection::EquationView => "方程视图",
             Selection::MaterialLibrary => "材料库",
             Selection::Geometry => "几何",
             Selection::GeometryFeature(_) => "几何图元",
@@ -578,6 +580,11 @@ impl WorkbenchApp {
                     app.auto_solve_pending = false;
                     app.active_ribbon = RibbonTab::Definitions;
                     app.show_array = true;
+                }
+                "equations" => {
+                    app.auto_solve_pending = false;
+                    app.selection = Selection::EquationView;
+                    app.active_ribbon = RibbonTab::Definitions;
                 }
                 _ => {}
             }
