@@ -1868,19 +1868,7 @@ impl WorkbenchApp {
             cancel.clone(),
         ) {
             Ok(()) => {
-                self.cancel = cancel;
-                self.solver_rx = Some(rx);
-                self.solving = true;
-                self.solve_is_external = true;
-                self.solution = None;
-                self.sweep_plot.clear();
-                self.live_convergence.clear();
-                self.live_case = (0, 1);
-                self.live_iter = 0;
-                self.live_max_iter = 0;
-                self.live_residual = 1.0;
-                self.live_param_value = None;
-                self.invalidate_results();
+                self.begin_external_solve(rx, cancel, 0);
                 self.push_log(
                     LogLevel::Success,
                     format!("已导出 job.json: {}", abs_job.display()),
@@ -1889,6 +1877,77 @@ impl WorkbenchApp {
                 ctx.request_repaint();
             }
             Err(e) => self.push_log(LogLevel::Error, format!("启动外部求解器失败: {e}")),
+        }
+    }
+
+    fn begin_external_solve(&mut self, rx: Receiver<SolverMsg>, cancel: Arc<AtomicBool>, max_iter: u32) {
+        self.cancel = cancel;
+        self.solver_rx = Some(rx);
+        self.solving = true;
+        self.solve_is_external = true;
+        self.solution = None;
+        self.sweep_plot.clear();
+        self.live_convergence.clear();
+        self.live_case = (0, 1);
+        self.live_iter = 0;
+        self.live_max_iter = max_iter;
+        self.live_residual = 1.0;
+        self.live_param_value = None;
+        self.invalidate_results();
+    }
+
+    pub fn start_elmer_solve(&mut self, ctx: &egui::Context) {
+        if self.solving {
+            self.push_log(LogLevel::Warn, "已有求解任务正在运行");
+            return;
+        }
+        let solver = match crate::sif::find_elmer_solver() {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_log(LogLevel::Error, e);
+                return;
+            }
+        };
+        if (self.mesh.is_none() || self.mesh_stale) && !self.do_generate_mesh() {
+            return;
+        }
+        let Some(mesh) = self.mesh.clone() else { return };
+        let features = self.features.clone();
+        let dir_str = self.export_dir.trim();
+        let raw_dir = PathBuf::from(if dir_str.is_empty() { "physiccraft_elmer" } else { dir_str });
+        let abs_dir = if raw_dir.is_absolute() {
+            raw_dir
+        } else {
+            std::env::current_dir().unwrap_or_default().join(raw_dir)
+        };
+        let sif_path = match crate::sif::write_elmer_case(&self.project, &self.params, &mesh, &abs_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("导出 Elmer 案例失败: {e}"));
+                return;
+            }
+        };
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        match crate::sif::spawn_elmer_solver(
+            &solver,
+            &abs_dir,
+            mesh,
+            features,
+            self.project.physics.kind,
+            tx,
+            cancel.clone(),
+        ) {
+            Ok(()) => {
+                self.begin_external_solve(rx, cancel, 1000);
+                self.push_log(
+                    LogLevel::Success,
+                    format!("已导出 Elmer 案例: {}", sif_path.display()),
+                );
+                self.push_log(LogLevel::Info, format!("已启动 ElmerSolver: {solver}"));
+                ctx.request_repaint();
+            }
+            Err(e) => self.push_log(LogLevel::Error, format!("启动 ElmerSolver 失败: {e}")),
         }
     }
 
@@ -1942,6 +2001,9 @@ impl WorkbenchApp {
                     break;
                 }
             }
+        }
+        if self.solving {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
 
@@ -2399,13 +2461,18 @@ impl WorkbenchApp {
         let mut open = self.show_export;
         let mut close_clicked = false;
         let mut export_clicked = false;
+        let mut solve_clicked = false;
+        let mut cancel_clicked = false;
         let pal = self.pal;
         let has_mesh = self.mesh.is_some();
-        egui::Window::new("导出 Elmer 案例")
+        let solving = self.solving;
+        let elmer_solver = crate::sif::find_elmer_solver();
+        let has_elmer = elmer_solver.is_ok();
+        egui::Window::new("导出 / 运行 Elmer")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_width(460.0)
+            .default_width(480.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(
                 egui::Frame::new()
@@ -2415,25 +2482,25 @@ impl WorkbenchApp {
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(ctx, |ui| {
-                ui.label(RichText::new("导出 Elmer 案例").size(15.0).strong().color(pal.text));
-                ui.label(RichText::new("定义 › 外部求解器 · 写出 case.sif 与 Elmer 原生网格（mesh.header/nodes/elements/boundary/names），可用 ElmerSolver case.sif 求解；Elmer 的 scalar_results 汇总会被读回").size(11.5).color(pal.text_muted));
+                ui.label(RichText::new("Elmer 固体传热求解器").size(15.0).strong().color(pal.text));
+                ui.label(RichText::new("定义 › 外部求解器 · 写出 case.sif、ELMERSOLVER_STARTINFO 与 mesh/ 原生网格，支持直接后台运行 ElmerSolver、实时残差曲线并回读 ASCII VTU 到 3D 视口").size(11.5).color(pal.text_muted));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("导出目录").size(12.5).color(pal.text_muted));
+                    ui.label(RichText::new("工作目录").size(12.5).color(pal.text_muted));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.export_dir)
                             .id_salt("export_dir")
                             .font(egui::FontId::monospace(12.5))
-                            .desired_width(200.0)
+                            .desired_width(220.0)
                             .text_color(pal.text)
                             .background_color(pal.input_bg),
                     );
                 });
                 if !has_mesh {
                     ui.add_space(4.0);
-                    ui.label(RichText::new("当前没有网格：请先生成网格再导出。").size(11.5).color(pal.error));
+                    ui.label(RichText::new("当前没有网格：请先生成网格再导出或求解。").size(11.5).color(pal.error));
                 }
-                match crate::sif::find_elmer_solver() {
+                match &elmer_solver {
                     Ok(p) => {
                         ui.add_space(4.0);
                         ui.label(RichText::new(format!("已找到 ElmerSolver: {p}")).size(11.5).color(pal.success));
@@ -2445,7 +2512,16 @@ impl WorkbenchApp {
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(has_mesh, egui::Button::new("导出")).clicked() {
+                    if ui
+                        .add_enabled(has_mesh && has_elmer && !solving, egui::Button::new("用 Elmer 求解"))
+                        .clicked()
+                    {
+                        solve_clicked = true;
+                    }
+                    if solving && ui.button("停止求解").clicked() {
+                        cancel_clicked = true;
+                    }
+                    if ui.add_enabled(has_mesh, egui::Button::new("仅导出")).clicked() {
                         export_clicked = true;
                     }
                     if ui.button("关闭").clicked() {
@@ -2463,6 +2539,13 @@ impl WorkbenchApp {
         if close_clicked {
             open = false;
         }
+        if cancel_clicked {
+            self.action_cancel_solve();
+        }
+        if solve_clicked {
+            open = false;
+            self.start_elmer_solve(ctx);
+        }
         if export_clicked {
             let dir = self.export_dir.trim().to_owned();
             match &self.mesh {
@@ -2471,20 +2554,20 @@ impl WorkbenchApp {
                     match crate::sif::write_elmer_case(&self.project, &self.params, mesh, out) {
                         Ok(sif) => {
                             let mut lines = vec![format!("已写出 {}", sif.display())];
-                            for f in ["mesh.header", "mesh.nodes", "mesh.elements", "mesh.boundary", "mesh.names"] {
+                            for f in [
+                                "ELMERSOLVER_STARTINFO",
+                                "mesh/mesh.header",
+                                "mesh/mesh.nodes",
+                                "mesh/mesh.elements",
+                                "mesh/mesh.boundary",
+                                "mesh/mesh.names",
+                            ] {
                                 lines.push(format!("  {f}"));
                             }
-                            if let Some(scalars) =
-                                crate::sif::parse_elmer_scalar_results(&out.join("scalar_results"))
+                            if let Some(vtu) = crate::sif::find_latest_vtu(out, "case")
+                                .or_else(|| crate::sif::find_latest_vtu(&out.join("mesh"), "case"))
                             {
-                                lines.push(format!(
-                                    "scalar_results: {} 项（{} = {}）",
-                                    scalars.len(),
-                                    scalars[0].name,
-                                    scalars[0].value
-                                ));
-                            } else {
-                                lines.push("未找到 scalar_results（求解后才会出现）".to_owned());
+                                lines.push(format!("已存在 VTU 结果: {}", vtu.display()));
                             }
                             self.push_log(LogLevel::Success, format!("已导出 Elmer 案例到 {dir}"));
                             self.export_log = lines;
