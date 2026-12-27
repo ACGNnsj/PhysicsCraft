@@ -446,6 +446,23 @@ impl WorkbenchApp {
                         .background_color(pal.input_bg),
                 );
                 changed |= resp.changed();
+                // Live LaTeX preview of the function body.
+                let preview = expr::to_latex_opt(&f.expression);
+                let preview: Option<String> = preview.map(|body| {
+                    let args = if f.args.is_empty() { " ".to_owned() } else { f.args.join(", ") };
+                    format!(r"{}({}) = {}", f.name.trim(), args, body)
+                });
+                if let Some(latex) = preview {
+                    crate::math_render::equation_box(
+                        ui,
+                        &mut self.math_cache,
+                        &latex,
+                        12.5,
+                        pal.text,
+                        pal.input_bg,
+                        pal.stroke,
+                    );
+                }
                 let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
                 ui.painter().rect_filled(sep, 0.0, pal.stroke.gamma_multiply(0.55));
                 ui.add_space(2.0);
@@ -543,6 +560,20 @@ impl WorkbenchApp {
                     );
                     changed |= resp.changed();
                 });
+                // Live LaTeX preview of the variable definition.
+                if let Some(body) = expr::to_latex_opt(&self.project.variables[i].expression) {
+                    let name = self.project.variables[i].name.trim();
+                    let preview = format!(r"{} = {}", name, body);
+                    crate::math_render::equation_box(
+                        ui,
+                        &mut self.math_cache,
+                        &preview,
+                        12.5,
+                        pal.text,
+                        pal.input_bg,
+                        pal.stroke,
+                    );
+                }
                 let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
                 ui.painter().rect_filled(sep, 0.0, pal.stroke.gamma_multiply(0.55));
                 ui.add_space(2.0);
@@ -612,10 +643,12 @@ impl WorkbenchApp {
         };
         ui.label(RichText::new(title).size(13.5).strong().color(pal.accent));
         ui.add_space(4.0);
-        mono(ui, "控制方程", pal.text_muted);
-        egui::CollapsingHeader::new(RichText::new("LaTeX 排版").size(11.5).color(pal.text_faint))
+        // Collapsible "方程" block with the LaTeX-typeset control equation and
+        // weak form (COMSOL-style), followed by the plain-text fallback.
+        egui::CollapsingHeader::new(RichText::new("方程").size(12.5).strong().color(pal.text))
             .default_open(true)
             .show(ui, |ui| {
+                mono(ui, "控制方程", pal.text_muted);
                 crate::math_render::equation_box(
                     ui,
                     &mut self.math_cache,
@@ -625,19 +658,19 @@ impl WorkbenchApp {
                     pal.input_bg,
                     pal.stroke,
                 );
+                mono(ui, pde, pal.text_faint);
+                ui.add_space(4.0);
+                mono(ui, "弱形式", pal.text_muted);
+                crate::math_render::equation_box(
+                    ui,
+                    &mut self.math_cache,
+                    weak_latex,
+                    14.0,
+                    pal.text,
+                    pal.input_bg,
+                    pal.stroke,
+                );
             });
-        mono(ui, pde, pal.text);
-        ui.add_space(4.0);
-        mono(ui, "弱形式", pal.text_muted);
-        crate::math_render::equation_box(
-            ui,
-            &mut self.math_cache,
-            weak_latex,
-            14.0,
-            pal.text,
-            pal.input_bg,
-            pal.stroke,
-        );
         ui.add_space(8.0);
         mono(ui, "域与材料", pal.text_muted);
         let n = self.project.geometry.len();
@@ -1618,6 +1651,23 @@ impl WorkbenchApp {
                     };
                     changed |= expr_field(ui, pal, label, ("domain_src", d), &mut exprs[d], &params, sample, unit, 1.0, "");
                     ui.label(RichText::new("可使用 x、y、z 与全局参数，例如 Q0*exp(-(x^2+y^2)/(2*Rq^2))。").size(11.0).color(pal.text_faint));
+                    // Live LaTeX preview of the source expression.
+                    if let Some(body) = expr::to_latex_opt(&exprs[d]) {
+                        let lhs = match kind {
+                            PhysicsKind::HeatTransfer => "Q",
+                            PhysicsKind::Electrostatics => r"\rho",
+                        };
+                        let latex = format!("{lhs} = {body}");
+                        crate::math_render::equation_box(
+                            ui,
+                            &mut self.math_cache,
+                            &latex,
+                            12.5,
+                            pal.text,
+                            pal.input_bg,
+                            pal.stroke,
+                        );
+                    }
                 });
             }
             if changed {

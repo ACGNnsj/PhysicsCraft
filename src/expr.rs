@@ -93,6 +93,159 @@ pub enum BinOp {
     Pow,
 }
 
+/// Render an expression AST as LaTeX (used for the live formula preview in the
+/// function / variable / source editors).
+pub fn to_latex(ast: &Expr) -> String {
+    let mut out = String::new();
+    write_latex(ast, &mut out);
+    out
+}
+
+fn write_latex(ast: &Expr, out: &mut String) {
+    match ast {
+        Expr::Num(v) => {
+            if v.fract() == 0.0 && v.abs() < 1e15 {
+                out.push_str(&format!("{}", *v as i64));
+            } else {
+                out.push_str(&format!("{v}"));
+            }
+        }
+        Expr::Var(name) => {
+            // T_inf -> T_{\mathrm{inf}}; single letters stay as-is.
+            match name.split_once('_') {
+                Some((head, tail)) => {
+                    out.push_str(head);
+                    out.push('_');
+                    out.push_str(&format!("{{\\mathrm{{{}}}}}", escape_cmd(tail)));
+                }
+                None => match name.as_str() {
+                    "pi" | "PI" => out.push_str(r"\pi"),
+                    "e" => out.push('e'),
+                    "tau" => out.push_str(r"\tau"),
+                    _ => out.push_str(&escape_cmd(name)),
+                },
+            }
+        }
+        Expr::Neg(inner) => {
+            out.push_str("-");
+            write_latex(inner, out);
+        }
+        Expr::Bin(op, a, b) => match op {
+            BinOp::Add => {
+                write_latex(a, out);
+                out.push_str(" + ");
+                write_latex(b, out);
+            }
+            BinOp::Sub => {
+                write_latex(a, out);
+                out.push_str(" - ");
+                write_latex(b, out);
+            }
+            BinOp::Mul => {
+                write_latex(a, out);
+                out.push_str(" \\cdot ");
+                write_latex(b, out);
+            }
+            BinOp::Div => {
+                out.push_str("\\frac{");
+                write_latex(a, out);
+                out.push_str("}{");
+                write_latex(b, out);
+                out.push('}');
+            }
+            BinOp::Rem => {
+                out.push_str(r"\bmod ");
+                write_latex(a, out);
+                out.push_str(r"\bmod ");
+                write_latex(b, out);
+            }
+            BinOp::Pow => {
+                out.push('{');
+                write_latex(a, out);
+                out.push_str("}^{");
+                write_latex(b, out);
+                out.push('}');
+            }
+        },
+        Expr::Call(name, args) => {
+            let cmd = match name.as_str() {
+                "sqrt" => Some(r"\sqrt"),
+                "sin" | "cos" | "tan" | "ln" | "exp" | "abs" => {
+                    let mapped: &str = match name.as_str() {
+                        "ln" => r"\ln",
+                        "exp" => r"\exp",
+                        "sin" => r"\sin",
+                        "cos" => r"\cos",
+                        "tan" => r"\tan",
+                        _ => name,
+                    };
+                    Some(mapped)
+                }
+                "min" | "max" => Some(name.as_str()),
+                _ => None,
+            };
+            match cmd {
+                Some(r"\sqrt") => {
+                    out.push_str(r"\sqrt{");
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        write_latex(a, out);
+                    }
+                    out.push('}');
+                }
+                Some(other) => {
+                    out.push_str(other);
+                    if args.len() == 1 && matches!(name.as_str(), "min" | "max") {
+                        out.push('(');
+                        write_latex(&args[0], out);
+                        out.push(')');
+                    } else {
+                        out.push('{');
+                        for (i, a) in args.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            write_latex(a, out);
+                        }
+                        out.push('}');
+                    }
+                }
+                None => {
+                    // User-defined function: f_{1}(x, y) style with escaped name.
+                    out.push_str(&escape_cmd(name));
+                    out.push('(');
+                    for (i, a) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        write_latex(a, out);
+                    }
+                    out.push(')');
+                }
+            }
+        }
+    }
+}
+
+fn escape_cmd(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+/// LaTeX for a whole expression string, or None when it does not parse.
+pub fn to_latex_opt(source: &str) -> Option<String> {
+    let ast = parse(source).ok()?;
+    let latex = to_latex(&ast);
+    if latex.trim().is_empty() {
+        None
+    } else {
+        Some(latex)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
     Num(f64),
@@ -542,5 +695,30 @@ mod tests {
         assert!(eval("1/0", &vars).is_err());
         assert!(eval("sqrt(-1)", &vars).is_err());
         assert!(eval("(1 + 2", &vars).is_err());
+    }
+
+    #[test]
+    fn latex_conversion() {
+        assert_eq!(to_latex_opt("L/2").unwrap(), r"\frac{L}{2}");
+        assert_eq!(to_latex_opt("x^2*exp(-x^2)").unwrap(), r"{x}^{2} \cdot \exp{-{x}^{2}}");
+        assert_eq!(to_latex_opt("sqrt(2)").unwrap(), r"\sqrt{2}");
+        assert_eq!(to_latex_opt("T_amb + 50").unwrap(), r"T_{\mathrm{amb}} + 50");
+        assert_eq!(to_latex_opt("pi").unwrap(), r"\pi");
+        assert_eq!(to_latex_opt("1 +"), None);
+        assert_eq!(to_latex_opt(""), None);
+        // Every rendered constant must stay valid for the LaTeX engine.
+        for src in ["L/2", "x^2*exp(-x^2)", "sqrt(2)", "T_amb + 50", "pi", "min(1, 2)"] {
+            let latex = to_latex_opt(src).unwrap();
+            let font = crate::math_render::test_font();
+            let (shapes, _) = latex_rust::latex_to_shapes(
+                &format!(r"\color[HTML]{{000000}}{{{latex}}}"),
+                font,
+                &latex_rust::EguiOptions::new(),
+                eframe::egui::Pos2::ZERO,
+                14.0,
+            )
+            .unwrap_or_else(|e| panic!("LaTeX `{latex}` (from {src}) failed: {e}"));
+            assert!(!shapes.is_empty(), "LaTeX `{latex}` produced no shapes");
+        }
     }
 }

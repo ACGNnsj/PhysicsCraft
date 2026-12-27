@@ -17,6 +17,12 @@ fn math_font() -> Result<&'static MathFont, String> {
         .map_err(Clone::clone)
 }
 
+/// The shared math font, for tests outside this module.
+#[cfg(test)]
+pub(crate) fn test_font() -> &'static MathFont {
+    math_font().expect("math font")
+}
+
 #[derive(Hash, PartialEq, Eq)]
 struct CacheKey {
     latex: String,

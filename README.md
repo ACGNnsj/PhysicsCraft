@@ -2,7 +2,7 @@
 
 以 COMSOL Multiphysics 桌面端交互范式为参考，从零实现的轻量跨平台多物理场仿真工作台。默认采用浅色工程界面（贴近 COMSOL 桌面风格），同时支持深色主题一键切换。
 
-> 说明：本项目为独立 clean-room 实现，仅参考 COMSOL Multiphysics 桌面端的界面布局与工作流，不包含任何 COMSOL 授权逻辑、JVM 桥接或商业求解器组件，也不依赖 COMSOL 安装即可运行。界面配色与色带参考 COMSOL 公开的调色板（`COMSOL.txt` 分类色、Viridis / Rainbow 色带表）。
+> 说明：本项目为独立 clean-room 实现，仅参考 COMSOL Multiphysics 桌面端的界面布局与工作流，不包含任何 COMSOL 授权逻辑、JVM 桥接或商业求解器组件，也不依赖 COMSOL 安装即可运行。界面配色与色带参考 COMSOL 公开的调色板（`COMSOL.txt` 分类色、Viridis / Rainbow 色带表）。方程排版由 `latex-rust` 渲染，内嵌字体为 STIX Two Math（SIL OFL 1.1），许可声明见 `NOTICE.md`。
 
 ## 构建与运行
 
