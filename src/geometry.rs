@@ -143,6 +143,43 @@ pub struct PreviewScene {
     pub boundaries: Vec<BoundaryInfo>,
 }
 
+/// Geometry measurements reported by the Definitions › 测量 dialog.
+#[derive(Clone, Debug, Default)]
+pub struct Measurements {
+    pub domains: usize,
+    pub boundaries: usize,
+    pub size: DVec3,
+    pub min: DVec3,
+    pub max: DVec3,
+    pub surface_area: f64,
+    pub volume: f64,
+}
+
+/// Measure the tessellated preview: bounding box, surface area and the signed
+/// volume of the (closed) domain surfaces.
+pub fn measure_preview(scene: &PreviewScene) -> Measurements {
+    let mut m = Measurements {
+        domains: scene.tris.iter().map(|t| t.domain).collect::<HashSet<u32>>().len(),
+        boundaries: scene.boundaries.len(),
+        size: scene.bbox.extents(),
+        min: scene.bbox.min,
+        max: scene.bbox.max,
+        ..Default::default()
+    };
+    let mut area = 0.0f64;
+    let mut vol6 = 0.0f64;
+    for t in &scene.tris {
+        let p0 = DVec3::new(t.p[0][0] as f64, t.p[0][1] as f64, t.p[0][2] as f64);
+        let p1 = DVec3::new(t.p[1][0] as f64, t.p[1][1] as f64, t.p[1][2] as f64);
+        let p2 = DVec3::new(t.p[2][0] as f64, t.p[2][1] as f64, t.p[2][2] as f64);
+        area += 0.5 * (p1 - p0).cross(p2 - p0).length();
+        vol6 += p0.dot(p1.cross(p2));
+    }
+    m.surface_area = area;
+    m.volume = (vol6 / 6.0).abs();
+    m
+}
+
 impl Default for Bounds {
     fn default() -> Self {
         Bounds::empty()

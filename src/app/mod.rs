@@ -11,8 +11,8 @@ use crate::external::{spawn_external_solver, write_job_file};
 use crate::fem::{run_study, CaseSolution, ConvergencePoint, SolverMsg};
 use crate::fonts;
 use crate::geometry::{
-    build_preview, features_bbox, geometry_signature, import_mesh_file, resolve_features, Bounds,
-    PreviewScene, ResolvedFeature, SurfaceTri,
+    build_preview, features_bbox, geometry_signature, import_mesh_file, measure_preview, resolve_features, Bounds,
+    Measurements, PreviewScene, ResolvedFeature, SurfaceTri,
 };
 use crate::mesh::{generate_mesh, MeshData};
 use crate::model::{
@@ -349,6 +349,8 @@ pub struct WorkbenchApp {
     pub auto_solve_pending: bool,
     pub font_desc: String,
     pub show_help: bool,
+    pub show_measure: bool,
+    pub measure: Option<Measurements>,
 }
 
 impl WorkbenchApp {
@@ -418,6 +420,8 @@ impl WorkbenchApp {
             auto_solve_pending: opts.screenshot.is_some(),
             font_desc,
             show_help: false,
+            show_measure: false,
+            measure: None,
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -541,6 +545,11 @@ impl WorkbenchApp {
                     app.selection = Selection::Variables;
                     app.active_ribbon = RibbonTab::Definitions;
                     app.expanded.insert("variables".into());
+                }
+                "measure" => {
+                    app.auto_solve_pending = false;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.action_measure();
                 }
                 _ => {}
             }
@@ -1221,6 +1230,29 @@ impl WorkbenchApp {
         self.recompute_model(false);
     }
 
+    /// Definitions › 测量: measure the current geometry preview (bounding box,
+    /// surface area, volume) and show the result window.
+    pub fn action_measure(&mut self) {
+        match &self.preview {
+            Some(p) => {
+                let m = measure_preview(p);
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "测量: 包围盒 {:.4} × {:.4} × {:.4} m，表面积 {:.6e} m²，体积 {:.6e} m³（{} 个域，{} 个边界）",
+                        m.size.x, m.size.y, m.size.z, m.surface_area, m.volume, m.domains, m.boundaries
+                    ),
+                );
+                self.measure = Some(m);
+            }
+            None => {
+                self.measure = None;
+                self.push_log(LogLevel::Warn, "测量: 当前没有可测量的几何，请先在“几何”中添加图元。".to_owned());
+            }
+        }
+        self.show_measure = true;
+    }
+
     pub fn action_set_physics(&mut self, kind: PhysicsKind) {
         if self.project.physics.kind != kind {
             self.project.physics.kind = kind;
@@ -1755,6 +1787,7 @@ impl eframe::App for WorkbenchApp {
             });
 
         self.ui_help_window(&ctx);
+        self.ui_measure_window(&ctx);
 
         if self.screenshot.is_some() {
             ctx.request_repaint();
@@ -1764,6 +1797,76 @@ impl eframe::App for WorkbenchApp {
 }
 
 impl WorkbenchApp {
+    fn ui_measure_window(&mut self, ctx: &egui::Context) {
+        if !self.show_measure {
+            return;
+        }
+        let mut open = self.show_measure;
+        let mut close_clicked = false;
+        let mut recompute_clicked = false;
+        let pal = self.pal;
+        egui::Window::new("测量")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.stroke_strong))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("几何测量").size(15.0).strong().color(pal.text));
+                ui.label(RichText::new("定义 › 建模操作 › 测量 · 基于当前网格化几何的包围盒、表面积与体积").size(11.5).color(pal.text_muted));
+                ui.add_space(6.0);
+                match &self.measure {
+                    Some(m) => {
+                        let rows: [(&str, String); 9] = [
+                            ("域数量", format!("{}", m.domains)),
+                            ("边界数量", format!("{}", m.boundaries)),
+                            ("X 范围", format!("{:.6} … {:.6} m", m.min.x, m.max.x)),
+                            ("Y 范围", format!("{:.6} … {:.6} m", m.min.y, m.max.y)),
+                            ("Z 范围", format!("{:.6} … {:.6} m", m.min.z, m.max.z)),
+                            ("包围盒尺寸", format!("{:.6} × {:.6} × {:.6} m", m.size.x, m.size.y, m.size.z)),
+                            ("对角线", format!("{:.6} m", m.size.length())),
+                            ("表面积", format!("{:.6e} m²", m.surface_area)),
+                            ("体积", format!("{:.6e} m³", m.volume)),
+                        ];
+                        egui::Grid::new("measure_grid").num_columns(2).spacing([16.0, 5.0]).show(ui, |ui| {
+                            for (k, v) in rows {
+                                ui.label(RichText::new(k).size(12.0).color(pal.text_muted));
+                                ui.label(RichText::new(v).size(12.5).font(egui::FontId::monospace(12.5)).color(pal.text));
+                                ui.end_row();
+                            }
+                        });
+                    }
+                    None => {
+                        ui.label(RichText::new("当前没有可测量的几何。").size(12.5).color(pal.text_muted));
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("重新测量").clicked() {
+                        recompute_clicked = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        if close_clicked {
+            open = false;
+        }
+        if recompute_clicked {
+            self.action_measure();
+            open = true;
+        }
+        self.show_measure = open;
+    }
+
     fn ui_help_window(&mut self, ctx: &egui::Context) {
         if !self.show_help {
             return;
