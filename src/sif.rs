@@ -220,12 +220,36 @@ fn build_sif(project: &Project, params: &HashMap<String, f64>, mesh: &MeshData) 
     s.push_str("  Post Processing = Logical True\n  SaveScalars = Logical True\n");
     s.push_str("  Filename = scalar_results\n  Solver Input File = case.sif\n  Namespace = case\nEnd\n\n");
     let n_domains = mesh.domains.len().max(1);
+    let material_of = |d: usize| -> usize {
+        mesh.domains
+            .get(d)
+            .map(|x| x.material.min(project.materials.len().saturating_sub(1)))
+            .unwrap_or(0)
+    };
+    let mut mats = String::new();
+    for m in 0..n_domains {
+        let mat = project.materials.get(material_of(m));
+        let name = mat.map(|x| x.name.as_str()).unwrap_or("solid");
+        let k = mat.map(|x| eval_or(params, &x.k, 1.0)).unwrap_or(1.0);
+        let rho = mat.map(|x| eval_or(params, &x.rho, 1.0)).unwrap_or(1.0);
+        let cp = mat.map(|x| eval_or(params, &x.cp, 1.0)).unwrap_or(1.0);
+        mats.push_str(&format!(
+            "Material {}\n  Name = \"{name}\"\n  Heat Conductivity = {} REAL\n  Density = {} REAL\n  Specific Heat = {} REAL\nEnd\n\n",
+            m + 1,
+            fmt(k),
+            fmt(rho),
+            fmt(cp)
+        ));
+    }
+    s.push_str(&mats);
     for d in 0..n_domains {
         let name = mesh.domains.get(d).map(|x| x.name.as_str()).unwrap_or("body");
         s.push_str(&format!(
-            "Body {d}\n  Name = \"{name}\"\n  Target Bodies(1) = {}\n  Equation = 1\n  Body Force = {}\n  Material = 1\nEnd\n\n",
+            "Body {}\n  Name = \"{name}\"\n  Target Bodies(1) = {}\n  Equation = 1\n  Body Force = {}\n  Material = {}\nEnd\n\n",
+            d,
             d + 1,
-            d + 1
+            d + 1,
+            material_of(d) + 1
         ));
     }
     s.push_str("Equation 1\n  Name = \"Heat Equation\"\n  Active Solvers(1) = 1\nEnd\n\n");
@@ -236,10 +260,18 @@ fn build_sif(project: &Project, params: &HashMap<String, f64>, mesh: &MeshData) 
             .find(|c| c.domain == d)
             .map(|c| eval_or(params, &c.expression, 0.0))
             .unwrap_or(0.0);
+        let rho = project
+            .materials
+            .get(material_of(d))
+            .map(|m| eval_or(params, &m.rho, 1.0))
+            .unwrap_or(1.0);
+        // Elmer's `Heat Source` is a specific (per-mass) source: the equation's
+        // right-hand side is rho * Heat Source, so a volumetric source Q [W/m³]
+        // must be divided by the density to match the internal solver.
         s.push_str(&format!(
             "Body Force {}\n  Heat Source = {} REAL\nEnd\n\n",
             d + 1,
-            fmt(q)
+            fmt(if rho.abs() > 0.0 { q / rho } else { q })
         ));
     }
     let k = project
@@ -247,18 +279,16 @@ fn build_sif(project: &Project, params: &HashMap<String, f64>, mesh: &MeshData) 
         .first()
         .map(|m| eval_or(params, &m.k, 1.0))
         .unwrap_or(1.0);
-    let rho = project.materials.first().map(|m| eval_or(params, &m.rho, 1.0)).unwrap_or(1.0);
-    let cp = project.materials.first().map(|m| eval_or(params, &m.cp, 1.0)).unwrap_or(1.0);
-    s.push_str(&format!(
-        "Material 1\n  Name = \"solid\"\n  Heat Conductivity = {} REAL\n  Density = {} REAL\n  Specific Heat = {} REAL\nEnd\n\n",
-        fmt(k),
-        fmt(rho),
-        fmt(cp)
-    ));
+    let _ = k;
     s.push_str(&format!(
         "Initial Condition 1\n  Temperature = {} REAL\nEnd\n\n",
         fmt(t0)
     ));
+    // ResultOutputSolver writes an ASCII VTU so the nodal field can be read
+    // back without a VTK dependency.
+    s.push_str(
+        "Solver 2\n  Exec Solver = After Saving\n  Equation = ResultOutput\n  Procedure = \"ResultOutputSolve\" \"ResultOutputSolver\"\n  Output File Name = case\n  Output Format = Vtu\n  Ascii Output = Logical True\n  Binary Output = Logical False\n  Single Precision = Logical False\nEnd\n\n",
+    );
     s.push_str(
         "Solver 1\n  Equation = Heat\n  Procedure = \"HeatSolve\" \"HeatSolver\"\n  Variable = Temperature\n  Variable DOFs = 1\n  Steady State Convergence Tolerance = 1.0e-6\n  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n  Exec Solver = Always\nEnd\n\n",
     );
@@ -279,7 +309,10 @@ fn build_sif(project: &Project, params: &HashMap<String, f64>, mesh: &MeshData) 
             }
             Some(HeatBcKind::HeatFlux) => {
                 let v = applied.first().map(|bc| eval_or(params, &bc.value, 0.0)).unwrap_or(0.0);
-                (format!("  Heat Flux = {} REAL\n", fmt(v)), String::new())
+                (
+                    format!("  Heat Flux BC = Logical True\n  Heat Flux = {} REAL\n", fmt(v)),
+                    String::new(),
+                )
             }
             Some(HeatBcKind::Convection) => {
                 // Elmer's HeatSolve takes an equivalent flux for convection at a
@@ -288,17 +321,17 @@ fn build_sif(project: &Project, params: &HashMap<String, f64>, mesh: &MeshData) 
                 let h = applied.first().map(|bc| eval_or(params, &bc.h, 0.0)).unwrap_or(0.0);
                 let ti = applied.first().map(|bc| eval_or(params, &bc.t_inf, t0)).unwrap_or(t0);
                 (
-                    format!("  Heat Flux = {} REAL\n", fmt(h * (ti - t0))),
+                    format!("  Heat Flux BC = Logical True\n  Heat Flux = {} REAL\n", fmt(h * (ti - t0))),
                     "  ! Convection reduced to an equivalent fixed flux h*(T_inf - T0)\n".to_owned(),
                 )
             }
             None => (
-                "  Heat Flux = 0.0 REAL\n".to_owned(),
+                "  Heat Flux BC = Logical True\n  Heat Flux = 0.0 REAL\n".to_owned(),
                 "  ! Default adiabatic face\n".to_owned(),
             ),
         };
         s.push_str(&format!(
-            "Boundary Condition {bc_no}\n  Name = \"{name}\"\n  Target BCs(1) = {}\n{comment}{body}End\n\n",
+            "Boundary Condition {bc_no}\n  Name = \"{name}\"\n  Target Boundaries(1) = {}\n{comment}{body}End\n\n",
             b.id
         ));
         bc_no += 1;
@@ -315,6 +348,99 @@ fn physics_label(kind: PhysicsKind) -> &'static str {
         PhysicsKind::HeatTransfer => "固体传热",
         PhysicsKind::Electrostatics => "静电场",
     }
+}
+
+/// Parse one line of ElmerSolver's stdout.
+///
+/// Linear-iteration lines look like `    10   1.23456E-04`: two tokens, an
+/// iteration count and the relative residual. Steady-state iterations start
+/// with `MAIN: Steady state iteration: N`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ElmerLine {
+    /// (iteration, relative residual)
+    Residual(usize, f64),
+    /// Steady-state iteration index.
+    Iteration(usize),
+    /// Anything else, already trimmed.
+    Other(String),
+}
+
+pub fn parse_elmer_line(line: &str) -> Option<ElmerLine> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    if let Some(rest) = line.strip_prefix("MAIN:") {
+        let rest = rest.trim();
+        if let Some(n) = rest.strip_prefix("Steady state iteration:") {
+            let n: usize = n.trim().parse().ok()?;
+            return Some(ElmerLine::Iteration(n));
+        }
+    }
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.len() == 2 {
+        if let (Ok(iter), Ok(rel)) = (tokens[0].parse::<usize>(), tokens[1].parse::<f64>()) {
+            if rel.is_finite() {
+                return Some(ElmerLine::Residual(iter, rel));
+            }
+        }
+    }
+    Some(ElmerLine::Other(line.to_owned()))
+}
+
+/// Pick the most recent `.vtu` file in a case directory (`case_t0001.vtu`,
+/// `case_t0010.vtu`, ...), highest index first.
+pub fn find_latest_vtu(dir: &Path, stem: &str) -> Option<PathBuf> {
+    let mut best: Option<(u64, PathBuf)> = None;
+    let entries = std::fs::read_dir(dir).ok()?;
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(stem).map(|r| r.strip_prefix("_t").unwrap_or("")) else {
+            continue;
+        };
+        let Some(idx) = rest.strip_suffix(".vtu") else {
+            continue;
+        };
+        if let Ok(n) = idx.parse::<u64>() {
+            let p = e.path();
+            if best.as_ref().map(|(b, _)| n > *b).unwrap_or(true) {
+                best = Some((n, p));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Read a nodal scalar array out of an **ASCII** `.vtu` written by Elmer's
+/// ResultOutputSolver. Node order matches `mesh.nodes` because the mesh is
+/// exported in the same order.
+pub fn read_vtu_scalar(vtu_path: &Path, field_name: &str, expected_nodes: usize) -> Result<Vec<f64>, String> {
+    let text = std::fs::read_to_string(vtu_path)
+        .map_err(|e| format!("读取 VTU 失败: {e}"))?;
+    let needle = format!("Name=\"{field_name}\"");
+    let pos = text
+        .find(&needle)
+        .ok_or_else(|| format!("VTU 中未找到字段 {field_name}"))?;
+    let body_start = text[pos..]
+        .find('>')
+        .map(|i| pos + i + 1)
+        .ok_or_else(|| "VTU DataArray 标签格式异常".to_owned())?;
+    let body_end = text[body_start..]
+        .find("</DataArray>")
+        .map(|i| body_start + i)
+        .ok_or_else(|| "VTU DataArray 缺少闭合标签".to_owned())?;
+    let mut values = Vec::with_capacity(expected_nodes);
+    for tok in text[body_start..body_end].split_whitespace() {
+        let v: f64 = tok.parse().map_err(|e| format!("解析数值失败({tok}): {e}"))?;
+        values.push(v);
+    }
+    if values.len() != expected_nodes {
+        return Err(format!(
+            "VTU 节点数不匹配: 期望 {expected_nodes}, 实际 {}",
+            values.len()
+        ));
+    }
+    Ok(values)
 }
 
 /// Parse ElmerSolver's `scalar_results` summary (`<name> <value>` lines).
@@ -372,7 +498,12 @@ mod tests {
         assert!(deck.contains("CHECK KEYWORDS Warn"));
         assert!(deck.contains("SaveScalars = Logical True"));
         assert!(deck.contains("Boundary Condition"));
-        assert!(deck.contains("Target BCs(1)"));
+        assert!(deck.contains("Target Boundaries(1)"));
+        assert!(deck.contains("ResultOutputSolver"));
+        assert!(deck.contains("Ascii Output = Logical True"));
+        assert!(deck.contains("Heat Flux BC = Logical True"));
+        assert!(deck.contains("ResultOutputSolver"));
+        assert!(deck.contains("Ascii Output = Logical True"));
 
         let header = std::fs::read_to_string(dir.join("mesh.header")).unwrap();
         let first = header.lines().next().unwrap().split_whitespace().collect::<Vec<_>>();
@@ -414,5 +545,54 @@ mod tests {
         );
         assert!(std::fs::remove_file(&p).is_ok());
         assert!(parse_elmer_scalar_results(&p).is_none());
+    }
+
+    #[test]
+    fn residual_and_iteration_lines_are_parsed() {
+        assert_eq!(
+            parse_elmer_line("    10   1.23456E-04"),
+            Some(ElmerLine::Residual(10, 1.23456e-4))
+        );
+        assert_eq!(parse_elmer_line("MAIN: Steady state iteration: 3"), Some(ElmerLine::Iteration(3)));
+        assert!(matches!(parse_elmer_line("random text"), Some(ElmerLine::Other(_))));
+        assert_eq!(parse_elmer_line("   "), None);
+        assert_eq!(parse_elmer_line("1 2 3"), Some(ElmerLine::Other("1 2 3".into())));
+    }
+
+    #[test]
+    fn ascii_vtu_scalar_is_read() {
+        let dir = std::env::temp_dir().join("physiccraft_vtu");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("case_t0001.vtu");
+        std::fs::write(
+            &p,
+            r#"<VTKFile type="UnstructuredGrid">
+ <UnstructuredGrid>
+  <Piece NumberOfPoints="3">
+   <PointData Scalars="temperature">
+    <DataArray Name="temperature" type="Float64" format="ascii">300.0 310.5 320.25</DataArray>
+   </PointData>
+  </Piece>
+ </UnstructuredGrid>
+</VTKFile>"#,
+        )
+        .unwrap();
+        let v = read_vtu_scalar(&p, "temperature", 3).unwrap();
+        assert_eq!(v, vec![300.0, 310.5, 320.25]);
+        assert!(read_vtu_scalar(&p, "velocity", 3).is_err());
+        assert!(read_vtu_scalar(&p, "temperature", 2).is_err());
+    }
+
+    #[test]
+    fn latest_vtu_is_found() {
+        let dir = std::env::temp_dir().join("physiccraft_vtu_pick");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["case_t0001.vtu", "case_t0010.vtu", "case.sif"] {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        let found = find_latest_vtu(&dir, "case").unwrap();
+        assert!(found.to_string_lossy().ends_with("case_t0010.vtu"));
+        assert!(find_latest_vtu(&dir, "other").is_none());
     }
 }
