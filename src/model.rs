@@ -77,6 +77,18 @@ pub fn evaluate_parameters(params: &[Parameter]) -> (HashMap<String, f64>, Vec<P
     (map, evals)
 }
 
+/// Evaluate a project's parameters with its user-defined functions installed
+/// (COMSOL 全局定义 › 函数), so parameter expressions may call them.
+pub fn evaluate_project_parameters(project: &Project) -> (HashMap<String, f64>, Vec<ParamEval>) {
+    let funcs: Vec<(String, Vec<String>, String)> = project
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f.args.clone(), f.expression.clone()))
+        .collect();
+    expr::set_user_functions(&funcs);
+    evaluate_parameters(&project.parameters)
+}
+
 fn resolve_param(
     idx: usize,
     params: &[Parameter],
@@ -737,12 +749,36 @@ pub struct ExternalConfig {
 // Project
 // ---------------------------------------------------------------------------
 
+/// A user-defined function (COMSOL 全局定义 › 函数): name(a, b) = expression.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FunctionDef {
+    pub name: String,
+    pub args: Vec<String>,
+    pub expression: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+impl FunctionDef {
+    pub fn new(name: &str, args: &[&str], expression: &str, description: &str) -> Self {
+        Self {
+            name: name.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            expression: expression.into(),
+            description: description.into(),
+        }
+    }
+}
+
+/// User-defined functions (COMSOL 全局定义 › 函数).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub format: String,
     pub version: u32,
     pub name: String,
     pub parameters: Vec<Parameter>,
+    #[serde(default)]
+    pub functions: Vec<FunctionDef>,
     pub geometry: Vec<GeometryFeature>,
     pub materials: Vec<MaterialDef>,
     pub physics: PhysicsConfig,
@@ -792,6 +828,10 @@ impl Project {
         ]
     }
 
+    fn default_functions() -> Vec<FunctionDef> {
+        vec![FunctionDef::new("f", &["x"], "x^2*exp(-x^2)", "示例：单变量解析函数 f(x)")]
+    }
+
     fn default_heat(domain_sources: Vec<DomainCondition>, boundaries: Vec<HeatBc>) -> HeatPhysics {
         HeatPhysics { domain_sources, boundaries }
     }
@@ -823,6 +863,7 @@ impl Project {
             version: PROJECT_VERSION,
             name: "未命名模型".into(),
             parameters: Self::default_parameters(),
+            functions: Self::default_functions(),
             geometry: vec![GeometryFeature::box_feature("金属块", "L", "W", "H", 1)],
             materials,
             physics: PhysicsConfig {
@@ -886,6 +927,11 @@ impl Project {
                 Parameter { name: "k_al".into(), expression: "205".into(), description: "铝的导热系数 [W/(m·K)]".into() },
                 Parameter { name: "rho0".into(), expression: "1e-6".into(), description: "体电荷密度 [C/m³]".into() },
                 Parameter { name: "V0".into(), expression: "10".into(), description: "电极电势 [V]".into() },
+                Parameter { name: "k_T_amb".into(), expression: "k_T(T_amb)".into(), description: "演示：由自定义函数 k_T(T) 求得的导热系数 [W/(m·K)]".into() },
+            ],
+            functions: vec![
+                FunctionDef::new("f", &["x"], "x^2*exp(-x^2)", "示例：单变量解析函数 f(x)"),
+                FunctionDef::new("k_T", &["T"], "205 - 0.1*(T - 293.15)", "示例：随温度变化的导热系数 k(T) [W/(m·K)]"),
             ],
             geometry: vec![GeometryFeature::box_feature("散热块 (铝)", "L", "W", "H", 1)],
             materials,
@@ -1070,10 +1116,27 @@ mod tests {
     }
 
     #[test]
+    fn user_functions_are_callable() {
+        let funcs = vec![
+            ("f".to_string(), vec!["x".to_string()], "x^2*exp(-x^2)".to_string()),
+            ("add".to_string(), vec!["a".to_string(), "b".to_string()], "a+b".to_string()),
+        ];
+        expr::set_user_functions(&funcs);
+        let vars = HashMap::new();
+        let x = expr::eval("f(2)", &vars).unwrap();
+        assert!((x - 4.0 * (-4.0f64).exp()).abs() < 1e-12);
+        assert!((expr::eval("add(1, 2.5)", &vars).unwrap() - 3.5).abs() < 1e-12);
+        assert!(expr::eval("f(1, 2)", &vars).is_err());
+        expr::clear_user_functions();
+        assert!(expr::eval("f(2)", &vars).is_err());
+    }
+
+    #[test]
     fn demo_parameters_evaluate() {
         let demo = Project::demo();
-        let (map, evals) = evaluate_parameters(&demo.parameters);
+        let (map, evals) = evaluate_project_parameters(&demo);
         assert!(evals.iter().all(|e| e.error.is_none()), "{evals:?}");
+        assert!((map["k_T_amb"] - 205.0).abs() < 1e-9);
         assert!((map["L"] - 0.12).abs() < 1e-12);
         assert!((map["h_conv"] - 28.0).abs() < 1e-12);
     }

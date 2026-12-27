@@ -306,6 +306,46 @@ impl WorkbenchApp {
             if out.clicked {
                 self.select_node(Selection::Parameters, RibbonTab::Definitions);
             }
+            let funcs_open = is_expanded(&self.expanded, "functions");
+            let func_badge = format!("{}", self.project.functions.len());
+            let out = tree_row(
+                ui,
+                pal,
+                1,
+                Icon::Sigma,
+                pal.cat_blue,
+                "函数",
+                self.selection == Selection::Functions,
+                Some(funcs_open),
+                Some((&func_badge, pal.text_muted)),
+                None,
+            );
+            if out.arrow_clicked {
+                toggle_set(&mut self.expanded, "functions");
+            } else if out.clicked {
+                self.expanded.insert("functions".into());
+                self.select_node(Selection::Functions, RibbonTab::Definitions);
+            }
+            if funcs_open {
+                let signatures: Vec<String> = self
+                    .project
+                    .functions
+                    .iter()
+                    .map(|f| {
+                        if f.args.is_empty() {
+                            format!("{}()", f.name)
+                        } else {
+                            format!("{}({})", f.name, f.args.join(", "))
+                        }
+                    })
+                    .collect();
+                for signature in signatures {
+                    let out = tree_row(ui, pal, 2, Icon::Sigma, pal.cat_blue, &signature, false, None, None, None);
+                    if out.clicked {
+                        self.select_node(Selection::Functions, RibbonTab::Definitions);
+                    }
+                }
+            }
             let out = tree_row(
                 ui,
                 pal,
@@ -679,6 +719,7 @@ impl WorkbenchApp {
         };
         let mut entries: Vec<Entry> = vec![
             ("参数 1".into(), Icon::Sigma, pal.cat_blue, Selection::Parameters, RibbonTab::Definitions, Some("global"), None),
+            ("函数".into(), Icon::Sigma, pal.cat_blue, Selection::Functions, RibbonTab::Definitions, Some("global"), None),
             ("材料库".into(), Icon::Library, pal.cat_amber, Selection::MaterialLibrary, RibbonTab::Materials, Some("global"), None),
             ("组件 1 (comp1)".into(), Icon::Component, pal.cat_blue, Selection::Geometry, RibbonTab::Geometry, Some("component"), None),
             ("几何 1".into(), Icon::Cube, pal.cat_orange, Selection::Geometry, RibbonTab::Geometry, Some("geometry"), None),
@@ -704,6 +745,9 @@ impl WorkbenchApp {
         }
         for m in &self.project.materials {
             entries.push((m.name.clone(), Icon::Material, pal.cat_amber, Selection::Materials, RibbonTab::Materials, Some("materials"), None));
+        }
+        for f in &self.project.functions {
+            entries.push((f.name.clone(), Icon::Sigma, pal.cat_blue, Selection::Functions, RibbonTab::Definitions, Some("functions"), None));
         }
         let matches: Vec<&Entry> = entries
             .iter()

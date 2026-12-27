@@ -5,7 +5,74 @@
 //! math functions. Used by the parameter table, geometry dimensions, material
 //! properties, physics sources, boundary conditions, probes and cut lines.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+
+/// A compiled user-defined function (COMSOL 全局定义 › 函数).
+#[derive(Clone)]
+struct UserFunction {
+    name: String,
+    args: Vec<String>,
+    body: Expr,
+}
+
+thread_local! {
+    static USER_FUNCTIONS: RefCell<Vec<UserFunction>> = const { RefCell::new(Vec::new()) };
+    static CALL_DEPTH: RefCell<u32> = const { RefCell::new(0) };
+}
+
+/// Install user-defined functions for the current thread. A function whose
+/// body does not parse is skipped; calling it falls through to the built-ins.
+pub fn set_user_functions(funcs: &[(String, Vec<String>, String)]) {
+    let mut compiled = Vec::new();
+    for (name, args, body) in funcs {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let Ok(ast) = parse(body) else { continue };
+        compiled.push(UserFunction {
+            name: name.to_ascii_lowercase(),
+            args: args.iter().map(|a| a.trim().to_owned()).collect(),
+            body: ast,
+        });
+    }
+    USER_FUNCTIONS.with(|f| *f.borrow_mut() = compiled);
+}
+
+/// Remove every user-defined function from the current thread.
+pub fn clear_user_functions() {
+    USER_FUNCTIONS.with(|f| f.borrow_mut().clear());
+}
+
+fn call_user_function(name: &str, vals: &[f64]) -> Option<Result<f64, String>> {
+    let lower = name.to_ascii_lowercase();
+    let func = USER_FUNCTIONS.with(|f| {
+        f.borrow()
+            .iter()
+            .find(|u| u.name == lower && u.args.len() == vals.len())
+            .cloned()
+    })?;
+    let depth = CALL_DEPTH.with(|d| {
+        let mut d = d.borrow_mut();
+        *d += 1;
+        *d
+    });
+    if depth > 32 {
+        CALL_DEPTH.with(|d| *d.borrow_mut() -= 1);
+        return Some(Err(format!("函数 {name} 的调用层数过深（可能有循环引用）")));
+    }
+    let pairs: Vec<(&str, f64)> = func.args.iter().map(|s| s.as_str()).zip(vals.iter().copied()).collect();
+    let out = eval_ast(&func.body, &mut |n| {
+        pairs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(n.trim()))
+            .map(|(_, v)| *v)
+            .or_else(|| builtin_constant(n))
+    });
+    CALL_DEPTH.with(|d| *d.borrow_mut() -= 1);
+    Some(out)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
@@ -99,6 +166,9 @@ pub fn eval_ast(ast: &Expr, lookup: &mut dyn FnMut(&str) -> Option<f64>) -> Resu
             let mut vals = Vec::with_capacity(args.len());
             for arg in args {
                 vals.push(eval_ast(arg, lookup)?);
+            }
+            if let Some(user) = call_user_function(name, &vals) {
+                return user;
             }
             call_function(name, &vals)
         }

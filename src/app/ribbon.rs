@@ -21,6 +21,8 @@ pub(super) enum RibbonAction {
     Help,
     AddParam,
     OpenParameters,
+    OpenFunctions,
+    AddFunction,
     OpenLibrary,
     AddBox,
     AddCylinder,
@@ -314,6 +316,10 @@ impl WorkbenchApp {
                     btn(ui, Icon::Sigma, "参数表", true, false, false, "打开全局参数表（名称 / 表达式 / 计算值 / 描述）", RibbonAction::OpenParameters);
                     btn(ui, Icon::Add, "添加参数", true, false, false, "向参数表添加一个新参数", RibbonAction::AddParam);
                 });
+                group(ui, pal, "定义", |ui| {
+                    btn(ui, Icon::Sigma, "函数", true, false, false, "打开用户自定义函数（全局定义 › 函数）", RibbonAction::OpenFunctions);
+                    btn(ui, Icon::Add, "添加函数", true, false, false, "添加一个用户自定义函数 f(x1, x2, …)", RibbonAction::AddFunction);
+                });
                 group(ui, pal, "材料", |ui| {
                     btn(ui, Icon::Library, "材料库", true, false, false, "查看内置材料库（铜 / 铝 / 水 / 空气 / 硅 / 玻璃）", RibbonAction::OpenLibrary);
                     btn(ui, Icon::Material, "项目材料", true, false, false, "编辑项目材料物性表达式并指派到几何域", RibbonAction::OpenMaterials);
@@ -447,6 +453,15 @@ impl WorkbenchApp {
             RibbonAction::OpenParameters => {
                 self.selection = Selection::Parameters;
                 self.active_ribbon = RibbonTab::Definitions;
+            }
+            RibbonAction::OpenFunctions => {
+                self.selection = Selection::Functions;
+                self.active_ribbon = RibbonTab::Definitions;
+                self.expanded.insert("functions".into());
+            }
+            RibbonAction::AddFunction => {
+                self.expanded.insert("functions".into());
+                self.action_add_function();
             }
             RibbonAction::OpenLibrary => {
                 self.selection = Selection::MaterialLibrary;

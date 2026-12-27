@@ -117,6 +117,7 @@ fn hint_card(ui: &mut egui::Ui, pal: &Palette, text: &str) {
 fn icon_for_selection(sel: Selection) -> Icon {
     match sel {
         Selection::Parameters => Icon::Sigma,
+        Selection::Functions => Icon::Sigma,
         Selection::MaterialLibrary => Icon::Library,
         Selection::Geometry => Icon::Cube,
         Selection::GeometryFeature(_) => Icon::Cube,
@@ -150,6 +151,7 @@ impl WorkbenchApp {
                         ui.spacing_mut().item_spacing.y = 6.0;
                         match self.selection {
                             Selection::Parameters => self.settings_parameters(ui, &pal),
+                            Selection::Functions => self.settings_functions(ui, &pal),
                             Selection::MaterialLibrary => self.settings_material_library(ui, &pal),
                             Selection::Geometry => self.settings_geometry(ui, &pal),
                             Selection::GeometryFeature(i) => self.settings_geometry_feature(ui, &pal, i),
@@ -167,6 +169,7 @@ impl WorkbenchApp {
     fn settings_header(&self) -> (String, String) {
         match self.selection {
             Selection::Parameters => ("参数 1".into(), "全局定义 · 表达式实时求值".into()),
+            Selection::Functions => ("函数".into(), "全局定义 · 用户自定义函数".into()),
             Selection::MaterialLibrary => ("材料库".into(), "全局定义 · 内置材料".into()),
             Selection::Geometry => ("几何 1".into(), "组件 1 · 参数化图元".into()),
             Selection::GeometryFeature(i) => {
@@ -335,6 +338,125 @@ impl WorkbenchApp {
             if i < self.project.parameters.len() {
                 let name = self.project.parameters.remove(i).name;
                 self.push_log(LogLevel::Info, format!("已删除参数: {name}"));
+                changed = true;
+            }
+        }
+        if changed {
+            self.recompute_model(false);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // User-defined functions (全局定义 › 函数)
+    // -----------------------------------------------------------------------
+
+    fn settings_functions(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        hint_card(
+            ui,
+            pal,
+            "函数用于在任意表达式里复用自定义公式，例如 f(x) 或 k_T(T)。函数体可使用自变量、常数（pi、e）与内置函数；参数表、热源、材料属性、边界条件与扫描取值都能调用它。",
+        );
+        let mut changed = false;
+        let mut delete_idx: Option<usize> = None;
+        let mut add_clicked = false;
+        let n = self.project.functions.len();
+        for i in 0..n {
+            ui.push_id(("func_row", i), |ui| {
+                let f = &mut self.project.functions[i];
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut f.name)
+                            .id_salt("fname")
+                            .font(egui::FontId::monospace(12.5))
+                            .desired_width(70.0)
+                            .hint_text("名称")
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                    changed |= resp.changed();
+                    ui.label(RichText::new("(").size(13.0).color(pal.text_muted));
+                    let mut args_text = f.args.join(", ");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut args_text)
+                            .id_salt("fargs")
+                            .font(egui::FontId::monospace(12.5))
+                            .desired_width(70.0)
+                            .hint_text("自变量")
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                    if resp.changed() {
+                        f.args = args_text
+                            .split(',')
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        changed = true;
+                    }
+                    ui.label(RichText::new(") =").size(13.0).color(pal.text_muted));
+                    let w = (ui.available_width() - 22.0).max(90.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut f.expression)
+                            .id_salt("fexpr")
+                            .font(egui::FontId::monospace(12.5))
+                            .desired_width(w)
+                            .hint_text("例如 x^2*exp(-x^2)")
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                    changed |= resp.changed();
+                    let del = ui.add(egui::Button::new(RichText::new("×").size(14.0).color(pal.text_muted)).frame(false));
+                    if del.on_hover_text("删除函数").clicked() {
+                        delete_idx = Some(i);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    match crate::expr::check_syntax(&f.expression) {
+                        Ok(()) => {
+                            ui.label(RichText::new("语法正确").size(11.5).color(pal.success));
+                        }
+                        Err(e) => {
+                            ui.label(RichText::new(format!("语法错误：{e}")).size(11.5).color(pal.error));
+                        }
+                    }
+                    let signature = if f.args.is_empty() {
+                        format!("{}( )", f.name.trim())
+                    } else {
+                        format!("{}({})", f.name.trim(), f.args.join(", "))
+                    };
+                    ui.label(RichText::new(signature).size(11.5).color(pal.text_faint));
+                });
+                let f = &mut self.project.functions[i];
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut f.description)
+                        .id_salt("fdesc")
+                        .font(egui::FontId::proportional(11.5))
+                        .desired_width(ui.available_width().max(80.0))
+                        .hint_text("描述（可选）")
+                        .text_color(pal.text_muted)
+                        .background_color(pal.input_bg),
+                );
+                changed |= resp.changed();
+                let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(sep, 0.0, pal.stroke.gamma_multiply(0.55));
+                ui.add_space(2.0);
+            });
+        }
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            if ui.button("＋ 添加函数").clicked() {
+                add_clicked = true;
+            }
+            ui.label(RichText::new(format!("共 {} 个函数", self.project.functions.len())).size(12.0).color(pal.text_muted));
+        });
+        if add_clicked {
+            self.action_add_function();
+            return;
+        }
+        if let Some(i) = delete_idx {
+            if i < self.project.functions.len() {
+                let name = self.project.functions.remove(i).name;
+                self.push_log(LogLevel::Info, format!("已删除函数: {name}"));
                 changed = true;
             }
         }

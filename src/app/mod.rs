@@ -16,7 +16,7 @@ use crate::geometry::{
 };
 use crate::mesh::{generate_mesh, MeshData};
 use crate::model::{
-    evaluate_parameters, DisplayMode, GeometryFeature, GeometryKind, ParamEval, Parameter,
+    evaluate_project_parameters, DisplayMode, FunctionDef, GeometryFeature, GeometryKind, ParamEval, Parameter,
     PhysicsKind, Project, StudyKind,
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
@@ -90,6 +90,7 @@ pub enum ResultView {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Selection {
     Parameters,
+    Functions,
     MaterialLibrary,
     Geometry,
     GeometryFeature(usize),
@@ -104,6 +105,7 @@ impl Selection {
     pub fn title(self) -> &'static str {
         match self {
             Selection::Parameters => "参数",
+            Selection::Functions => "函数",
             Selection::MaterialLibrary => "材料库",
             Selection::Geometry => "几何",
             Selection::GeometryFeature(_) => "几何图元",
@@ -526,6 +528,12 @@ impl WorkbenchApp {
                     app.active_ribbon = RibbonTab::Results;
                     app.focus_dock_tab(DockTab::Plots);
                 }
+                "functions" => {
+                    app.auto_solve_pending = false;
+                    app.selection = Selection::Functions;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.expanded.insert("functions".into());
+                }
                 _ => {}
             }
             app.invalidate_results();
@@ -636,7 +644,7 @@ impl WorkbenchApp {
     /// Re-evaluate parameters, geometry and preview; invalidate mesh/solution as needed.
     pub fn recompute_model(&mut self, geometry_edit: bool) {
         if self.project.geometry.is_empty() {
-            let (params, evals) = evaluate_parameters(&self.project.parameters);
+            let (params, evals) = evaluate_project_parameters(&self.project);
             self.params = params;
             self.param_evals = evals;
             self.geometry_error = None;
@@ -654,7 +662,7 @@ impl WorkbenchApp {
             self.invalidate_results();
             return;
         }
-        let (params, evals) = evaluate_parameters(&self.project.parameters);
+        let (params, evals) = evaluate_project_parameters(&self.project);
         self.params = params;
         self.param_evals = evals;
         match resolve_features(&self.project, &self.params) {
@@ -1157,6 +1165,28 @@ impl WorkbenchApp {
             description: "新参数".into(),
         });
         self.selection = Selection::Parameters;
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(false);
+    }
+
+    pub fn action_add_function(&mut self) {
+        let mut n = self.project.functions.len() + 1;
+        let name = loop {
+            let candidate = format!("f{n}");
+            if !self
+                .project
+                .functions
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case(&candidate))
+            {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.project
+            .functions
+            .push(FunctionDef::new(&name, &["x"], "x", "新函数"));
+        self.selection = Selection::Functions;
         self.active_ribbon = RibbonTab::Definitions;
         self.recompute_model(false);
     }

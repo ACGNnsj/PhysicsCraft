@@ -6,7 +6,7 @@ use crate::expr::{self, Expr};
 use crate::geometry::{resolve_features, ResolvedFeature};
 use crate::mesh::{generate_mesh, MeshData};
 use crate::model::{
-    evaluate_parameters, parse_sweep_values, ElectroBcKind, HeatBcKind, PhysicsKind, Project, EPS0,
+    evaluate_project_parameters, parse_sweep_values, ElectroBcKind, HeatBcKind, PhysicsKind, Project, EPS0,
 };
 use glam::DVec3;
 use std::collections::HashMap;
@@ -659,7 +659,7 @@ fn fmt_num(v: f64) -> String {
 
 /// Run a stationary or single-parameter-sweep study on a background thread.
 pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool>) {
-    let (params, evals) = evaluate_parameters(&project.parameters);
+    let (params, evals) = evaluate_project_parameters(&project);
     if let Some((i, e)) = evals
         .iter()
         .enumerate()
