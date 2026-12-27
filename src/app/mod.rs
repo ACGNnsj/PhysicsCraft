@@ -163,6 +163,7 @@ pub struct SolutionData {
     pub physics: PhysicsKind,
     pub active_case: usize,
     pub external: bool,
+    pub sweep_parameter: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -357,8 +358,9 @@ pub struct WorkbenchApp {
     pub probes: Vec<ProbeEval>,
     pub cut_line: CutLineResult,
     pub sweep_plot: Vec<(f64, f64)>,
-    pub dataset_eval_cache: Option<(u64, String, Result<ResolvedDataset, String>)>,
+    pub dataset_eval_cache: Option<(u64, String, Result<Arc<ResolvedDataset>, String>)>,
     pub plot_eval_error: Option<String>,
+    pub active_solve_sweep_param: Option<String>,
     pub screenshot: Option<ScreenshotState>,
     pub auto_solve_pending: bool,
     pub font_desc: String,
@@ -452,6 +454,7 @@ impl WorkbenchApp {
             sweep_plot: Vec::new(),
             dataset_eval_cache: None,
             plot_eval_error: None,
+            active_solve_sweep_param: None,
             screenshot: opts.screenshot.clone().map(|path| ScreenshotState {
                 path,
                 frame: 0,
@@ -891,13 +894,10 @@ impl WorkbenchApp {
             .as_ref()
             .map(|s| s.cases.as_slice())
             .unwrap_or(&[]);
-        let sweep_parameter = if self.project.study.kind == StudyKind::ParametricSweep
-            && !self.project.study.sweep_parameter.trim().is_empty()
-        {
-            Some(self.project.study.sweep_parameter.as_str())
-        } else {
-            None
-        };
+        let sweep_parameter = self
+            .solution
+            .as_ref()
+            .and_then(|s| s.sweep_parameter.as_deref());
         DatasetSource {
             cases,
             fallback_mesh: self.mesh.as_deref(),
@@ -934,7 +934,12 @@ impl WorkbenchApp {
             let cut = compute_cut_line(&cut_def, &params, mesh, values);
             (probes, cut)
         };
-        if let Some(pg_id) = self.project.results.active_plot_group.clone() {
+        let in_legacy_sampling = matches!(
+            self.selection,
+            Selection::Results(ResultView::CutLine | ResultView::Probes)
+        );
+        if !in_legacy_sampling {
+            if let Some(pg_id) = self.project.results.active_plot_group.clone() {
             let pg_kind = self
                 .project
                 .results
@@ -965,6 +970,7 @@ impl WorkbenchApp {
                         }
                     }
                 }
+            }
             }
         }
         self.probes = probes;
@@ -1214,6 +1220,7 @@ impl WorkbenchApp {
         self.sweep_plot.clear();
         self.dataset_eval_cache = None;
         self.plot_eval_error = None;
+        self.active_solve_sweep_param = None;
         self.solving = false;
         self.solve_is_external = false;
         self.expanded = default_expanded();
@@ -1932,6 +1939,12 @@ impl WorkbenchApp {
         self.live_max_iter = self.project.study.max_iterations;
         self.live_residual = 1.0;
         self.live_param_value = None;
+        self.active_solve_sweep_param = if self.project.study.kind == StudyKind::Parametric {
+            let trimmed = self.project.study.sweep_parameter.trim();
+            if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
+        } else {
+            None
+        };
         self.solving = true;
         self.solve_is_external = false;
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -2164,11 +2177,13 @@ impl WorkbenchApp {
             }
             SolverMsg::CaseDone { index, solution } => {
                 let external = solution.stats.external;
+                let sweep_param = if external { None } else { self.active_solve_sweep_param.clone() };
                 let mut sol = self.solution.take().unwrap_or(SolutionData {
                     cases: Vec::new(),
                     physics: solution.physics,
                     active_case: 0,
                     external,
+                    sweep_parameter: sweep_param.clone(),
                 });
                 if external || sol.external {
                     sol = SolutionData {
@@ -2176,8 +2191,10 @@ impl WorkbenchApp {
                         physics: solution.physics,
                         active_case: 0,
                         external: true,
+                        sweep_parameter: None,
                     };
                 } else {
+                    sol.sweep_parameter = sweep_param;
                     if sol.cases.len() <= index {
                         sol.cases.resize(index + 1, solution.clone());
                     }

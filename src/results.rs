@@ -693,10 +693,8 @@ pub fn evaluate_plot_group(
 }
 
 fn csv_escape(field: &str) -> String {
-    if field.contains([',', '"', '
-', '
-']) {
-        format!(""{}"", field.replace('"', """"))
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
     } else {
         field.to_owned()
     }
@@ -946,6 +944,6 @@ mod tests {
             kind: PlotGroupKind::LineGraph1D,
         });
         assert!(evaluate_plot_group("pg_bad", &project.results, &source, &params).is_err());
-        assert_eq!(csv_escape("probe,1"), ""probe,1"");
+        assert_eq!(csv_escape("probe,1"), "\"probe,1\"");
     }
 }

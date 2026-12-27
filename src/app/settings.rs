@@ -2270,6 +2270,7 @@ impl WorkbenchApp {
             let res = {
                 let src = self.dataset_source();
                 evaluate_dataset(&ds_id, &self.project.results.datasets, &src, &self.params)
+                    .map(Arc::new)
             };
             self.dataset_eval_cache = Some((self.scene_rev, ds_id.clone(), res));
         }
@@ -2281,7 +2282,7 @@ impl WorkbenchApp {
         ui.add_space(4.0);
         match eval_res {
             Ok(resolved) => {
-                let summary = match &resolved {
+                let summary = match resolved.as_ref() {
                     ResolvedDataset::Volume { mesh, result, .. } => format!(
                         "体数据已就绪：{} 节点 / {} 四面体，范围 {} ~ {} {}",
                         mesh.nodes.len(),
@@ -2329,7 +2330,7 @@ impl WorkbenchApp {
                         .set_file_name(format!("{ds_id}.csv"))
                         .save_file()
                     {
-                        match export_resolved_dataset_csv(&path, &resolved) {
+                        match export_resolved_dataset_csv(&path, resolved.as_ref()) {
                             Ok(()) => self.push_log(
                                 LogLevel::Success,
                                 format!("已导出数据集 {ds_id} 到 {}", path.display()),

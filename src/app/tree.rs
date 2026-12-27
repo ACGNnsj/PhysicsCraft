@@ -991,14 +991,55 @@ impl WorkbenchApp {
                 self.selected_domain = Some(i);
             }
             Selection::Results(ResultView::Surface) => {
-                self.activate_plot_group("pg1");
+                let target = self
+                    .project
+                    .results
+                    .plot_groups
+                    .iter()
+                    .find(|p| p.id == "pg1" && matches!(p.kind, PlotGroupKind::Surface3D { .. }))
+                    .or_else(|| {
+                        self.project
+                            .results
+                            .plot_groups
+                            .iter()
+                            .find(|p| matches!(p.kind, PlotGroupKind::Surface3D { .. }))
+                    })
+                    .map(|p| p.id.clone());
+                if let Some(id) = target {
+                    self.activate_plot_group(&id);
+                } else {
+                    self.project.results.active_plot_group = None;
+                    self.invalidate_results();
+                }
                 self.project.results.mode = DisplayMode::SurfaceContour;
             }
             Selection::Results(ResultView::Slice) => {
-                self.activate_plot_group("pg2");
+                let target = self
+                    .project
+                    .results
+                    .plot_groups
+                    .iter()
+                    .find(|p| p.id == "pg2" && matches!(p.kind, PlotGroupKind::Slice3D { .. }))
+                    .or_else(|| {
+                        self.project
+                            .results
+                            .plot_groups
+                            .iter()
+                            .find(|p| matches!(p.kind, PlotGroupKind::Slice3D { .. }))
+                    })
+                    .map(|p| p.id.clone());
+                if let Some(id) = target {
+                    self.activate_plot_group(&id);
+                } else {
+                    self.project.results.active_plot_group = None;
+                    self.invalidate_results();
+                }
                 self.project.results.mode = DisplayMode::SliceContour;
                 self.project.results.clip_enabled = true;
                 self.project.results.clip_show_slice = true;
+            }
+            Selection::Results(ResultView::CutLine | ResultView::Probes) => {
+                self.invalidate_results();
             }
             Selection::Results(ResultView::Dataset(_)) => {
                 self.invalidate_results();
