@@ -32,6 +32,7 @@ pub(super) enum RibbonAction {
     Query,
     BoxSelection,
     ExportElmer,
+    RunElmer,
     Array,
     Split,
     Mirror,
@@ -430,6 +431,7 @@ impl WorkbenchApp {
                 group(ui, pal, "外部求解器", |ui| {
                     btn(ui, Icon::Job, "导出 job", true, false, false, "导出标准 job.json 供外部 CLI 求解器使用", RibbonAction::ExportJob);
                     btn(ui, Icon::External, "运行外部", !solving, false, false, "调用外部求解器命令，解析 stdout 进度并回读结果", RibbonAction::RunExternal);
+                    btn(ui, Icon::Solve, "Elmer 求解", !solving, false, false, "导出并后台运行 ElmerSolver，实时绘制残差曲线并回读 ASCII VTU 云图", RibbonAction::RunElmer);
                 });
             }
             RibbonTab::Results => {
@@ -649,6 +651,7 @@ impl WorkbenchApp {
             RibbonAction::ExportVtk => self.action_export_vtk(),
             RibbonAction::ExportJob => self.action_export_job(),
             RibbonAction::RunExternal => self.start_external_solve(ctx),
+            RibbonAction::RunElmer => self.start_elmer_solve(ctx),
             RibbonAction::OpenResults(view) => {
                 self.selection = Selection::Results(view);
                 self.active_ribbon = RibbonTab::Results;
