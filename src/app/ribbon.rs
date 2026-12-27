@@ -26,6 +26,8 @@ pub(super) enum RibbonAction {
     OpenVariables,
     AddVariable,
     OpenEquationView,
+    OpenCoordSystems,
+    AddCoordSystem,
     Measure,
     Query,
     Array,
@@ -328,6 +330,7 @@ impl WorkbenchApp {
                     btn(ui, Icon::Sigma, "变量", true, false, false, "打开组件变量（组件 1 › 定义 › 变量）", RibbonAction::OpenVariables);
                     btn(ui, Icon::Add, "添加变量", true, false, false, "添加一个由参数推导的变量", RibbonAction::AddVariable);
                     btn(ui, Icon::Info, "方程视图", true, false, false, "查看控制方程、材料属性与源项（全局定义 › 方程视图）", RibbonAction::OpenEquationView);
+                    btn(ui, Icon::Layout, "坐标系", true, false, false, "打开全局坐标系（全局定义 › 坐标系）", RibbonAction::OpenCoordSystems);
                 });
                 group(ui, pal, "建模操作", |ui| {
                     btn(ui, Icon::Cube, "阵列", true, false, false, "将当前几何图元复制成 X / Y / Z 方向阵列", RibbonAction::Array);
@@ -492,6 +495,15 @@ impl WorkbenchApp {
             RibbonAction::OpenEquationView => {
                 self.selection = Selection::EquationView;
                 self.active_ribbon = RibbonTab::Definitions;
+            }
+            RibbonAction::OpenCoordSystems => {
+                self.selection = Selection::CoordSystems;
+                self.active_ribbon = RibbonTab::Definitions;
+                self.expanded.insert("csys".into());
+            }
+            RibbonAction::AddCoordSystem => {
+                self.expanded.insert("csys".into());
+                self.action_add_csys();
             }
             RibbonAction::Query => self.action_query(),
             RibbonAction::Array => {

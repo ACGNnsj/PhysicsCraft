@@ -801,6 +801,33 @@ impl FunctionDef {
     }
 }
 
+/// A named coordinate system (COMSOL 全局定义 › 坐标系): origin and a
+/// rotation about the Z axis. Used as the array direction when requested.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CoordSystem {
+    pub name: String,
+    pub x0: String,
+    pub y0: String,
+    pub z0: String,
+    #[serde(default)]
+    pub rot_z_deg: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+impl CoordSystem {
+    pub fn new(name: &str, x0: &str, y0: &str, z0: &str, rot_z_deg: &str, description: &str) -> Self {
+        Self {
+            name: name.into(),
+            x0: x0.into(),
+            y0: y0.into(),
+            z0: z0.into(),
+            rot_z_deg: rot_z_deg.into(),
+            description: description.into(),
+        }
+    }
+}
+
 /// A user-defined variable (COMSOL 组件 › 定义 › 变量): name = expression,
 /// evaluated after the global parameters and functions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -828,6 +855,8 @@ pub struct Project {
     pub functions: Vec<FunctionDef>,
     #[serde(default)]
     pub variables: Vec<VariableDef>,
+    #[serde(default)]
+    pub coord_systems: Vec<CoordSystem>,
     pub geometry: Vec<GeometryFeature>,
     pub materials: Vec<MaterialDef>,
     pub physics: PhysicsConfig,
@@ -914,6 +943,7 @@ impl Project {
             parameters: Self::default_parameters(),
             functions: Self::default_functions(),
             variables: vec![VariableDef::new("T_max", "T_amb + 50", "示例：由参数推导出的温度上限 [K]")],
+            coord_systems: vec![CoordSystem::new("csys1", "0", "0", "0", "0", "默认全局坐标系")],
             geometry: vec![GeometryFeature::box_feature("金属块", "L", "W", "H", 1)],
             materials,
             physics: PhysicsConfig {
@@ -986,6 +1016,10 @@ impl Project {
             variables: vec![
                 VariableDef::new("T_max", "T_amb + 50", "示例：由参数推导出的温度上限 [K]"),
                 VariableDef::new("Q_avg", "Q0/2", "示例：高斯热源的平均功率密度 [W/m³]"),
+            ],
+            coord_systems: vec![
+                CoordSystem::new("csys1", "0", "0", "0", "0", "全局坐标系（原点在模型中心）"),
+                CoordSystem::new("csys_diag", "0", "0", "0", "45", "示例：绕 Z 轴旋转 45° 的坐标系"),
             ],
             geometry: vec![GeometryFeature::box_feature("散热块 (铝)", "L", "W", "H", 1)],
             materials,

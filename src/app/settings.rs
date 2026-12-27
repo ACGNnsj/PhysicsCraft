@@ -120,6 +120,7 @@ fn icon_for_selection(sel: Selection) -> Icon {
         Selection::Functions => Icon::Sigma,
         Selection::Variables => Icon::Sigma,
         Selection::EquationView => Icon::Info,
+        Selection::CoordSystems => Icon::Layout,
         Selection::MaterialLibrary => Icon::Library,
         Selection::Geometry => Icon::Cube,
         Selection::GeometryFeature(_) => Icon::Cube,
@@ -156,6 +157,7 @@ impl WorkbenchApp {
                             Selection::Functions => self.settings_functions(ui, &pal),
                             Selection::Variables => self.settings_variables(ui, &pal),
                             Selection::EquationView => self.settings_equation_view(ui, &pal),
+                            Selection::CoordSystems => self.settings_coord_systems(ui, &pal),
                             Selection::MaterialLibrary => self.settings_material_library(ui, &pal),
                             Selection::Geometry => self.settings_geometry(ui, &pal),
                             Selection::GeometryFeature(i) => self.settings_geometry_feature(ui, &pal, i),
@@ -176,6 +178,7 @@ impl WorkbenchApp {
             Selection::Functions => ("函数".into(), "全局定义 · 用户自定义函数".into()),
             Selection::Variables => ("变量 1".into(), "组件 1 · 定义 · 由参数与函数推导的变量".into()),
             Selection::EquationView => ("方程视图".into(), "全局定义 · 控制方程与已代入的模型数据".into()),
+            Selection::CoordSystems => ("坐标系".into(), "全局定义 · 局部坐标系（原点与绕 Z 旋转角）".into()),
             Selection::MaterialLibrary => ("材料库".into(), "全局定义 · 内置材料".into()),
             Selection::Geometry => ("几何 1".into(), "组件 1 · 参数化图元".into()),
             Selection::GeometryFeature(i) => {
@@ -695,6 +698,96 @@ impl WorkbenchApp {
         match kind {
             PhysicsKind::HeatTransfer => mono(ui, "    k —— 材料导热系数 [W/(m·K)]；Q —— 体热源 [W/m³]", pal.text_muted),
             PhysicsKind::Electrostatics => mono(ui, "    ε0 = 8.8541878e-12 F/m；εr —— 相对介电常数；ρ —— 体电荷密度 [C/m³]", pal.text_muted),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Coordinate systems (全局定义 › 坐标系)
+    // -----------------------------------------------------------------------
+
+    fn settings_coord_systems(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        hint_card(
+            ui,
+            pal,
+            "坐标系由原点 (x0, y0, z0) 与绕 Z 轴的旋转角（度）定义，可引用参数、函数与变量。在“定义 › 阵列”中勾选“沿坐标系旋转”后，阵列的 X / Y 间距沿第一个坐标系的轴向排布。",
+        );
+        let mut delete_idx: Option<usize> = None;
+        let mut add_clicked = false;
+        let n = self.project.coord_systems.len();
+        for i in 0..n {
+            ui.push_id(("csys_row", i), |ui| {
+                let c = &mut self.project.coord_systems[i];
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut c.name)
+                            .id_salt("csname")
+                            .font(egui::FontId::monospace(12.5))
+                            .desired_width(90.0)
+                            .hint_text("名称")
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                    let _ = resp;
+                    let del = ui.add(egui::Button::new(RichText::new("×").size(14.0).color(pal.text_muted)).frame(false));
+                    if del.on_hover_text("删除坐标系").clicked() {
+                        delete_idx = Some(i);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("原点 x0").size(11.5).color(pal.text_muted));
+                    ui.add(egui::TextEdit::singleline(&mut c.x0).id_salt("cx0").font(egui::FontId::monospace(12.0)).desired_width(54.0).text_color(pal.text).background_color(pal.input_bg));
+                    ui.label(RichText::new("y0").size(11.5).color(pal.text_muted));
+                    ui.add(egui::TextEdit::singleline(&mut c.y0).id_salt("cy0").font(egui::FontId::monospace(12.0)).desired_width(54.0).text_color(pal.text).background_color(pal.input_bg));
+                    ui.label(RichText::new("z0").size(11.5).color(pal.text_muted));
+                    ui.add(egui::TextEdit::singleline(&mut c.z0).id_salt("cz0").font(egui::FontId::monospace(12.0)).desired_width(54.0).text_color(pal.text).background_color(pal.input_bg));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("绕 Z 旋转 [°]").size(11.5).color(pal.text_muted));
+                    ui.add(egui::TextEdit::singleline(&mut c.rot_z_deg).id_salt("crot").font(egui::FontId::monospace(12.0)).desired_width(70.0).text_color(pal.text).background_color(pal.input_bg));
+                });
+                let params = self.params.clone();
+                let vals = ["x0", "y0", "z0"].iter().zip([&c.x0, &c.y0, &c.z0]).map(|(k, e)| {
+                    match crate::expr::eval(e, &params) {
+                        Ok(v) => format!("{k} = {}", fmt_smart(v)),
+                        Err(err) => format!("{k} 错误: {err}"),
+                    }
+                }).collect::<Vec<_>>();
+                let rot_txt = match crate::expr::eval(&c.rot_z_deg, &params) {
+                    Ok(v) => format!("旋转 = {}°", fmt_smart(v)),
+                    Err(err) => format!("旋转错误: {err}"),
+                };
+                ui.label(RichText::new(format!("{} · {rot_txt}", vals.join(" · "))).size(11.5).color(pal.text_faint));
+                let c = &mut self.project.coord_systems[i];
+                ui.add(
+                    egui::TextEdit::singleline(&mut c.description)
+                        .id_salt("csdesc")
+                        .font(egui::FontId::proportional(11.5))
+                        .desired_width(ui.available_width().max(80.0))
+                        .hint_text("描述（可选）")
+                        .text_color(pal.text_muted)
+                        .background_color(pal.input_bg),
+                );
+                let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(sep, 0.0, pal.stroke.gamma_multiply(0.55));
+                ui.add_space(2.0);
+            });
+        }
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            if ui.button("＋ 添加坐标系").clicked() {
+                add_clicked = true;
+            }
+            ui.label(RichText::new(format!("共 {} 个坐标系", self.project.coord_systems.len())).size(12.0).color(pal.text_muted));
+        });
+        if add_clicked {
+            self.action_add_csys();
+            return;
+        }
+        if let Some(i) = delete_idx {
+            if i < self.project.coord_systems.len() {
+                let name = self.project.coord_systems.remove(i).name;
+                self.push_log(LogLevel::Info, format!("已删除坐标系: {name}"));
+            }
         }
     }
 

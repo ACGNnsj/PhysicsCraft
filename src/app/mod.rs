@@ -16,7 +16,7 @@ use crate::geometry::{
 };
 use crate::mesh::{generate_mesh, MeshData};
 use crate::model::{
-    evaluate_project_parameters, evaluate_variables, DisplayMode, FunctionDef, GeometryFeature, GeometryKind, ParamEval, Parameter,
+    evaluate_project_parameters, evaluate_variables, CoordSystem, DisplayMode, FunctionDef, GeometryFeature, GeometryKind, ParamEval, Parameter,
     PhysicsKind, Project, StudyKind, VariableDef,
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
@@ -93,6 +93,7 @@ pub enum Selection {
     Functions,
     Variables,
     EquationView,
+    CoordSystems,
     MaterialLibrary,
     Geometry,
     GeometryFeature(usize),
@@ -110,6 +111,7 @@ impl Selection {
             Selection::Functions => "函数",
             Selection::Variables => "变量",
             Selection::EquationView => "方程视图",
+            Selection::CoordSystems => "坐标系",
             Selection::MaterialLibrary => "材料库",
             Selection::Geometry => "几何",
             Selection::GeometryFeature(_) => "几何图元",
@@ -362,6 +364,7 @@ pub struct WorkbenchApp {
     pub array_dx: String,
     pub array_dy: String,
     pub array_dz: String,
+    pub array_use_csys: bool,
 }
 
 impl WorkbenchApp {
@@ -442,6 +445,7 @@ impl WorkbenchApp {
             array_dx: "0.02".into(),
             array_dy: "0".into(),
             array_dz: "0".into(),
+            array_use_csys: false,
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -585,6 +589,12 @@ impl WorkbenchApp {
                     app.auto_solve_pending = false;
                     app.selection = Selection::EquationView;
                     app.active_ribbon = RibbonTab::Definitions;
+                }
+                "csys" => {
+                    app.auto_solve_pending = false;
+                    app.selection = Selection::CoordSystems;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.expanded.insert("csys".into());
                 }
                 _ => {}
             }
@@ -1265,6 +1275,27 @@ impl WorkbenchApp {
         self.recompute_model(false);
     }
 
+    pub fn action_add_csys(&mut self) {
+        let mut n = self.project.coord_systems.len() + 1;
+        let name = loop {
+            let candidate = format!("csys{n}");
+            if !self
+                .project
+                .coord_systems
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&candidate))
+            {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.project
+            .coord_systems
+            .push(CoordSystem::new(&name, "0", "0", "0", "0", "新坐标系"));
+        self.selection = Selection::CoordSystems;
+        self.active_ribbon = RibbonTab::Definitions;
+    }
+
     /// Definitions › 测量: measure the current geometry preview (bounding box,
     /// surface area, volume) and show the result window.
     pub fn action_measure(&mut self) {
@@ -1326,7 +1357,7 @@ impl WorkbenchApp {
     /// Definitions › 阵列: duplicate the source feature (the selected geometry
     /// feature, or the first one) into an nx × ny × nz array with the given
     /// spacing. Each copy becomes its own geometry domain.
-    pub fn action_array(&mut self, nx: usize, ny: usize, nz: usize, dx: &str, dy: &str, dz: &str) {
+    pub fn action_array(&mut self, nx: usize, ny: usize, nz: usize, dx: &str, dy: &str, dz: &str, rot_deg: f64) {
         if self.project.geometry.is_empty() {
             self.push_log(LogLevel::Warn, "阵列: 当前没有可复制的几何图元。".to_owned());
             return;
@@ -1349,6 +1380,9 @@ impl WorkbenchApp {
         }
         let base = self.project.geometry[src].clone();
         let mut added = 0usize;
+        let deg = format!("{rot_deg}");
+        let cos_t = format!("cos(({deg})*pi/180)");
+        let sin_t = format!("sin(({deg})*pi/180)");
         for k in 0..nx {
             for j in 0..ny {
                 for l in 0..nz {
@@ -1357,18 +1391,30 @@ impl WorkbenchApp {
                     }
                     let mut copy = base.clone();
                     copy.name = format!("{} ({},{},{})", base.name, k + 1, j + 1, l + 1);
-                    let off = |axis: usize, n: usize, d: &str| -> String {
-                        if n == 0 {
-                            base.position[axis].clone()
-                        } else {
-                            format!("({})+({})*{}", base.position[axis], d, n)
+                    let mut px = base.position[0].clone();
+                    let mut py = base.position[1].clone();
+                    let mut pz = base.position[2].clone();
+                    if rot_deg == 0.0 {
+                        if k > 0 {
+                            px = format!("({px})+({dx})*{k}");
                         }
-                    };
-                    copy.position = [
-                        off(0, k, dx.trim()),
-                        off(1, j, dy.trim()),
-                        off(2, l, dz.trim()),
-                    ];
+                        if j > 0 {
+                            py = format!("({py})+({dy})*{j}");
+                        }
+                    } else {
+                        if k > 0 {
+                            px = format!("({px})+({dx})*{k}*{cos_t}");
+                            py = format!("({py})+({dx})*{k}*{sin_t}");
+                        }
+                        if j > 0 {
+                            px = format!("({px})+(-({dy})*{j}*{sin_t})");
+                            py = format!("({py})+({dy})*{j}*{cos_t}");
+                        }
+                    }
+                    if l > 0 {
+                        pz = format!("({pz})+({dz})*{l}");
+                    }
+                    copy.position = [px, py, pz];
                     let idx = self.project.geometry.len();
                     self.project.geometry.push(copy);
                     self.project.add_domain_defaults(idx);
@@ -1995,6 +2041,16 @@ impl WorkbenchApp {
                 });
                 let total = self.array_nx.max(1) * self.array_ny.max(1) * self.array_nz.max(1);
                 ui.add_space(4.0);
+                let csys_label = self
+                    .project
+                    .coord_systems
+                    .first()
+                    .map(|c| format!("沿坐标系 {} 旋转 X/Y 间距（绕 Z 旋转 {}°）", c.name, c.rot_z_deg))
+                    .unwrap_or_else(|| "沿坐标系旋转（尚无坐标系）".to_owned());
+                ui.add_enabled(
+                    !self.project.coord_systems.is_empty(),
+                    egui::Checkbox::new(&mut self.array_use_csys, csys_label),
+                );
                 ui.label(
                     RichText::new(format!(
                         "将新增 {} 个副本（总计 {} 个域）",
@@ -2020,7 +2076,16 @@ impl WorkbenchApp {
         if apply_clicked {
             let (nx, ny, nz) = (self.array_nx, self.array_ny, self.array_nz);
             let (dx, dy, dz) = (self.array_dx.clone(), self.array_dy.clone(), self.array_dz.clone());
-            self.action_array(nx, ny, nz, &dx, &dy, &dz);
+            let rot = if self.array_use_csys {
+                self.project
+                    .coord_systems
+                    .first()
+                    .and_then(|c| crate::expr::eval(&c.rot_z_deg, &self.params).ok())
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            self.action_array(nx, ny, nz, &dx, &dy, &dz, rot);
             open = false;
         }
         self.show_array = open;
