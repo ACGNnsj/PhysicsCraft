@@ -7,6 +7,7 @@ mod external;
 mod fem;
 mod fonts;
 mod geometry;
+mod math_render;
 mod mesh;
 mod model;
 mod render;

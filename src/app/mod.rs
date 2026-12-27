@@ -9,6 +9,7 @@ mod widgets;
 
 use crate::external::{spawn_external_solver, write_job_file};
 use crate::fem::{run_study, CaseSolution, ConvergencePoint, SolverMsg};
+use crate::math_render::MathCache;
 use crate::fonts;
 use crate::geometry::{
     build_preview, features_bbox, geometry_signature, import_mesh_file, measure_domains, measure_preview, resolve_features, Bounds,
@@ -373,6 +374,7 @@ pub struct WorkbenchApp {
     pub mirror_axis: usize,
     pub show_scale: bool,
     pub scale_factor: String,
+    pub math_cache: MathCache,
 }
 
 impl WorkbenchApp {
@@ -462,6 +464,7 @@ impl WorkbenchApp {
             mirror_axis: 0,
             show_scale: false,
             scale_factor: "0.5".into(),
+            math_cache: MathCache::default(),
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));

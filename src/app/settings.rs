@@ -596,25 +596,48 @@ impl WorkbenchApp {
             }
         };
         let kind = self.project.physics.kind;
-        let (title, pde, weak) = match kind {
+        let (title, pde, pde_latex, weak_latex) = match kind {
             PhysicsKind::HeatTransfer => (
                 "固体传热 (ht · 稳态)",
                 "−∇·( k ∇T ) = Q(x, y, z)    in Ω",
-                "∫Ω k ∇T·∇v dΩ = ∫Ω Q v dΩ + ∫∂Ω q_n v dS",
+                r"-\nabla \cdot (k \nabla T) = Q(x, y, z) \quad (\Omega)",
+                r"\int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} Q v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
             ),
             PhysicsKind::Electrostatics => (
                 "静电场 (es · 稳态)",
                 "−∇·( ε0 εr ∇V ) = ρ(x, y, z)    in Ω",
-                "∫Ω ε0 εr ∇V·∇v dΩ = ∫Ω ρ v dΩ + ∫∂Ω D_n v dS",
+                r"-\nabla \cdot (\varepsilon_0 \varepsilon_r \nabla V) = \rho(x, y, z) \quad (\Omega)",
+                r"\int_{\Omega} \varepsilon_0 \varepsilon_r \nabla V \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} \rho v \,\mathrm{d}\Omega + \int_{\partial\Omega} D_n v \,\mathrm{d}S",
             ),
         };
         ui.label(RichText::new(title).size(13.5).strong().color(pal.accent));
         ui.add_space(4.0);
         mono(ui, "控制方程", pal.text_muted);
+        egui::CollapsingHeader::new(RichText::new("LaTeX 排版").size(11.5).color(pal.text_faint))
+            .default_open(true)
+            .show(ui, |ui| {
+                crate::math_render::equation_box(
+                    ui,
+                    &mut self.math_cache,
+                    pde_latex,
+                    14.0,
+                    pal.text,
+                    pal.input_bg,
+                    pal.stroke,
+                );
+            });
         mono(ui, pde, pal.text);
         ui.add_space(4.0);
         mono(ui, "弱形式", pal.text_muted);
-        mono(ui, weak, pal.text);
+        crate::math_render::equation_box(
+            ui,
+            &mut self.math_cache,
+            weak_latex,
+            14.0,
+            pal.text,
+            pal.input_bg,
+            pal.stroke,
+        );
         ui.add_space(8.0);
         mono(ui, "域与材料", pal.text_muted);
         let n = self.project.geometry.len();
