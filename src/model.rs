@@ -1204,6 +1204,20 @@ mod tests {
     }
 
     #[test]
+    fn split_box_expressions_evaluate() {
+        let demo = Project::demo();
+        let (map, _) = evaluate_project_parameters(&demo);
+        let (nx, k) = (2usize, 0usize);
+        let w = format!("(L)/({nx})");
+        let x = format!("(0)+((L)/({nx}))*({k} + 0.5 - ({nx})/2.0)",);
+        assert!((expr::eval(&w, &map).unwrap() - 0.06).abs() < 1e-12);
+        assert!((expr::eval(&x, &map).unwrap() + 0.03).abs() < 1e-12);
+        let k = 1usize;
+        let x1 = format!("(0)+((L)/({nx}))*({k} + 0.5 - ({nx})/2.0)");
+        assert!((expr::eval(&x1, &map).unwrap() - 0.03).abs() < 1e-12);
+    }
+
+    #[test]
     fn variables_see_parameters_and_functions() {
         let demo = Project::demo();
         let (map, _) = evaluate_project_parameters(&demo);

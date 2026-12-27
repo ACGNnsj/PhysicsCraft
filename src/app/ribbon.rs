@@ -31,6 +31,7 @@ pub(super) enum RibbonAction {
     Measure,
     Query,
     Array,
+    Split,
     OpenLibrary,
     AddBox,
     AddCylinder,
@@ -334,6 +335,7 @@ impl WorkbenchApp {
                 });
                 group(ui, pal, "建模操作", |ui| {
                     btn(ui, Icon::Cube, "阵列", true, false, false, "将当前几何图元复制成 X / Y / Z 方向阵列", RibbonAction::Array);
+                    btn(ui, Icon::Layout, "分割", true, false, false, "把选中的长方体沿 X / Y / Z 等分成多个子块", RibbonAction::Split);
                 });
                 group(ui, pal, "测量", |ui| {
                     btn(ui, Icon::Search, "测量", true, false, false, "测量几何：包围盒尺寸、表面积与体积", RibbonAction::Measure);
@@ -509,6 +511,10 @@ impl WorkbenchApp {
             RibbonAction::Array => {
                 self.active_ribbon = RibbonTab::Definitions;
                 self.show_array = true;
+            }
+            RibbonAction::Split => {
+                self.active_ribbon = RibbonTab::Definitions;
+                self.show_split = true;
             }
             RibbonAction::OpenLibrary => {
                 self.selection = Selection::MaterialLibrary;

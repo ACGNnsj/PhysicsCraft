@@ -365,6 +365,10 @@ pub struct WorkbenchApp {
     pub array_dy: String,
     pub array_dz: String,
     pub array_use_csys: bool,
+    pub show_split: bool,
+    pub split_nx: usize,
+    pub split_ny: usize,
+    pub split_nz: usize,
 }
 
 impl WorkbenchApp {
@@ -446,6 +450,10 @@ impl WorkbenchApp {
             array_dy: "0".into(),
             array_dz: "0".into(),
             array_use_csys: false,
+            show_split: false,
+            split_nx: 2,
+            split_ny: 1,
+            split_nz: 1,
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -584,6 +592,20 @@ impl WorkbenchApp {
                     app.auto_solve_pending = false;
                     app.active_ribbon = RibbonTab::Definitions;
                     app.show_array = true;
+                }
+                "split" => {
+                    app.auto_solve_pending = false;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.selection = Selection::GeometryFeature(0);
+                    app.recompute_model(false);
+                    app.show_split = true;
+                }
+                "split_done" => {
+                    app.auto_solve_pending = false;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.selection = Selection::GeometryFeature(0);
+                    app.recompute_model(false);
+                    app.action_split(2, 1, 1);
                 }
                 "equations" => {
                     app.auto_solve_pending = false;
@@ -1432,6 +1454,73 @@ impl WorkbenchApp {
         );
     }
 
+    /// Definitions › 分割: split the selected box feature into nx × ny × nz
+    /// sub-boxes (replacing the original; each sub-box is its own domain).
+    pub fn action_split(&mut self, nx: usize, ny: usize, nz: usize) {
+        let src = match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => i,
+            _ => {
+                self.push_log(LogLevel::Warn, "分割: 请先在模型树或几何中选择一个长方体图元。".to_owned());
+                return;
+            }
+        };
+        let nx = nx.max(1);
+        let ny = ny.max(1);
+        let nz = nz.max(1);
+        let total = nx.saturating_mul(ny).saturating_mul(nz);
+        if total <= 1 {
+            self.push_log(LogLevel::Warn, "分割: 至少一个方向的分段数要大于 1。".to_owned());
+            return;
+        }
+        if total > 27 {
+            self.push_log(LogLevel::Warn, format!("分割: 共 {total} 个子块，超过上限 27；请减少分段数。"));
+            return;
+        }
+        let base = self.project.geometry[src].clone();
+        let GeometryKind::Box { width, depth, height } = base.kind.clone() else {
+            self.push_log(LogLevel::Warn, "分割: 目前只支持长方体（圆柱、球、导入网格暂不支持分割）。".to_owned());
+            return;
+        };
+        let name = base.name.clone();
+        let pos = base.position.clone();
+        let mat = base.material;
+        self.project.remove_domain(src);
+        self.project.geometry.remove(src);
+        let mut added = 0usize;
+        for k in 0..nx {
+            for j in 0..ny {
+                for l in 0..nz {
+                    let feat = GeometryFeature {
+                        name: format!("{name} ({},{},{})", k + 1, j + 1, l + 1),
+                        kind: GeometryKind::Box {
+                            width: format!("({width})/({nx})"),
+                            depth: format!("({depth})/({ny})"),
+                            height: format!("({height})/({nz})"),
+                        },
+                        position: [
+                            format!("({})+(({width})/({nx}))*({k} + 0.5 - ({nx})/2.0)", pos[0]),
+                            format!("({})+(({depth})/({ny}))*({j} + 0.5 - ({ny})/2.0)", pos[1]),
+                            format!("({})+(({height})/({nz}))*({l} + 0.5 - ({nz})/2.0)", pos[2]),
+                        ],
+                        material: mat,
+                    };
+                    let idx = self.project.geometry.len();
+                    self.project.geometry.push(feat);
+                    self.project.add_domain_defaults(idx);
+                    added += 1;
+                }
+            }
+        }
+        self.selection = Selection::Geometry;
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(
+            LogLevel::Success,
+            format!("分割: “{name}”已分成 {added} 个子块（共 {} 个域）", self.project.geometry.len()),
+        );
+    }
+
     pub fn action_set_physics(&mut self, kind: PhysicsKind) {
         if self.project.physics.kind != kind {
             self.project.physics.kind = kind;
@@ -1969,6 +2058,7 @@ impl eframe::App for WorkbenchApp {
         self.ui_measure_window(&ctx);
         self.ui_query_window(&ctx);
         self.ui_array_window(&ctx);
+        self.ui_split_window(&ctx);
 
         if self.screenshot.is_some() {
             ctx.request_repaint();
@@ -1978,6 +2068,84 @@ impl eframe::App for WorkbenchApp {
 }
 
 impl WorkbenchApp {
+    fn ui_split_window(&mut self, ctx: &egui::Context) {
+        if !self.show_split {
+            return;
+        }
+        let mut open = self.show_split;
+        let mut close_clicked = false;
+        let mut apply_clicked = false;
+        let pal = self.pal;
+        let target = match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => {
+                let g = &self.project.geometry[i];
+                match &g.kind {
+                    GeometryKind::Box { .. } => format!("{}（域 {}）", g.name, i + 1),
+                    _ => format!("{}（不是长方体，无法分割）", g.name),
+                }
+            }
+            _ => "（未选中几何图元，请先在模型树中点击一个长方体）".to_owned(),
+        };
+        let mono = egui::FontId::monospace(12.5);
+        egui::Window::new("分割")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(330.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.stroke_strong))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("分割").size(15.0).strong().color(pal.text));
+                ui.label(RichText::new("定义 › 建模操作 › 分割 · 把选中的长方体沿 X / Y / Z 等分成多个子块，原图元被替换，每个子块成为独立域").size(11.5).color(pal.text_muted));
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("目标：{target}")).size(12.0).color(pal.text));
+                ui.add_space(4.0);
+                egui::Grid::new("split_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                    for (label, n) in [
+                        ("X 方向分段", &mut self.split_nx),
+                        ("Y 方向分段", &mut self.split_ny),
+                        ("Z 方向分段", &mut self.split_nz),
+                    ] {
+                        ui.label(RichText::new(label).size(12.5).color(pal.text_muted));
+                        ui.add(egui::DragValue::new(n).range(1..=9).speed(0.1).prefix("").suffix(" 段"));
+                        ui.end_row();
+                    }
+                });
+                let total = self.split_nx.max(1) * self.split_ny.max(1) * self.split_nz.max(1);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("将分成 {total} 个子块（{}）", if total > 27 { "超过上限 27" } else { "替换原图元" }))
+                        .size(11.5)
+                        .color(if total > 27 { pal.error } else { pal.text_muted }),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("执行分割").clicked() {
+                        apply_clicked = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                });
+                let _ = mono;
+            });
+        if close_clicked {
+            open = false;
+        }
+        if apply_clicked {
+            let (nx, ny, nz) = (self.split_nx, self.split_ny, self.split_nz);
+            self.action_split(nx, ny, nz);
+            open = false;
+        }
+        self.show_split = open;
+    }
+
     fn ui_array_window(&mut self, ctx: &egui::Context) {
         if !self.show_array {
             return;
