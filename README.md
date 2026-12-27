@@ -9,20 +9,20 @@
 ```powershell
 cd app
 cargo build --release
-.\target\release\comsolui.exe
+.\target\release\physiccraft.exe
 ```
 
 可选参数：
 
 ```text
-comsolui.exe [--open <project.json>] [--screenshot <file.png>]
+physiccraft.exe [--open <project.json>] [--screenshot <file.png>]
 ```
 
 - `--open <path>`：启动时打开 JSON 工程文件。
 - `--screenshot <path>`：以无焦点、置底窗口渲染约 110–120 帧，自动加载并求解演示案例，保存窗口 PNG 后退出（用于自动化校验）。首次绘制约第 104 帧请求截图。
 - 默认启动：加载内置演示案例但**不自动求解**：点击“生成网格”→“计算”即可跑通端到端流程。
 
-测试：`cargo test`（21 项：表达式、参数依赖/循环、网格体积/面积、热传导与静电场求解、参数扫描、探针/剖线/切片、CSV/VTK 导出、JSON 往返、STL 导入网格、外部求解器协议与示例脚本端到端调用，以及色带表与原版 COMSOL 色带数值一致性）。
+测试：`cargo test`（29 项：表达式、LaTeX 转换与渲染、参数依赖/循环、变量/函数、框选择、网格体积/面积、热传导与静电场求解、参数扫描、探针/剖线/切片、CSV/VTK 导出、JSON 往返、STL 导入网格、外部求解器协议与示例脚本端到端调用，以及色带表与原版 COMSOL 色带数值一致性）。
 
 ## 界面与工作流（对标 COMSOL 桌面）
 

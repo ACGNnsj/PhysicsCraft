@@ -1074,7 +1074,7 @@ impl Project {
             },
             external: ExternalConfig {
                 command: String::new(),
-                job_path: "comsolui_job/job.json".into(),
+                job_path: "physiccraft_job/job.json".into(),
             },
         };
         p.add_domain_defaults(0);
@@ -1165,7 +1165,7 @@ impl Project {
             },
             external: ExternalConfig {
                 command: String::new(),
-                job_path: "comsolui_job/job.json".into(),
+                job_path: "physiccraft_job/job.json".into(),
             },
         };
         p.add_domain_defaults(0);

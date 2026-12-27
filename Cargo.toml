@@ -1,12 +1,12 @@
 [package]
-name = "comsolui"
+name = "physiccraft"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
 description = "Multiphysics simulation workbench MVP inspired by the COMSOL desktop workflow"
 
 [[bin]]
-name = "comsolui"
+name = "physiccraft"
 path = "src/main.rs"
 
 [dependencies]

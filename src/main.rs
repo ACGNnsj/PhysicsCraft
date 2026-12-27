@@ -20,7 +20,7 @@ use std::path::PathBuf;
 
 fn print_usage() {
     println!(
-        "多物理场仿真工作台 MVP\n\n用法:\n  comsolui [--open <project.json>] [--screenshot <file.png>]\n\n选项:\n  --open <path>        启动时打开指定 JSON 工程文件\n  --screenshot <path>  在后台无焦点窗口渲染约 120 帧，保存窗口截图后退出\n  -h, --help           显示本帮助"
+        "多物理场仿真工作台 MVP\n\n用法:\n  physiccraft [--open <project.json>] [--screenshot <file.png>]\n\n选项:\n  --open <path>        启动时打开指定 JSON 工程文件\n  --screenshot <path>  在后台无焦点窗口渲染约 120 帧，保存窗口截图后退出\n  -h, --help           显示本帮助"
     );
 }
 
@@ -66,7 +66,7 @@ fn main() -> eframe::Result {
         .with_title("多物理场仿真工作台 MVP")
         .with_inner_size([1440.0, 900.0])
         .with_min_inner_size([1120.0, 700.0])
-        .with_app_id("comsolui.workbench");
+        .with_app_id("physiccraft.workbench");
     if screenshot_mode {
         // Never steal focus while capturing; on Windows also stay behind other windows.
         viewport = viewport.with_active(false);

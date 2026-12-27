@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const JOB_FORMAT: &str = "multifield-workbench-job";
-pub const RESULT_FORMAT: &str = "comsolui-field-v1";
+pub const RESULT_FORMAT: &str = "physiccraft-field-v1";
 
 fn ensure_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
