@@ -31,6 +31,7 @@ pub(super) enum RibbonAction {
     Measure,
     Query,
     BoxSelection,
+    ExportElmer,
     Array,
     Split,
     Mirror,
@@ -351,6 +352,9 @@ impl WorkbenchApp {
                     btn(ui, Icon::Search, "查询", true, false, false, "按域查询：材料、包围盒、表面积与体积", RibbonAction::Query);
                     btn(ui, Icon::Add, "框选择", true, false, false, "新建一个空间包围盒选择集（几何重建后自动重新解析边界）", RibbonAction::BoxSelection);
                 });
+                group(ui, pal, "外部求解器", |ui| {
+                    btn(ui, Icon::Export, "导出 Elmer", true, false, false, "导出 Elmer 案例目录（case.sif + 原生网格），可用 ElmerSolver 求解", RibbonAction::ExportElmer);
+                });
                 group(ui, pal, "材料", |ui| {
                     btn(ui, Icon::Library, "材料库", true, false, false, "查看内置材料库（铜 / 铝 / 水 / 空气 / 硅 / 玻璃）", RibbonAction::OpenLibrary);
                     btn(ui, Icon::Material, "项目材料", true, false, false, "编辑项目材料物性表达式并指派到几何域", RibbonAction::OpenMaterials);
@@ -521,6 +525,10 @@ impl WorkbenchApp {
             RibbonAction::BoxSelection => {
                 self.active_ribbon = RibbonTab::Definitions;
                 self.show_box_selection = true;
+            }
+            RibbonAction::ExportElmer => {
+                self.active_ribbon = RibbonTab::Definitions;
+                self.show_export = true;
             }
             RibbonAction::Array => {
                 self.active_ribbon = RibbonTab::Definitions;

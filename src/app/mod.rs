@@ -379,6 +379,9 @@ pub struct WorkbenchApp {
     pub sel_name: String,
     pub sel_min: [String; 3],
     pub sel_max: [String; 3],
+    pub show_export: bool,
+    pub export_dir: String,
+    pub export_log: Vec<String>,
 }
 
 impl WorkbenchApp {
@@ -473,6 +476,9 @@ impl WorkbenchApp {
             sel_name: "sel1".into(),
             sel_min: ["-L/2", "-W/2", "-H/2"].map(String::from),
             sel_max: ["L/2", "W/2", "-H/2"].map(String::from),
+            show_export: false,
+            export_dir: "physiccraft_elmer".into(),
+            export_log: Vec::new(),
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -596,6 +602,11 @@ impl WorkbenchApp {
                     app.selection = Selection::Variables;
                     app.active_ribbon = RibbonTab::Definitions;
                     app.expanded.insert("variables".into());
+                }
+                "export" => {
+                    app.auto_solve_pending = false;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.show_export = true;
                 }
                 "box_sel" => {
                     app.auto_solve_pending = false;
@@ -2238,6 +2249,7 @@ impl eframe::App for WorkbenchApp {
         self.ui_mirror_window(&ctx);
         self.ui_scale_window(&ctx);
         self.ui_box_selection_window(&ctx);
+        self.ui_export_window(&ctx);
 
         if self.screenshot.is_some() {
             ctx.request_repaint();
@@ -2378,6 +2390,117 @@ impl WorkbenchApp {
             open = false;
         }
         self.show_scale = open;
+    }
+
+    fn ui_export_window(&mut self, ctx: &egui::Context) {
+        if !self.show_export {
+            return;
+        }
+        let mut open = self.show_export;
+        let mut close_clicked = false;
+        let mut export_clicked = false;
+        let pal = self.pal;
+        let has_mesh = self.mesh.is_some();
+        egui::Window::new("导出 Elmer 案例")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.stroke_strong))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("导出 Elmer 案例").size(15.0).strong().color(pal.text));
+                ui.label(RichText::new("定义 › 外部求解器 · 写出 case.sif 与 Elmer 原生网格（mesh.header/nodes/elements/boundary/names），可用 ElmerSolver case.sif 求解；Elmer 的 scalar_results 汇总会被读回").size(11.5).color(pal.text_muted));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("导出目录").size(12.5).color(pal.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.export_dir)
+                            .id_salt("export_dir")
+                            .font(egui::FontId::monospace(12.5))
+                            .desired_width(200.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                });
+                if !has_mesh {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("当前没有网格：请先生成网格再导出。").size(11.5).color(pal.error));
+                }
+                match crate::sif::find_elmer_solver() {
+                    Ok(p) => {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format!("已找到 ElmerSolver: {p}")).size(11.5).color(pal.success));
+                    }
+                    Err(e) => {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(e).size(11.5).color(pal.text_muted));
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(has_mesh, egui::Button::new("导出")).clicked() {
+                        export_clicked = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                });
+                if !self.export_log.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("导出结果").size(12.0).strong().color(pal.text));
+                    for line in &self.export_log {
+                        ui.label(RichText::new(line).font(egui::FontId::monospace(11.0)).color(pal.text_muted));
+                    }
+                }
+            });
+        if close_clicked {
+            open = false;
+        }
+        if export_clicked {
+            let dir = self.export_dir.trim().to_owned();
+            match &self.mesh {
+                Some(mesh) => {
+                    let out = std::path::Path::new(&dir);
+                    match crate::sif::write_elmer_case(&self.project, &self.params, mesh, out) {
+                        Ok(sif) => {
+                            let mut lines = vec![format!("已写出 {}", sif.display())];
+                            for f in ["mesh.header", "mesh.nodes", "mesh.elements", "mesh.boundary", "mesh.names"] {
+                                lines.push(format!("  {f}"));
+                            }
+                            if let Some(scalars) =
+                                crate::sif::parse_elmer_scalar_results(&out.join("scalar_results"))
+                            {
+                                lines.push(format!(
+                                    "scalar_results: {} 项（{} = {}）",
+                                    scalars.len(),
+                                    scalars[0].name,
+                                    scalars[0].value
+                                ));
+                            } else {
+                                lines.push("未找到 scalar_results（求解后才会出现）".to_owned());
+                            }
+                            self.push_log(LogLevel::Success, format!("已导出 Elmer 案例到 {dir}"));
+                            self.export_log = lines;
+                        }
+                        Err(e) => {
+                            self.push_log(LogLevel::Error, format!("Elmer 导出失败: {e}"));
+                            self.export_log = vec![format!("导出失败: {e}")];
+                        }
+                    }
+                }
+                None => {
+                    self.export_log = vec!["当前没有网格，无法导出。".to_owned()];
+                }
+            }
+        }
+        self.show_export = open;
     }
 
     fn ui_box_selection_window(&mut self, ctx: &egui::Context) {

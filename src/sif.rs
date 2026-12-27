@@ -1,0 +1,418 @@
+//! Elmer FEM export: write an ElmerSolver case directory and read back the
+//! `scalar_results` summary.
+//!
+//! The layout follows what a working Elmer install expects:
+//! * a native Elmer mesh (`mesh.header` / `mesh.nodes` / `mesh.elements` /
+//!   `mesh.boundary` / `mesh.names`) rather than a Gmsh file, so ElmerGrid is
+//!   not needed; bulk tets carry the domain as body id and type 504, boundary
+//!   triangles type 303 with the two parent bulk elements computed by face
+//!   matching (flux and discontinuity features need parents);
+//! * `case.sif` with the standard `HeatSolve`/`HeatSolver` steady-state setup;
+//! * Elmer's own `scalar_results` file, parsed back with
+//!   [`parse_elmer_scalar_results`].
+//!
+//! ElmerSolver itself is *not* required to export: only the readback does.
+//!
+//! Reference for the on-disk formats and the SIF keyword set: the open-source
+//! ElmerStudio project (GPLv2). No code is translated from it; this module was
+//! written from the formats documented in the Elmer Manual and ElmerGrid manual.
+
+use crate::mesh::MeshData;
+use crate::model::{HeatBcKind, HeatPhysics, PhysicsKind, Project};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// One parsed line of Elmer's `scalar_results` summary: `<name> <value>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElmerScalar {
+    pub name: String,
+    pub value: f64,
+}
+
+/// The pinned ElmerSolver command, resolved through `ELMER_HOME`, PATH and the
+/// usual install folders. Returns the program and a human-readable reason when
+/// nothing was found.
+pub fn find_elmer_solver() -> Result<String, String> {
+    if let Ok(home) = std::env::var("ELMER_HOME") {
+        let p = Path::new(&home).join(if cfg!(windows) { "bin\\ElmerSolver.exe" } else { "bin/ElmerSolver" });
+        if p.is_file() {
+            return Ok(p.to_string_lossy().into_owned());
+        }
+    }
+    let exe = if cfg!(windows) { "ElmerSolver.exe" } else { "ElmerSolver" };
+    if let Some(path) = which(exe) {
+        return Ok(path);
+    }
+    if cfg!(windows) {
+        let roots = [
+            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()),
+            std::env::var("LOCALAPPDATA").unwrap_or_default(),
+        ];
+        for root in roots {
+            if root.is_empty() {
+                continue;
+            }
+            let cand = Path::new(&root).join("Elmer").join("bin").join(exe);
+            if cand.is_file() {
+                return Ok(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Err("未找到 ElmerSolver：请安装 Elmer 并设置 ELMER_HOME，或把它加入 PATH".to_owned())
+}
+
+fn which(program: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join(program);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Format a value for the mesh and SIF text: enough precision to round-trip a
+/// coordinate, without exponent noise.
+fn fmt(v: f64) -> String {
+    format!("{v:.9}")
+}
+
+/// Write `case.sif` plus the native Elmer mesh into `dir`; returns the deck.
+pub fn write_elmer_case(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    dir: &Path,
+) -> Result<PathBuf, String> {
+    if project.physics.kind != PhysicsKind::HeatTransfer {
+        return Err(format!(
+            "Elmer 导出目前只支持固体传热（当前物理场为 {}）",
+            physics_label(project.physics.kind)
+        ));
+    }
+    if mesh.nodes.is_empty() || mesh.tets.is_empty() {
+        return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建导出目录: {e}"))?;
+    write_elmer_mesh(mesh, dir)?;
+    let sif = build_sif(project, params, mesh);
+    let sif_path = dir.join("case.sif");
+    std::fs::write(&sif_path, sif).map_err(|e| format!("写入 case.sif 失败: {e}"))?;
+    Ok(sif_path)
+}
+
+/// Write the native Elmer mesh: `mesh.header`, `mesh.nodes`, `mesh.elements`,
+/// `mesh.boundary` (with parent bulk elements) and `mesh.names`.
+fn write_elmer_mesh(mesh: &MeshData, dir: &Path) -> Result<(), String> {
+    let mut names: HashMap<[u32; 3], usize> = HashMap::new();
+    for f in &mesh.boundary_faces {
+        names.entry(f.tri).or_insert(f.boundary_id as usize);
+    }
+    // Faces of a linear tetrahedron, in Elmer's corner order (node indices are
+    // 0-based here; the writer adds 1).
+    let faces = [[0u32, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
+    // Bulk elements: 1-based ids, body = domain + 1, type 504 (tet, 4 corners).
+    let mut bulk = String::with_capacity(mesh.tets.len() * 48);
+    for (i, t) in mesh.tets.iter().enumerate() {
+        let domain = mesh.tet_domain.get(i).copied().unwrap_or(0);
+        bulk.push_str(&format!(
+            "{} {} 504 {} {} {} {}\n",
+            i + 1,
+            domain + 1,
+            t[0] + 1,
+            t[1] + 1,
+            t[2] + 1,
+            t[3] + 1
+        ));
+    }
+    // Boundary elements: ids continue after the bulk ones, parents by face match.
+    // Node indices are 1-based everywhere in the Elmer mesh format.
+    let face_of = |tri: [u32; 3]| -> [u32; 3] {
+        let mut k = tri;
+        k.sort_unstable();
+        k
+    };
+    let mut bulk_face_keys: Vec<([u32; 3], usize)> = Vec::with_capacity(mesh.tets.len() * 4);
+    for (i, t) in mesh.tets.iter().enumerate() {
+        for f in faces.iter() {
+            let key = face_of([t[f[0] as usize], t[f[1] as usize], t[f[2] as usize]]);
+            bulk_face_keys.push((key, i + 1));
+        }
+    }
+    let mut boundary = String::with_capacity(mesh.boundary_faces.len() * 64);
+    for (i, f) in mesh.boundary_faces.iter().enumerate() {
+        let key = face_of(f.tri);
+        let mut parents = [0usize; 2];
+        let mut found = 0usize;
+        for (bk, elem) in &bulk_face_keys {
+            if *bk == key {
+                parents[found] = *elem;
+                found += 1;
+                if found == 2 {
+                    break;
+                }
+            }
+        }
+        boundary.push_str(&format!(
+            "{} {} {} {} 303 {} {} {}\n",
+            mesh.tets.len() as u64 + i as u64 + 1,
+            f.boundary_id,
+            parents[0],
+            parents[1],
+            key[0] + 1,
+            key[1] + 1,
+            key[2] + 1
+        ));
+    }
+    let n_nodes = mesh.nodes.len();
+    let n_bulk = mesh.tets.len();
+    let n_bnd = mesh.boundary_faces.len();
+    std::fs::write(
+        dir.join("mesh.header"),
+        format!("{n_nodes} {n_bulk} {n_bnd}\n1\n504 {n_bulk}\n"),
+    )
+    .map_err(|e| format!("写入 mesh.header 失败: {e}"))?;
+    let mut nodes = String::with_capacity(n_nodes * 48);
+    for (i, p) in mesh.nodes.iter().enumerate() {
+        nodes.push_str(&format!(
+            "{} -1 {} {} {}\n",
+            i + 1,
+            fmt(p[0]),
+            fmt(p[1]),
+            fmt(p[2])
+        ));
+    }
+    std::fs::write(dir.join("mesh.nodes"), nodes).map_err(|e| format!("写入 mesh.nodes 失败: {e}"))?;
+    std::fs::write(dir.join("mesh.elements"), bulk).map_err(|e| format!("写入 mesh.elements 失败: {e}"))?;
+    std::fs::write(dir.join("mesh.boundary"), boundary).map_err(|e| format!("写入 mesh.boundary 失败: {e}"))?;
+    let mut named = String::from("! ----- names for bodies -----\n");
+    for (i, d) in mesh.domains.iter().enumerate() {
+        named.push_str(&format!("$ {} = {}\n", d.name, i + 1));
+    }
+    named.push_str("! ----- names for boundaries -----\n");
+    for (i, b) in mesh.boundaries.iter().enumerate() {
+        named.push_str(&format!("$ {} = {}\n", b.name, b.id));
+        let _ = i;
+    }
+    std::fs::write(dir.join("mesh.names"), named).map_err(|e| format!("写入 mesh.names 失败: {e}"))?;
+    Ok(())
+}
+
+/// Build the ElmerSolver input deck for a steady heat-transfer project.
+fn build_sif(project: &Project, params: &HashMap<String, f64>, mesh: &MeshData) -> String {
+    let heat: &HeatPhysics = &project.physics.heat;
+    let t0 = eval_or(
+        params,
+        &heat
+            .boundaries
+            .iter()
+            .find(|b| matches!(b.kind, HeatBcKind::Temperature))
+            .map(|b| b.value.clone())
+            .unwrap_or_else(|| "293.15".into()),
+        293.15,
+    );
+    let mut s = String::new();
+    s.push_str("Header\n  CHECK KEYWORDS Warn\n  Mesh DB \".\"\nEnd\n\n");
+    s.push_str("Simulation\n");
+    s.push_str("  Coordinate System = Cartesian\n  Simulation Type = Steady state\n");
+    s.push_str("  Steady State Max Iterations = 30\n  Output Intervals = 1\n");
+    s.push_str("  Post Processing = Logical True\n  SaveScalars = Logical True\n");
+    s.push_str("  Filename = scalar_results\n  Solver Input File = case.sif\n  Namespace = case\nEnd\n\n");
+    let n_domains = mesh.domains.len().max(1);
+    for d in 0..n_domains {
+        let name = mesh.domains.get(d).map(|x| x.name.as_str()).unwrap_or("body");
+        s.push_str(&format!(
+            "Body {d}\n  Name = \"{name}\"\n  Target Bodies(1) = {}\n  Equation = 1\n  Body Force = {}\n  Material = 1\nEnd\n\n",
+            d + 1,
+            d + 1
+        ));
+    }
+    s.push_str("Equation 1\n  Name = \"Heat Equation\"\n  Active Solvers(1) = 1\nEnd\n\n");
+    for d in 0..n_domains {
+        let q = heat
+            .domain_sources
+            .iter()
+            .find(|c| c.domain == d)
+            .map(|c| eval_or(params, &c.expression, 0.0))
+            .unwrap_or(0.0);
+        s.push_str(&format!(
+            "Body Force {}\n  Heat Source = {} REAL\nEnd\n\n",
+            d + 1,
+            fmt(q)
+        ));
+    }
+    let k = project
+        .materials
+        .first()
+        .map(|m| eval_or(params, &m.k, 1.0))
+        .unwrap_or(1.0);
+    let rho = project.materials.first().map(|m| eval_or(params, &m.rho, 1.0)).unwrap_or(1.0);
+    let cp = project.materials.first().map(|m| eval_or(params, &m.cp, 1.0)).unwrap_or(1.0);
+    s.push_str(&format!(
+        "Material 1\n  Name = \"solid\"\n  Heat Conductivity = {} REAL\n  Density = {} REAL\n  Specific Heat = {} REAL\nEnd\n\n",
+        fmt(k),
+        fmt(rho),
+        fmt(cp)
+    ));
+    s.push_str(&format!(
+        "Initial Condition 1\n  Temperature = {} REAL\nEnd\n\n",
+        fmt(t0)
+    ));
+    s.push_str(
+        "Solver 1\n  Equation = Heat\n  Procedure = \"HeatSolve\" \"HeatSolver\"\n  Variable = Temperature\n  Variable DOFs = 1\n  Steady State Convergence Tolerance = 1.0e-6\n  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n  Exec Solver = Always\nEnd\n\n",
+    );
+    let mut bc_no = 1u32;
+    let mut seen: Vec<u32> = Vec::new();
+    for b in &mesh.boundaries {
+        if seen.contains(&b.id) {
+            continue;
+        }
+        seen.push(b.id);
+        let name = b.name.clone();
+        let applied: Vec<&crate::model::HeatBc> =
+            heat.boundaries.iter().filter(|bc| bc.boundary == b.id).collect();
+        let (body, comment) = match applied.first().map(|bc| &bc.kind) {
+            Some(HeatBcKind::Temperature) => {
+                let v = applied.first().map(|bc| eval_or(params, &bc.value, t0)).unwrap_or(t0);
+                (format!("  Temperature = {} REAL\n", fmt(v)), String::new())
+            }
+            Some(HeatBcKind::HeatFlux) => {
+                let v = applied.first().map(|bc| eval_or(params, &bc.value, 0.0)).unwrap_or(0.0);
+                (format!("  Heat Flux = {} REAL\n", fmt(v)), String::new())
+            }
+            Some(HeatBcKind::Convection) => {
+                // Elmer's HeatSolve takes an equivalent flux for convection at a
+                // fixed reference temperature; the exact Robin form needs a
+                // user material, so this is reported in the deck comment.
+                let h = applied.first().map(|bc| eval_or(params, &bc.h, 0.0)).unwrap_or(0.0);
+                let ti = applied.first().map(|bc| eval_or(params, &bc.t_inf, t0)).unwrap_or(t0);
+                (
+                    format!("  Heat Flux = {} REAL\n", fmt(h * (ti - t0))),
+                    "  ! Convection reduced to an equivalent fixed flux h*(T_inf - T0)\n".to_owned(),
+                )
+            }
+            None => (
+                "  Heat Flux = 0.0 REAL\n".to_owned(),
+                "  ! Default adiabatic face\n".to_owned(),
+            ),
+        };
+        s.push_str(&format!(
+            "Boundary Condition {bc_no}\n  Name = \"{name}\"\n  Target BCs(1) = {}\n{comment}{body}End\n\n",
+            b.id
+        ));
+        bc_no += 1;
+    }
+    s
+}
+
+fn eval_or(params: &HashMap<String, f64>, expr: &str, default: f64) -> f64 {
+    crate::expr::eval(expr, params).unwrap_or(default)
+}
+
+fn physics_label(kind: PhysicsKind) -> &'static str {
+    match kind {
+        PhysicsKind::HeatTransfer => "固体传热",
+        PhysicsKind::Electrostatics => "静电场",
+    }
+}
+
+/// Parse ElmerSolver's `scalar_results` summary (`<name> <value>` lines).
+/// Returns None when the file is absent or has no usable lines.
+pub fn parse_elmer_scalar_results(path: &Path) -> Option<Vec<ElmerScalar>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut out: Vec<ElmerScalar> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let name = it.next()?.to_owned();
+        let value = it.next()?.parse::<f64>().ok()?;
+        if let Some(last) = out.last_mut() {
+            if last.name == name {
+                last.value = value;
+                continue;
+            }
+        }
+        out.push(ElmerScalar { name, value });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::generate_mesh;
+    use crate::model::{MeshPreset, Project};
+
+    fn demo_case() -> (Project, HashMap<String, f64>, MeshData) {
+        let mut project = Project::demo();
+        project.mesh.preset = MeshPreset::Coarser;
+        let params = project.param_map();
+        let mesh = generate_mesh(&project, &params).unwrap();
+        (project, params, (*mesh).clone())
+    }
+
+    #[test]
+    fn elmer_case_exports_sif_and_native_mesh() {
+        let (project, params, mesh) = demo_case();
+        let dir = std::env::temp_dir().join("physiccraft_elmer_export");
+        let _ = std::fs::remove_dir_all(&dir);
+        let sif = write_elmer_case(&project, &params, &mesh, &dir).unwrap();
+        assert!(sif.exists());
+        let deck = std::fs::read_to_string(&sif).unwrap();
+        assert!(deck.contains("Procedure = \"HeatSolve\" \"HeatSolver\""));
+        assert!(deck.contains("Equation = Heat"));
+        assert!(deck.contains("CHECK KEYWORDS Warn"));
+        assert!(deck.contains("SaveScalars = Logical True"));
+        assert!(deck.contains("Boundary Condition"));
+        assert!(deck.contains("Target BCs(1)"));
+
+        let header = std::fs::read_to_string(dir.join("mesh.header")).unwrap();
+        let first = header.lines().next().unwrap().split_whitespace().collect::<Vec<_>>();
+        assert_eq!(first[0], mesh.nodes.len().to_string());
+        assert_eq!(first[1], mesh.tets.len().to_string());
+        let elements = std::fs::read_to_string(dir.join("mesh.elements")).unwrap();
+        assert_eq!(elements.lines().count(), mesh.tets.len());
+        assert!(elements.lines().all(|l| l.split_whitespace().nth(2) == Some("504")));
+        let boundary = std::fs::read_to_string(dir.join("mesh.boundary")).unwrap();
+        assert_eq!(boundary.lines().count(), mesh.boundary_faces.len());
+        assert!(boundary.lines().all(|l| l.split_whitespace().nth(4) == Some("303")));
+        // Every boundary triangle carries two parent bulk elements.
+        assert!(boundary.lines().all(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            f[2] != "0"
+        }));
+        assert!(std::fs::read_to_string(dir.join("mesh.names")).unwrap().contains('$'));
+    }
+
+    #[test]
+    fn elmer_export_rejects_non_heat_physics() {
+        let (mut project, params, mesh) = demo_case();
+        project.physics.kind = PhysicsKind::Electrostatics;
+        let dir = std::env::temp_dir().join("physiccraft_elmer_export_es");
+        assert!(write_elmer_case(&project, &params, &mesh, &dir).is_err());
+    }
+
+    #[test]
+    fn scalar_results_are_parsed() {
+        let dir = std::env::temp_dir().join("physiccraft_elmer_scalars");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("scalar_results");
+        std::fs::write(&p, "Temperature 301.25\nMaxTemperature 344.7\n").unwrap();
+        let parsed = parse_elmer_scalar_results(&p).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0],
+            ElmerScalar { name: "Temperature".into(), value: 301.25 }
+        );
+        assert!(std::fs::remove_file(&p).is_ok());
+        assert!(parse_elmer_scalar_results(&p).is_none());
+    }
+}

@@ -12,6 +12,7 @@ mod mesh;
 mod model;
 mod render;
 mod results;
+mod sif;
 mod theme;
 
 use app::StartupOptions;
