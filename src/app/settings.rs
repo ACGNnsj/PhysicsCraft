@@ -2040,8 +2040,7 @@ impl WorkbenchApp {
             if let Some(sol) = &mut self.solution {
                 sol.active_case = i;
             }
-            self.project.results.active_case = i;
-            self.project.results.sync_defaults_from_legacy();
+            self.project.results.set_legacy_case(i);
             self.invalidate_results();
         }
 
@@ -2175,7 +2174,11 @@ impl WorkbenchApp {
                         ui.label(RichText::new("工况索引").size(12.0).color(pal.text_muted));
                         let max_idx = case_count.saturating_sub(1);
                         changed |= ui
-                            .add(egui::DragValue::new(case_index).range(0..=max_idx))
+                            .add(
+                                egui::DragValue::new(case_index)
+                                    .range(0..=max_idx)
+                                    .clamp_existing_to_range(false),
+                            )
                             .changed();
                     });
                 }
@@ -2238,21 +2241,43 @@ impl WorkbenchApp {
         });
 
         if delete_clicked {
-            self.project.results.datasets.remove(idx);
-            let next = idx.saturating_sub(1);
-            self.select_node(Selection::Results(ResultView::Dataset(next)), RibbonTab::Results);
-            return;
+            let ds_id = self.project.results.datasets[idx].id.clone();
+            let deps = self.project.results.dataset_dependents(&ds_id);
+            if !deps.is_empty() {
+                self.push_log(
+                    LogLevel::Warn,
+                    format!("数据集 {ds_id} 正被以下项引用，无法删除：{}", deps.join("、")),
+                );
+            } else {
+                self.project.results.datasets.remove(idx);
+                let next = idx.saturating_sub(1);
+                self.select_node(Selection::Results(ResultView::Dataset(next)), RibbonTab::Results);
+                return;
+            }
         }
         if changed {
             self.invalidate_results();
         }
 
-        // Evaluate and offer CSV export
+        // Cached per-(scene_rev, ds_id) evaluation and CSV export
         let ds_id = self.project.results.datasets[idx].id.clone();
-        let eval_res = {
-            let src = self.dataset_source();
-            evaluate_dataset(&ds_id, &self.project.results.datasets, &src, &self.params)
-        };
+        let cache_hit = self
+            .dataset_eval_cache
+            .as_ref()
+            .map(|(rev, id, _)| *rev == self.scene_rev && id == &ds_id)
+            .unwrap_or(false);
+        if !cache_hit {
+            let res = {
+                let src = self.dataset_source();
+                evaluate_dataset(&ds_id, &self.project.results.datasets, &src, &self.params)
+            };
+            self.dataset_eval_cache = Some((self.scene_rev, ds_id.clone(), res));
+        }
+        let eval_res = self
+            .dataset_eval_cache
+            .as_ref()
+            .map(|(_, _, r)| r.clone())
+            .unwrap_or_else(|| Err("求值缓存未就绪".to_owned()));
         ui.add_space(4.0);
         match eval_res {
             Ok(resolved) => {
@@ -2271,13 +2296,30 @@ impl WorkbenchApp {
                         offset * 100.0,
                         tris.len()
                     ),
-                    ResolvedDataset::CutLine { cut, .. } => format!(
-                        "截线已就绪：{} 个采样点，长度 {} m",
-                        cut.points.len(),
-                        fmt_smart(cut.length)
-                    ),
+                    ResolvedDataset::CutLine { cut, .. } => {
+                        if let Some(msg) = &cut.message {
+                            format!("截线求值异常：{msg}")
+                        } else if cut.points.is_empty() {
+                            "截线暂无有效采样点（请先求解或检查坐标范围）".to_owned()
+                        } else {
+                            format!(
+                                "截线已就绪：{} 个采样点，长度 {} m",
+                                cut.points.len(),
+                                fmt_smart(cut.length)
+                            )
+                        }
+                    }
                     ResolvedDataset::Probes { evals, .. } => {
-                        format!("截点已就绪：共 {} 个探针点", evals.len())
+                        let valid = evals.iter().filter(|e| e.value.is_some()).count();
+                        if evals.is_empty() {
+                            "截点为空：请添加探针点".to_owned()
+                        } else if valid == 0 {
+                            format!("截点暂无有效求值（0 / {}，请先求解或检查坐标）", evals.len())
+                        } else if valid < evals.len() {
+                            format!("截点部分求值成功：{valid} / {} 个探针点有效", evals.len())
+                        } else {
+                            format!("截点已就绪：共 {valid} 个探针点全部有效")
+                        }
                     }
                 };
                 hint_card(ui, pal, &summary);
@@ -2384,11 +2426,13 @@ impl WorkbenchApp {
             hint_card(ui, pal, "选中的绘图组不存在。");
             return;
         }
+        let pg_kind = self.project.results.plot_groups[idx].kind.clone();
         let ds_choices: Vec<(String, String)> = self
             .project
             .results
             .datasets
             .iter()
+            .filter(|d| pg_kind.accepts_dataset(&d.kind))
             .map(|d| (d.id.clone(), format!("{} ({})", d.name, d.id)))
             .collect();
 
@@ -2443,8 +2487,11 @@ impl WorkbenchApp {
         }
         if changed {
             let pg_id = self.project.results.plot_groups[idx].id.clone();
-            self.project.results.apply_plot_group(&pg_id);
-            self.invalidate_results();
+            self.activate_plot_group(&pg_id);
+        }
+        if let Some(err) = self.plot_eval_error.clone() {
+            ui.add_space(4.0);
+            hint_card(ui, pal, &format!("绘图组求值失败：{err}"));
         }
     }
 
@@ -2465,18 +2512,21 @@ impl WorkbenchApp {
         });
         if let Some(m) = new_mode {
             if m != self.project.results.mode {
-                self.project.results.mode = m;
-                if m == DisplayMode::SliceContour {
-                    self.project.results.clip_enabled = true;
-                    self.project.results.clip_show_slice = true;
-                    self.selection = Selection::Results(ResultView::Slice);
-                } else if m == DisplayMode::SurfaceContour {
-                    self.selection = Selection::Results(ResultView::Surface);
+                match m {
+                    DisplayMode::SliceContour => {
+                        self.select_node(Selection::Results(ResultView::Slice), RibbonTab::Results);
+                    }
+                    DisplayMode::SurfaceContour => {
+                        self.select_node(Selection::Results(ResultView::Surface), RibbonTab::Results);
+                    }
+                    DisplayMode::Geometry => {
+                        self.project.results.mode = DisplayMode::Geometry;
+                        self.invalidate_results();
+                    }
                 }
                 if m != DisplayMode::Geometry && self.solution.is_none() {
                     self.push_log(LogLevel::Warn, "尚无计算结果，视口仍显示几何。请先点击“计算”。");
                 }
-                self.invalidate_results();
             }
         }
         if let Some(c) = self.active_case().cloned() {
@@ -2520,14 +2570,12 @@ impl WorkbenchApp {
             });
         }
         if let Some(cm) = new_cm {
-            self.project.results.colormap = cm;
-            self.project.results.sync_defaults_from_legacy();
+            self.project.results.set_active_colormap(cm);
             self.invalidate_results();
         }
         let mut colorbar = self.project.results.colorbar;
         if ui.checkbox(&mut colorbar, "显示 Colorbar 图例").changed() {
-            self.project.results.colorbar = colorbar;
-            self.project.results.sync_defaults_from_legacy();
+            self.project.results.set_active_colorbar(colorbar);
             self.invalidate_results();
         }
         let mut wire = self.project.mesh.show_wireframe;
@@ -2544,10 +2592,10 @@ impl WorkbenchApp {
         if ui.checkbox(&mut enabled, "启用剖切平面").changed() {
             self.project.results.clip_enabled = enabled;
             if !enabled && self.project.results.mode == DisplayMode::SliceContour {
-                self.project.results.mode = DisplayMode::SurfaceContour;
-                self.selection = Selection::Results(ResultView::Surface);
+                self.select_node(Selection::Results(ResultView::Surface), RibbonTab::Results);
+            } else {
+                self.invalidate_results();
             }
-            self.invalidate_results();
         }
         let axis = self.project.results.clip_axis;
         let mut new_axis: Option<ClipAxis> = None;
@@ -2560,8 +2608,7 @@ impl WorkbenchApp {
             }
         });
         if let Some(a) = new_axis {
-            self.project.results.clip_axis = a;
-            self.project.results.sync_defaults_from_legacy();
+            self.project.results.set_active_clip_axis(a);
             self.invalidate_results();
         }
         let mut offset = self.project.results.clip_offset;
@@ -2569,8 +2616,7 @@ impl WorkbenchApp {
             ui.label(RichText::new("剖切位置").size(12.5).color(pal.text_muted));
             let resp = ui.add(egui::Slider::new(&mut offset, -1.0..=1.0).show_value(false));
             if resp.changed() {
-                self.project.results.clip_offset = offset;
-                self.project.results.sync_defaults_from_legacy();
+                self.project.results.set_active_clip_offset(offset);
                 self.invalidate_results();
             }
         });
@@ -2588,11 +2634,7 @@ impl WorkbenchApp {
             self.invalidate_results();
         }
         if ui.button("以剖切面云图显示").clicked() {
-            self.project.results.mode = DisplayMode::SliceContour;
-            self.project.results.clip_enabled = true;
-            self.project.results.clip_show_slice = true;
-            self.selection = Selection::Results(ResultView::Slice);
-            self.invalidate_results();
+            self.select_node(Selection::Results(ResultView::Slice), RibbonTab::Results);
         }
         ui.label(RichText::new("也可在 3D 视口底部拖动“剖切位置”滑块；裁剪方向自动朝向相机一侧，便于观察内部截面。").size(11.0).color(pal.text_faint));
     }
@@ -2791,7 +2833,7 @@ fn show_eval(text: &str, params: &HashMap<String, f64>) -> String {
 fn dataset_source_combo(
     ui: &mut egui::Ui,
     pal: &Palette,
-    id: impl std::hash::Hash,
+    id: impl std::hash::Hash + std::fmt::Debug,
     selected: &mut String,
     choices: &[(String, String)],
 ) -> bool {

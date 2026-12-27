@@ -991,30 +991,21 @@ impl WorkbenchApp {
                 self.selected_domain = Some(i);
             }
             Selection::Results(ResultView::Surface) => {
+                self.activate_plot_group("pg1");
                 self.project.results.mode = DisplayMode::SurfaceContour;
-                self.project.results.active_plot_group = Some("pg1".into());
-                self.invalidate_results();
             }
             Selection::Results(ResultView::Slice) => {
+                self.activate_plot_group("pg2");
                 self.project.results.mode = DisplayMode::SliceContour;
                 self.project.results.clip_enabled = true;
                 self.project.results.clip_show_slice = true;
-                self.project.results.active_plot_group = Some("pg2".into());
-                self.invalidate_results();
             }
             Selection::Results(ResultView::Dataset(_)) => {
                 self.invalidate_results();
             }
             Selection::Results(ResultView::PlotGroup(i)) => {
                 if let Some(pg) = self.project.results.plot_groups.get(i).cloned() {
-                    self.project.results.apply_plot_group(&pg.id);
-                    if let Some(sol) = &mut self.solution {
-                        if !sol.cases.is_empty() {
-                            sol.active_case =
-                                self.project.results.active_case.min(sol.cases.len() - 1);
-                        }
-                    }
-                    self.invalidate_results();
+                    self.activate_plot_group(&pg.id);
                 }
             }
             _ => {}

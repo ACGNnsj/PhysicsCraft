@@ -425,6 +425,7 @@ fn io_err(e: std::io::Error) -> String {
 pub struct DatasetSource<'a> {
     pub cases: &'a [Arc<CaseSolution>],
     pub fallback_mesh: Option<&'a MeshData>,
+    pub sweep_parameter: Option<&'a str>,
 }
 
 /// Concrete evaluated payload produced by a [`DatasetDef`].
@@ -464,6 +465,25 @@ pub struct PlotRenderOutput {
     pub dataset: ResolvedDataset,
 }
 
+enum EvalError {
+    NoSolution,
+    Other(String),
+}
+
+impl EvalError {
+    fn into_message(self) -> String {
+        match self {
+            EvalError::NoSolution => "尚无求解结果，请先运行计算".to_owned(),
+            EvalError::Other(msg) => msg,
+        }
+    }
+}
+
+struct EvalOutput {
+    resolved: ResolvedDataset,
+    case_params: Option<HashMap<String, f64>>,
+}
+
 /// Evaluate a dataset by id, resolving upstream `source` references with cycle detection.
 pub fn evaluate_dataset(
     dataset_id: &str,
@@ -473,6 +493,8 @@ pub fn evaluate_dataset(
 ) -> Result<ResolvedDataset, String> {
     let mut visiting = HashSet::new();
     evaluate_dataset_inner(dataset_id, datasets, source, params, &mut visiting)
+        .map(|o| o.resolved)
+        .map_err(EvalError::into_message)
 }
 
 fn evaluate_dataset_inner<'a>(
@@ -481,62 +503,108 @@ fn evaluate_dataset_inner<'a>(
     source: &DatasetSource<'_>,
     params: &HashMap<String, f64>,
     visiting: &mut HashSet<&'a str>,
-) -> Result<ResolvedDataset, String> {
+) -> Result<EvalOutput, EvalError> {
     if !visiting.insert(dataset_id) {
-        return Err(format!("数据集存在循环引用: {dataset_id}"));
+        return Err(EvalError::Other(format!("数据集存在循环引用: {dataset_id}")));
     }
+    let out = evaluate_dataset_body(dataset_id, datasets, source, params, visiting);
+    visiting.remove(dataset_id);
+    out
+}
+
+fn evaluate_dataset_body<'a>(
+    dataset_id: &'a str,
+    datasets: &'a [DatasetDef],
+    source: &DatasetSource<'_>,
+    params: &HashMap<String, f64>,
+    visiting: &mut HashSet<&'a str>,
+) -> Result<EvalOutput, EvalError> {
     let ds = datasets
         .iter()
         .find(|d| d.id == dataset_id)
-        .ok_or_else(|| format!("未找到数据集 '{dataset_id}'"))?;
-    let out = match &ds.kind {
+        .ok_or_else(|| EvalError::Other(format!("未找到数据集 '{dataset_id}'")))?;
+    match &ds.kind {
         DatasetKind::Solution { case_index } => {
             if source.cases.is_empty() {
-                return Err("尚无求解结果，请先运行计算".to_owned());
+                return Err(EvalError::NoSolution);
             }
-            let idx = (*case_index).min(source.cases.len() - 1);
-            let case = &source.cases[idx];
-            Ok(ResolvedDataset::Volume {
-                mesh: case.mesh.clone(),
-                features: case.features.clone(),
-                result: case.result.clone(),
+            let Some(case) = source.cases.get(*case_index) else {
+                return Err(EvalError::Other(format!(
+                    "工况 #{case_index} 不可用（当前共 {} 个工况）",
+                    source.cases.len()
+                )));
+            };
+            let case_params = match (source.sweep_parameter, case.param_value) {
+                (Some(name), Some(val)) if !name.is_empty() => {
+                    let mut m = params.clone();
+                    m.insert(name.to_owned(), val);
+                    Some(m)
+                }
+                _ => None,
+            };
+            Ok(EvalOutput {
+                resolved: ResolvedDataset::Volume {
+                    mesh: case.mesh.clone(),
+                    features: case.features.clone(),
+                    result: case.result.clone(),
+                },
+                case_params,
             })
         }
         DatasetKind::CutPlane { source: src_id, axis, offset } => {
             let upstream = evaluate_dataset_inner(src_id, datasets, source, params, visiting)?;
-            let (mesh, features, result) = match upstream {
+            let (mesh, features, result) = match upstream.resolved {
                 ResolvedDataset::Volume { mesh, features, result }
                 | ResolvedDataset::Slice { mesh, features, result, .. } => (mesh, features, result),
-                _ => return Err(format!("截平面数据集 '{}' 必须绑定体数据集", ds.id)),
+                _ => {
+                    return Err(EvalError::Other(format!(
+                        "截平面数据集 '{}' 必须绑定体数据集",
+                        ds.id
+                    )))
+                }
             };
             let tris = build_slice_tris(&mesh, &result.values, *axis, *offset);
-            Ok(ResolvedDataset::Slice {
-                mesh,
-                features,
-                result,
-                axis: *axis,
-                offset: *offset,
-                tris,
+            Ok(EvalOutput {
+                resolved: ResolvedDataset::Slice {
+                    mesh,
+                    features,
+                    result,
+                    axis: *axis,
+                    offset: *offset,
+                    tris,
+                },
+                case_params: upstream.case_params,
             })
         }
         DatasetKind::CutLine3D { source: src_id, cut_line } => {
             match evaluate_dataset_inner(src_id, datasets, source, params, visiting) {
-                Ok(ResolvedDataset::Volume { mesh, result, .. })
-                | Ok(ResolvedDataset::Slice { mesh, result, .. }) => {
-                    let cut = compute_cut_line(cut_line, params, Some(&mesh), Some(&result.values));
-                    Ok(ResolvedDataset::CutLine {
-                        cut,
-                        unit: result.unit.clone(),
-                        field_label: result.label_with_unit(),
+                Ok(EvalOutput {
+                    resolved:
+                        ResolvedDataset::Volume { mesh, result, .. }
+                        | ResolvedDataset::Slice { mesh, result, .. },
+                    case_params,
+                }) => {
+                    let eff_params = case_params.as_ref().unwrap_or(params);
+                    let cut = compute_cut_line(cut_line, eff_params, Some(&mesh), Some(&result.values));
+                    Ok(EvalOutput {
+                        resolved: ResolvedDataset::CutLine {
+                            cut,
+                            unit: result.unit.clone(),
+                            field_label: result.label_with_unit(),
+                        },
+                        case_params,
                     })
                 }
-                Ok(_) => Err(format!("截线数据集 '{}' 必须绑定体数据集", ds.id)),
-                Err(_) if source.cases.is_empty() => {
+                Ok(_) => Err(EvalError::Other(format!("截线数据集 '{}' 必须绑定体数据集", ds.id))),
+                Err(EvalError::NoSolution) => {
                     let cut = compute_cut_line(cut_line, params, source.fallback_mesh, None);
-                    Ok(ResolvedDataset::CutLine {
-                        cut,
-                        unit: String::new(),
-                        field_label: String::new(),
+                    Ok(EvalOutput {
+                        resolved: ResolvedDataset::CutLine {
+                            cut,
+                            unit: String::new(),
+                            field_label: String::new(),
+                        },
+                        case_params: None,
                     })
                 }
                 Err(e) => Err(e),
@@ -544,30 +612,39 @@ fn evaluate_dataset_inner<'a>(
         }
         DatasetKind::CutPoint3D { source: src_id, probes } => {
             match evaluate_dataset_inner(src_id, datasets, source, params, visiting) {
-                Ok(ResolvedDataset::Volume { mesh, result, .. })
-                | Ok(ResolvedDataset::Slice { mesh, result, .. }) => {
-                    let evals = evaluate_probes(probes, params, Some(&mesh), Some(&result.values));
-                    Ok(ResolvedDataset::Probes {
-                        evals,
-                        unit: result.unit.clone(),
-                        field_label: result.label_with_unit(),
+                Ok(EvalOutput {
+                    resolved:
+                        ResolvedDataset::Volume { mesh, result, .. }
+                        | ResolvedDataset::Slice { mesh, result, .. },
+                    case_params,
+                }) => {
+                    let eff_params = case_params.as_ref().unwrap_or(params);
+                    let evals = evaluate_probes(probes, eff_params, Some(&mesh), Some(&result.values));
+                    Ok(EvalOutput {
+                        resolved: ResolvedDataset::Probes {
+                            evals,
+                            unit: result.unit.clone(),
+                            field_label: result.label_with_unit(),
+                        },
+                        case_params,
                     })
                 }
-                Ok(_) => Err(format!("截点数据集 '{}' 必须绑定体数据集", ds.id)),
-                Err(_) if source.cases.is_empty() => {
+                Ok(_) => Err(EvalError::Other(format!("截点数据集 '{}' 必须绑定体数据集", ds.id))),
+                Err(EvalError::NoSolution) => {
                     let evals = evaluate_probes(probes, params, source.fallback_mesh, None);
-                    Ok(ResolvedDataset::Probes {
-                        evals,
-                        unit: String::new(),
-                        field_label: String::new(),
+                    Ok(EvalOutput {
+                        resolved: ResolvedDataset::Probes {
+                            evals,
+                            unit: String::new(),
+                            field_label: String::new(),
+                        },
+                        case_params: None,
                     })
                 }
                 Err(e) => Err(e),
             }
         }
-    };
-    visiting.remove(dataset_id);
-    out
+    }
 }
 
 /// Evaluate a plot group by id against the configured datasets and solved cases.
@@ -582,6 +659,19 @@ pub fn evaluate_plot_group(
         .iter()
         .find(|p| p.id == plot_id)
         .ok_or_else(|| format!("未找到绘图组 '{plot_id}'"))?;
+    let ds = config
+        .datasets
+        .iter()
+        .find(|d| d.id == pg.dataset_id)
+        .ok_or_else(|| format!("绘图组 '{}' 引用的数据集 '{}' 不存在", pg.name, pg.dataset_id))?;
+    if !pg.kind.accepts_dataset(&ds.kind) {
+        return Err(format!(
+            "绘图组 '{}' 与数据集 '{}'（{}）类型不兼容",
+            pg.name,
+            ds.name,
+            ds.kind_badge()
+        ));
+    }
     let dataset = evaluate_dataset(&pg.dataset_id, &config.datasets, source, params)?;
     let (mode, colormap, colorbar) = match pg.kind {
         PlotGroupKind::Surface3D { colormap, colorbar } => {
@@ -602,11 +692,42 @@ pub fn evaluate_plot_group(
     })
 }
 
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '
+', '
+']) {
+        format!(""{}"", field.replace('"', """"))
+    } else {
+        field.to_owned()
+    }
+}
+
 /// Export any evaluated dataset payload to CSV.
 pub fn export_resolved_dataset_csv(path: &Path, resolved: &ResolvedDataset) -> Result<(), String> {
     match resolved {
-        ResolvedDataset::Volume { mesh, result, .. }
-        | ResolvedDataset::Slice { mesh, result, .. } => export_field_csv(path, mesh, result),
+        ResolvedDataset::Volume { mesh, result, .. } => export_field_csv(path, mesh, result),
+        ResolvedDataset::Slice { tris, result, .. } => {
+            ensure_parent(path)?;
+            let mut file =
+                std::fs::File::create(path).map_err(|e| format!("无法创建 CSV 文件: {e}"))?;
+            writeln!(file, "x,y,z,{}_{}", result.field_name, result.unit).map_err(io_err)?;
+            let mut seen: HashSet<[u32; 3]> = HashSet::new();
+            for tri in tris {
+                for i in 0..3 {
+                    let p = tri.p[i];
+                    let key = [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()];
+                    if seen.insert(key) {
+                        writeln!(
+                            file,
+                            "{:.9e},{:.9e},{:.9e},{:.9e}",
+                            p[0], p[1], p[2], tri.scalar[i]
+                        )
+                        .map_err(io_err)?;
+                    }
+                }
+            }
+            Ok(())
+        }
         ResolvedDataset::CutLine { cut, unit, .. } => export_cutline_csv(path, cut, unit),
         ResolvedDataset::Probes { evals, unit, .. } => {
             ensure_parent(path)?;
@@ -614,9 +735,17 @@ pub fn export_resolved_dataset_csv(path: &Path, resolved: &ResolvedDataset) -> R
                 std::fs::File::create(path).map_err(|e| format!("无法创建 CSV 文件: {e}"))?;
             writeln!(file, "name,x,y,z,value_{unit}").map_err(io_err)?;
             for ev in evals {
-                let (x, y, z) = ev.point.map(|p| (p.x, p.y, p.z)).unwrap_or((f64::NAN, f64::NAN, f64::NAN));
+                let (x, y, z) = ev
+                    .point
+                    .map(|p| (p.x, p.y, p.z))
+                    .unwrap_or((f64::NAN, f64::NAN, f64::NAN));
                 let v = ev.value.unwrap_or(f64::NAN);
-                writeln!(file, "{},{x:.9e},{y:.9e},{z:.9e},{v:.9e}", ev.name).map_err(io_err)?;
+                writeln!(
+                    file,
+                    "{},{x:.9e},{y:.9e},{z:.9e},{v:.9e}",
+                    csv_escape(&ev.name)
+                )
+                .map_err(io_err)?;
             }
             Ok(())
         }
@@ -720,6 +849,7 @@ mod tests {
         let source = DatasetSource {
             cases: &cases,
             fallback_mesh: Some(mesh.as_ref()),
+            sweep_parameter: None,
         };
 
         // Add an independent Y-axis cut plane dataset and bind a new slice plot group to it.
@@ -772,5 +902,50 @@ mod tests {
         ];
         assert!(evaluate_dataset("a", &cyclic, &source, &params).is_err());
         assert!(evaluate_dataset("missing", &project.results.datasets, &source, &params).is_err());
+
+        // Cycle error must not be swallowed when no solution cases exist.
+        let empty_source = DatasetSource {
+            cases: &[],
+            fallback_mesh: Some(mesh.as_ref()),
+            sweep_parameter: None,
+        };
+        let cyclic_line = vec![
+            DatasetDef {
+                id: "cln_bad".into(),
+                name: "Bad Line".into(),
+                kind: DatasetKind::CutLine3D {
+                    source: "cpl_bad".into(),
+                    cut_line: project.results.cut_line.clone(),
+                },
+            },
+            DatasetDef {
+                id: "cpl_bad".into(),
+                name: "Bad Plane".into(),
+                kind: DatasetKind::CutPlane {
+                    source: "cln_bad".into(),
+                    axis: ClipAxis::Z,
+                    offset: 0.0,
+                },
+            },
+        ];
+        assert!(evaluate_dataset("cln_bad", &cyclic_line, &empty_source, &params).is_err());
+
+        // Out-of-range solution case must error instead of silently clamping.
+        let oob_ds = vec![DatasetDef {
+            id: "dset_oob".into(),
+            name: "OOB".into(),
+            kind: DatasetKind::Solution { case_index: 5 },
+        }];
+        assert!(evaluate_dataset("dset_oob", &oob_ds, &source, &params).is_err());
+
+        // Incompatible plot group -> dataset binding must error.
+        project.results.plot_groups.push(PlotGroupDef {
+            id: "pg_bad".into(),
+            name: "Bad Line".into(),
+            dataset_id: "dset1".into(),
+            kind: PlotGroupKind::LineGraph1D,
+        });
+        assert!(evaluate_plot_group("pg_bad", &project.results, &source, &params).is_err());
+        assert_eq!(csv_escape("probe,1"), ""probe,1"");
     }
 }

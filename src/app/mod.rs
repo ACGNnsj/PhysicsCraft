@@ -17,12 +17,13 @@ use crate::geometry::{
 };
 use crate::mesh::{generate_mesh, MeshData};
 use crate::model::{
-    evaluate_project_parameters, evaluate_variables, BoxSelectionDef, CoordSystem, DisplayMode, FunctionDef, GeometryFeature, GeometryKind, HeatBcKind, ParamEval, Parameter,
-    PhysicsKind, Project, StudyKind, VariableDef,
+    evaluate_project_parameters, evaluate_variables, BoxSelectionDef, ClipAxis, CoordSystem,
+    DisplayMode, FunctionDef, GeometryFeature, GeometryKind, HeatBcKind, ParamEval, Parameter,
+    PhysicsKind, PlotGroupKind, Project, StudyKind, VariableDef,
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
-    build_slice_tris, compute_cut_line, evaluate_dataset, evaluate_plot_group, evaluate_probes,
+    build_slice_tris, compute_cut_line, evaluate_plot_group, evaluate_probes,
     slice_plane_coord, CutLineResult, DatasetSource, ProbeEval, ResolvedDataset,
 };
 use crate::theme::{apply_theme, Palette, ThemeMode};
@@ -279,6 +280,7 @@ pub struct SceneCache {
     pub vmax: f32,
     pub mode: DisplayMode,
     pub clip_active: bool,
+    pub clip_plane: Option<(ClipAxis, f32, Bounds)>,
     pub wire_color: [f32; 4],
     pub highlight: f32,
 }
@@ -294,6 +296,7 @@ impl Default for SceneCache {
             vmax: 1.0,
             mode: DisplayMode::Geometry,
             clip_active: false,
+            clip_plane: None,
             wire_color: [1.0, 1.0, 1.0, 0.3],
             highlight: 0.0,
         }
@@ -354,6 +357,8 @@ pub struct WorkbenchApp {
     pub probes: Vec<ProbeEval>,
     pub cut_line: CutLineResult,
     pub sweep_plot: Vec<(f64, f64)>,
+    pub dataset_eval_cache: Option<(u64, String, Result<ResolvedDataset, String>)>,
+    pub plot_eval_error: Option<String>,
     pub screenshot: Option<ScreenshotState>,
     pub auto_solve_pending: bool,
     pub font_desc: String,
@@ -445,6 +450,8 @@ impl WorkbenchApp {
             probes: Vec::new(),
             cut_line: CutLineResult::default(),
             sweep_plot: Vec::new(),
+            dataset_eval_cache: None,
+            plot_eval_error: None,
             screenshot: opts.screenshot.clone().map(|path| ScreenshotState {
                 path,
                 frame: 0,
@@ -884,10 +891,28 @@ impl WorkbenchApp {
             .as_ref()
             .map(|s| s.cases.as_slice())
             .unwrap_or(&[]);
+        let sweep_parameter = if self.project.study.kind == StudyKind::ParametricSweep
+            && !self.project.study.sweep_parameter.trim().is_empty()
+        {
+            Some(self.project.study.sweep_parameter.as_str())
+        } else {
+            None
+        };
         DatasetSource {
             cases,
             fallback_mesh: self.mesh.as_deref(),
+            sweep_parameter,
         }
+    }
+
+    pub(super) fn activate_plot_group(&mut self, pg_id: &str) {
+        self.project.results.apply_plot_group(pg_id);
+        if let Some(sol) = &mut self.solution {
+            if !sol.cases.is_empty() {
+                sol.active_case = self.project.results.active_case.min(sol.cases.len() - 1);
+            }
+        }
+        self.invalidate_results();
     }
 
     pub fn refresh_result_cache(&mut self) {
@@ -909,33 +934,38 @@ impl WorkbenchApp {
             let cut = compute_cut_line(&cut_def, &params, mesh, values);
             (probes, cut)
         };
-        let resolved_override = match self.selection {
-            Selection::Results(ResultView::Dataset(i)) => self
-                .project
-                .results
-                .datasets
-                .get(i)
-                .and_then(|ds| {
-                    let src = self.dataset_source();
-                    evaluate_dataset(&ds.id, &self.project.results.datasets, &src, &params).ok()
-                }),
-            Selection::Results(ResultView::PlotGroup(i)) => self
+        if let Some(pg_id) = self.project.results.active_plot_group.clone() {
+            let pg_kind = self
                 .project
                 .results
                 .plot_groups
-                .get(i)
-                .and_then(|pg| {
+                .iter()
+                .find(|p| p.id == pg_id)
+                .map(|p| p.kind.clone());
+            if matches!(pg_kind, Some(PlotGroupKind::LineGraph1D | PlotGroupKind::PointEval)) {
+                let res = {
                     let src = self.dataset_source();
-                    evaluate_plot_group(&pg.id, &self.project.results, &src, &params)
-                        .ok()
-                        .map(|o| o.dataset)
-                }),
-            _ => None,
-        };
-        match resolved_override {
-            Some(ResolvedDataset::CutLine { cut: ds_cut, .. }) => cut = ds_cut,
-            Some(ResolvedDataset::Probes { evals, .. }) => probes = evals,
-            _ => {}
+                    evaluate_plot_group(&pg_id, &self.project.results, &src, &params)
+                };
+                match res {
+                    Ok(out) => {
+                        self.plot_eval_error = None;
+                        match out.dataset {
+                            ResolvedDataset::CutLine { cut: ds_cut, .. } => cut = ds_cut,
+                            ResolvedDataset::Probes { evals, .. } => probes = evals,
+                            _ => {}
+                        }
+                    }
+                    Err(e) => {
+                        self.plot_eval_error = Some(e.clone());
+                        if matches!(pg_kind, Some(PlotGroupKind::LineGraph1D)) {
+                            cut = CutLineResult { message: Some(e), ..CutLineResult::default() };
+                        } else {
+                            probes.clear();
+                        }
+                    }
+                }
+            }
         }
         self.probes = probes;
         self.cut_line = cut;
@@ -962,32 +992,60 @@ impl WorkbenchApp {
         let mut vmin = 0.0f32;
         let mut vmax = 1.0f32;
         let mut clip_active = false;
+        let mut clip_plane: Option<(ClipAxis, f32, Bounds)> = None;
         let mut mode = DisplayMode::Geometry;
         let mut highlight = 0.0f32;
         let mut used_solution = false;
 
         if sol_active {
-            let plot_scene = results
-                .active_plot_group
-                .as_deref()
-                .and_then(|pg_id| {
+            let active_3d_pg = results.active_plot_group.as_deref().filter(|pg_id| {
+                results
+                    .plot_groups
+                    .iter()
+                    .find(|p| p.id == *pg_id)
+                    .map(|p| p.kind.is_3d())
+                    .unwrap_or(false)
+            });
+            let plot_scene = if let Some(pg_id) = active_3d_pg {
+                let eval = {
                     let src = self.dataset_source();
-                    evaluate_plot_group(pg_id, &results, &src, &self.params).ok()
-                })
-                .and_then(|out| match out.dataset {
-                    ResolvedDataset::Volume { mesh, features, result } => {
-                        Some((out.mode, mesh, features, result, None))
+                    evaluate_plot_group(pg_id, &results, &src, &self.params)
+                };
+                match eval {
+                    Ok(out) => {
+                        self.plot_eval_error = None;
+                        match out.dataset {
+                            ResolvedDataset::Volume { mesh, features, result } => {
+                                Some((out.mode, mesh, features, result, None))
+                            }
+                            ResolvedDataset::Slice {
+                                mesh,
+                                features,
+                                result,
+                                axis,
+                                offset,
+                                tris: slice_tris,
+                            } => Some((
+                                out.mode,
+                                mesh,
+                                features,
+                                result,
+                                Some((axis, offset, slice_tris)),
+                            )),
+                            _ => None,
+                        }
                     }
-                    ResolvedDataset::Slice { mesh, features, result, tris: slice_tris, .. } => {
-                        Some((out.mode, mesh, features, result, Some(slice_tris)))
+                    Err(e) => {
+                        self.plot_eval_error = Some(e);
+                        None
                     }
-                    _ => None,
+                }
+            } else {
+                self.plot_eval_error = None;
+                self.active_case().cloned().map(|case| {
+                    (results.mode, case.mesh.clone(), case.features.clone(), case.result.clone(), None)
                 })
-                .or_else(|| {
-                    self.active_case().cloned().map(|case| {
-                        (results.mode, case.mesh.clone(), case.features.clone(), case.result.clone(), None)
-                    })
-                });
+            };
             if let Some((pg_mode, mesh, features, result, precomputed_slice)) = plot_scene {
                 used_solution = true;
                 mode = pg_mode;
@@ -999,11 +1057,15 @@ impl WorkbenchApp {
                     vmax += 0.5;
                 }
                 tris = mesh.surface_tris(&features, Some(&result.values));
-                if let Some(slice_tris) = precomputed_slice {
+                if let Some((s_axis, s_offset, slice_tris)) = precomputed_slice {
                     clip_active = true;
+                    clip_plane = Some((s_axis, s_offset, mesh.bbox));
                     tris.extend(slice_tris);
                 } else {
                     clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
+                    if clip_active {
+                        clip_plane = Some((results.clip_axis, results.clip_offset, mesh.bbox));
+                    }
                     if clip_active && (results.clip_show_slice || mode == DisplayMode::SliceContour) {
                         tris.extend(build_slice_tris(&mesh, &result.values, results.clip_axis, results.clip_offset));
                     }
@@ -1015,6 +1077,8 @@ impl WorkbenchApp {
                     highlight = 0.62;
                 }
             }
+        } else {
+            self.plot_eval_error = None;
         }
         if !used_solution {
             if let Some(mesh) = &self.mesh {
@@ -1047,6 +1111,7 @@ impl WorkbenchApp {
             vmax,
             mode,
             clip_active,
+            clip_plane,
             wire_color,
             highlight,
         };
@@ -1057,7 +1122,10 @@ impl WorkbenchApp {
 
     /// Build the wgpu frame uniforms from the current camera, clip plane and scene.
     pub fn frame_uniforms(&self, aspect: f32) -> FrameUniforms {
-        let bbox = self.active_bbox();
+        let (axis, clip_offset, bbox) = self
+            .scene_cache
+            .clip_plane
+            .unwrap_or_else(|| (self.project.results.clip_axis, self.project.results.clip_offset, self.active_bbox()));
         let eye = self.camera.eye();
         let light_dir = (self.camera.eye() - self.camera.target).normalize_or_zero() * 0.45
             + Vec3::new(-0.35, -0.55, 0.75);
@@ -1066,10 +1134,9 @@ impl WorkbenchApp {
         let mut clip_d = 0.0f32;
         let active = self.scene_cache.clip_active;
         if active && !bbox.is_empty() {
-            let axis = self.project.results.clip_axis;
             let ai = axis.index();
             let center = bbox.center();
-            let plane_coord = slice_plane_coord(bbox, axis, self.project.results.clip_offset);
+            let plane_coord = slice_plane_coord(bbox, axis, clip_offset);
             let eye_axis = [eye.x as f64, eye.y as f64, eye.z as f64][ai];
             let s = if eye_axis >= center[ai] { 1.0 } else { -1.0 };
             clip_normal = [0.0; 3];
@@ -1145,6 +1212,8 @@ impl WorkbenchApp {
         self.selected_domain = None;
         self.live_convergence.clear();
         self.sweep_plot.clear();
+        self.dataset_eval_cache = None;
+        self.plot_eval_error = None;
         self.solving = false;
         self.solve_is_external = false;
         self.expanded = default_expanded();
@@ -2123,7 +2192,7 @@ impl WorkbenchApp {
                     self.mesh = Some(solution.mesh.clone());
                     self.mesh_stale = false;
                 }
-                self.project.results.active_case = index;
+                self.project.results.set_legacy_case(index);
                 if self.project.results.mode == DisplayMode::Geometry {
                     self.project.results.mode = DisplayMode::SurfaceContour;
                 }
