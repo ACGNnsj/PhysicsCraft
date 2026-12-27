@@ -55,8 +55,12 @@ impl MathCache {
             let font = math_font()?;
             let hex = format!("{:02X}{:02X}{:02X}", color.r(), color.g(), color.b());
             let colored = format!(r"\color[HTML]{{{hex}}}{{{latex}}}");
+            // `scale` is the target body font size in egui points; the last
+            // argument of `latex_to_shapes` is an EM multiplier, so the EM size
+            // has to be `scale` / 10 pt to get that on-screen size.
+            let em = scale / 10.0;
             let (shapes, rect) =
-                latex_to_shapes(&colored, font, &EguiOptions::new(), Pos2::ZERO, scale)
+                latex_to_shapes(&colored, font, &EguiOptions::new(), Pos2::ZERO, em)
                     .map_err(|e| e.to_string())?;
             Ok((shapes, rect.size()))
         });
@@ -126,19 +130,67 @@ mod tests {
         r"T = T_{\mathrm{base}}",
     ];
 
+    /// Render one equation at `scale` pt the same way the UI does and return
+    /// the allocated size, so a bad scale cannot slip through.
+    fn render_size(eq: &str, scale: f32) -> Vec2 {
+        let font = math_font().expect("font");
+        let colored = format!(r"\color[HTML]{{202020}}{{{eq}}}");
+        let em = scale / 10.0;
+        let (_, rect) = latex_to_shapes(&colored, font, &EguiOptions::new(), Pos2::ZERO, em)
+            .unwrap_or_else(|e| panic!("LaTeX `{eq}` failed at {scale} pt: {e}"));
+        rect.size()
+    }
+
     #[test]
     fn builtin_equation_latex_renders() {
         for eq in EQUATIONS {
-            let font = match math_font() {
-                Ok(f) => f,
-                Err(e) => panic!("font load failed: {e}"),
-            };
-            let (shapes, rect) = match latex_to_shapes(eq, font, &EguiOptions::new(), Pos2::ZERO, 14.0) {
-                Ok(r) => r,
-                Err(e) => panic!("LaTeX `{eq}` failed: {e}"),
-            };
+            let font = math_font().expect("font");
+            let (shapes, rect) = latex_to_shapes(eq, font, &EguiOptions::new(), Pos2::ZERO, 1.4)
+                .unwrap_or_else(|e| panic!("LaTeX `{eq}` failed: {e}"));
             assert!(!shapes.is_empty(), "LaTeX `{eq}` produced no shapes");
             assert!(rect.size().x > 0.0, "LaTeX `{eq}` has empty width");
+        }
+    }
+
+    /// A rendered formula's allocated size must track the requested point size
+    /// (doubling it roughly doubles the width) and stay near body-text height
+    /// instead of ballooning.
+    #[test]
+    fn rendered_size_tracks_requested_pt_size() {
+        let small = render_size(r"\frac{a}{b} + c", 12.0);
+        let large = render_size(r"\frac{a}{b} + c", 24.0);
+        assert!(large.x > small.x * 1.7, "{large:?} vs {small:?}");
+        assert!(small.x > 5.0 && small.x < 80.0, "{small:?}");
+        assert!(small.y > 0.5 && small.y < 60.0, "{small:?}");
+    }
+
+    /// Every equation shown in the settings panel must fit a sane box at the
+    /// point size the UI asks for: no balloon-sized glyph, no empty or
+    /// sub-pixel allocation.
+    #[test]
+    fn builtin_equations_fit_panel_at_ui_scale() {
+        for (eq, scale) in [
+            (EQUATIONS[0], 14.0),
+            (EQUATIONS[1], 14.0),
+            (EQUATIONS[2], 14.0),
+            (EQUATIONS[3], 14.0),
+            (EQUATIONS[4], 14.0),
+            (EQUATIONS[5], 12.5),
+            (EQUATIONS[6], 12.5),
+        ] {
+            let size = render_size(eq, scale);
+            let h_max = scale * 3.5;
+            let w_max = 1400.0;
+            assert!(
+                size.y > 0.5 && size.y < h_max,
+                "{eq} at {scale} pt: height {} outside 0.5..{h_max}",
+                size.y
+            );
+            assert!(
+                size.x > 0.5 && size.x < w_max,
+                "{eq} at {scale} pt: width {} outside 0.5..{w_max}",
+                size.x
+            );
         }
     }
 }
