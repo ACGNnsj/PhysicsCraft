@@ -369,6 +369,10 @@ pub struct WorkbenchApp {
     pub split_nx: usize,
     pub split_ny: usize,
     pub split_nz: usize,
+    pub show_mirror: bool,
+    pub mirror_axis: usize,
+    pub show_scale: bool,
+    pub scale_factor: String,
 }
 
 impl WorkbenchApp {
@@ -454,6 +458,10 @@ impl WorkbenchApp {
             split_nx: 2,
             split_ny: 1,
             split_nz: 1,
+            show_mirror: false,
+            mirror_axis: 0,
+            show_scale: false,
+            scale_factor: "0.5".into(),
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -606,6 +614,34 @@ impl WorkbenchApp {
                     app.selection = Selection::GeometryFeature(0);
                     app.recompute_model(false);
                     app.action_split(2, 1, 1);
+                }
+                "mirror" => {
+                    app.auto_solve_pending = false;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.selection = Selection::GeometryFeature(0);
+                    app.recompute_model(false);
+                    app.show_mirror = true;
+                }
+                "mirror_done" => {
+                    app.auto_solve_pending = false;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.selection = Selection::GeometryFeature(0);
+                    app.recompute_model(false);
+                    app.action_mirror(0);
+                }
+                "scale" => {
+                    app.auto_solve_pending = false;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.selection = Selection::GeometryFeature(0);
+                    app.recompute_model(false);
+                    app.show_scale = true;
+                }
+                "scale_done" => {
+                    app.auto_solve_pending = false;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.selection = Selection::GeometryFeature(0);
+                    app.recompute_model(false);
+                    app.action_scale("0.5");
                 }
                 "equations" => {
                     app.auto_solve_pending = false;
@@ -1521,6 +1557,108 @@ impl WorkbenchApp {
         );
     }
 
+    /// Definitions › 变换 › 镜像: add a mirrored copy of the selected feature
+    /// across the plane X = 0, Y = 0 or Z = 0.
+    pub fn action_mirror(&mut self, axis: usize) {
+        let src = match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => i,
+            _ => {
+                self.push_log(LogLevel::Warn, "镜像: 请先在模型树或几何中选择一个几何图元。".to_owned());
+                return;
+            }
+        };
+        let axis = axis.min(2);
+        let base = self.project.geometry[src].clone();
+        let label = ["X", "Y", "Z"][axis];
+        let mut copy = base.clone();
+        copy.name = format!("{} (镜像 {label})", base.name);
+        copy.position[axis] = format!("-({})", base.position[axis]);
+        let idx = self.project.geometry.len();
+        self.project.geometry.push(copy);
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(
+            LogLevel::Success,
+            format!("镜像: 已添加“{}”关于 {label} = 0 平面的镜像副本（域 {}）", base.name, idx + 1),
+        );
+    }
+
+    /// Definitions › 变换 › 缩放: add a copy of the selected feature scaled by
+    /// the given factor about the origin (position, size and radius scale).
+    pub fn action_scale(&mut self, factor: &str) {
+        let src = match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => i,
+            _ => {
+                self.push_log(LogLevel::Warn, "缩放: 请先在模型树或几何中选择一个几何图元。".to_owned());
+                return;
+            }
+        };
+        let f = factor.trim();
+        if f.is_empty() {
+            self.push_log(LogLevel::Warn, "缩放: 缩放因子不能为空。".to_owned());
+            return;
+        }
+        match crate::expr::eval(f, &self.params) {
+            Ok(v) if v > 0.0 => {}
+            Ok(_) => {
+                self.push_log(LogLevel::Warn, "缩放: 缩放因子必须为正数。".to_owned());
+                return;
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Warn, format!("缩放: 缩放因子表达式错误: {e}"));
+                return;
+            }
+        }
+        let base = self.project.geometry[src].clone();
+        let mut copy = base.clone();
+        copy.name = format!("{} (缩放 {f})", base.name);
+        match &mut copy.kind {
+            GeometryKind::Box { width, depth, height } => {
+                *width = format!("({width})*({f})");
+                *depth = format!("({depth})*({f})");
+                *height = format!("({height})*({f})");
+            }
+            GeometryKind::Cylinder { radius, height } => {
+                *radius = format!("({radius})*({f})");
+                *height = format!("({height})*({f})");
+            }
+            GeometryKind::Sphere { radius } => {
+                *radius = format!("({radius})*({f})");
+            }
+            GeometryKind::Imported { .. } => {
+                self.push_log(LogLevel::Warn, "缩放: 目前只支持长方体、圆柱体与球体（导入网格暂不支持缩放）。".to_owned());
+                return;
+            }
+        }
+        copy.position = [
+            format!("({})*({f})", base.position[0]),
+            format!("({})*({f})", base.position[1]),
+            format!("({})*({f})", base.position[2]),
+        ];
+        let idx = self.project.geometry.len();
+        self.project.geometry.push(copy);
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(
+            LogLevel::Success,
+            format!("缩放: 已添加“{}”按因子 {f} 缩放并关于原点缩放的副本（域 {}）", base.name, idx + 1),
+        );
+    }
+
+    /// Definitions › 更多 › 删除图元: delete the selected geometry feature.
+    pub fn action_delete_selected_feature(&mut self) {
+        match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => self.action_delete_feature(i),
+            _ => self.push_log(LogLevel::Warn, "删除图元: 请先在模型树或几何中选择一个几何图元。".to_owned()),
+        }
+    }
+
     pub fn action_set_physics(&mut self, kind: PhysicsKind) {
         if self.project.physics.kind != kind {
             self.project.physics.kind = kind;
@@ -2059,6 +2197,8 @@ impl eframe::App for WorkbenchApp {
         self.ui_query_window(&ctx);
         self.ui_array_window(&ctx);
         self.ui_split_window(&ctx);
+        self.ui_mirror_window(&ctx);
+        self.ui_scale_window(&ctx);
 
         if self.screenshot.is_some() {
             ctx.request_repaint();
@@ -2068,6 +2208,139 @@ impl eframe::App for WorkbenchApp {
 }
 
 impl WorkbenchApp {
+    fn ui_mirror_window(&mut self, ctx: &egui::Context) {
+        if !self.show_mirror {
+            return;
+        }
+        let mut open = self.show_mirror;
+        let mut close_clicked = false;
+        let mut apply_clicked = false;
+        let pal = self.pal;
+        let target = match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => {
+                format!("{}（域 {}）", self.project.geometry[i].name, i + 1)
+            }
+            _ => "（未选中几何图元，请先在模型树中点击一个图元）".to_owned(),
+        };
+        egui::Window::new("镜像")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(320.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.stroke_strong))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("镜像").size(15.0).strong().color(pal.text));
+                ui.label(RichText::new("定义 › 建模操作 › 镜像 · 把选中的图元关于经过原点的坐标平面镜像，生成一个新副本").size(11.5).color(pal.text_muted));
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("目标：{target}")).size(12.0).color(pal.text));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for (i, label) in ["关于 X = 0 平面", "关于 Y = 0 平面", "关于 Z = 0 平面"].iter().enumerate() {
+                        ui.selectable_value(&mut self.mirror_axis, i, *label);
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("生成镜像").clicked() {
+                        apply_clicked = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        if close_clicked {
+            open = false;
+        }
+        if apply_clicked {
+            let axis = self.mirror_axis;
+            self.action_mirror(axis);
+            open = false;
+        }
+        self.show_mirror = open;
+    }
+
+    fn ui_scale_window(&mut self, ctx: &egui::Context) {
+        if !self.show_scale {
+            return;
+        }
+        let mut open = self.show_scale;
+        let mut close_clicked = false;
+        let mut apply_clicked = false;
+        let pal = self.pal;
+        let target = match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => {
+                format!("{}（域 {}）", self.project.geometry[i].name, i + 1)
+            }
+            _ => "（未选中几何图元，请先在模型树中点击一个图元）".to_owned(),
+        };
+        egui::Window::new("缩放")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(320.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.stroke_strong))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("缩放").size(15.0).strong().color(pal.text));
+                ui.label(RichText::new("定义 › 建模操作 › 缩放 · 把选中的图元按缩放因子（可为参数表达式）关于原点缩放，生成一个新副本").size(11.5).color(pal.text_muted));
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("目标：{target}")).size(12.0).color(pal.text));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("缩放因子").size(12.5).color(pal.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.scale_factor)
+                            .id_salt("scale_factor")
+                            .font(egui::FontId::monospace(12.5))
+                            .desired_width(90.0)
+                            .hint_text("例如 0.5 或 L/2")
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                    let f = self.scale_factor.trim();
+                    let val = crate::expr::eval(f, &self.params);
+                    let txt = match &val {
+                        Ok(v) if *v > 0.0 => format!("= {}", fmt_expr_num(*v)),
+                        Ok(_) => "必须为正".to_owned(),
+                        Err(_) => "表达式错误".to_owned(),
+                    };
+                    ui.label(RichText::new(txt).size(11.5).color(if val.map(|v| v > 0.0).unwrap_or(false) { pal.success } else { pal.error }));
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("生成缩放副本").clicked() {
+                        apply_clicked = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                });
+            });
+        if close_clicked {
+            open = false;
+        }
+        if apply_clicked {
+            let f = self.scale_factor.clone();
+            self.action_scale(&f);
+            open = false;
+        }
+        self.show_scale = open;
+    }
+
     fn ui_split_window(&mut self, ctx: &egui::Context) {
         if !self.show_split {
             return;

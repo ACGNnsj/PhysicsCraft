@@ -32,6 +32,9 @@ pub(super) enum RibbonAction {
     Query,
     Array,
     Split,
+    Mirror,
+    Scale,
+    DeleteFeature,
     OpenLibrary,
     AddBox,
     AddCylinder,
@@ -336,6 +339,11 @@ impl WorkbenchApp {
                 group(ui, pal, "建模操作", |ui| {
                     btn(ui, Icon::Cube, "阵列", true, false, false, "将当前几何图元复制成 X / Y / Z 方向阵列", RibbonAction::Array);
                     btn(ui, Icon::Layout, "分割", true, false, false, "把选中的长方体沿 X / Y / Z 等分成多个子块", RibbonAction::Split);
+                    btn(ui, Icon::Layout, "镜像", true, false, false, "把选中的几何图元关于 X / Y / Z = 0 平面镜像", RibbonAction::Mirror);
+                    btn(ui, Icon::Layout, "缩放", true, false, false, "把选中的几何图元按缩放因子关于原点缩放", RibbonAction::Scale);
+                });
+                group(ui, pal, "更多", |ui| {
+                    btn(ui, Icon::Delete, "删除图元", true, false, false, "删除当前选中的几何图元", RibbonAction::DeleteFeature);
                 });
                 group(ui, pal, "测量", |ui| {
                     btn(ui, Icon::Search, "测量", true, false, false, "测量几何：包围盒尺寸、表面积与体积", RibbonAction::Measure);
@@ -516,6 +524,15 @@ impl WorkbenchApp {
                 self.active_ribbon = RibbonTab::Definitions;
                 self.show_split = true;
             }
+            RibbonAction::Mirror => {
+                self.active_ribbon = RibbonTab::Definitions;
+                self.show_mirror = true;
+            }
+            RibbonAction::Scale => {
+                self.active_ribbon = RibbonTab::Definitions;
+                self.show_scale = true;
+            }
+            RibbonAction::DeleteFeature => self.action_delete_selected_feature(),
             RibbonAction::OpenLibrary => {
                 self.selection = Selection::MaterialLibrary;
                 self.active_ribbon = RibbonTab::Materials;
