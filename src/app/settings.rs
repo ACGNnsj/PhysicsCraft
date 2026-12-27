@@ -1857,7 +1857,7 @@ impl WorkbenchApp {
                 HeatBcKind::HeatFlux => ("1000".to_owned(), default_h.clone(), default_tinf.clone()),
                 HeatBcKind::Convection => ("0".to_owned(), default_h, default_tinf),
             };
-            drafts.push(HeatBc { id: next_id, boundary: bid, kind: k, value, h, t_inf });
+            drafts.push(HeatBc { id: next_id, boundary: bid, kind: k, value, h, t_inf, selection: None });
             changed = true;
         }
         if changed {
@@ -1959,7 +1959,7 @@ impl WorkbenchApp {
                 ElectroBcKind::Potential => if params.contains_key("V0") { "V0".to_owned() } else { "10".to_owned() },
                 ElectroBcKind::SurfaceCharge => "1e-6".to_owned(),
             };
-            drafts.push(ElectroBc { id: next_id, boundary: bid, kind: k, value });
+            drafts.push(ElectroBc { id: next_id, boundary: bid, kind: k, value, selection: None });
             changed = true;
         }
         if changed {

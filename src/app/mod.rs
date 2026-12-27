@@ -17,7 +17,7 @@ use crate::geometry::{
 };
 use crate::mesh::{generate_mesh, MeshData};
 use crate::model::{
-    evaluate_project_parameters, evaluate_variables, CoordSystem, DisplayMode, FunctionDef, GeometryFeature, GeometryKind, ParamEval, Parameter,
+    evaluate_project_parameters, evaluate_variables, BoxSelectionDef, CoordSystem, DisplayMode, FunctionDef, GeometryFeature, GeometryKind, HeatBcKind, ParamEval, Parameter,
     PhysicsKind, Project, StudyKind, VariableDef,
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
@@ -375,6 +375,10 @@ pub struct WorkbenchApp {
     pub show_scale: bool,
     pub scale_factor: String,
     pub math_cache: MathCache,
+    pub show_box_selection: bool,
+    pub sel_name: String,
+    pub sel_min: [String; 3],
+    pub sel_max: [String; 3],
 }
 
 impl WorkbenchApp {
@@ -465,6 +469,10 @@ impl WorkbenchApp {
             show_scale: false,
             scale_factor: "0.5".into(),
             math_cache: MathCache::default(),
+            show_box_selection: false,
+            sel_name: "sel1".into(),
+            sel_min: ["-L/2", "-W/2", "-H/2"].map(String::from),
+            sel_max: ["L/2", "W/2", "-H/2"].map(String::from),
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -588,6 +596,11 @@ impl WorkbenchApp {
                     app.selection = Selection::Variables;
                     app.active_ribbon = RibbonTab::Definitions;
                     app.expanded.insert("variables".into());
+                }
+                "box_sel" => {
+                    app.auto_solve_pending = false;
+                    app.active_ribbon = RibbonTab::Definitions;
+                    app.show_box_selection = true;
                 }
                 "measure" => {
                     app.auto_solve_pending = false;
@@ -823,6 +836,28 @@ impl WorkbenchApp {
                 self.mesh_stale = false;
                 self.solution = None;
                 self.live_convergence.clear();
+            }
+        }
+        // Box Selections: re-resolve their boundary ids from the current
+        // preview scene so split / array / mirror / scale cannot shift a
+        // boundary condition onto the wrong face (COMSOL Box Selection).
+        if !self.project.box_selections.is_empty() {
+            if let Some(scene) = &self.preview {
+                let resolved: Vec<(String, Option<u32>)> = self
+                    .project
+                    .box_selections
+                    .iter()
+                    .map(|s| (s.name.clone(), s.resolve_boundary(scene, &self.params)))
+                    .collect();
+                for (name, id) in resolved {
+                    for bc in &mut self.project.physics.heat.boundaries {
+                        if bc.selection.as_deref() == Some(name.as_str()) {
+                            if let Some(id) = id {
+                                bc.boundary = id;
+                            }
+                        }
+                    }
+                }
             }
         }
         self.invalidate_results();
@@ -2202,6 +2237,7 @@ impl eframe::App for WorkbenchApp {
         self.ui_split_window(&ctx);
         self.ui_mirror_window(&ctx);
         self.ui_scale_window(&ctx);
+        self.ui_box_selection_window(&ctx);
 
         if self.screenshot.is_some() {
             ctx.request_repaint();
@@ -2342,6 +2378,160 @@ impl WorkbenchApp {
             open = false;
         }
         self.show_scale = open;
+    }
+
+    fn ui_box_selection_window(&mut self, ctx: &egui::Context) {
+        if !self.show_box_selection {
+            return;
+        }
+        let mut open = self.show_box_selection;
+        let mut close_clicked = false;
+        let mut add_clicked = false;
+        let pal = self.pal;
+        let mono = egui::FontId::monospace(12.5);
+        egui::Window::new("框选择")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.stroke_strong))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("框选择").size(15.0).strong().color(pal.text));
+                ui.label(RichText::new("定义 › 框选择 · 用空间包围盒选择边界；几何重建（分割 / 阵列 / 镜像 / 缩放）后按位置重新解析边界号").size(11.5).color(pal.text_muted));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("名称").size(12.5).color(pal.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.sel_name)
+                            .id_salt("sel_name")
+                            .font(mono.clone())
+                            .desired_width(90.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                });
+                ui.add_space(4.0);
+                for (row, label) in ["最小 corner", "最大 corner"].iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(*label).size(12.0).color(pal.text_muted));
+                        let vals = if row == 0 { &mut self.sel_min } else { &mut self.sel_max };
+                        for (axis, name) in ["X", "Y", "Z"].iter().enumerate() {
+                            ui.label(RichText::new(*name).size(11.5).color(pal.text_faint));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut vals[axis])
+                                    .id_salt(format!("sel_{row}_{axis}"))
+                                    .font(mono.clone())
+                                    .desired_width(70.0)
+                                    .text_color(pal.text)
+                                    .background_color(pal.input_bg),
+                            );
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                let ok = (0..3).all(|i| {
+                    crate::expr::eval(&self.sel_min[i], &self.params).is_ok()
+                        && crate::expr::eval(&self.sel_max[i], &self.params).is_ok()
+                });
+                ui.label(
+                    RichText::new(if ok { "边界表达式可用" } else { "边界表达式无法求值" })
+                        .size(11.5)
+                        .color(if ok { pal.success } else { pal.error }),
+                );
+                if let Some(scene) = &self.preview {
+                    let probe = BoxSelectionDef {
+                        name: self.sel_name.trim().to_owned(),
+                        min: self.sel_min.clone(),
+                        max: self.sel_max.clone(),
+                        kind: HeatBcKind::Temperature,
+                        value: "0".into(),
+                        h: "0".into(),
+                        t_inf: "0".into(),
+                    };
+                    match probe.resolve_boundary(scene, &self.params) {
+                        Some(id) => ui.label(RichText::new(format!("将解析到边界 #{id}")).size(11.5).color(pal.text_muted)),
+                        None => ui.label(RichText::new("该范围内没有边界").size(11.5).color(pal.text_muted)),
+                    };
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("添加选择集").clicked() {
+                        add_clicked = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                });
+                if !self.project.box_selections.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("已有选择集").size(12.0).strong().color(pal.text));
+                    let mut remove: Option<usize> = None;
+                    egui::Grid::new("box_sel_grid").num_columns(4).spacing([10.0, 4.0]).show(ui, |ui| {
+                        for (i, s) in self.project.box_selections.iter().enumerate() {
+                            ui.label(RichText::new(&s.name).size(12.0).font(mono.clone()).color(pal.text));
+                            let bound = self
+                                .project
+                                .physics
+                                .heat
+                                .boundaries
+                                .iter()
+                                .find(|b| b.selection.as_deref() == Some(s.name.as_str()))
+                                .map(|b| b.boundary);
+                            ui.label(RichText::new(format!("边界 #{}", bound.unwrap_or(0))).size(12.0).color(pal.text_muted));
+                            ui.label(RichText::new(if s.value.trim() == "0" { "温度" } else { "自定义" }).size(11.5).color(pal.text_faint));
+                            if ui.button("删除").clicked() {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    if let Some(i) = remove {
+                        self.project.box_selections.remove(i);
+                    }
+                }
+            });
+        if close_clicked {
+            open = false;
+        }
+        if add_clicked {
+            let name = self.sel_name.trim();
+            if name.is_empty() {
+                self.push_log(LogLevel::Warn, "框选择: 名称不能为空。".to_owned());
+            } else if self.project.box_selections.iter().any(|s| s.name == name) {
+                self.push_log(LogLevel::Warn, format!("框选择: 已存在同名选择集 {name}。"));
+            } else if !(0..3).all(|i| {
+                crate::expr::eval(&self.sel_min[i], &self.params).is_ok()
+                    && crate::expr::eval(&self.sel_max[i], &self.params).is_ok()
+            }) {
+                self.push_log(LogLevel::Warn, "框选择: 角点表达式无法求值。".to_owned());
+            } else {
+                let sel = BoxSelectionDef {
+                    name: name.to_owned(),
+                    min: self.sel_min.clone(),
+                    max: self.sel_max.clone(),
+                    kind: HeatBcKind::Temperature,
+                    value: "T_base".into(),
+                    h: "h_conv".into(),
+                    t_inf: "T_amb".into(),
+                };
+                let id = self.project.next_bc_id();
+                let bc = sel.to_heat_bc(id);
+                self.project.physics.heat.boundaries.push(bc);
+                self.project.box_selections.push(sel);
+                self.push_log(
+                    LogLevel::Success,
+                    format!("框选择: 已添加 {name}（边界条件 #{id}），几何重建时会自动重新解析边界号"),
+                );
+            }
+        }
+        self.show_box_selection = open;
     }
 
     fn ui_split_window(&mut self, ctx: &egui::Context) {

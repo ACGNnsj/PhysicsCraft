@@ -530,6 +530,11 @@ pub struct HeatBc {
     pub h: String,
     /// Ambient temperature [K].
     pub t_inf: String,
+    /// Name of the Box Selection this boundary condition was created from; the
+    /// app re-resolves the boundary ids from the selection's spatial box after
+    /// every geometry rebuild, so split / array / mirror cannot shift them.
+    #[serde(default)]
+    pub selection: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -556,6 +561,28 @@ pub struct ElectroBc {
     pub kind: ElectroBcKind,
     /// Potential [V] or surface charge density [C/m²].
     pub value: String,
+    #[serde(default)]
+    pub selection: Option<String>,
+}
+
+/// A COMSOL-style Box Selection: a world-space axis-aligned box plus the
+/// boundary condition it applies. Boundary ids are resolved from the box at
+/// build time, so geometry rebuilds (split, array, mirror, scale) cannot make
+/// the condition point at the wrong face.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BoxSelectionDef {
+    pub name: String,
+    /// World-space minimum corner, x / y / z expressions.
+    pub min: [String; 3],
+    /// World-space maximum corner, x / y / z expressions.
+    pub max: [String; 3],
+    pub kind: HeatBcKind,
+    /// Temperature [K] or inward heat flux [W/m²].
+    pub value: String,
+    /// Convective heat transfer coefficient [W/(m²·K)].
+    pub h: String,
+    /// Ambient temperature [K].
+    pub t_inf: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -828,6 +855,71 @@ impl CoordSystem {
     }
 }
 
+/// Resolve a Box Selection to the boundary condition it defines. Boundary ids
+/// are deliberately *not* stored: they are re-picked from the spatial box by
+/// the caller after every geometry rebuild.
+impl BoxSelectionDef {
+    pub fn to_heat_bc(&self, id: u32) -> HeatBc {
+        HeatBc {
+            id,
+            boundary: 1,
+            kind: self.kind.clone(),
+            value: self.value.clone(),
+            h: self.h.clone(),
+            t_inf: self.t_inf.clone(),
+            selection: Some(self.name.clone()),
+        }
+    }
+
+    /// Pick the boundary whose centre is closest to the selection's centre,
+    /// scanning the preview scene's boundaries (the same list the UI shows).
+    /// Returns the boundary id, or None when nothing matches.
+    pub fn resolve_boundary(&self, scene: &crate::geometry::PreviewScene, params: &HashMap<String, f64>) -> Option<u32> {
+        let lo = crate::expr::eval(&self.min[0], params).ok()?;
+        let hi = crate::expr::eval(&self.max[0], params).ok()?;
+        let mut lo = [lo, lo, lo];
+        let mut hi = [hi, hi, hi];
+        for axis in 0..3 {
+            let a = crate::expr::eval(&self.min[axis], params).ok()?;
+            let b = crate::expr::eval(&self.max[axis], params).ok()?;
+            lo[axis] = a.min(b);
+            hi[axis] = a.max(b);
+        }
+        let target = [
+            (lo[0] + hi[0]) * 0.5,
+            (lo[1] + hi[1]) * 0.5,
+            (lo[2] + hi[2]) * 0.5,
+        ];
+        let mut best: Option<(f64, u32)> = None;
+        for b in &scene.boundaries {
+            // Boundary centroid from the preview triangles carrying this id.
+            let mut sum = [0.0f64; 3];
+            let mut n = 0usize;
+            for t in &scene.tris {
+                if t.boundary_id == b.id {
+                    for v in 0..3 {
+                        sum[0] += t.p[v][0] as f64;
+                        sum[1] += t.p[v][1] as f64;
+                        sum[2] += t.p[v][2] as f64;
+                    }
+                    n += 3;
+                }
+            }
+            if n == 0 {
+                continue;
+            }
+            let centre = [sum[0] / n as f64, sum[1] / n as f64, sum[2] / n as f64];
+            let d2 = (centre[0] - target[0]).powi(2)
+                + (centre[1] - target[1]).powi(2)
+                + (centre[2] - target[2]).powi(2);
+            if best.map(|(d, _)| d2 < d).unwrap_or(true) {
+                best = Some((d2, b.id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+}
+
 /// A user-defined variable (COMSOL 组件 › 定义 › 变量): name = expression,
 /// evaluated after the global parameters and functions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -857,6 +949,8 @@ pub struct Project {
     pub variables: Vec<VariableDef>,
     #[serde(default)]
     pub coord_systems: Vec<CoordSystem>,
+    #[serde(default)]
+    pub box_selections: Vec<BoxSelectionDef>,
     pub geometry: Vec<GeometryFeature>,
     pub materials: Vec<MaterialDef>,
     pub physics: PhysicsConfig,
@@ -944,6 +1038,7 @@ impl Project {
             functions: Self::default_functions(),
             variables: vec![VariableDef::new("T_max", "T_amb + 50", "示例：由参数推导出的温度上限 [K]")],
             coord_systems: vec![CoordSystem::new("csys1", "0", "0", "0", "0", "默认全局坐标系")],
+            box_selections: Vec::new(),
             geometry: vec![GeometryFeature::box_feature("金属块", "L", "W", "H", 1)],
             materials,
             physics: PhysicsConfig {
@@ -1021,6 +1116,17 @@ impl Project {
                 CoordSystem::new("csys1", "0", "0", "0", "0", "全局坐标系（原点在模型中心）"),
                 CoordSystem::new("csys_diag", "0", "0", "0", "45", "示例：绕 Z 轴旋转 45° 的坐标系"),
             ],
+            box_selections: vec![
+                BoxSelectionDef {
+                    name: "sel_bottom".into(),
+                    min: ["-L/2", "-W/2", "-H/2"].map(String::from),
+                    max: ["L/2", "W/2", "-H/2"].map(String::from),
+                    kind: HeatBcKind::Temperature,
+                    value: "T_base".into(),
+                    h: "0".into(),
+                    t_inf: "0".into(),
+                },
+            ],
             geometry: vec![GeometryFeature::box_feature("散热块 (铝)", "L", "W", "H", 1)],
             materials,
             physics: PhysicsConfig {
@@ -1066,7 +1172,7 @@ impl Project {
         p
     }
 
-    fn next_bc_id(&self) -> u32 {
+    pub fn next_bc_id(&self) -> u32 {
         let mut max_id = 0;
         for b in &self.physics.heat.boundaries {
             max_id = max_id.max(b.id);
@@ -1092,6 +1198,7 @@ impl Project {
                     value: "T_base".into(),
                     h: "h_conv".into(),
                     t_inf: "T_amb".into(),
+                    selection: None,
                 }
             } else {
                 HeatBc {
@@ -1101,6 +1208,7 @@ impl Project {
                     value: "0".into(),
                     h: "h_conv".into(),
                     t_inf: "T_amb".into(),
+                    selection: None,
                 }
             };
             let id = self.next_bc_id();
@@ -1116,6 +1224,7 @@ impl Project {
                 boundary: base + bin + 1,
                 kind,
                 value: value.into(),
+                selection: None,
             });
         }
         self.ensure_domain_conditions(domain + 1);
@@ -1189,6 +1298,8 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::{BoundaryInfo, Bounds, PreviewScene, SurfaceTri};
+    use glam::DVec3;
 
     #[test]
     fn parameter_resolution_handles_dependencies_and_cycles() {
@@ -1201,6 +1312,58 @@ mod tests {
         assert_eq!(map.get("a"), Some(&6.0));
         assert_eq!(map.get("b"), Some(&3.0));
         assert!(evals[2].error.is_some());
+    }
+
+    #[test]
+    fn box_selection_resolves_boundary_by_space() {
+        // A preview scene with one box domain and six boundary ids (1..=6).
+        let mut scene = PreviewScene::default();
+        scene.bbox = Bounds::from_min_max(
+            DVec3::new(-0.5, -0.5, -0.5),
+            DVec3::new(0.5, 0.5, 0.5),
+        );
+        let corners = [
+            (-0.5, 0.5),
+            (0.5, 0.5),
+            (-0.5, -0.5),
+            (0.5, -0.5),
+            (-0.5, 0.5),
+            (0.5, 0.5),
+        ];
+        for (bin, c) in corners.iter().enumerate() {
+            let id = bin as u32 + 1;
+            scene.boundaries.push(BoundaryInfo {
+                id,
+                domain: 0,
+                bin,
+                name: format!("{id}"),
+                area: 1.0,
+            });
+            scene.tris.push(SurfaceTri {
+                p: [[c.0 as f32, c.1 as f32, -0.5], [c.0 as f32, c.1 as f32, 0.5], [0.0, 0.0, 0.5]],
+                n: [[0.0, 0.0, 0.0]; 3],
+                boundary_id: id,
+                domain: 0,
+                color: [1.0, 1.0, 1.0],
+                scalar: [0.0, 0.0, 0.0],
+            });
+        }
+        let mut params = HashMap::new();
+        params.insert("L".to_owned(), 1.0);
+        let sel = BoxSelectionDef {
+            name: "sel".into(),
+            min: ["-0.5", "-0.5", "-0.5"].map(String::from),
+            max: ["0.5", "0.5", "0.5"].map(String::from),
+            kind: HeatBcKind::Temperature,
+            value: "T_base".into(),
+            h: "0".into(),
+            t_inf: "0".into(),
+        };
+        let id = sel.resolve_boundary(&scene, &params).expect("boundary");
+        assert!(id >= 1 && id <= 6);
+        let bc = sel.to_heat_bc(7);
+        assert_eq!(bc.selection.as_deref(), Some("sel"));
+        assert_eq!(bc.kind, HeatBcKind::Temperature);
     }
 
     #[test]

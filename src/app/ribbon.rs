@@ -30,6 +30,7 @@ pub(super) enum RibbonAction {
     AddCoordSystem,
     Measure,
     Query,
+    BoxSelection,
     Array,
     Split,
     Mirror,
@@ -348,6 +349,7 @@ impl WorkbenchApp {
                 group(ui, pal, "测量", |ui| {
                     btn(ui, Icon::Search, "测量", true, false, false, "测量几何：包围盒尺寸、表面积与体积", RibbonAction::Measure);
                     btn(ui, Icon::Search, "查询", true, false, false, "按域查询：材料、包围盒、表面积与体积", RibbonAction::Query);
+                    btn(ui, Icon::Add, "框选择", true, false, false, "新建一个空间包围盒选择集（几何重建后自动重新解析边界）", RibbonAction::BoxSelection);
                 });
                 group(ui, pal, "材料", |ui| {
                     btn(ui, Icon::Library, "材料库", true, false, false, "查看内置材料库（铜 / 铝 / 水 / 空气 / 硅 / 玻璃）", RibbonAction::OpenLibrary);
@@ -516,6 +518,10 @@ impl WorkbenchApp {
                 self.action_add_csys();
             }
             RibbonAction::Query => self.action_query(),
+            RibbonAction::BoxSelection => {
+                self.active_ribbon = RibbonTab::Definitions;
+                self.show_box_selection = true;
+            }
             RibbonAction::Array => {
                 self.active_ribbon = RibbonTab::Definitions;
                 self.show_array = true;
