@@ -46,7 +46,9 @@ let h = applied.first().map(|bc| eval_or(params, &bc.h, 0.0)).unwrap_or(0.0);
 ```rust
 let ast = crate::expr::parse(&bc.h).map_err(|e| format!("对流边界 {} 的 h 解析失败: {e}", b.id))?;
 let h_sif = if uses_spatial_coords(&ast) {
-    format!("Variable Coordinate\n    Real MATC \"{}\"", expr_to_matc(&ast, params)?)
+    let matc = expr_to_matc(&ast, params)
+        .map_err(|e| format!("对流边界 {} 的 h 无法翻译为 MATC: {e}", b.id))?;
+    format!("Variable Coordinate\n    Real MATC \"{matc}\"")
 } else {
     let v = crate::expr::eval(&bc.h, params).map_err(|e| format!("对流边界 {} 的 h 求值失败: {e}", b.id))?;
     format!("Real {}", fmt(v))
