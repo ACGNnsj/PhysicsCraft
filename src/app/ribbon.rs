@@ -1,0 +1,613 @@
+//! Top ribbon: title bar, tab strip and grouped COMSOL-style command groups.
+
+use super::widgets::{draw_icon, ribbon_button, with_alpha, Icon};
+use super::*;
+use crate::model::{ColormapKind, DisplayMode, MeshPreset, PhysicsKind, StudyKind};
+use crate::results::{export_field_csv, export_vtk};
+use crate::theme::Palette;
+
+pub(super) enum RibbonAction {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    Demo,
+    GenerateMesh,
+    Solve,
+    Cancel,
+    ResetView,
+    ToggleTheme,
+    ResetLayout,
+    Help,
+    AddParam,
+    OpenParameters,
+    OpenLibrary,
+    AddBox,
+    AddCylinder,
+    AddSphere,
+    ImportGeometry,
+    OpenGeometry,
+    OpenMaterials,
+    AssignMaterial(usize),
+    Physics(PhysicsKind),
+    OpenPhysics,
+    AddBc,
+    OpenMesh,
+    SetPreset(MeshPreset),
+    ToggleWireframe,
+    StudyKind(StudyKind),
+    OpenStudy,
+    Display(DisplayMode),
+    Colormap(ColormapKind),
+    ToggleColorbar,
+    ExportCsv,
+    ExportVtk,
+    ExportJob,
+    RunExternal,
+    OpenResults(ResultView),
+    OpenPlotsTab,
+}
+
+fn small_title_button(ui: &mut egui::Ui, pal: &Palette, icon: Icon, text: &str, tooltip: &str) -> bool {
+    let text_w = text.chars().map(|c| if c.is_ascii() { 7.2 } else { 12.8 }).sum::<f32>();
+    let size = Vec2::new(text_w + 38.0, 26.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), pal.hover_bg);
+        ui.painter().rect_stroke(rect.shrink(0.5), egui::CornerRadius::same(6), egui::Stroke::new(1.0, with_alpha(pal.accent, 70)), egui::StrokeKind::Inside);
+    }
+    draw_icon(
+        ui.painter(),
+        Pos2::new(rect.left() + 16.0, rect.center().y),
+        15.0,
+        icon,
+        if hovered { pal.accent } else { pal.text_muted },
+    );
+    ui.painter().text(
+        Pos2::new(rect.left() + 28.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(12.2),
+        if hovered { pal.text } else { pal.text_muted },
+    );
+    response.on_hover_text(tooltip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// Returns `(double_clicked, clicked)` so the caller can reproduce the
+/// ribbon collapse toggle on a tab double-click.
+fn ribbon_tab(ui: &mut egui::Ui, pal: &Palette, label: &str, active: bool) -> (bool, bool) {
+    let text_w = label.chars().map(|c| if c.is_ascii() { 8.0 } else { 14.0 }).sum::<f32>();
+    let size = Vec2::new(text_w + 30.0, 30.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = response.hovered();
+    if active {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(rect.min, Pos2::new(rect.max.x, rect.max.y + 5.0)),
+            egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 },
+            pal.ribbon_bg,
+        );
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(Pos2::new(rect.left() + 9.0, rect.bottom() - 2.5), Vec2::new(rect.width() - 18.0, 3.0)),
+            egui::CornerRadius::same(1),
+            pal.accent,
+        );
+    } else if hovered {
+        ui.painter().rect_filled(rect.shrink2(Vec2::new(2.0, 3.0)), egui::CornerRadius::same(6), pal.hover_bg);
+    }
+    let color = if active {
+        pal.accent
+    } else if hovered {
+        pal.text
+    } else {
+        pal.text_muted
+    };
+    ui.painter().text(
+        Pos2::new(rect.center().x, rect.center().y - 0.5),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(13.8),
+        color,
+    );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    (response.double_clicked(), response.clicked())
+}
+
+fn group<R>(ui: &mut egui::Ui, pal: &Palette, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let result = ui
+        .vertical(|ui| {
+            ui.add_space(2.0);
+            let inner = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    add(ui)
+                })
+                .inner;
+            ui.add_space(1.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dash, _) = ui.allocate_exact_size(Vec2::new(10.0, 12.0), egui::Sense::hover());
+                ui.painter().rect_filled(
+                    egui::Rect::from_center_size(dash.center(), Vec2::new(10.0, 1.5)),
+                    egui::CornerRadius::same(1),
+                    with_alpha(pal.accent, 110),
+                );
+                ui.label(RichText::new(title).size(11.0).color(pal.text_muted));
+            });
+            inner
+        })
+        .inner;
+    ui.add_space(3.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 54.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, with_alpha(pal.stroke_strong, 120));
+    ui.add_space(5.0);
+    result
+}
+
+impl WorkbenchApp {
+    pub(super) fn ui_ribbon(&mut self, ui: &mut egui::Ui) {
+        let pal = self.pal;
+        let ctx = ui.ctx().clone();
+        egui::Panel::top("ribbon_panel")
+            .resizable(false)
+            .frame(egui::Frame::new().fill(pal.ribbon_bg).inner_margin(egui::Margin::symmetric(10, 0)))
+            .show(ui, |ui| {
+                // Title bar
+                ui.add_space(5.0);
+                let mut title_action: Option<RibbonAction> = None;
+                ui.horizontal(|ui| {
+                    let (logo_rect, _) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), egui::Sense::hover());
+                    ui.painter().rect_filled(logo_rect.translate(Vec2::new(0.0, 1.5)), egui::CornerRadius::same(7), with_alpha(pal.accent, 60));
+                    ui.painter().rect_filled(logo_rect, egui::CornerRadius::same(7), pal.accent);
+                    let gloss = egui::Rect::from_min_size(logo_rect.min + Vec2::new(2.0, 1.2), Vec2::new(logo_rect.width() - 4.0, 10.5));
+                    ui.painter().rect_filled(
+                        gloss,
+                        egui::CornerRadius { nw: 5, ne: 5, sw: 2, se: 2 },
+                        egui::Color32::from_white_alpha(38),
+                    );
+                    draw_icon(ui.painter(), logo_rect.center(), 16.0, Icon::Cube, pal.accent_text);
+                    ui.add_space(3.0);
+                    ui.label(RichText::new("多物理场仿真工作台").size(15.5).strong().color(pal.text));
+                    // Small version pill instead of loose muted text.
+                    let tag = "MVP · Rust + wgpu";
+                    let g = ui.painter().layout_no_wrap(tag.to_owned(), egui::FontId::proportional(10.8), pal.text_muted);
+                    let (tr, _) = ui.allocate_exact_size(Vec2::new(g.size().x + 16.0, 19.0), egui::Sense::hover());
+                    ui.painter().rect_filled(tr, egui::CornerRadius::same(9), pal.panel_alt);
+                    ui.painter().rect_stroke(tr.shrink(0.5), egui::CornerRadius::same(9), egui::Stroke::new(1.0, pal.stroke), egui::StrokeKind::Inside);
+                    ui.painter().galley(Pos2::new(tr.left() + 8.0, tr.center().y - g.size().y * 0.5), g, pal.text_muted);
+                    ui.add_space(6.0);
+                    let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), egui::Sense::hover());
+                    ui.painter().rect_filled(sep, 0.0, pal.stroke);
+                    ui.add_space(6.0);
+                    let (dot, _) = ui.allocate_exact_size(Vec2::new(7.0, 18.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 2.6, pal.highlight);
+                    let title = if self.project.name.chars().count() > 34 {
+                        format!("{}…", self.project.name.chars().take(34).collect::<String>())
+                    } else {
+                        self.project.name.clone()
+                    };
+                    ui.label(RichText::new(title).size(12.5).color(pal.text_muted));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if small_title_button(ui, &pal, Icon::Help, "帮助", "查看操作提示与求解器协议说明") {
+                            title_action = Some(RibbonAction::Help);
+                        }
+                        let theme_text = match self.theme_mode {
+                            ThemeMode::Dark => "浅色主题",
+                            ThemeMode::Light => "深色主题",
+                        };
+                        if small_title_button(ui, &pal, Icon::Theme, theme_text, "切换深色 / 浅色主题") {
+                            title_action = Some(RibbonAction::ToggleTheme);
+                        }
+                        // Hairline separator between file actions and preferences
+                        // (right-to-left layout puts it between 打开 and 主题).
+                        let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), egui::Sense::hover());
+                        ui.painter().rect_filled(sep, 0.0, pal.stroke);
+                        ui.add_space(2.0);
+                        if small_title_button(ui, &pal, Icon::Open, "打开", "打开 JSON 工程文件") {
+                            title_action = Some(RibbonAction::Open);
+                        }
+                        if small_title_button(ui, &pal, Icon::Save, "保存", "保存当前工程为 JSON") {
+                            title_action = Some(RibbonAction::Save);
+                        }
+                    });
+                });
+
+                // Tab strip. Mirrors the COMSOL ribbon collapse toggle:
+                // double-click a tab, press Ctrl+F1, or use the chevron to
+                // collapse the command area down to this strip.
+                if ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F1)) {
+                    self.ribbon_minimized = !self.ribbon_minimized;
+                }
+                ui.add_space(3.0);
+                let mut toggle_minimize = false;
+                egui::Frame::new()
+                    .fill(pal.ribbon_tab_bg)
+                    .corner_radius(egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 })
+                    .inner_margin(egui::Margin::symmetric(6, 0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for tab in RibbonTab::ALL {
+                                let (double_clicked, clicked) = ribbon_tab(ui, &pal, tab.label(), self.active_ribbon == tab);
+                                if double_clicked {
+                                    toggle_minimize = true;
+                                } else if clicked {
+                                    self.active_ribbon = tab;
+                                    if self.ribbon_minimized {
+                                        self.ribbon_minimized = false;
+                                    }
+                                }
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let (icon, text) = if self.ribbon_minimized { (Icon::ExpandAll, "展开功能区") } else { (Icon::CollapseAll, "收起功能区") };
+                                if small_title_button(ui, &pal, icon, text, "双击任意选项卡或按 Ctrl+F1 也可展开 / 收起功能区") {
+                                    toggle_minimize = true;
+                                }
+                            });
+                        });
+                    });
+                if toggle_minimize {
+                    self.ribbon_minimized = !self.ribbon_minimized;
+                }
+
+                // Command groups
+                let mut action: Option<RibbonAction> = None;
+                if !self.ribbon_minimized {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("ribbon_scroll")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                self.ribbon_content(ui, &pal, &mut action);
+                            });
+                        });
+                    ui.add_space(3.0);
+                } else {
+                    ui.add_space(2.0);
+                }
+                if let Some(a) = action {
+                    self.handle_ribbon_action(&ctx, a);
+                } else if let Some(a) = title_action {
+                    self.handle_ribbon_action(&ctx, a);
+                }
+            });
+    }
+
+    fn ribbon_content(&self, ui: &mut egui::Ui, pal: &Palette, action: &mut Option<RibbonAction>) {
+        let mut btn = |ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool, primary: bool, active: bool, tip: &str, act: RibbonAction| {
+            if ribbon_button(ui, pal, icon, label, enabled, primary, active, tip).clicked() {
+                *action = Some(act);
+            }
+        };
+        let solving = self.solving;
+        match self.active_ribbon {
+            RibbonTab::Home => {
+                group(ui, pal, "文件", |ui| {
+                    btn(ui, Icon::New, "新建", true, false, false, "新建一个基础金属块模型", RibbonAction::New);
+                    btn(ui, Icon::Open, "打开", true, false, false, "打开 JSON 工程文件", RibbonAction::Open);
+                    btn(ui, Icon::Save, "保存", true, false, false, "保存工程到 JSON 文件", RibbonAction::Save);
+                    btn(ui, Icon::Save, "另存为", true, false, false, "将工程另存到新的 JSON 文件", RibbonAction::SaveAs);
+                });
+                group(ui, pal, "模型", |ui| {
+                    btn(ui, Icon::Demo, "演示案例", true, false, false, "一键加载：带局部热源与对流散热的 3D 金属散热块", RibbonAction::Demo);
+                    btn(ui, Icon::Mesh, "生成网格", !solving, false, false, "按当前网格预设生成 3D 四面体网格并显示线框", RibbonAction::GenerateMesh);
+                    btn(ui, Icon::Solve, "计算", !solving, true, false, "在后台运行内置 3D 有限元求解器（CSR + CG）", RibbonAction::Solve);
+                    btn(ui, Icon::Stop, "停止", solving, false, false, "取消当前求解任务", RibbonAction::Cancel);
+                });
+                group(ui, pal, "视图", |ui| {
+                    btn(ui, Icon::Reset, "视图归位", true, false, false, "将 3D 视图重置为默认等轴测视角", RibbonAction::ResetView);
+                    let theme_label = match self.theme_mode {
+                        ThemeMode::Dark => "浅色",
+                        ThemeMode::Light => "深色",
+                    };
+                    btn(ui, Icon::Theme, theme_label, true, false, false, "切换深色 / 浅色主题", RibbonAction::ToggleTheme);
+                    btn(ui, Icon::Wireframe, "线框", true, false, self.project.mesh.show_wireframe, "显示 / 隐藏表面网格线框叠加", RibbonAction::ToggleWireframe);
+                    btn(ui, Icon::Layout, "重置布局", true, false, false, "恢复默认的四栏停靠布局", RibbonAction::ResetLayout);
+                });
+                group(ui, pal, "帮助", |ui| {
+                    btn(ui, Icon::Help, "使用说明", true, false, false, "查看工作流、快捷键与外部求解器协议", RibbonAction::Help);
+                });
+            }
+            RibbonTab::Definitions => {
+                group(ui, pal, "参数", |ui| {
+                    btn(ui, Icon::Sigma, "参数表", true, false, false, "打开全局参数表（名称 / 表达式 / 计算值 / 描述）", RibbonAction::OpenParameters);
+                    btn(ui, Icon::Add, "添加参数", true, false, false, "向参数表添加一个新参数", RibbonAction::AddParam);
+                });
+                group(ui, pal, "材料", |ui| {
+                    btn(ui, Icon::Library, "材料库", true, false, false, "查看内置材料库（铜 / 铝 / 水 / 空气 / 硅 / 玻璃）", RibbonAction::OpenLibrary);
+                    btn(ui, Icon::Material, "项目材料", true, false, false, "编辑项目材料物性表达式并指派到几何域", RibbonAction::OpenMaterials);
+                });
+            }
+            RibbonTab::Geometry => {
+                group(ui, pal, "参数化图元", |ui| {
+                    btn(ui, Icon::Cube, "长方体", true, false, false, "添加参数化长方体图元", RibbonAction::AddBox);
+                    btn(ui, Icon::Cylinder, "圆柱体", true, false, false, "添加参数化圆柱体图元（轴向 Z）", RibbonAction::AddCylinder);
+                    btn(ui, Icon::Sphere, "球体", true, false, false, "添加参数化球体图元", RibbonAction::AddSphere);
+                });
+                group(ui, pal, "导入", |ui| {
+                    btn(ui, Icon::Import, "STL/OBJ", true, false, false, "导入 STL 或 OBJ 三角网格作为几何域", RibbonAction::ImportGeometry);
+                });
+                group(ui, pal, "操作", |ui| {
+                    btn(ui, Icon::Cube, "几何设置", true, false, false, "打开几何设置面板", RibbonAction::OpenGeometry);
+                    btn(ui, Icon::Mesh, "生成网格", !solving, true, false, "按当前网格预设生成四面体网格", RibbonAction::GenerateMesh);
+                });
+            }
+            RibbonTab::Materials => {
+                group(ui, pal, "材料", |ui| {
+                    btn(ui, Icon::Library, "材料库", true, false, false, "查看内置材料库", RibbonAction::OpenLibrary);
+                    btn(ui, Icon::Material, "材料设置", true, false, false, "编辑材料物性表达式与域指派", RibbonAction::OpenMaterials);
+                });
+                group(ui, pal, "指派到选中域", |ui| {
+                    let names = ["铜", "铝", "水", "空气"];
+                    let icons = [Icon::Material; 4];
+                    for (i, name) in names.iter().enumerate() {
+                        btn(ui, icons[i], name, i < self.project.materials.len(), false, false, &format!("将材料“{name}”指派到当前选中的几何域"), RibbonAction::AssignMaterial(i));
+                    }
+                });
+                group(ui, pal, "更多材料", |ui| {
+                    if self.project.materials.len() > 4 {
+                        btn(ui, Icon::Material, "硅", true, false, false, "将硅指派到当前选中的几何域", RibbonAction::AssignMaterial(4));
+                    }
+                    if self.project.materials.len() > 5 {
+                        btn(ui, Icon::Material, "玻璃", true, false, false, "将玻璃指派到当前选中的几何域", RibbonAction::AssignMaterial(5));
+                    }
+                });
+            }
+            RibbonTab::Physics => {
+                group(ui, pal, "物理场接口", |ui| {
+                    btn(ui, Icon::Heat, "固体传热", true, false, self.project.physics.kind == PhysicsKind::HeatTransfer, "切换到“固体传热（稳态）”接口：-∇·(k∇T) = Q", RibbonAction::Physics(PhysicsKind::HeatTransfer));
+                    btn(ui, Icon::Bolt, "静电场", true, false, self.project.physics.kind == PhysicsKind::Electrostatics, "切换到“静电场”接口：-∇·(ε∇V) = ρ", RibbonAction::Physics(PhysicsKind::Electrostatics));
+                });
+                group(ui, pal, "设置", |ui| {
+                    btn(ui, Icon::Boundary, "物理场设置", true, false, false, "编辑域源项与边界条件", RibbonAction::OpenPhysics);
+                    btn(ui, Icon::Add, "边界条件", true, false, false, "选中一个边界并在设置中配置边界条件（也可直接点击 3D 面片）", RibbonAction::AddBc);
+                });
+            }
+            RibbonTab::Mesh => {
+                group(ui, pal, "尺寸预设", |ui| {
+                    for preset in MeshPreset::ALL {
+                        btn(ui, Icon::Mesh, preset.label(), true, false, self.project.mesh.preset == preset, preset.description(), RibbonAction::SetPreset(preset));
+                    }
+                });
+                group(ui, pal, "操作", |ui| {
+                    btn(ui, Icon::Mesh, "生成网格", !solving, true, false, "一键生成 3D 四面体网格并在视口显示线框", RibbonAction::GenerateMesh);
+                    btn(ui, Icon::Wireframe, "线框", true, false, self.project.mesh.show_wireframe, "显示 / 隐藏线框叠加", RibbonAction::ToggleWireframe);
+                    btn(ui, Icon::Info, "网格设置", true, false, false, "打开网格设置面板", RibbonAction::OpenMesh);
+                });
+            }
+            RibbonTab::Study => {
+                group(ui, pal, "研究类型", |ui| {
+                    btn(ui, Icon::Study, "稳态", true, false, self.project.study.kind == StudyKind::Stationary, "稳态求解（单工况）", RibbonAction::StudyKind(StudyKind::Stationary));
+                    btn(ui, Icon::Sweep, "参数扫描", true, false, self.project.study.kind == StudyKind::Parametric, "单参数扫描：对指定参数的一组取值依次求解", RibbonAction::StudyKind(StudyKind::Parametric));
+                });
+                group(ui, pal, "求解", |ui| {
+                    btn(ui, Icon::Solve, "计算", !solving, true, false, "运行内置有限元求解器", RibbonAction::Solve);
+                    btn(ui, Icon::Stop, "停止", solving, false, false, "取消当前求解任务", RibbonAction::Cancel);
+                    btn(ui, Icon::Info, "研究设置", true, false, false, "打开研究设置面板", RibbonAction::OpenStudy);
+                });
+                group(ui, pal, "外部求解器", |ui| {
+                    btn(ui, Icon::Job, "导出 job", true, false, false, "导出标准 job.json 供外部 CLI 求解器使用", RibbonAction::ExportJob);
+                    btn(ui, Icon::External, "运行外部", !solving, false, false, "调用外部求解器命令，解析 stdout 进度并回读结果", RibbonAction::RunExternal);
+                });
+            }
+            RibbonTab::Results => {
+                group(ui, pal, "绘图", |ui| {
+                    btn(ui, Icon::Surface, "表面云图", true, false, self.project.results.mode == DisplayMode::SurfaceContour, "在 3D 表面渲染标量场云图", RibbonAction::Display(DisplayMode::SurfaceContour));
+                    btn(ui, Icon::Slice, "剖切面", true, false, self.project.results.mode == DisplayMode::SliceContour, "使用可拖动剖切平面显示内部截面云图", RibbonAction::Display(DisplayMode::SliceContour));
+                    btn(ui, Icon::Cube, "几何视图", true, false, self.project.results.mode == DisplayMode::Geometry, "显示几何 / 网格，不显示云图", RibbonAction::Display(DisplayMode::Geometry));
+                    btn(ui, Icon::Probe, "点探针", true, false, false, "管理探针点并查看插值结果", RibbonAction::OpenResults(ResultView::Probes));
+                    btn(ui, Icon::Curve, "剖线图", true, false, false, "编辑 1D 剖线并查看曲线", RibbonAction::OpenResults(ResultView::CutLine));
+                });
+                group(ui, pal, "色带", |ui| {
+                    for cm in ColormapKind::ALL {
+                        let icon = match cm {
+                            ColormapKind::Viridis => Icon::CmapViridis,
+                            ColormapKind::Rainbow => Icon::CmapRainbow,
+                            ColormapKind::Jet => Icon::CmapJet,
+                        };
+                        btn(ui, icon, cm.label(), true, false, self.project.results.colormap == cm, "选择云图色带", RibbonAction::Colormap(cm));
+                    }
+                });
+                group(ui, pal, "显示", |ui| {
+                    btn(ui, Icon::Wireframe, "线框", true, false, self.project.mesh.show_wireframe, "显示 / 隐藏线框叠加", RibbonAction::ToggleWireframe);
+                    btn(ui, Icon::Colorbar, "Colorbar", true, false, self.project.results.colorbar, "显示 / 隐藏 3D 视口右侧的 Colorbar 图例", RibbonAction::ToggleColorbar);
+                    btn(ui, Icon::Curve, "结果曲线", true, false, false, "切换到“剖线 / 扫描图”面板", RibbonAction::OpenPlotsTab);
+                });
+                group(ui, pal, "导出", |ui| {
+                    btn(ui, Icon::Export, "导出 CSV", true, false, false, "导出当前标量场的节点数据为 CSV", RibbonAction::ExportCsv);
+                    btn(ui, Icon::Export, "导出 VTK", true, false, false, "导出当前网格与标量场为 legacy VTK", RibbonAction::ExportVtk);
+                });
+            }
+        }
+    }
+
+    fn handle_ribbon_action(&mut self, ctx: &egui::Context, action: RibbonAction) {
+        match action {
+            RibbonAction::New => self.action_new_project(),
+            RibbonAction::Open => self.action_open_project(),
+            RibbonAction::Save => self.action_save_project(false),
+            RibbonAction::SaveAs => self.action_save_project(true),
+            RibbonAction::Demo => self.action_load_demo(),
+            RibbonAction::GenerateMesh => {
+                self.do_generate_mesh();
+                self.selection = Selection::Mesh;
+                self.active_ribbon = RibbonTab::Mesh;
+            }
+            RibbonAction::Solve => self.start_internal_solve(ctx),
+            RibbonAction::Cancel => self.action_cancel_solve(),
+            RibbonAction::ResetView => {
+                self.fit_view();
+                self.invalidate_results();
+            }
+            RibbonAction::ToggleTheme => self.action_toggle_theme(ctx),
+            RibbonAction::ResetLayout => self.action_reset_layout(),
+            RibbonAction::Help => self.show_help = true,
+            RibbonAction::AddParam => self.action_add_parameter(),
+            RibbonAction::OpenParameters => {
+                self.selection = Selection::Parameters;
+                self.active_ribbon = RibbonTab::Definitions;
+            }
+            RibbonAction::OpenLibrary => {
+                self.selection = Selection::MaterialLibrary;
+                self.active_ribbon = RibbonTab::Materials;
+            }
+            RibbonAction::AddBox => self.action_add_box(),
+            RibbonAction::AddCylinder => self.action_add_cylinder(),
+            RibbonAction::AddSphere => self.action_add_sphere(),
+            RibbonAction::ImportGeometry => self.action_import_geometry(),
+            RibbonAction::OpenGeometry => {
+                self.selection = Selection::Geometry;
+                self.active_ribbon = RibbonTab::Geometry;
+            }
+            RibbonAction::OpenMaterials => {
+                self.selection = Selection::Materials;
+                self.active_ribbon = RibbonTab::Materials;
+            }
+            RibbonAction::AssignMaterial(i) => self.action_assign_material(i),
+            RibbonAction::Physics(kind) => self.action_set_physics(kind),
+            RibbonAction::OpenPhysics => {
+                self.selection = Selection::Physics;
+                self.active_ribbon = RibbonTab::Physics;
+            }
+            RibbonAction::AddBc => {
+                self.selection = Selection::Physics;
+                self.active_ribbon = RibbonTab::Physics;
+                self.expanded.insert("physics".into());
+                if self.selected_boundary.is_none() {
+                    self.selected_boundary = Some(1);
+                }
+                if let Some(id) = self.selected_boundary {
+                    self.selected_domain = Some(crate::geometry::domain_of_boundary(id));
+                }
+                self.invalidate_results();
+                if let Some(id) = self.selected_boundary {
+                    let name = self
+                        .preview
+                        .as_ref()
+                        .and_then(|p| p.boundaries.iter().find(|b| b.id == id))
+                        .map(|b| b.name.clone())
+                        .unwrap_or_else(|| format!("边界 {id}"));
+                    self.push_log(LogLevel::Info, format!("已选中 {name}，请在“物理场”设置中为该边界添加或编辑边界条件。"));
+                }
+            }
+            RibbonAction::OpenMesh => {
+                self.selection = Selection::Mesh;
+                self.active_ribbon = RibbonTab::Mesh;
+            }
+            RibbonAction::SetPreset(p) => {
+                if self.project.mesh.preset != p {
+                    self.project.mesh.preset = p;
+                    if self.mesh.is_some() {
+                        self.mesh_stale = true;
+                    }
+                    self.push_log(LogLevel::Info, format!("网格尺寸预设已切换为“{}”：{}。请重新点击“生成网格”。", p.label(), p.description()));
+                    self.invalidate_results();
+                }
+            }
+            RibbonAction::ToggleWireframe => {
+                self.project.mesh.show_wireframe = !self.project.mesh.show_wireframe;
+                self.invalidate_results();
+            }
+            RibbonAction::StudyKind(kind) => {
+                if self.project.study.kind != kind {
+                    self.project.study.kind = kind;
+                    self.push_log(LogLevel::Info, format!("研究类型已切换为：{}", kind.label()));
+                }
+                self.selection = Selection::Study;
+                self.active_ribbon = RibbonTab::Study;
+            }
+            RibbonAction::OpenStudy => {
+                self.selection = Selection::Study;
+                self.active_ribbon = RibbonTab::Study;
+            }
+            RibbonAction::Display(mode) => {
+                self.project.results.mode = mode;
+                match mode {
+                    DisplayMode::SurfaceContour => self.selection = Selection::Results(ResultView::Surface),
+                    DisplayMode::SliceContour => {
+                        self.project.results.clip_enabled = true;
+                        self.project.results.clip_show_slice = true;
+                        self.selection = Selection::Results(ResultView::Slice);
+                    }
+                    DisplayMode::Geometry => {}
+                }
+                self.active_ribbon = RibbonTab::Results;
+                if mode != DisplayMode::Geometry && self.solution.is_none() {
+                    self.push_log(LogLevel::Warn, "当前尚无计算结果，视口仍显示几何。请先点击“计算”。");
+                }
+                self.invalidate_results();
+            }
+            RibbonAction::Colormap(kind) => {
+                self.project.results.colormap = kind;
+                self.invalidate_results();
+            }
+            RibbonAction::ToggleColorbar => {
+                self.project.results.colorbar = !self.project.results.colorbar;
+                self.invalidate_results();
+            }
+            RibbonAction::ExportCsv => self.action_export_csv(),
+            RibbonAction::ExportVtk => self.action_export_vtk(),
+            RibbonAction::ExportJob => self.action_export_job(),
+            RibbonAction::RunExternal => self.start_external_solve(ctx),
+            RibbonAction::OpenResults(view) => {
+                self.selection = Selection::Results(view);
+                self.active_ribbon = RibbonTab::Results;
+                match view {
+                    ResultView::Surface => {
+                        self.project.results.mode = DisplayMode::SurfaceContour;
+                    }
+                    ResultView::Slice => {
+                        self.project.results.mode = DisplayMode::SliceContour;
+                        self.project.results.clip_enabled = true;
+                        self.project.results.clip_show_slice = true;
+                    }
+                    _ => {}
+                }
+                self.invalidate_results();
+            }
+            RibbonAction::OpenPlotsTab => {
+                self.selection = Selection::Results(ResultView::CutLine);
+                self.active_ribbon = RibbonTab::Results;
+                let target = self
+                    .dock
+                    .iter_all_tabs()
+                    .find(|(_, t)| **t == DockTab::Plots)
+                    .map(|(p, _)| p);
+                if let Some(p) = target {
+                    let _ = self.dock.set_active_tab(p);
+                }
+            }
+        }
+    }
+
+    pub(super) fn action_export_csv(&mut self) {
+        let Some(case) = self.active_case().cloned() else {
+            self.push_log(LogLevel::Error, "导出 CSV 失败：请先完成求解");
+            return;
+        };
+        let name = format!("{}_field.csv", case.result.field);
+        let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name(name).save_file() else {
+            return;
+        };
+        match export_field_csv(&path, &case.mesh, &case.result) {
+            Ok(()) => self.push_log(LogLevel::Success, format!("已导出节点场 CSV: {}", path.display())),
+            Err(e) => self.push_log(LogLevel::Error, format!("导出 CSV 失败: {e}")),
+        }
+    }
+
+    pub(super) fn action_export_vtk(&mut self) {
+        let Some(case) = self.active_case().cloned() else {
+            self.push_log(LogLevel::Error, "导出 VTK 失败：请先完成求解");
+            return;
+        };
+        let name = format!("result_{}.vtk", case.result.field.to_lowercase());
+        let Some(path) = rfd::FileDialog::new().add_filter("VTK", &["vtk"]).set_file_name(name).save_file() else {
+            return;
+        };
+        match export_vtk(&path, &case.mesh, &case.result) {
+            Ok(()) => self.push_log(LogLevel::Success, format!("已导出 VTK: {}", path.display())),
+            Err(e) => self.push_log(LogLevel::Error, format!("导出 VTK 失败: {e}")),
+        }
+    }
+}

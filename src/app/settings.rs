@@ -1,0 +1,1882 @@
+//! Settings panel (centre-left dock): context-sensitive forms for every node
+//! in the Model Builder tree, with live expression validation.
+
+use super::widgets::{
+    badge, card, colormap_preview, draw_icon, expr_edit, paint_icon_tile, panel_header, pill_button,
+    section_title, Icon,
+};
+use super::*;
+use crate::expr;
+use crate::geometry::{boundary_id, domain_of_boundary};
+use crate::model::{
+    builtin_materials, parse_sweep_values, ClipAxis, ColormapKind, DisplayMode, ElectroBc, ElectroBcKind,
+    GeometryKind, HeatBc, HeatBcKind, MaterialDef, MeshPreset, ProbeDef, StudyKind,
+};
+use crate::results::{export_cutline_csv, fmt_smart};
+use crate::theme::Palette;
+
+/// Evaluate an expression that may use x/y/z (when `sample` is Some) plus parameters.
+pub(super) fn eval_spatial(
+    text: &str,
+    params: &HashMap<String, f64>,
+    sample: Option<[f64; 3]>,
+) -> Result<f64, String> {
+    if text.trim().is_empty() {
+        return Err("表达式为空".to_owned());
+    }
+    let ast = expr::parse(text)?;
+    let p = sample.unwrap_or([0.0, 0.0, 0.0]);
+    let mut lookup = |name: &str| -> Option<f64> {
+        match name {
+            "x" if sample.is_some() => Some(p[0]),
+            "y" if sample.is_some() => Some(p[1]),
+            "z" if sample.is_some() => Some(p[2]),
+            _ => params.get(name).copied().or_else(|| expr::builtin_constant(name)),
+        }
+    };
+    expr::eval_ast(&ast, &mut lookup)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expr_field(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    label: &str,
+    id: impl std::hash::Hash + std::fmt::Debug + Clone,
+    text: &mut String,
+    params: &HashMap<String, f64>,
+    sample: Option<[f64; 3]>,
+    unit: &str,
+    display_scale: f64,
+    display_unit: &str,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
+        ui.painter().text(
+            Pos2::new(r.left(), r.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(12.5),
+            pal.text_muted,
+        );
+        let width = (ui.available_width() - 4.0).clamp(100.0, 190.0);
+        let resp = expr_edit(ui, pal, id, text, width);
+        changed = resp.changed();
+    });
+    let res = eval_spatial(text, params, sample);
+    ui.horizontal_wrapped(|ui| {
+        ui.add_space(92.0);
+        match res {
+            Ok(v) => {
+                let (val, u) = if display_scale != 1.0 {
+                    (v * display_scale, display_unit)
+                } else {
+                    (v, unit)
+                };
+                let extra = if display_scale != 1.0 && !unit.is_empty() {
+                    format!("  ({} {})", fmt_smart(v), unit)
+                } else {
+                    String::new()
+                };
+                ui.label(
+                    RichText::new(format!("= {} {}{}", fmt_smart(val), u, extra))
+                        .size(11.5)
+                        .color(pal.text_muted),
+                );
+            }
+            Err(e) => {
+                ui.label(RichText::new(format!("× {e}")).size(11.5).color(pal.error));
+            }
+        }
+    });
+    ui.add_space(3.0);
+    changed
+}
+
+fn hint_card(ui: &mut egui::Ui, pal: &Palette, text: &str) {
+    egui::Frame::new()
+        .fill(pal.panel_alt)
+        .stroke(egui::Stroke::new(1.0, pal.stroke))
+        .corner_radius(egui::CornerRadius::same(7))
+        .inner_margin(egui::Margin { left: 8, right: 9, top: 7, bottom: 7 })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+                let (r, _) = ui.allocate_exact_size(Vec2::new(20.0, 20.0), egui::Sense::hover());
+                paint_icon_tile(ui.painter(), r, pal, Icon::Info, pal.accent, false);
+                ui.add(
+                    egui::Label::new(RichText::new(text).size(12.0).color(pal.text_muted))
+                        .wrap()
+                        .halign(egui::Align::LEFT),
+                );
+            });
+        });
+}
+
+fn icon_for_selection(sel: Selection) -> Icon {
+    match sel {
+        Selection::Parameters => Icon::Sigma,
+        Selection::MaterialLibrary => Icon::Library,
+        Selection::Geometry => Icon::Cube,
+        Selection::GeometryFeature(_) => Icon::Cube,
+        Selection::Materials => Icon::Material,
+        Selection::Physics => Icon::Boundary,
+        Selection::Mesh => Icon::Mesh,
+        Selection::Study => Icon::Study,
+        Selection::Results(ResultView::Surface) => Icon::Surface,
+        Selection::Results(ResultView::Slice) => Icon::Slice,
+        Selection::Results(ResultView::Probes) => Icon::Probe,
+        Selection::Results(ResultView::CutLine) => Icon::Curve,
+    }
+}
+
+impl WorkbenchApp {
+    pub(super) fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        let pal = self.pal;
+        let (title, subtitle) = self.settings_header();
+        egui::Frame::new()
+            .fill(pal.panel_bg)
+            .inner_margin(egui::Margin::same(10))
+            .show(ui, |ui| {
+                panel_header(ui, &pal, icon_for_selection(self.selection), &title, Some(&subtitle));
+                let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(sep, 0.0, pal.stroke);
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        match self.selection {
+                            Selection::Parameters => self.settings_parameters(ui, &pal),
+                            Selection::MaterialLibrary => self.settings_material_library(ui, &pal),
+                            Selection::Geometry => self.settings_geometry(ui, &pal),
+                            Selection::GeometryFeature(i) => self.settings_geometry_feature(ui, &pal, i),
+                            Selection::Materials => self.settings_materials(ui, &pal),
+                            Selection::Physics => self.settings_physics(ui, &pal),
+                            Selection::Mesh => self.settings_mesh(ui, &pal),
+                            Selection::Study => self.settings_study(ui, &pal),
+                            Selection::Results(view) => self.settings_results(ui, &pal, view),
+                        }
+                        ui.add_space(16.0);
+                    });
+            });
+    }
+
+    fn settings_header(&self) -> (String, String) {
+        match self.selection {
+            Selection::Parameters => ("参数 1".into(), "全局定义 · 表达式实时求值".into()),
+            Selection::MaterialLibrary => ("材料库".into(), "全局定义 · 内置材料".into()),
+            Selection::Geometry => ("几何 1".into(), "组件 1 · 参数化图元".into()),
+            Selection::GeometryFeature(i) => {
+                let name = self
+                    .project
+                    .geometry
+                    .get(i)
+                    .map(|g| g.name.clone())
+                    .unwrap_or_else(|| "几何图元".into());
+                let kind = self
+                    .project
+                    .geometry
+                    .get(i)
+                    .map(|g| g.kind.kind_label())
+                    .unwrap_or("");
+                (name, format!("组件 1 · 几何 · {kind}"))
+            }
+            Selection::Materials => ("材料".into(), "组件 1 · 物性表达式与域指派".into()),
+            Selection::Physics => {
+                let kind = self.project.physics.kind;
+                (
+                    format!(
+                        "{} ({})",
+                        kind.short_label(),
+                        match kind {
+                            PhysicsKind::HeatTransfer => "ht",
+                            PhysicsKind::Electrostatics => "es",
+                        }
+                    ),
+                    format!("组件 1 · {}", kind.label()),
+                )
+            }
+            Selection::Mesh => ("网格 1".into(), format!("组件 1 · 预设“{}”", self.project.mesh.preset.label())),
+            Selection::Study => ("研究 1".into(), format!("研究 · {}", self.project.study.kind.label())),
+            Selection::Results(v) => (v_title(v).into(), "结果 · 后处理与导出".into()),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Global definitions: parameters
+    // -----------------------------------------------------------------------
+
+    fn settings_parameters(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        hint_card(
+            ui,
+            pal,
+            "支持 + − × ÷ ^、括号、sin/exp/sqrt 等函数与常数 pi、e；参数可相互引用并自动检测循环引用。几何、材料、源项、边界条件与扫描取值随之实时联动。",
+        );
+        let mut changed = false;
+        let mut delete_idx: Option<usize> = None;
+        let mut add_clicked = false;
+
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(76.0, 18.0), egui::Sense::hover());
+            ui.painter().text(Pos2::new(r.left(), r.center().y), egui::Align2::LEFT_CENTER, "名称", egui::FontId::proportional(11.5), pal.text_muted);
+            ui.label(RichText::new("表达式").size(11.5).color(pal.text_muted));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new("计算值/描述").size(11.5).color(pal.text_muted));
+            });
+        });
+        let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().rect_filled(sep, 0.0, pal.stroke);
+        ui.add_space(3.0);
+
+        let n = self.project.parameters.len();
+        for i in 0..n {
+            ui.push_id(("param_row", i), |ui| {
+                ui.horizontal(|ui| {
+                    let p = &mut self.project.parameters[i];
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut p.name)
+                            .id_salt("name")
+                            .font(egui::FontId::monospace(12.5))
+                            .desired_width(76.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                    changed |= resp.changed();
+                    let w = (ui.available_width() - 22.0).max(90.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut p.expression)
+                            .id_salt("expr")
+                            .font(egui::FontId::monospace(12.5))
+                            .desired_width(w)
+                            .hint_text("例如 L/2 或 4.0e7")
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                    changed |= resp.changed();
+                    let del = ui.add(egui::Button::new(RichText::new("×").size(14.0).color(pal.text_muted)).frame(false));
+                    if del.on_hover_text("删除参数").clicked() {
+                        delete_idx = Some(i);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let ev = self.param_evals.get(i);
+                    let (value_text, value_color, err_text) = match ev {
+                        Some(pe) if pe.error.is_none() => {
+                            let v = pe.value.unwrap_or(f64::NAN);
+                            (format!("= {}", fmt_smart(v)), pal.success, None)
+                        }
+                        Some(pe) => ("错误".to_owned(), pal.error, pe.error.clone().or_else(|| Some("表达式错误".to_owned()))),
+                        None => ("—".to_owned(), pal.text_faint, None),
+                    };
+                    let val = ui.add_sized(
+                        [100.0, 20.0],
+                        egui::Label::new(RichText::new(value_text).size(12.0).color(value_color)),
+                    );
+                    if let Some(err) = err_text {
+                        val.on_hover_text(err);
+                    }
+                    let p = &mut self.project.parameters[i];
+                    let w = (ui.available_width() - 4.0).max(80.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut p.description)
+                            .id_salt("desc")
+                            .font(egui::FontId::proportional(11.5))
+                            .desired_width(w)
+                            .hint_text("描述（可选）")
+                            .text_color(pal.text_muted)
+                            .background_color(pal.input_bg),
+                    );
+                    changed |= resp.changed();
+                });
+                let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(sep, 0.0, pal.stroke.gamma_multiply(0.55));
+                ui.add_space(2.0);
+            });
+        }
+        ui.add_space(2.0);
+
+        // Error summary
+        let errors: Vec<(String, String)> = self
+            .project
+            .parameters
+            .iter()
+            .zip(self.param_evals.iter())
+            .filter_map(|(p, ev)| ev.error.as_ref().map(|e| (p.name.clone(), e.clone())))
+            .collect();
+        if !errors.is_empty() {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(255, 90, 90, 26))
+                .stroke(egui::Stroke::new(1.0, pal.error))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("参数表达式错误").size(12.5).strong().color(pal.error));
+                    for (name, err) in &errors {
+                        ui.label(RichText::new(format!("· {name}: {err}")).size(12.0).color(pal.error));
+                    }
+                });
+            ui.add_space(4.0);
+        }
+
+        ui.horizontal(|ui| {
+            if ui.button("＋ 添加参数").clicked() {
+                add_clicked = true;
+            }
+            ui.label(RichText::new(format!("共 {} 个参数", self.project.parameters.len())).size(12.0).color(pal.text_muted));
+        });
+        if add_clicked {
+            self.action_add_parameter();
+            return;
+        }
+        if let Some(i) = delete_idx {
+            if i < self.project.parameters.len() {
+                let name = self.project.parameters.remove(i).name;
+                self.push_log(LogLevel::Info, format!("已删除参数: {name}"));
+                changed = true;
+            }
+        }
+        if changed {
+            self.recompute_model(false);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Materials
+    // -----------------------------------------------------------------------
+
+    fn settings_material_library(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        hint_card(ui, pal, "内置材料库提供常见工程材料的基础物性。点击“指派到选中域”会写入项目的材料副本，可在“组件 1 → 材料”中继续编辑为自定义表达式。");
+        let lib = builtin_materials();
+        let params = self.params.clone();
+        let mut assign: Option<usize> = None;
+        for (i, m) in lib.iter().enumerate() {
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    draw_icon(ui.painter(), Pos2::new(ui.cursor().left() + 8.0, ui.cursor().top() + 10.0), 16.0, Icon::Material, pal.highlight);
+                    ui.add_space(18.0);
+                    ui.label(RichText::new(&m.name).size(14.0).strong().color(pal.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("指派到选中域").clicked() {
+                            assign = Some(i);
+                        }
+                    });
+                });
+                ui.label(RichText::new(&m.note).size(11.5).color(pal.text_muted));
+                ui.add_space(3.0);
+                let props = [
+                    ("导热系数 k", &m.k, "W/(m·K)"),
+                    ("密度 ρ", &m.rho, "kg/m³"),
+                    ("比热容 cp", &m.cp, "J/(kg·K)"),
+                    ("相对介电常数 εr", &m.eps_r, "-"),
+                    ("电导率 σ", &m.sigma, "S/m"),
+                ];
+                egui::Grid::new(("lib_mat", i)).num_columns(3).spacing(Vec2::new(8.0, 3.0)).show(ui, |ui| {
+                    for (label, expr_text, unit) in props {
+                        ui.label(RichText::new(label).size(12.0).color(pal.text_muted));
+                        ui.label(RichText::new(expr_text).size(12.0).monospace().color(pal.text));
+                        let v = eval_spatial(expr_text, &params, None).unwrap_or(f64::NAN);
+                        ui.label(RichText::new(format!("= {} {}", fmt_smart(v), unit)).size(11.5).color(pal.text_muted));
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+        if let Some(i) = assign {
+            self.action_assign_material(i);
+        }
+    }
+
+    fn settings_materials(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        hint_card(ui, pal, "物性字段可直接输入公式并引用参数（也可使用 x、y、z）。当前物理场只使用对应物性：固体传热使用导热系数 k，静电场使用相对介电常数 εr。");
+        let params = self.params.clone();
+        let kind = self.project.physics.kind;
+        let mut changed = false;
+        let mut delete_mat: Option<usize> = None;
+        let mut add_custom = false;
+        let n = self.project.materials.len();
+        for i in 0..n {
+            card(ui, pal, |ui| {
+                let mat = &mut self.project.materials[i];
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut mat.name)
+                            .id_salt(("mat_name", i))
+                            .font(egui::FontId::proportional(13.5))
+                            .desired_width(140.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                    changed |= resp.changed();
+                    if n > 1 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(egui::Button::new(RichText::new("删除").size(11.5).color(pal.error)).frame(false)).clicked() {
+                                delete_mat = Some(i);
+                            }
+                        });
+                    }
+                });
+                if !mat.note.is_empty() {
+                    ui.label(RichText::new(&mat.note).size(11.0).color(pal.text_faint));
+                }
+                ui.add_space(3.0);
+                changed |= expr_field(ui, pal, "导热系数 k", ("mat_k", i), &mut mat.k, &params, Some([0.0, 0.0, 0.0]), "W/(m·K)", 1.0, "");
+                changed |= expr_field(ui, pal, "密度 ρ", ("mat_rho", i), &mut mat.rho, &params, Some([0.0, 0.0, 0.0]), "kg/m³", 1.0, "");
+                changed |= expr_field(ui, pal, "比热容 cp", ("mat_cp", i), &mut mat.cp, &params, Some([0.0, 0.0, 0.0]), "J/(kg·K)", 1.0, "");
+                changed |= expr_field(ui, pal, "相对介电 εr", ("mat_eps", i), &mut mat.eps_r, &params, Some([0.0, 0.0, 0.0]), "-", 1.0, "");
+                changed |= expr_field(ui, pal, "电导率 σ", ("mat_sigma", i), &mut mat.sigma, &params, Some([0.0, 0.0, 0.0]), "S/m", 1.0, "");
+                let active_label = match kind {
+                    PhysicsKind::HeatTransfer => "当前接口使用：导热系数 k",
+                    PhysicsKind::Electrostatics => "当前接口使用：相对介电常数 εr",
+                };
+                ui.label(RichText::new(active_label).size(11.0).color(pal.accent));
+            });
+        }
+        ui.add_space(2.0);
+        if ui.button("＋ 自定义材料").clicked() {
+            add_custom = true;
+        }
+        if let Some(i) = delete_mat {
+            if self.project.materials.len() > 1 && i < self.project.materials.len() {
+                let name = self.project.materials.remove(i).name;
+                for g in &mut self.project.geometry {
+                    if g.material == i {
+                        g.material = 0;
+                    } else if g.material > i {
+                        g.material -= 1;
+                    }
+                }
+                self.push_log(LogLevel::Info, format!("已删除材料: {name}"));
+                changed = true;
+            }
+        }
+        if add_custom {
+            let mut n = self.project.materials.len() + 1;
+            let name = loop {
+                let c = format!("自定义材料 {n}");
+                if !self.project.materials.iter().any(|m| m.name == c) {
+                    break c;
+                }
+                n += 1;
+            };
+            self.project.materials.push(MaterialDef::new(&name, "1.0", "1000", "1000", "1.0", "1e-12", "用户自定义材料"));
+            changed = true;
+        }
+
+        ui.add_space(6.0);
+        section_title(ui, pal, "域材料指派");
+        let domains = self.project.geometry.len();
+        let mat_names: Vec<String> = self.project.materials.iter().map(|m| m.name.clone()).collect();
+        let mut assignments: Vec<usize> = self.project.geometry.iter().map(|g| g.material.min(mat_names.len().saturating_sub(1))).collect();
+        let mut assign_changed = false;
+        for d in 0..domains {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("域 {} · {}", d + 1, self.project.geometry[d].name)).size(12.5).color(pal.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let before = assignments[d];
+                    egui::ComboBox::from_id_salt(("domain_mat", d))
+                        .selected_text(mat_names.get(before).cloned().unwrap_or_default())
+                        .width(100.0)
+                        .show_ui(ui, |ui| {
+                            for (mi, name) in mat_names.iter().enumerate() {
+                                ui.selectable_value(&mut assignments[d], mi, name);
+                            }
+                        });
+                    if assignments[d] != before {
+                        assign_changed = true;
+                    }
+                });
+            });
+        }
+        if assign_changed {
+            for (d, mi) in assignments.into_iter().enumerate() {
+                if let Some(g) = self.project.geometry.get_mut(d) {
+                    g.material = mi;
+                }
+            }
+            self.recompute_model(false);
+            let names: Vec<String> = self.project.geometry.iter().map(|g| {
+                mat_names.get(g.material).cloned().unwrap_or_default()
+            }).collect();
+            self.push_log(LogLevel::Success, format!("域材料指派已更新: {}", names.join(" / ")));
+        } else if changed {
+            self.recompute_model(false);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Geometry
+    // -----------------------------------------------------------------------
+
+    fn settings_geometry(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let mut add_box = false;
+        let mut add_cyl = false;
+        let mut add_sph = false;
+        let mut import = false;
+        ui.horizontal_wrapped(|ui| {
+            if pill_button(ui, pal, "＋ 长方体", false, true).clicked() {
+                add_box = true;
+            }
+            if pill_button(ui, pal, "＋ 圆柱体", false, true).clicked() {
+                add_cyl = true;
+            }
+            if pill_button(ui, pal, "＋ 球体", false, true).clicked() {
+                add_sph = true;
+            }
+            if pill_button(ui, pal, "导入 STL/OBJ", false, true).clicked() {
+                import = true;
+            }
+        });
+        if add_box { self.action_add_box(); return; }
+        if add_cyl { self.action_add_cylinder(); return; }
+        if add_sph { self.action_add_sphere(); return; }
+        if import { self.action_import_geometry(); return; }
+
+        if let Some(err) = &self.geometry_error {
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(255, 90, 90, 26))
+                .stroke(egui::Stroke::new(1.0, pal.error))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.label(RichText::new("几何表达式错误").size(12.5).strong().color(pal.error));
+                    ui.label(RichText::new(err).size(12.0).color(pal.error));
+                });
+            ui.add_space(4.0);
+        }
+
+        if self.project.geometry.is_empty() {
+            hint_card(ui, pal, "当前几何为空。请使用上方按钮添加参数化图元，或导入 STL / OBJ 网格。");
+            return;
+        }
+
+        let bbox = features_bbox(&self.features);
+        let mut select_idx: Option<usize> = None;
+        let params = self.params.clone();
+        for i in 0..self.project.geometry.len() {
+            let feat = &self.project.geometry[i];
+            let icon = match feat.kind {
+                GeometryKind::Box { .. } => Icon::Cube,
+                GeometryKind::Cylinder { .. } => Icon::Cylinder,
+                GeometryKind::Sphere { .. } => Icon::Sphere,
+                GeometryKind::Imported { .. } => Icon::Import,
+            };
+            let mat_name = self.project.materials.get(feat.material).map(|m| m.name.clone()).unwrap_or_default();
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(20.0, 20.0), egui::Sense::hover());
+                    draw_icon(ui.painter(), r.center(), 17.0, icon, pal.accent);
+                    ui.label(RichText::new(&feat.name).size(13.5).strong().color(pal.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("编辑").clicked() {
+                            select_idx = Some(i);
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    badge(ui, pal, feat.kind.kind_label(), pal.text_muted);
+                    badge(ui, pal, &format!("材料: {mat_name}"), pal.highlight);
+                });
+                ui.add_space(3.0);
+                let mut rows: Vec<(String, String)> = Vec::new();
+                match &feat.kind {
+                    GeometryKind::Box { width, depth, height } => {
+                        rows.push(("尺寸 (X×Y×Z)".into(), format!("{} × {} × {}", show_eval(width, &params), show_eval(depth, &params), show_eval(height, &params))));
+                    }
+                    GeometryKind::Cylinder { radius, height } => {
+                        rows.push(("半径 / 高度".into(), format!("{} / {}", show_eval(radius, &params), show_eval(height, &params))));
+                    }
+                    GeometryKind::Sphere { radius } => {
+                        rows.push(("半径".into(), show_eval(radius, &params)));
+                    }
+                    GeometryKind::Imported { source, triangles } => {
+                        rows.push(("来源".into(), source.clone()));
+                        rows.push(("三角形数".into(), format!("{}", triangles.len())));
+                    }
+                }
+                rows.push(("中心位置".into(), format!("({}, {}, {}) m", show_eval(&feat.position[0], &params), show_eval(&feat.position[1], &params), show_eval(&feat.position[2], &params))));
+                egui::Grid::new(("geom_card", i)).num_columns(2).spacing(Vec2::new(8.0, 2.0)).show(ui, |ui| {
+                    for (k, v) in rows {
+                        ui.label(RichText::new(k).size(11.5).color(pal.text_muted));
+                        ui.label(RichText::new(v).size(11.5).color(pal.text));
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+        if let Some(i) = select_idx {
+            self.selected_domain = Some(i);
+            self.select_node(Selection::GeometryFeature(i), RibbonTab::Geometry);
+            return;
+        }
+        if !bbox.is_empty() {
+            let ext = bbox.extents();
+            let c = bbox.center();
+            ui.add_space(2.0);
+            hint_card(
+                ui,
+                pal,
+                &format!(
+                    "整体包围盒: {:.1} × {:.1} × {:.1} mm，中心 ({:.1}, {:.1}, {:.1}) mm。边界按 6 个方向分区命名（-X/+X/-Y/+Y/-Z/+Z），用于物理场边界条件与 3D 拾取联动。",
+                    ext.x * 1e3, ext.y * 1e3, ext.z * 1e3, c.x * 1e3, c.y * 1e3, c.z * 1e3
+                ),
+            );
+        }
+        ui.add_space(4.0);
+        if ui.button("生成网格").clicked() {
+            self.do_generate_mesh();
+            self.selection = Selection::Mesh;
+            self.active_ribbon = RibbonTab::Mesh;
+        }
+    }
+
+    fn settings_geometry_feature(&mut self, ui: &mut egui::Ui, pal: &Palette, idx: usize) {
+        if idx >= self.project.geometry.len() {
+            hint_card(ui, pal, "该几何图元已不存在。");
+            return;
+        }
+        let params = self.params.clone();
+        let mat_names: Vec<String> = self.project.materials.iter().map(|m| m.name.clone()).collect();
+        let kind_before = self.project.geometry[idx].kind.kind_label();
+        let mut changed = false;
+        let mut mat_changed = false;
+        let mut delete_clicked = false;
+        let mut generate_clicked = false;
+        let mut new_mat = self.project.geometry[idx].material;
+
+        // Header name edit
+        card(ui, pal, |ui| {
+            let feat = &mut self.project.geometry[idx];
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("名称").size(12.5).color(pal.text_muted));
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut feat.name)
+                        .id_salt("geom_feat_name")
+                        .font(egui::FontId::proportional(13.5))
+                        .desired_width(190.0)
+                        .text_color(pal.text)
+                        .background_color(pal.input_bg),
+                );
+                changed |= resp.changed();
+            });
+            ui.horizontal(|ui| {
+                badge(ui, pal, kind_before, pal.accent);
+                ui.label(RichText::new(format!("域 {} · 边界 ID {}–{}", idx + 1, idx as u32 * 6 + 1, idx as u32 * 6 + 6)).size(11.5).color(pal.text_muted));
+            });
+        });
+
+        section_title(ui, pal, "尺寸（可输入公式，引用参数）");
+        card(ui, pal, |ui| {
+            let feat = &mut self.project.geometry[idx];
+            match &mut feat.kind {
+                GeometryKind::Box { width, depth, height } => {
+                    changed |= expr_field(ui, pal, "长度 X (width)", "g_w", width, &params, None, "m", 1000.0, "mm");
+                    changed |= expr_field(ui, pal, "宽度 Y (depth)", "g_d", depth, &params, None, "m", 1000.0, "mm");
+                    changed |= expr_field(ui, pal, "高度 Z (height)", "g_h", height, &params, None, "m", 1000.0, "mm");
+                }
+                GeometryKind::Cylinder { radius, height } => {
+                    changed |= expr_field(ui, pal, "半径 radius", "g_r", radius, &params, None, "m", 1000.0, "mm");
+                    changed |= expr_field(ui, pal, "高度 height", "g_h", height, &params, None, "m", 1000.0, "mm");
+                    ui.label(RichText::new("圆柱轴线沿 Z 方向，几何中心位于“位置”处。").size(11.5).color(pal.text_faint));
+                }
+                GeometryKind::Sphere { radius } => {
+                    changed |= expr_field(ui, pal, "半径 radius", "g_r", radius, &params, None, "m", 1000.0, "mm");
+                    ui.label(RichText::new("球体中心位于“位置”处。").size(11.5).color(pal.text_faint));
+                }
+                GeometryKind::Imported { source, triangles } => {
+                    ui.label(RichText::new(format!("来源文件: {source}")).size(12.0).color(pal.text));
+                    ui.label(RichText::new(format!("三角形数量: {}", triangles.len())).size(12.0).color(pal.text_muted));
+                    hint_card(ui, pal, "导入网格在预览中按原始三角面片显示；生成体积网格时采用封闭表面体素化 + 四面体剖分。若提示无法生成体素，请确认网格是封闭的并尝试不同预设。");
+                }
+            }
+        });
+
+        section_title(ui, pal, "位置（几何中心）");
+        card(ui, pal, |ui| {
+            let feat = &mut self.project.geometry[idx];
+            changed |= expr_field(ui, pal, "位置 X", "g_px", &mut feat.position[0], &params, None, "m", 1000.0, "mm");
+            changed |= expr_field(ui, pal, "位置 Y", "g_py", &mut feat.position[1], &params, None, "m", 1000.0, "mm");
+            changed |= expr_field(ui, pal, "位置 Z", "g_pz", &mut feat.position[2], &params, None, "m", 1000.0, "mm");
+        });
+
+        section_title(ui, pal, "材料指派");
+        card(ui, pal, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("域材料").size(12.5).color(pal.text_muted));
+                egui::ComboBox::from_id_salt("geom_feat_mat")
+                    .selected_text(mat_names.get(new_mat).cloned().unwrap_or_default())
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for (mi, name) in mat_names.iter().enumerate() {
+                            ui.selectable_value(&mut new_mat, mi, name);
+                        }
+                    });
+            });
+            if let Some(m) = self.project.materials.get(new_mat) {
+                let prop = match self.project.physics.kind {
+                    PhysicsKind::HeatTransfer => format!("k = {}", m.k),
+                    PhysicsKind::Electrostatics => format!("εr = {}", m.eps_r),
+                };
+                ui.label(RichText::new(format!("当前物理场使用: {prop}")).size(11.5).color(pal.text_muted));
+            }
+        });
+
+        if new_mat != self.project.geometry[idx].material && new_mat < self.project.materials.len() {
+            self.project.geometry[idx].material = new_mat;
+            mat_changed = true;
+        }
+
+        if let Some(err) = &self.geometry_error {
+            ui.label(RichText::new(format!("× {err}")).size(12.0).color(pal.error));
+        }
+
+        ui.horizontal(|ui| {
+            if ui.button("生成网格").clicked() {
+                generate_clicked = true;
+            }
+            if ui.add(egui::Button::new(RichText::new("删除图元").color(pal.error))).clicked() {
+                delete_clicked = true;
+            }
+        });
+
+        if delete_clicked {
+            self.action_delete_feature(idx);
+            return;
+        }
+        if generate_clicked {
+            self.do_generate_mesh();
+            self.selection = Selection::Mesh;
+            self.active_ribbon = RibbonTab::Mesh;
+            return;
+        }
+        if mat_changed {
+            let name = mat_names.get(new_mat).cloned().unwrap_or_default();
+            self.recompute_model(false);
+            self.push_log(LogLevel::Success, format!("域 {} 已改用材料: {name}", idx + 1));
+        } else if changed {
+            self.recompute_model(true);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Mesh
+    // -----------------------------------------------------------------------
+
+    fn settings_mesh(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        section_title(ui, pal, "单元尺寸预设");
+        let mut new_preset: Option<MeshPreset> = None;
+        ui.horizontal_wrapped(|ui| {
+            for preset in MeshPreset::ALL {
+                if pill_button(ui, pal, preset.label(), self.project.mesh.preset == preset, true).clicked() {
+                    new_preset = Some(preset);
+                }
+            }
+        });
+        if let Some(p) = new_preset {
+            if p != self.project.mesh.preset {
+                self.project.mesh.preset = p;
+                if self.mesh.is_some() {
+                    self.mesh_stale = true;
+                }
+                self.invalidate_results();
+            }
+        }
+        hint_card(ui, pal, self.project.mesh.preset.description());
+
+        let mut gen = false;
+        ui.horizontal(|ui| {
+            if ui.add(egui::Button::new(RichText::new("生成网格").strong())).clicked() {
+                gen = true;
+            }
+            let mut wire = self.project.mesh.show_wireframe;
+            if ui.checkbox(&mut wire, "显示线框").changed() {
+                self.project.mesh.show_wireframe = wire;
+                self.invalidate_results();
+            }
+        });
+        if gen {
+            self.do_generate_mesh();
+            return;
+        }
+
+        ui.add_space(4.0);
+        section_title(ui, pal, "网格统计");
+        if let Some(mesh) = &self.mesh {
+            let nodes = mesh.nodes.len();
+            let tets = mesh.tets.len();
+            let faces = mesh.boundary_faces.len();
+            let edges = mesh.edges.len();
+            let ms = mesh.generation_ms;
+            let preset = mesh.preset.label();
+            let bbox = mesh.bbox;
+            let ext = bbox.extents();
+            let stale = self.mesh_stale;
+            let stale_preset = self.project.mesh.preset.label();
+            card(ui, pal, |ui| {
+                egui::Grid::new("mesh_stats_grid").num_columns(2).spacing(Vec2::new(10.0, 3.0)).show(ui, |ui| {
+                    let rows = [
+                        ("预设".to_owned(), preset.to_owned()),
+                        ("节点数".to_owned(), format!("{nodes}")),
+                        ("四面体单元".to_owned(), format!("{tets}")),
+                        ("边界三角形".to_owned(), format!("{faces}")),
+                        ("表面边".to_owned(), format!("{edges}")),
+                        ("包围盒".to_owned(), format!("{:.1} × {:.1} × {:.1} mm", ext.x * 1e3, ext.y * 1e3, ext.z * 1e3)),
+                        ("生成耗时".to_owned(), format!("{ms:.1} ms")),
+                    ];
+                    for (k, v) in rows {
+                        ui.label(RichText::new(k).size(12.0).color(pal.text_muted));
+                        ui.label(RichText::new(v).size(12.0).color(pal.text));
+                        ui.end_row();
+                    }
+                });
+                if stale {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("网格已过期：当前预设为“{stale_preset}”，请重新生成网格。")).size(12.0).color(pal.warning));
+                }
+            });
+        } else {
+            hint_card(ui, pal, "尚未生成网格。点击“生成网格”后，将按当前几何与预设生成 3D 四面体网格，并在图形视口叠加显示线框。");
+        }
+        ui.add_space(2.0);
+        hint_card(ui, pal, "网格类型：长方体采用结构化 Kuhn 四面体剖分；圆柱与球体采用贴体网格；导入 STL/OBJ 采用体素化四面体剖分。求解时会在后台按当前参数重建网格。");
+    }
+
+    // -----------------------------------------------------------------------
+    // Study
+    // -----------------------------------------------------------------------
+
+    fn settings_study(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let ctx = ui.ctx().clone();
+        section_title(ui, pal, "研究类型");
+        let mut new_kind: Option<StudyKind> = None;
+        ui.horizontal(|ui| {
+            if pill_button(ui, pal, "稳态", self.project.study.kind == StudyKind::Stationary, true).clicked() {
+                new_kind = Some(StudyKind::Stationary);
+            }
+            if pill_button(ui, pal, "参数扫描", self.project.study.kind == StudyKind::Parametric, true).clicked() {
+                new_kind = Some(StudyKind::Parametric);
+            }
+        });
+        if let Some(k) = new_kind {
+            if self.project.study.kind != k {
+                self.project.study.kind = k;
+                self.push_log(LogLevel::Info, format!("研究类型已切换为：{}", k.label()));
+            }
+        }
+
+        if self.project.study.kind == StudyKind::Parametric {
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("扫描参数").size(12.5).color(pal.text_muted));
+                    let names: Vec<String> = self.project.parameters.iter().map(|p| p.name.clone()).collect();
+                    let current = self.project.study.sweep_parameter.clone();
+                    egui::ComboBox::from_id_salt("sweep_param_combo")
+                        .selected_text(if current.is_empty() { "选择参数".to_owned() } else { current.clone() })
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for name in names {
+                                ui.selectable_value(&mut self.project.study.sweep_parameter, name.clone(), name);
+                            }
+                        });
+                });
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
+                    ui.painter().text(Pos2::new(r.left(), r.center().y), egui::Align2::LEFT_CENTER, "取值列表", egui::FontId::proportional(12.5), pal.text_muted);
+                    let width = (ui.available_width() - 4.0).clamp(100.0, 190.0);
+                    expr_edit(ui, pal, "sweep_values", &mut self.project.study.sweep_values, width);
+                });
+                match parse_sweep_values(&self.project.study.sweep_values, &self.params) {
+                    Ok(vals) => {
+                        let preview: Vec<String> = vals.iter().take(8).map(|v| fmt_smart(*v)).collect();
+                        let more = if vals.len() > 8 { " …" } else { "" };
+                        ui.label(RichText::new(format!("= {} 个工况: {}{}", vals.len(), preview.join(", "), more)).size(11.5).color(pal.success));
+                    }
+                    Err(e) => {
+                        ui.label(RichText::new(format!("× {e}")).size(11.5).color(pal.error));
+                    }
+                }
+                ui.label(RichText::new("支持逗号/空格分隔的表达式（如 10, 25, 50）或 range(起点, 步长, 终点)。每个工况都会按覆盖后的参数重新生成几何、网格并求解。").size(11.0).color(pal.text_faint));
+            });
+        } else {
+            hint_card(ui, pal, "稳态求解：在当前参数下执行一次有限元求解。若修改了参数、材料或边界条件，请重新点击“计算”。");
+        }
+
+        section_title(ui, pal, "内置求解器（CSR + CG）");
+        card(ui, pal, |ui| {
+            expr_field(ui, pal, "收敛容差", "study_tol", &mut self.project.study.tolerance, &self.params.clone(), None, "", 1.0, "");
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
+                ui.painter().text(Pos2::new(r.left(), r.center().y), egui::Align2::LEFT_CENTER, "最大迭代次数", egui::FontId::proportional(12.5), pal.text_muted);
+                ui.add(egui::DragValue::new(&mut self.project.study.max_iterations).range(10..=50000).speed(50));
+            });
+            ui.label(RichText::new("线性求解器：Jacobi 预处理共轭梯度法；相对残差 ‖r‖/‖b‖ 实时推送到进度条与收敛曲线。").size(11.5).color(pal.text_muted));
+        });
+
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            let solve_clicked = ui.add_enabled(!self.solving, egui::Button::new(RichText::new("▶ 计算").strong())).clicked();
+            let stop_clicked = ui.add_enabled(self.solving, egui::Button::new("■ 停止")).clicked();
+            if solve_clicked {
+                self.start_internal_solve(&ctx);
+            }
+            if stop_clicked {
+                self.action_cancel_solve();
+            }
+        });
+
+        if self.solving {
+            ui.add_space(2.0);
+            let frac = if self.live_max_iter > 0 { (self.live_iter as f32 / self.live_max_iter as f32).clamp(0.0, 1.0) } else { 0.5 };
+            let text = if self.solve_is_external {
+                format!("外部求解器运行中 · 迭代 {}", self.live_iter)
+            } else {
+                format!("工况 {}/{} · 迭代 {}/{} · 相对残差 {:.3e}", self.live_case.0 + 1, self.live_case.1.max(1), self.live_iter, self.live_max_iter, self.live_residual)
+            };
+            ui.add(egui::ProgressBar::new(frac).text(text));
+        }
+
+        // Last result stats
+        if let Some(sol) = &self.solution {
+            let case = sol.cases.get(sol.active_case.min(sol.cases.len().saturating_sub(1))).cloned();
+            if let Some(c) = case {
+                ui.add_space(4.0);
+                section_title(ui, pal, "最近一次求解");
+                card(ui, pal, |ui| {
+                    egui::Grid::new("solve_stats_grid").num_columns(2).spacing(Vec2::new(10.0, 3.0)).show(ui, |ui| {
+                        let mut rows: Vec<(String, String)> = vec![
+                            ("工况".into(), c.case_label.clone()),
+                            ("自由度".into(), format!("{}", c.stats.dof)),
+                            ("非零元 (CSR)".into(), format!("{}", c.stats.nnz)),
+                            ("CG 迭代".into(), format!("{} / {}", c.stats.iterations, c.stats.max_iterations)),
+                            ("最终相对残差".into(), format!("{:.3e}", c.stats.final_rel_residual)),
+                            ("Dirichlet 节点".into(), format!("{}", c.stats.dirichlet_nodes)),
+                            ("耗时".into(), format!("{:.1} ms", c.stats.time_ms)),
+                        ];
+                        if c.stats.external {
+                            rows.push(("来源".into(), "外部 CLI 求解器".into()));
+                        }
+                        for (k, v) in rows {
+                            ui.label(RichText::new(k).size(12.0).color(pal.text_muted));
+                            ui.label(RichText::new(v).size(12.0).color(pal.text));
+                            ui.end_row();
+                        }
+                    });
+                    let status = if c.stats.external { "外部结果已载入".to_owned() } else if c.stats.converged { "已收敛".to_owned() } else { "达到最大迭代次数（结果可能未完全收敛）".to_owned() };
+                    ui.label(RichText::new(status).size(12.0).color(if c.stats.external || c.stats.converged { pal.success } else { pal.warning }));
+                });
+            }
+        }
+
+        // External solver
+        ui.add_space(6.0);
+        section_title(ui, pal, "外部求解器（CLI 子进程）");
+        card(ui, pal, |ui| {
+            ui.label(RichText::new("命令（{job} 会替换为 job.json 路径；省略时自动追加）").size(11.5).color(pal.text_muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.project.external.command)
+                    .id_salt("external_command")
+                    .font(egui::FontId::monospace(12.0))
+                    .desired_width(f32::INFINITY)
+                    .hint_text("python external/example_solver.py {job}")
+                    .text_color(pal.text)
+                    .background_color(pal.input_bg),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("浏览可执行文件…").clicked() {
+                    if let Some(p) = rfd::FileDialog::new().pick_file() {
+                        let s = p.to_string_lossy();
+                        self.project.external.command = if s.contains(' ') { format!("\"{s}\" {{job}}") } else { format!("{s} {{job}}") };
+                    }
+                }
+                if ui.button("填入示例命令").clicked() {
+                    let script = example_solver_path();
+                    self.project.external.command = match script {
+                        Some(p) => format!("python \"{}\" {{job}}", p.to_string_lossy()),
+                        None => "python external/example_solver.py {job}".into(),
+                    };
+                }
+            });
+            ui.label(RichText::new("job.json 输出路径").size(11.5).color(pal.text_muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.project.external.job_path)
+                    .id_salt("external_job_path")
+                    .font(egui::FontId::monospace(12.0))
+                    .desired_width(f32::INFINITY)
+                    .text_color(pal.text)
+                    .background_color(pal.input_bg),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("导出 job.json").clicked() {
+                    self.action_export_job();
+                }
+                if ui.add_enabled(!self.solving, egui::Button::new("运行外部求解器")).clicked() {
+                    self.start_external_solve(&ctx);
+                }
+            });
+            ui.label(RichText::new("stdout 协议：PROGRESS <iter> <residual> [max_iter] · LOG <msg> · RESULT <file>。结果 JSON 至少包含 values[]（按节点顺序），可附带 field/unit/mesh。详见 external/PROTOCOL.md 与示例脚本。").size(11.0).color(pal.text_faint));
+        });
+    }
+}
+
+impl WorkbenchApp {
+    pub(super) fn focus_dock_tab(&mut self, tab: DockTab) {
+        let target = self
+            .dock
+            .iter_all_tabs()
+            .find(|(_, t)| **t == tab)
+            .map(|(p, _)| p);
+        if let Some(p) = target {
+            let _ = self.dock.set_active_tab(p);
+        }
+    }
+
+    fn boundary_sample(&self, bid: u32) -> Option<[f64; 3]> {
+        if let Some(p) = &self.preview {
+            let mut sum = [0.0f64; 3];
+            let mut cnt = 0usize;
+            for t in &p.tris {
+                if t.boundary_id == bid {
+                    for q in t.p {
+                        sum[0] += q[0] as f64;
+                        sum[1] += q[1] as f64;
+                        sum[2] += q[2] as f64;
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt > 0 {
+                return Some([sum[0] / cnt as f64, sum[1] / cnt as f64, sum[2] / cnt as f64]);
+            }
+        }
+        let b = features_bbox(&self.features);
+        if b.is_empty() {
+            None
+        } else {
+            let c = b.center();
+            Some([c.x, c.y, c.z])
+        }
+    }
+
+    fn bc_summary(&self, bid: u32) -> (String, bool) {
+        match self.project.physics.kind {
+            PhysicsKind::HeatTransfer => {
+                let list: Vec<&HeatBc> = self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid).collect();
+                if list.is_empty() {
+                    ("默认（绝热）".to_owned(), false)
+                } else {
+                    let parts: Vec<String> = list
+                        .iter()
+                        .map(|b| match b.kind {
+                            HeatBcKind::Temperature => format!("固定温度 T = {}", b.value),
+                            HeatBcKind::HeatFlux => format!("热通量 q = {}", b.value),
+                            HeatBcKind::Convection => format!("对流 h = {}, T∞ = {}", b.h, b.t_inf),
+                        })
+                        .collect();
+                    (parts.join(" + "), true)
+                }
+            }
+            PhysicsKind::Electrostatics => {
+                let list: Vec<&ElectroBc> = self.project.physics.electro.boundaries.iter().filter(|b| b.boundary == bid).collect();
+                if list.is_empty() {
+                    ("默认（零电荷）".to_owned(), false)
+                } else {
+                    let parts: Vec<String> = list
+                        .iter()
+                        .map(|b| match b.kind {
+                            ElectroBcKind::Ground => "接地 V = 0".to_owned(),
+                            ElectroBcKind::Potential => format!("固定电势 V = {}", b.value),
+                            ElectroBcKind::SurfaceCharge => format!("表面电荷 σ = {}", b.value),
+                        })
+                        .collect();
+                    (parts.join(" + "), true)
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Physics
+    // -----------------------------------------------------------------------
+
+    fn settings_physics(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let kind = self.project.physics.kind;
+        let mut switch: Option<PhysicsKind> = None;
+        ui.horizontal_wrapped(|ui| {
+            if pill_button(ui, pal, "固体传热（稳态）", kind == PhysicsKind::HeatTransfer, true).clicked() {
+                switch = Some(PhysicsKind::HeatTransfer);
+            }
+            if pill_button(ui, pal, "静电场", kind == PhysicsKind::Electrostatics, true).clicked() {
+                switch = Some(PhysicsKind::Electrostatics);
+            }
+        });
+        if let Some(k) = switch {
+            if k != kind {
+                self.action_set_physics(k);
+                return;
+            }
+        }
+        hint_card(
+            ui,
+            pal,
+            match kind {
+                PhysicsKind::HeatTransfer => "控制方程：−∇·(k∇T) = Q（稳态）。边界：固定温度、向内热通量、对流换热；未设置时默认绝热。",
+                PhysicsKind::Electrostatics => "控制方程：−∇·(ε0·εr∇V) = ρ。边界：接地、固定电势、表面电荷密度；未设置时默认零电荷（绝缘）。",
+            },
+        );
+
+        // Domain sources
+        let params = self.params.clone();
+        let domains = self.project.geometry.len();
+        section_title(ui, pal, "域条件");
+        if domains == 0 {
+            hint_card(ui, pal, "几何为空，暂无域条件。");
+        } else {
+            let mut exprs: Vec<String> = (0..domains).map(|d| self.project.domain_condition_expr(kind, d).to_owned()).collect();
+            let mut changed = false;
+            for d in 0..domains {
+                let name = self.project.geometry.get(d).map(|g| g.name.clone()).unwrap_or_default();
+                let sample = self.features.get(d).map(|f| [f.center.x, f.center.y, f.center.z]);
+                card(ui, pal, |ui| {
+                    ui.label(RichText::new(format!("域 {} · {}", d + 1, name)).size(12.5).strong().color(pal.text));
+                    let (label, unit) = match kind {
+                        PhysicsKind::HeatTransfer => ("热源 Q", "W/m³"),
+                        PhysicsKind::Electrostatics => ("体电荷 ρ", "C/m³"),
+                    };
+                    changed |= expr_field(ui, pal, label, ("domain_src", d), &mut exprs[d], &params, sample, unit, 1.0, "");
+                    ui.label(RichText::new("可使用 x、y、z 与全局参数，例如 Q0*exp(-(x^2+y^2)/(2*Rq^2))。").size(11.0).color(pal.text_faint));
+                });
+            }
+            if changed {
+                for d in 0..domains {
+                    self.project.set_domain_condition(kind, d, exprs[d].clone());
+                }
+                self.solution = None;
+                self.live_convergence.clear();
+                self.invalidate_results();
+            }
+        }
+
+        // Boundaries list
+        ui.add_space(6.0);
+        section_title(ui, pal, "边界条件选择列表");
+        hint_card(ui, pal, "单击 3D 面片或下方列表项均可选择边界，并在视口中高亮联动。");
+        let boundaries = if let Some(p) = &self.preview {
+            p.boundaries.clone()
+        } else {
+            let mut list = Vec::new();
+            for (d, f) in self.features.iter().enumerate() {
+                for bin in 0..6 {
+                    list.push(crate::geometry::BoundaryInfo {
+                        id: boundary_id(d, bin),
+                        domain: d,
+                        bin,
+                        name: crate::geometry::boundary_name(&f.shape, d, bin),
+                        area: 0.0,
+                    });
+                }
+            }
+            list
+        };
+        let mut selected = self.selected_boundary.filter(|id| boundaries.iter().any(|b| b.id == *id));
+        let old_selected = self.selected_boundary;
+        for b in &boundaries {
+            let is_sel = selected == Some(b.id);
+            let (summary, has_bc) = self.bc_summary(b.id);
+            let width = ui.available_width().max(100.0);
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 38.0), egui::Sense::click());
+            let painter = ui.painter();
+            if is_sel {
+                painter.rect_filled(rect, egui::CornerRadius::same(5), pal.accent_dim);
+                painter.rect_stroke(rect.shrink(0.5), egui::CornerRadius::same(5), egui::Stroke::new(1.0, pal.accent), egui::StrokeKind::Inside);
+            } else if response.hovered() {
+                painter.rect_filled(rect, egui::CornerRadius::same(5), pal.hover_bg);
+            }
+            draw_icon(
+                painter,
+                Pos2::new(rect.left() + 15.0, rect.center().y),
+                15.0,
+                Icon::Boundary,
+                if is_sel { pal.highlight } else if has_bc { pal.accent } else { pal.text_faint },
+            );
+            let max_text_w = rect.width() - 32.0 - 68.0;
+            let name_galley = painter.layout(b.name.clone(), egui::FontId::proportional(12.5), pal.text, max_text_w);
+            painter.galley(Pos2::new(rect.left() + 28.0, rect.top() + 4.0), name_galley, pal.text);
+            let sum_color = if has_bc { pal.text_muted } else { pal.text_faint };
+            let sum_galley = painter.layout(summary, egui::FontId::proportional(11.0), sum_color, max_text_w);
+            painter.galley(Pos2::new(rect.left() + 28.0, rect.top() + 20.5), sum_galley, sum_color);
+            painter.text(
+                Pos2::new(rect.right() - 6.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                format!("{:.2} cm²", b.area * 1e4),
+                egui::FontId::proportional(10.8),
+                pal.text_faint,
+            );
+            if response.clicked() {
+                selected = Some(b.id);
+            }
+        }
+        if selected != old_selected {
+            self.selected_boundary = selected;
+            self.selected_domain = selected.map(domain_of_boundary);
+            self.invalidate_results();
+        }
+
+        // Selected boundary editor
+        if let Some(bid) = selected {
+            let info = boundaries.iter().find(|b| b.id == bid).cloned();
+            if let Some(info) = info {
+                ui.add_space(4.0);
+                section_title(ui, pal, &format!("边界条件 · {}", info.name));
+                let sample = self.boundary_sample(bid);
+                match kind {
+                    PhysicsKind::HeatTransfer => self.heat_bc_editor(ui, pal, bid, &params, sample),
+                    PhysicsKind::Electrostatics => self.electro_bc_editor(ui, pal, bid, &params, sample),
+                }
+            }
+        } else {
+            hint_card(ui, pal, "请在上方列表或 3D 视口中选择一个边界，以添加或编辑边界条件。");
+        }
+    }
+
+    fn heat_bc_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        bid: u32,
+        params: &HashMap<String, f64>,
+        sample: Option<[f64; 3]>,
+    ) {
+        let mut drafts: Vec<HeatBc> = self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid).cloned().collect();
+        let next_id = self
+            .project
+            .physics
+            .heat
+            .boundaries
+            .iter()
+            .map(|b| b.id)
+            .chain(self.project.physics.electro.boundaries.iter().map(|b| b.id))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        if drafts.is_empty() {
+            hint_card(ui, pal, "该边界当前为默认条件（绝热，q·n = 0）。可在下方添加固定温度、向内热通量或对流换热。");
+        }
+        let mut changed = false;
+        let mut remove_idx: Option<usize> = None;
+        let mut add_kind: Option<HeatBcKind> = None;
+        for (di, bc) in drafts.iter_mut().enumerate() {
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("边界条件 {}", di + 1)).size(12.5).strong().color(pal.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("移除").size(11.5).color(pal.error)).frame(false)).clicked() {
+                            remove_idx = Some(di);
+                        }
+                    });
+                });
+                let resp = egui::ComboBox::from_id_salt(("hbc_kind", bid, di))
+                    .selected_text(bc.kind.label())
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        let mut c = false;
+                        for k in [HeatBcKind::Temperature, HeatBcKind::HeatFlux, HeatBcKind::Convection] {
+                            if ui.selectable_value(&mut bc.kind, k, k.label()).changed() {
+                                c = true;
+                            }
+                        }
+                        c
+                    });
+                if resp.inner.unwrap_or(false) {
+                    changed = true;
+                }
+                ui.add_space(2.0);
+                match bc.kind {
+                    HeatBcKind::Temperature => {
+                        changed |= expr_field(ui, pal, "温度 T [K]", ("hbc_val", bid, di), &mut bc.value, params, sample, "K", 1.0, "");
+                        ui.label(RichText::new("Dirichlet 条件：该边界节点温度固定为给定值。").size(11.0).color(pal.text_faint));
+                    }
+                    HeatBcKind::HeatFlux => {
+                        changed |= expr_field(ui, pal, "向内热通量 q", ("hbc_val", bid, di), &mut bc.value, params, sample, "W/m²", 1.0, "");
+                        ui.label(RichText::new("正值表示热量流入域内，负值表示流出。").size(11.0).color(pal.text_faint));
+                    }
+                    HeatBcKind::Convection => {
+                        changed |= expr_field(ui, pal, "换热系数 h", ("hbc_h", bid, di), &mut bc.h, params, sample, "W/(m²·K)", 1.0, "");
+                        changed |= expr_field(ui, pal, "环境温度 T∞", ("hbc_tinf", bid, di), &mut bc.t_inf, params, sample, "K", 1.0, "");
+                        ui.label(RichText::new("Robin 条件：向外热流 q_out = h (T − T∞)。").size(11.0).color(pal.text_faint));
+                    }
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("＋ 固定温度").clicked() {
+                add_kind = Some(HeatBcKind::Temperature);
+            }
+            if ui.button("＋ 热通量").clicked() {
+                add_kind = Some(HeatBcKind::HeatFlux);
+            }
+            if ui.button("＋ 对流换热").clicked() {
+                add_kind = Some(HeatBcKind::Convection);
+            }
+        });
+        if let Some(i) = remove_idx {
+            if i < drafts.len() {
+                drafts.remove(i);
+                changed = true;
+            }
+        }
+        if let Some(k) = add_kind {
+            let default_t = if params.contains_key("T_base") { "T_base".to_owned() } else { "293.15".to_owned() };
+            let default_h = if params.contains_key("h_conv") { "h_conv".to_owned() } else { "25".to_owned() };
+            let default_tinf = if params.contains_key("T_amb") { "T_amb".to_owned() } else { "293.15".to_owned() };
+            let (value, h, t_inf) = match k {
+                HeatBcKind::Temperature => (default_t, default_h.clone(), default_tinf.clone()),
+                HeatBcKind::HeatFlux => ("1000".to_owned(), default_h.clone(), default_tinf.clone()),
+                HeatBcKind::Convection => ("0".to_owned(), default_h, default_tinf),
+            };
+            drafts.push(HeatBc { id: next_id, boundary: bid, kind: k, value, h, t_inf });
+            changed = true;
+        }
+        if changed {
+            self.project.physics.heat.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.heat.boundaries.extend(drafts);
+            self.solution = None;
+            self.live_convergence.clear();
+            self.invalidate_results();
+        }
+    }
+
+    fn electro_bc_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        bid: u32,
+        params: &HashMap<String, f64>,
+        sample: Option<[f64; 3]>,
+    ) {
+        let mut drafts: Vec<ElectroBc> = self.project.physics.electro.boundaries.iter().filter(|b| b.boundary == bid).cloned().collect();
+        let next_id = self
+            .project
+            .physics
+            .heat
+            .boundaries
+            .iter()
+            .map(|b| b.id)
+            .chain(self.project.physics.electro.boundaries.iter().map(|b| b.id))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        if drafts.is_empty() {
+            hint_card(ui, pal, "该边界当前为默认条件（零电荷，ε∂V/∂n = 0，绝缘）。可添加接地、固定电势或表面电荷密度。");
+        }
+        let mut changed = false;
+        let mut remove_idx: Option<usize> = None;
+        let mut add_kind: Option<ElectroBcKind> = None;
+        for (di, bc) in drafts.iter_mut().enumerate() {
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("边界条件 {}", di + 1)).size(12.5).strong().color(pal.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("移除").size(11.5).color(pal.error)).frame(false)).clicked() {
+                            remove_idx = Some(di);
+                        }
+                    });
+                });
+                let resp = egui::ComboBox::from_id_salt(("ebc_kind", bid, di))
+                    .selected_text(bc.kind.label())
+                    .width(170.0)
+                    .show_ui(ui, |ui| {
+                        let mut c = false;
+                        for k in [ElectroBcKind::Ground, ElectroBcKind::Potential, ElectroBcKind::SurfaceCharge] {
+                            if ui.selectable_value(&mut bc.kind, k, k.label()).changed() {
+                                c = true;
+                            }
+                        }
+                        c
+                    });
+                if resp.inner.unwrap_or(false) {
+                    changed = true;
+                }
+                ui.add_space(2.0);
+                match bc.kind {
+                    ElectroBcKind::Ground => {
+                        ui.label(RichText::new("Dirichlet 条件：V = 0 V。").size(11.5).color(pal.text_muted));
+                    }
+                    ElectroBcKind::Potential => {
+                        changed |= expr_field(ui, pal, "电势 V [V]", ("ebc_val", bid, di), &mut bc.value, params, sample, "V", 1.0, "");
+                        ui.label(RichText::new("Dirichlet 条件：该边界节点电势固定为给定值。").size(11.0).color(pal.text_faint));
+                    }
+                    ElectroBcKind::SurfaceCharge => {
+                        changed |= expr_field(ui, pal, "表面电荷 σ", ("ebc_val", bid, di), &mut bc.value, params, sample, "C/m²", 1.0, "");
+                        ui.label(RichText::new("Neumann 条件：D·n = σ（ε∂V/∂n = −σ）。").size(11.0).color(pal.text_faint));
+                    }
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("＋ 接地").clicked() {
+                add_kind = Some(ElectroBcKind::Ground);
+            }
+            if ui.button("＋ 固定电势").clicked() {
+                add_kind = Some(ElectroBcKind::Potential);
+            }
+            if ui.button("＋ 表面电荷").clicked() {
+                add_kind = Some(ElectroBcKind::SurfaceCharge);
+            }
+        });
+        if let Some(i) = remove_idx {
+            if i < drafts.len() {
+                drafts.remove(i);
+                changed = true;
+            }
+        }
+        if let Some(k) = add_kind {
+            let value = match k {
+                ElectroBcKind::Ground => "0".to_owned(),
+                ElectroBcKind::Potential => if params.contains_key("V0") { "V0".to_owned() } else { "10".to_owned() },
+                ElectroBcKind::SurfaceCharge => "1e-6".to_owned(),
+            };
+            drafts.push(ElectroBc { id: next_id, boundary: bid, kind: k, value });
+            changed = true;
+        }
+        if changed {
+            self.project.physics.electro.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.electro.boundaries.extend(drafts);
+            self.solution = None;
+            self.live_convergence.clear();
+            self.invalidate_results();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Results
+    // -----------------------------------------------------------------------
+
+    fn settings_results(&mut self, ui: &mut egui::Ui, pal: &Palette, view: ResultView) {
+        let mut switch_view: Option<ResultView> = None;
+        ui.horizontal_wrapped(|ui| {
+            for (v, label) in [
+                (ResultView::Surface, "表面云图"),
+                (ResultView::Slice, "剖切面"),
+                (ResultView::Probes, "点探针"),
+                (ResultView::CutLine, "剖线图"),
+            ] {
+                if pill_button(ui, pal, label, view == v, true).clicked() {
+                    switch_view = Some(v);
+                }
+            }
+        });
+        if let Some(v) = switch_view {
+            self.select_node(Selection::Results(v), RibbonTab::Results);
+            return;
+        }
+        if self.active_case().is_none() {
+            hint_card(ui, pal, "尚无计算结果：请先点击“计算”运行内置有限元求解器，或在“研究”中配置外部求解器。");
+        }
+        // Sweep case selector
+        let mut new_case: Option<usize> = None;
+        if let Some(sol) = &self.solution {
+            if sol.cases.len() > 1 {
+                let labels: Vec<String> = sol.cases.iter().map(|c| c.case_label.clone()).collect();
+                let cur = sol.active_case.min(labels.len() - 1);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("工况").size(12.5).color(pal.text_muted));
+                    egui::ComboBox::from_id_salt("result_case_combo")
+                        .selected_text(labels.get(cur).cloned().unwrap_or_default())
+                        .width(170.0)
+                        .show_ui(ui, |ui| {
+                            for (i, label) in labels.iter().enumerate() {
+                                if ui.selectable_label(i == cur, label).clicked() {
+                                    new_case = Some(i);
+                                }
+                            }
+                        });
+                });
+            }
+        }
+        if let Some(i) = new_case {
+            if let Some(sol) = &mut self.solution {
+                sol.active_case = i;
+            }
+            self.project.results.active_case = i;
+            self.invalidate_results();
+        }
+
+        match view {
+            ResultView::Surface => {
+                self.results_display_section(ui, pal);
+                self.results_clip_section(ui, pal);
+                self.results_probes_section(ui, pal);
+                self.results_cut_section(ui, pal);
+                self.results_export_section(ui, pal);
+            }
+            ResultView::Slice => {
+                self.results_clip_section(ui, pal);
+                self.results_display_section(ui, pal);
+                self.results_probes_section(ui, pal);
+                self.results_cut_section(ui, pal);
+                self.results_export_section(ui, pal);
+            }
+            ResultView::Probes => {
+                self.results_probes_section(ui, pal);
+                self.results_display_section(ui, pal);
+                self.results_clip_section(ui, pal);
+                self.results_cut_section(ui, pal);
+                self.results_export_section(ui, pal);
+            }
+            ResultView::CutLine => {
+                self.results_cut_section(ui, pal);
+                self.results_display_section(ui, pal);
+                self.results_clip_section(ui, pal);
+                self.results_probes_section(ui, pal);
+                self.results_export_section(ui, pal);
+            }
+        }
+    }
+
+    fn results_display_section(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.add_space(4.0);
+        section_title(ui, pal, "绘图与色带");
+        let mut new_mode: Option<DisplayMode> = None;
+        ui.horizontal_wrapped(|ui| {
+            for (m, label) in [
+                (DisplayMode::SurfaceContour, "表面云图"),
+                (DisplayMode::SliceContour, "剖切面云图"),
+                (DisplayMode::Geometry, "几何视图"),
+            ] {
+                if pill_button(ui, pal, label, self.project.results.mode == m, true).clicked() {
+                    new_mode = Some(m);
+                }
+            }
+        });
+        if let Some(m) = new_mode {
+            if m != self.project.results.mode {
+                self.project.results.mode = m;
+                if m == DisplayMode::SliceContour {
+                    self.project.results.clip_enabled = true;
+                    self.project.results.clip_show_slice = true;
+                    self.selection = Selection::Results(ResultView::Slice);
+                } else if m == DisplayMode::SurfaceContour {
+                    self.selection = Selection::Results(ResultView::Surface);
+                }
+                if m != DisplayMode::Geometry && self.solution.is_none() {
+                    self.push_log(LogLevel::Warn, "尚无计算结果，视口仍显示几何。请先点击“计算”。");
+                }
+                self.invalidate_results();
+            }
+        }
+        if let Some(c) = self.active_case().cloned() {
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(c.result.label_with_unit()).size(13.0).strong().color(pal.text));
+                    if c.stats.external {
+                        badge(ui, pal, "外部求解", pal.highlight);
+                    }
+                    if self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false) {
+                        badge(ui, pal, &c.case_label, pal.accent);
+                    }
+                });
+                ui.add_space(2.0);
+                egui::Grid::new("result_stats_grid").num_columns(2).spacing(Vec2::new(10.0, 3.0)).show(ui, |ui| {
+                    let rows = [
+                        ("最小值".to_owned(), format!("{} {}", fmt_smart(c.result.min), c.result.unit)),
+                        ("最大值".to_owned(), format!("{} {}", fmt_smart(c.result.max), c.result.unit)),
+                        ("平均值".to_owned(), format!("{} {}", fmt_smart(c.result.avg), c.result.unit)),
+                        ("CG 迭代".to_owned(), format!("{}", c.stats.iterations)),
+                        ("相对残差".to_owned(), format!("{:.2e}", c.stats.final_rel_residual)),
+                    ];
+                    for (k, v) in rows {
+                        ui.label(RichText::new(k).size(12.0).color(pal.text_muted));
+                        ui.label(RichText::new(v).size(12.0).color(pal.text));
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+        ui.add_space(3.0);
+        ui.label(RichText::new("色带 (Colormap)").size(12.0).color(pal.text_muted));
+        let mut new_cm: Option<ColormapKind> = None;
+        for cm in ColormapKind::ALL {
+            let selected = self.project.results.colormap == cm;
+            ui.horizontal(|ui| {
+                if pill_button(ui, pal, cm.label(), selected, true).clicked() {
+                    new_cm = Some(cm);
+                }
+                colormap_preview(ui, cm, 130.0, 15.0);
+            });
+        }
+        if let Some(cm) = new_cm {
+            self.project.results.colormap = cm;
+            self.invalidate_results();
+        }
+        let mut colorbar = self.project.results.colorbar;
+        if ui.checkbox(&mut colorbar, "显示 Colorbar 图例").changed() {
+            self.project.results.colorbar = colorbar;
+            self.invalidate_results();
+        }
+        let mut wire = self.project.mesh.show_wireframe;
+        if ui.checkbox(&mut wire, "在云图上叠加线框").changed() {
+            self.project.mesh.show_wireframe = wire;
+            self.invalidate_results();
+        }
+    }
+
+    fn results_clip_section(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.add_space(4.0);
+        section_title(ui, pal, "剖切平面 (Clip Plane)");
+        let mut enabled = self.project.results.clip_enabled;
+        if ui.checkbox(&mut enabled, "启用剖切平面").changed() {
+            self.project.results.clip_enabled = enabled;
+            if !enabled && self.project.results.mode == DisplayMode::SliceContour {
+                self.project.results.mode = DisplayMode::SurfaceContour;
+                self.selection = Selection::Results(ResultView::Surface);
+            }
+            self.invalidate_results();
+        }
+        let axis = self.project.results.clip_axis;
+        let mut new_axis: Option<ClipAxis> = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("剖切轴").size(12.5).color(pal.text_muted));
+            for a in [ClipAxis::X, ClipAxis::Y, ClipAxis::Z] {
+                if pill_button(ui, pal, a.label(), axis == a, true).clicked() {
+                    new_axis = Some(a);
+                }
+            }
+        });
+        if let Some(a) = new_axis {
+            self.project.results.clip_axis = a;
+            self.invalidate_results();
+        }
+        let mut offset = self.project.results.clip_offset;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("剖切位置").size(12.5).color(pal.text_muted));
+            let resp = ui.add(egui::Slider::new(&mut offset, -1.0..=1.0).show_value(false));
+            if resp.changed() {
+                self.project.results.clip_offset = offset;
+                self.invalidate_results();
+            }
+        });
+        let bbox = self.active_bbox();
+        let coord_text = if bbox.is_empty() {
+            "—".to_owned()
+        } else {
+            let coord = slice_plane_coord(bbox, self.project.results.clip_axis, self.project.results.clip_offset);
+            format!("{} = {} m（相对包围盒 {:+.0}%）", self.project.results.clip_axis.label(), fmt_smart(coord), self.project.results.clip_offset * 100.0)
+        };
+        ui.label(RichText::new(coord_text).size(11.5).color(pal.text_muted));
+        let mut show_slice = self.project.results.clip_show_slice;
+        if ui.checkbox(&mut show_slice, "显示剖切面云图").changed() {
+            self.project.results.clip_show_slice = show_slice;
+            self.invalidate_results();
+        }
+        if ui.button("以剖切面云图显示").clicked() {
+            self.project.results.mode = DisplayMode::SliceContour;
+            self.project.results.clip_enabled = true;
+            self.project.results.clip_show_slice = true;
+            self.selection = Selection::Results(ResultView::Slice);
+            self.invalidate_results();
+        }
+        ui.label(RichText::new("也可在 3D 视口底部拖动“剖切位置”滑块；裁剪方向自动朝向相机一侧，便于观察内部截面。").size(11.0).color(pal.text_faint));
+    }
+
+    fn results_probes_section(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.add_space(4.0);
+        section_title(ui, pal, "点探针");
+        let evals = self.probes.clone();
+        let (unit, field_name) = self
+            .active_case()
+            .map(|c| (c.result.unit.clone(), c.result.field_name.clone()))
+            .unwrap_or_else(|| (self.project.physics.kind.unit().to_owned(), self.project.physics.kind.field_name().to_owned()));
+        let mut changed = false;
+        let mut remove_idx: Option<usize> = None;
+        let mut add_clicked = false;
+        let n = self.project.results.probes.len();
+        for i in 0..n {
+            card(ui, pal, |ui| {
+                let probe = &mut self.project.results.probes[i];
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut probe.name)
+                            .id_salt(("probe_name", i))
+                            .font(egui::FontId::proportional(12.5))
+                            .desired_width(140.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                    changed |= resp.changed();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("×").size(13.0).color(pal.text_muted)).frame(false)).on_hover_text("删除探针").clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    for (axis, field) in [("x", &mut probe.x), ("y", &mut probe.y), ("z", &mut probe.z)] {
+                        ui.label(RichText::new(axis).size(12.0).color(pal.text_muted));
+                        let resp = expr_edit(ui, pal, ("probe_coord", i, axis), field, 54.0);
+                        changed |= resp.changed();
+                    }
+                });
+                if let Some(ev) = evals.get(i) {
+                    if let Some(v) = ev.value {
+                        ui.label(RichText::new(format!("{} = {} {}", field_name, fmt_smart(v), unit)).size(12.5).strong().color(pal.accent));
+                    } else if let Some(msg) = &ev.message {
+                        let color = if msg.contains("尚未") { pal.text_faint } else { pal.warning };
+                        ui.label(RichText::new(msg).size(11.5).color(color));
+                    }
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui.button("＋ 添加探针").clicked() {
+                add_clicked = true;
+            }
+            ui.label(RichText::new("坐标为表达式，例如 0, 0, H").size(11.0).color(pal.text_faint));
+        });
+        if let Some(i) = remove_idx {
+            if i < self.project.results.probes.len() {
+                self.project.results.probes.remove(i);
+                changed = true;
+            }
+        }
+        if add_clicked {
+            let b = self.active_bbox();
+            let c = if b.is_empty() { [0.0, 0.0, 0.0] } else { let cc = b.center(); [cc.x, cc.y, cc.z] };
+            let n = self.project.results.probes.len() + 1;
+            self.project.results.probes.push(ProbeDef {
+                name: format!("探针 {n}"),
+                x: fmt_expr_num(c[0]),
+                y: fmt_expr_num(c[1]),
+                z: fmt_expr_num(c[2]),
+            });
+            changed = true;
+        }
+        if changed {
+            self.refresh_result_cache();
+        }
+    }
+
+    fn results_cut_section(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.add_space(4.0);
+        section_title(ui, pal, "1D 剖线");
+        let params = self.params.clone();
+        let mut changed = false;
+        card(ui, pal, |ui| {
+            let def = &mut self.project.results.cut_line;
+            ui.label(RichText::new("起点 (x, y, z)").size(11.5).color(pal.text_muted));
+            changed |= expr_field(ui, pal, "起点 X", "cut_sx", &mut def.start[0], &params, None, "m", 1000.0, "mm");
+            changed |= expr_field(ui, pal, "起点 Y", "cut_sy", &mut def.start[1], &params, None, "m", 1000.0, "mm");
+            changed |= expr_field(ui, pal, "起点 Z", "cut_sz", &mut def.start[2], &params, None, "m", 1000.0, "mm");
+            ui.label(RichText::new("终点 (x, y, z)").size(11.5).color(pal.text_muted));
+            changed |= expr_field(ui, pal, "终点 X", "cut_ex", &mut def.end[0], &params, None, "m", 1000.0, "mm");
+            changed |= expr_field(ui, pal, "终点 Y", "cut_ey", &mut def.end[1], &params, None, "m", 1000.0, "mm");
+            changed |= expr_field(ui, pal, "终点 Z", "cut_ez", &mut def.end[2], &params, None, "m", 1000.0, "mm");
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
+                ui.painter().text(Pos2::new(r.left(), r.center().y), egui::Align2::LEFT_CENTER, "采样点数", egui::FontId::proportional(12.5), pal.text_muted);
+                if ui.add(egui::DragValue::new(&mut def.samples).range(2..=1000).speed(1)).changed() {
+                    changed = true;
+                }
+            });
+        });
+        if changed {
+            self.refresh_result_cache();
+        }
+        let cut = self.cut_line.clone();
+        let unit = self.active_case().map(|c| c.result.unit.clone()).unwrap_or_else(|| self.project.physics.kind.unit().to_owned());
+        card(ui, pal, |ui| {
+            if let Some(msg) = &cut.message {
+                ui.label(RichText::new(msg).size(12.0).color(pal.text_muted));
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "剖线长度 {} m · {} 点 · 范围 {} … {} {}",
+                        fmt_smart(cut.length),
+                        cut.points.len(),
+                        fmt_smart(cut.min.unwrap_or(f64::NAN)),
+                        fmt_smart(cut.max.unwrap_or(f64::NAN)),
+                        unit
+                    ))
+                    .size(12.0)
+                    .color(pal.text_muted),
+                );
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("打开剖线 / 扫描图").clicked() {
+                self.selection = Selection::Results(ResultView::CutLine);
+                self.focus_dock_tab(DockTab::Plots);
+            }
+            if ui.button("导出剖线 CSV").clicked() {
+                self.action_export_cutline_csv();
+            }
+        });
+        ui.label(RichText::new("剖线沿线段等间距采样，使用四面体线性插值得到场值；位于几何域外的采样点会被忽略。").size(11.0).color(pal.text_faint));
+    }
+
+    fn results_export_section(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.add_space(4.0);
+        section_title(ui, pal, "导出结果");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("导出 CSV（节点场）").clicked() {
+                self.action_export_csv();
+            }
+            if ui.button("导出 VTK").clicked() {
+                self.action_export_vtk();
+            }
+            if ui.button("导出剖线 CSV").clicked() {
+                self.action_export_cutline_csv();
+            }
+        });
+        hint_card(ui, pal, "CSV 包含节点坐标与场值；VTK 为 legacy ASCII UNSTRUCTURED_GRID（4 节点四面体，单元类型 10），可在 ParaView 中直接打开。");
+    }
+
+    pub(super) fn action_export_cutline_csv(&mut self) {
+        let unit = self.active_case().map(|c| c.result.unit.clone()).unwrap_or_else(|| self.project.physics.kind.unit().to_owned());
+        if self.cut_line.points.is_empty() {
+            self.push_log(LogLevel::Error, "导出剖线 CSV 失败：当前没有可用的剖线数据，请先完成求解并检查剖线位置");
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("cutline.csv").save_file() else {
+            return;
+        };
+        match export_cutline_csv(&path, &self.cut_line, &unit) {
+            Ok(()) => self.push_log(LogLevel::Success, format!("已导出剖线 CSV: {}", path.display())),
+            Err(e) => self.push_log(LogLevel::Error, format!("导出剖线 CSV 失败: {e}")),
+        }
+    }
+}
+
+fn example_solver_path() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    candidates.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("external").join("example_solver.py"));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("external").join("example_solver.py"));
+        candidates.push(cwd.join("..").join("external").join("example_solver.py"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("external").join("example_solver.py"));
+            candidates.push(dir.join("..").join("external").join("example_solver.py"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn show_eval(text: &str, params: &HashMap<String, f64>) -> String {
+    match eval_spatial(text, params, None) {
+        Ok(v) => format!("{} m", fmt_smart(v)),
+        Err(_) => "错误".to_owned(),
+    }
+}
+
+fn v_title(v: ResultView) -> &'static str {
+    match v {
+        ResultView::Surface => "3D 表面云图",
+        ResultView::Slice => "剖切面云图",
+        ResultView::Probes => "点探针",
+        ResultView::CutLine => "1D 剖线图",
+    }
+}

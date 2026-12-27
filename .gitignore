@@ -1,0 +1,15 @@
+# Build output
+/target
+
+# Local screenshots and debug dumps
+/shots
+
+# Internal analysis records (not published in this repository)
+/MECHANICS.md
+/mechanics.json
+
+# Python bytecode
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

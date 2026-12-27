@@ -1,0 +1,772 @@
+//! Model Builder tree panel (left dock).
+
+use super::widgets::{draw_icon, panel_header, with_alpha, Icon};
+use super::*;
+use crate::geometry::Shape;
+use crate::model::GeometryKind;
+use crate::theme::Palette;
+
+struct RowOut {
+    clicked: bool,
+    arrow_clicked: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tree_row(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    depth: usize,
+    icon: Icon,
+    icon_color: Color32,
+    label: &str,
+    selected: bool,
+    expandable: Option<bool>,
+    badge: Option<(&str, Color32)>,
+    right_text: Option<&str>,
+) -> RowOut {
+    let width = ui.available_width().max(80.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 27.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+
+    // Faint indentation guides connect children to their parent branch.
+    for k in 0..depth {
+        let gx = rect.left() + 6.0 + k as f32 * 15.0 + 7.5;
+        painter.line_segment(
+            [Pos2::new(gx, rect.top() + 1.0), Pos2::new(gx, rect.bottom() - 1.0)],
+            egui::Stroke::new(1.0, with_alpha(pal.stroke_strong, 80)),
+        );
+    }
+
+    if selected {
+        painter.rect_filled(rect, egui::CornerRadius::same(6), pal.accent_dim);
+        painter.rect_stroke(
+            rect.shrink(0.5),
+            egui::CornerRadius::same(6),
+            egui::Stroke::new(1.0, with_alpha(pal.accent, 0x66)),
+            egui::StrokeKind::Inside,
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_size(Pos2::new(rect.left() + 1.0, rect.top() + 4.0), Vec2::new(3.0, rect.height() - 8.0)),
+            egui::CornerRadius::same(2),
+            pal.accent,
+        );
+    } else if hovered {
+        painter.rect_filled(rect, egui::CornerRadius::same(6), pal.hover_bg);
+    }
+
+    let mut x = rect.left() + 6.0 + depth as f32 * 15.0;
+    let mut arrow_rect = egui::Rect::NOTHING;
+    if let Some(expanded) = expandable {
+        arrow_rect = egui::Rect::from_center_size(Pos2::new(x + 7.5, rect.center().y), Vec2::new(17.0, 22.0));
+        let c = arrow_rect.center();
+        let ac = if hovered || selected { pal.accent } else { pal.text_muted };
+        let astroke = egui::Stroke::new(1.7, ac);
+        if expanded {
+            painter.add(egui::Shape::line(vec![Pos2::new(c.x - 3.4, c.y - 1.7), Pos2::new(c.x, c.y + 1.9), Pos2::new(c.x + 3.4, c.y - 1.7)], astroke));
+        } else {
+            painter.add(egui::Shape::line(vec![Pos2::new(c.x - 1.7, c.y - 3.4), Pos2::new(c.x + 1.9, c.y), Pos2::new(c.x - 1.7, c.y + 3.4)], astroke));
+        }
+        x += 17.0;
+    }
+
+    // Soft tinted icon tile gives every node a crisp anchor.
+    let tile = egui::Rect::from_center_size(Pos2::new(x + 9.5, rect.center().y), Vec2::splat(19.0));
+    let tile_alpha = if selected || depth == 0 { 0x33 } else { 0x22 };
+    painter.rect_filled(tile, egui::CornerRadius::same(5), with_alpha(icon_color, tile_alpha));
+    draw_icon(painter, tile.center(), 13.5, icon, icon_color);
+    x += 24.0;
+
+    // Right-side badge / secondary text.
+    let mut right_x = rect.right() - 6.0;
+    if let Some((btext, bcolor)) = badge {
+        let w = (btext.chars().map(|c| if c.is_ascii() { 6.2 } else { 11.2 }).sum::<f32>() + 14.0).min(rect.width() * 0.42);
+        let brect = egui::Rect::from_min_max(Pos2::new(right_x - w, rect.center().y - 9.0), Pos2::new(right_x, rect.center().y + 9.0));
+        painter.rect_filled(brect, egui::CornerRadius::same(9), pal.panel_alt);
+        painter.rect_stroke(
+            brect.shrink(0.5),
+            egui::CornerRadius::same(9),
+            egui::Stroke::new(1.0, with_alpha(bcolor, 46)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(brect.center(), egui::Align2::CENTER_CENTER, btext, egui::FontId::proportional(10.8), bcolor);
+        right_x -= w + 5.0;
+    }
+    if let Some(rt) = right_text {
+        let w = (rt.chars().map(|c| if c.is_ascii() { 6.2 } else { 11.0 }).sum::<f32>()).min(rect.width() * 0.35);
+        painter.text(
+            Pos2::new(right_x, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            rt,
+            egui::FontId::proportional(10.8),
+            pal.text_faint,
+        );
+        right_x -= w + 5.0;
+    }
+
+    // Label (clipped to available room).
+    let label_color = pal.text;
+    let max_w = (right_x - x - 4.0).max(20.0);
+    let galley = painter.layout(label.to_owned(), egui::FontId::proportional(13.2), label_color, max_w);
+    let text_pos = Pos2::new(x, rect.center().y - galley.size().y * 0.5);
+    painter.galley(text_pos, galley, label_color);
+
+    let mut out = RowOut { clicked: false, arrow_clicked: false };
+    if response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            if expandable.is_some() && arrow_rect.expand(5.0).contains(pos) {
+                out.arrow_clicked = true;
+            } else {
+                out.clicked = true;
+            }
+        } else {
+            out.clicked = true;
+        }
+    }
+    out
+}
+
+fn is_expanded(expanded: &HashSet<String>, key: &str) -> bool {
+    expanded.contains(key)
+}
+
+/// Compact text+icon control used by the Model Builder toolbar.
+fn tree_tool_button(ui: &mut egui::Ui, pal: &Palette, icon: Icon, label: &str, tip: &str) -> bool {
+    let text_w = label.chars().map(|c| if c.is_ascii() { 6.8 } else { 11.8 }).sum::<f32>();
+    let size = Vec2::new(text_w + 30.0, 22.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().rect_filled(rect, egui::CornerRadius::same(5), pal.hover_bg);
+        ui.painter().rect_stroke(rect.shrink(0.5), egui::CornerRadius::same(5), egui::Stroke::new(1.0, with_alpha(pal.accent, 0x66)), egui::StrokeKind::Inside);
+    }
+    draw_icon(ui.painter(), Pos2::new(rect.left() + 13.0, rect.center().y), 12.5, icon, if hovered { pal.accent } else { pal.text_muted });
+    ui.painter().text(
+        Pos2::new(rect.left() + 23.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(11.2),
+        if hovered { pal.text } else { pal.text_muted },
+    );
+    response.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn tree_divider(ui: &mut egui::Ui, pal: &Palette) {
+    ui.add_space(4.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, with_alpha(pal.stroke_strong, 90));
+    ui.add_space(4.0);
+}
+
+impl WorkbenchApp {
+    pub(super) fn ui_model_builder(&mut self, ui: &mut egui::Ui) {
+        let pal = self.pal;
+        let domains = self.project.geometry.len();
+        egui::Frame::new()
+            .fill(pal.panel_bg)
+            .inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 8 })
+            .show(ui, |ui| {
+                panel_header(ui, &pal, Icon::Component, "模型开发器", Some(&format!("{domains} 个域")));
+                let mut expand_all = false;
+                let mut collapse_all = false;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("工作流").size(11.0).color(pal.text_faint));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if tree_tool_button(ui, &pal, Icon::CollapseAll, "折叠", "折叠全部节点") {
+                            collapse_all = true;
+                        }
+                        if tree_tool_button(ui, &pal, Icon::ExpandAll, "展开", "展开全部节点") {
+                            expand_all = true;
+                        }
+                    });
+                });
+                let (toolbar_sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().rect_filled(toolbar_sep, 0.0, pal.stroke);
+                ui.add_space(5.0);
+                // Real COMSOL Model Builder has a "Filter Text" input above the
+                // tree; typing shows only matching nodes.
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(Vec2::new(14.0, 22.0), egui::Sense::hover());
+                    draw_icon(ui.painter(), ir.center(), 12.0, Icon::Search, pal.text_faint);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tree_filter)
+                            .id_salt("tree_filter_edit")
+                            .font(egui::FontId::proportional(12.2))
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg)
+                            .hint_text(RichText::new("筛选文本").size(12.0).color(pal.text_faint))
+                            .desired_width((ui.available_width() - 2.0).max(40.0)),
+                    );
+                });
+                ui.add_space(4.0);
+                if expand_all {
+                    for k in ["global", "component", "geometry", "materials", "physics", "study", "results"] {
+                        self.expanded.insert(k.to_owned());
+                    }
+                }
+                if collapse_all {
+                    self.expanded.clear();
+                }
+                let filtering = !self.tree_filter.trim().is_empty();
+                let avail_h = ui.available_height();
+                let scroll_h = (avail_h - 88.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("model_tree_scroll")
+                    .auto_shrink([false, false])
+                    .max_height(scroll_h)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        if filtering {
+                            self.tree_filtered(ui, &pal);
+                        } else {
+                            self.tree_contents(ui, &pal);
+                        }
+                        ui.add_space(8.0);
+                    });
+                ui.add_space(4.0);
+                self.tree_footer(ui, &pal);
+            });
+    }
+
+    fn tree_footer(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, pal.stroke);
+        ui.add_space(6.0);
+        let state_color = if self.solving { pal.warning } else if self.solution.is_some() { pal.success } else { pal.text_faint };
+        egui::Frame::new()
+            .fill(pal.card_bg)
+            .stroke(egui::Stroke::new(1.0, pal.stroke))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin { left: 10, right: 10, top: 8, bottom: 8 })
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(Vec2::new(13.0, 18.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 5.2, with_alpha(state_color, 0x33));
+                    ui.painter().circle_filled(dot.center(), 2.8, state_color);
+                    let status = if self.solving {
+                        if self.solve_is_external { "外部求解器运行中…".to_owned() } else { format!("求解中… 迭代 {}", self.live_iter) }
+                    } else if let Some(sol) = &self.solution {
+                        if sol.cases.len() > 1 { format!("已完成 · {} 个工况", sol.cases.len()) } else if sol.external { "外部求解结果已载入".to_owned() } else { "已求解 · 云图可用".to_owned() }
+                    } else {
+                        "尚未求解".to_owned()
+                    };
+                    ui.label(RichText::new(status).size(12.2).strong().color(pal.text));
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("物理场: {}", self.project.physics.kind.short_label())).size(11.5).color(pal.text_muted));
+                    ui.label(RichText::new("·").size(11.5).color(pal.text_faint));
+                    let mesh_text = match &self.mesh {
+                        Some(m) if self.mesh_stale => format!("网格 {} 节点（需重建）", m.nodes.len()),
+                        Some(m) => format!("网格 {} 节点", m.nodes.len()),
+                        None => "网格未生成".to_owned(),
+                    };
+                    ui.label(RichText::new(mesh_text).size(11.5).color(pal.text_muted));
+                });
+                if self.solving {
+                    let frac = if self.live_max_iter > 0 {
+                        (self.live_iter as f32 / self.live_max_iter as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let (track, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), egui::Sense::hover());
+                    ui.painter().rect_filled(track, egui::CornerRadius::same(2), pal.panel_alt);
+                    let fill_w = (track.width() * frac).max(3.0);
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(track.min, Vec2::new(fill_w, track.height())),
+                        egui::CornerRadius::same(2),
+                        pal.accent,
+                    );
+                }
+            });
+    }
+
+    fn tree_contents(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        // ---------------- 全局定义 ----------------
+        let global_open = is_expanded(&self.expanded, "global");
+        let out = tree_row(ui, pal, 0, Icon::Folder, pal.cat_blue, "全局定义", false, Some(global_open), None, None);
+        if out.arrow_clicked || out.clicked {
+            toggle_set(&mut self.expanded, "global");
+        }
+        if global_open {
+            let param_badge = format!("{}", self.project.parameters.len());
+            let out = tree_row(
+                ui,
+                pal,
+                1,
+                Icon::Sigma,
+                pal.cat_blue,
+                "参数 1",
+                self.selection == Selection::Parameters,
+                None,
+                Some((&param_badge, pal.text_muted)),
+                None,
+            );
+            if out.clicked {
+                self.select_node(Selection::Parameters, RibbonTab::Definitions);
+            }
+            let out = tree_row(
+                ui,
+                pal,
+                1,
+                Icon::Library,
+                pal.cat_amber,
+                "材料库",
+                self.selection == Selection::MaterialLibrary,
+                None,
+                Some(("6 种", pal.text_muted)),
+                None,
+            );
+            if out.clicked {
+                self.select_node(Selection::MaterialLibrary, RibbonTab::Materials);
+            }
+        }
+
+        tree_divider(ui, pal);
+        // ---------------- 组件 1 ----------------
+        let comp_open = is_expanded(&self.expanded, "component");
+        let out = tree_row(ui, pal, 0, Icon::Component, pal.cat_blue, "组件 1 (comp1)", false, Some(comp_open), None, None);
+        if out.arrow_clicked || out.clicked {
+            toggle_set(&mut self.expanded, "component");
+        }
+        if !comp_open {
+            self.tree_research_results(ui, pal);
+            return;
+        }
+
+        // 几何
+        let geom_open = is_expanded(&self.expanded, "geometry");
+        let geom_badge = format!("{} 个域", self.project.geometry.len());
+        let out = tree_row(
+            ui,
+            pal,
+            1,
+            Icon::Cube,
+            pal.cat_orange,
+            "几何 1",
+            self.selection == Selection::Geometry,
+            Some(geom_open),
+            Some((&geom_badge, pal.text_muted)),
+            None,
+        );
+        if out.arrow_clicked {
+            toggle_set(&mut self.expanded, "geometry");
+        } else if out.clicked {
+            self.expanded.insert("geometry".into());
+            self.select_node(Selection::Geometry, RibbonTab::Geometry);
+        }
+        if geom_open {
+            let n = self.project.geometry.len();
+            for i in 0..n {
+                let (name, icon) = {
+                    let g = &self.project.geometry[i];
+                    let icon = match g.kind {
+                        GeometryKind::Box { .. } => Icon::Cube,
+                        GeometryKind::Cylinder { .. } => Icon::Cylinder,
+                        GeometryKind::Sphere { .. } => Icon::Sphere,
+                        GeometryKind::Imported { .. } => Icon::Import,
+                    };
+                    (g.name.clone(), icon)
+                };
+                let mat_name = self
+                    .project
+                    .geometry
+                    .get(i)
+                    .and_then(|g| self.project.materials.get(g.material))
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default();
+                let out = tree_row(
+                    ui,
+                    pal,
+                    2,
+                    icon,
+                    pal.cat_orange,
+                    &name,
+                    self.selection == Selection::GeometryFeature(i),
+                    None,
+                    None,
+                    Some(&mat_name),
+                );
+                if out.clicked {
+                    self.selected_domain = Some(i);
+                    self.select_node(Selection::GeometryFeature(i), RibbonTab::Geometry);
+                }
+            }
+            if n == 0 {
+                let out = tree_row(ui, pal, 2, Icon::Add, pal.text_faint, "添加图元（几何为空）", false, None, None, None);
+                if out.clicked {
+                    self.select_node(Selection::Geometry, RibbonTab::Geometry);
+                }
+            }
+        }
+
+        // 材料
+        let mats_open = is_expanded(&self.expanded, "materials");
+        let mat_badge = format!("{} 种", self.project.materials.len());
+        let out = tree_row(
+            ui,
+            pal,
+            1,
+            Icon::Material,
+            pal.cat_amber,
+            "材料",
+            self.selection == Selection::Materials,
+            Some(mats_open),
+            Some((&mat_badge, pal.text_muted)),
+            None,
+        );
+        if out.arrow_clicked {
+            toggle_set(&mut self.expanded, "materials");
+        } else if out.clicked {
+            self.expanded.insert("materials".into());
+            self.select_node(Selection::Materials, RibbonTab::Materials);
+        }
+        if mats_open {
+            let mats: Vec<(String, bool)> = self
+                .project
+                .materials
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    let used = self.project.geometry.iter().any(|g| g.material == i);
+                    (m.name.clone(), used)
+                })
+                .collect();
+            for (i, (name, used)) in mats.into_iter().enumerate() {
+                let out = tree_row(
+                    ui,
+                    pal,
+                    2,
+                    Icon::Material,
+                    if used { pal.cat_amber } else { pal.text_faint },
+                    &name,
+                    false,
+                    None,
+                    if used { Some(("已指派", pal.success)) } else { None },
+                    None,
+                );
+                if out.clicked {
+                    self.select_node(Selection::Materials, RibbonTab::Materials);
+                    let _ = i;
+                }
+            }
+        }
+
+        // 物理场
+        let phys_open = is_expanded(&self.expanded, "physics");
+        let kind = self.project.physics.kind;
+        let phys_icon = match kind {
+            PhysicsKind::HeatTransfer => Icon::Heat,
+            PhysicsKind::Electrostatics => Icon::Bolt,
+        };
+        let phys_color = match kind {
+            PhysicsKind::HeatTransfer => pal.cat_amber,
+            PhysicsKind::Electrostatics => pal.cat_blue,
+        };
+        let phys_badge = if self.solution_active() { Some(("已求解", pal.success)) } else { None };
+        let phys_label = format!(
+            "{} ({})",
+            kind.short_label(),
+            match kind {
+                PhysicsKind::HeatTransfer => "ht",
+                PhysicsKind::Electrostatics => "es",
+            }
+        );
+        let out = tree_row(
+            ui,
+            pal,
+            1,
+            phys_icon,
+            phys_color,
+            &phys_label,
+            self.selection == Selection::Physics,
+            Some(phys_open),
+            phys_badge,
+            None,
+        );
+        if out.arrow_clicked {
+            toggle_set(&mut self.expanded, "physics");
+        } else if out.clicked {
+            self.expanded.insert("physics".into());
+            self.select_node(Selection::Physics, RibbonTab::Physics);
+        }
+        if phys_open {
+            let domain_count = self.project.geometry.len();
+            let out = tree_row(
+                ui,
+                pal,
+                2,
+                Icon::Sigma,
+                pal.cat_blue,
+                "域条件 1",
+                false,
+                None,
+                Some((&format!("{domain_count}"), pal.text_muted)),
+                None,
+            );
+            if out.clicked {
+                self.select_node(Selection::Physics, RibbonTab::Physics);
+            }
+            let bc_count = match kind {
+                PhysicsKind::HeatTransfer => self.project.physics.heat.boundaries.len(),
+                PhysicsKind::Electrostatics => self.project.physics.electro.boundaries.len(),
+            };
+            let out = tree_row(
+                ui,
+                pal,
+                2,
+                Icon::Boundary,
+                pal.accent,
+                "边界条件",
+                false,
+                None,
+                Some((&format!("{bc_count}"), pal.text_muted)),
+                None,
+            );
+            if out.clicked {
+                self.select_node(Selection::Physics, RibbonTab::Physics);
+            }
+            if let Some(bid) = self.selected_boundary {
+                let name = self
+                    .preview
+                    .as_ref()
+                    .and_then(|p| p.boundaries.iter().find(|b| b.id == bid))
+                    .map(|b| b.name.clone())
+                    .unwrap_or_else(|| format!("边界 {bid}"));
+                let out = tree_row(ui, pal, 2, Icon::ProbePoint, pal.highlight, &format!("已选: {name}"), false, None, None, None);
+                if out.clicked {
+                    self.select_node(Selection::Physics, RibbonTab::Physics);
+                }
+            }
+        }
+
+        // 网格
+        let mesh_badge_text;
+        let mesh_badge_color;
+        match &self.mesh {
+            Some(m) if self.mesh_stale => {
+                mesh_badge_text = "需重建".to_owned();
+                mesh_badge_color = pal.warning;
+            }
+            Some(m) => {
+                mesh_badge_text = format!("{} 节点", m.nodes.len());
+                mesh_badge_color = pal.success;
+            }
+            None => {
+                mesh_badge_text = "未生成".to_owned();
+                mesh_badge_color = pal.text_muted;
+            }
+        }
+        let preset_label = self.project.mesh.preset.label().to_owned();
+        let out = tree_row(
+            ui,
+            pal,
+            1,
+            Icon::Mesh,
+            pal.cat_gray,
+            "网格 1",
+            self.selection == Selection::Mesh,
+            None,
+            Some((&mesh_badge_text, mesh_badge_color)),
+            Some(&preset_label),
+        );
+        if out.clicked {
+            self.select_node(Selection::Mesh, RibbonTab::Mesh);
+        }
+
+        self.tree_research_results(ui, pal);
+    }
+
+    fn tree_research_results(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        tree_divider(ui, pal);
+        // ---------------- 研究 ----------------
+        let study_open = is_expanded(&self.expanded, "study");
+        let kind = self.project.study.kind;
+        let badge_text = kind.label();
+        let out = tree_row(
+            ui,
+            pal,
+            0,
+            Icon::Study,
+            pal.cat_cyan,
+            "研究 1",
+            self.selection == Selection::Study,
+            Some(study_open),
+            Some((badge_text, pal.text_muted)),
+            None,
+        );
+        if out.arrow_clicked {
+            toggle_set(&mut self.expanded, "study");
+        } else if out.clicked {
+            self.expanded.insert("study".into());
+            self.select_node(Selection::Study, RibbonTab::Study);
+        }
+        if study_open {
+            let label = match kind {
+                StudyKind::Stationary => "步骤 1：稳态".to_owned(),
+                StudyKind::Parametric => format!("步骤 1：参数扫描 ({})", self.project.study.sweep_parameter),
+            };
+            let icon = match kind {
+                StudyKind::Stationary => Icon::Solve,
+                StudyKind::Parametric => Icon::Sweep,
+            };
+            let out = tree_row(ui, pal, 1, icon, pal.cat_cyan, &label, false, None, None, None);
+            if out.clicked {
+                self.select_node(Selection::Study, RibbonTab::Study);
+            }
+        }
+
+        tree_divider(ui, pal);
+        // ---------------- 结果 ----------------
+        let res_open = is_expanded(&self.expanded, "results");
+        let current_view = match self.selection {
+            Selection::Results(v) => Some(v),
+            _ => None,
+        };
+        let res_badge = if self.solution.is_some() { Some(("可用", pal.success)) } else { Some(("待求解", pal.text_faint)) };
+        let out = tree_row(ui, pal, 0, Icon::Results, pal.cat_purple, "结果", false, Some(res_open), res_badge, None);
+        if out.arrow_clicked {
+            toggle_set(&mut self.expanded, "results");
+        } else if out.clicked {
+            self.expanded.insert("results".into());
+            self.select_node(Selection::Results(ResultView::Surface), RibbonTab::Results);
+        }
+        if res_open {
+            let rows = [
+                (ResultView::Surface, Icon::Surface, "3D 表面云图"),
+                (ResultView::Slice, Icon::Slice, "剖切面云图"),
+                (ResultView::Probes, Icon::Probe, "点探针"),
+                (ResultView::CutLine, Icon::Curve, "1D 剖线图"),
+            ];
+            for (view, icon, label) in rows {
+                let badge = match view {
+                    ResultView::Probes => Some(format!("{}", self.project.results.probes.len())),
+                    ResultView::CutLine => Some(format!("{} 点", self.project.results.cut_line.samples)),
+                    _ => None,
+                };
+                let out = tree_row(
+                    ui,
+                    pal,
+                    1,
+                    icon,
+                    pal.cat_purple,
+                    label,
+                    current_view == Some(view),
+                    None,
+                    badge.as_deref().map(|b| (b, pal.text_muted)),
+                    None,
+                );
+                if out.clicked {
+                    self.select_node(Selection::Results(view), RibbonTab::Results);
+                }
+            }
+        }
+    }
+
+    /// Flat match list shown while the Model Builder "筛选文本" box is non-empty,
+    /// mirroring COMSOL's Filter Text behaviour (only matching nodes remain).
+    fn tree_filtered(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let needle = self.tree_filter.trim().to_lowercase();
+        type Entry = (String, Icon, Color32, Selection, RibbonTab, Option<&'static str>, Option<String>);
+        let (phys_label, phys_icon, phys_color) = match self.project.physics.kind {
+            PhysicsKind::HeatTransfer => (
+                "固体传热 (ht)".to_owned(),
+                Icon::Heat,
+                pal.cat_amber,
+            ),
+            PhysicsKind::Electrostatics => ("静电场 (es)".to_owned(), Icon::Bolt, pal.cat_blue),
+        };
+        let mut entries: Vec<Entry> = vec![
+            ("参数 1".into(), Icon::Sigma, pal.cat_blue, Selection::Parameters, RibbonTab::Definitions, Some("global"), None),
+            ("材料库".into(), Icon::Library, pal.cat_amber, Selection::MaterialLibrary, RibbonTab::Materials, Some("global"), None),
+            ("组件 1 (comp1)".into(), Icon::Component, pal.cat_blue, Selection::Geometry, RibbonTab::Geometry, Some("component"), None),
+            ("几何 1".into(), Icon::Cube, pal.cat_orange, Selection::Geometry, RibbonTab::Geometry, Some("geometry"), None),
+            ("材料".into(), Icon::Material, pal.cat_amber, Selection::Materials, RibbonTab::Materials, Some("materials"), None),
+            (phys_label, phys_icon, phys_color, Selection::Physics, RibbonTab::Physics, Some("physics"), None),
+            ("边界条件".into(), Icon::Boundary, pal.cat_blue, Selection::Physics, RibbonTab::Physics, Some("physics"), None),
+            ("网格 1".into(), Icon::Mesh, pal.cat_gray, Selection::Mesh, RibbonTab::Mesh, None, None),
+            ("研究 1".into(), Icon::Study, pal.cat_cyan, Selection::Study, RibbonTab::Study, Some("study"), None),
+            ("结果".into(), Icon::Results, pal.cat_purple, Selection::Results(ResultView::Surface), RibbonTab::Results, Some("results"), None),
+            ("3D 表面云图".into(), Icon::Surface, pal.cat_purple, Selection::Results(ResultView::Surface), RibbonTab::Results, Some("results"), None),
+            ("剖切面云图".into(), Icon::Slice, pal.cat_purple, Selection::Results(ResultView::Slice), RibbonTab::Results, Some("results"), None),
+            ("点探针".into(), Icon::Probe, pal.cat_purple, Selection::Results(ResultView::Probes), RibbonTab::Results, Some("results"), None),
+            ("1D 剖线图".into(), Icon::Curve, pal.cat_purple, Selection::Results(ResultView::CutLine), RibbonTab::Results, Some("results"), None),
+        ];
+        for (i, g) in self.project.geometry.iter().enumerate() {
+            let icon = match g.kind {
+                GeometryKind::Box { .. } => Icon::Cube,
+                GeometryKind::Cylinder { .. } => Icon::Cylinder,
+                GeometryKind::Sphere { .. } => Icon::Sphere,
+                GeometryKind::Imported { .. } => Icon::Import,
+            };
+            entries.push((g.name.clone(), icon, pal.cat_orange, Selection::GeometryFeature(i), RibbonTab::Geometry, Some("geometry"), None));
+        }
+        for m in &self.project.materials {
+            entries.push((m.name.clone(), Icon::Material, pal.cat_amber, Selection::Materials, RibbonTab::Materials, Some("materials"), None));
+        }
+        let matches: Vec<&Entry> = entries
+            .iter()
+            .filter(|e| e.0.to_lowercase().contains(&needle))
+            .collect();
+        ui.label(RichText::new(format!("匹配项 · {}", matches.len())).size(10.8).color(pal.text_faint));
+        ui.add_space(2.0);
+        if matches.is_empty() {
+            tree_row(ui, pal, 0, Icon::Search, pal.text_faint, "无匹配项", false, None, None, None);
+            return;
+        }
+        let mut chosen: Option<(Selection, RibbonTab, Option<&'static str>)> = None;
+        for (label, icon, color, sel, ribbon, expand, badge) in matches {
+            let selected = *sel == self.selection;
+            let out = tree_row(ui, pal, 0, *icon, *color, label, selected, None, badge.as_deref().map(|b| (b, pal.text_muted)), None);
+            if out.clicked {
+                chosen = Some((*sel, *ribbon, *expand));
+            }
+        }
+        if let Some((sel, ribbon, expand)) = chosen {
+            if let Some(key) = expand {
+                self.expanded.insert(key.to_owned());
+            }
+            self.select_node(sel, ribbon);
+        }
+    }
+
+    pub(super) fn select_node(&mut self, sel: Selection, ribbon: RibbonTab) {
+        self.selection = sel;
+        self.active_ribbon = ribbon;
+        match sel {
+            Selection::GeometryFeature(i) => {
+                self.selected_domain = Some(i);
+            }
+            Selection::Results(ResultView::Surface) => {
+                self.project.results.mode = DisplayMode::SurfaceContour;
+                self.invalidate_results();
+            }
+            Selection::Results(ResultView::Slice) => {
+                self.project.results.mode = DisplayMode::SliceContour;
+                self.project.results.clip_enabled = true;
+                self.project.results.clip_show_slice = true;
+                self.invalidate_results();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn toggle_set(set: &mut HashSet<String>, key: &str) {
+    if set.contains(key) {
+        set.remove(key);
+    } else {
+        set.insert(key.to_owned());
+    }
+}
+
+// Keep imports used by helper code paths explicit.
+#[allow(dead_code)]
+fn _shape_icon(shape: &Shape) -> Icon {
+    match shape {
+        Shape::Box { .. } => Icon::Cube,
+        Shape::Cylinder { .. } => Icon::Cylinder,
+        Shape::Sphere { .. } => Icon::Sphere,
+        Shape::Imported { .. } => Icon::Import,
+    }
+}

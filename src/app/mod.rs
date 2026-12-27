@@ -1,0 +1,1757 @@
+//! Application state, solver orchestration, docking layout and eframe entry.
+
+mod bottom;
+mod graphics;
+mod ribbon;
+mod settings;
+mod tree;
+mod widgets;
+
+use crate::external::{spawn_external_solver, write_job_file};
+use crate::fem::{run_study, CaseSolution, ConvergencePoint, SolverMsg};
+use crate::fonts;
+use crate::geometry::{
+    build_preview, features_bbox, geometry_signature, import_mesh_file, resolve_features, Bounds,
+    PreviewScene, ResolvedFeature, SurfaceTri,
+};
+use crate::mesh::{generate_mesh, MeshData};
+use crate::model::{
+    evaluate_parameters, DisplayMode, GeometryFeature, GeometryKind, ParamEval, Parameter,
+    PhysicsKind, Project, StudyKind,
+};
+use crate::render::{FrameUniforms, ViewportRenderer};
+use crate::results::{
+    build_slice_tris, compute_cut_line, evaluate_probes, slice_plane_coord, CutLineResult,
+    ProbeEval,
+};
+use crate::theme::{apply_theme, Palette, ThemeMode};
+use eframe::egui::{self, Color32, Pos2, Rect, RichText, Vec2};
+use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
+use glam::{Mat4, Vec3};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Clone, Debug, Default)]
+pub struct StartupOptions {
+    pub screenshot: Option<PathBuf>,
+    pub open_project: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RibbonTab {
+    Home,
+    Definitions,
+    Geometry,
+    Materials,
+    Physics,
+    Mesh,
+    Study,
+    Results,
+}
+
+impl RibbonTab {
+    pub const ALL: [RibbonTab; 8] = [
+        RibbonTab::Home,
+        RibbonTab::Definitions,
+        RibbonTab::Geometry,
+        RibbonTab::Materials,
+        RibbonTab::Physics,
+        RibbonTab::Mesh,
+        RibbonTab::Study,
+        RibbonTab::Results,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RibbonTab::Home => "主页",
+            RibbonTab::Definitions => "定义",
+            RibbonTab::Geometry => "几何",
+            RibbonTab::Materials => "材料",
+            RibbonTab::Physics => "物理场",
+            RibbonTab::Mesh => "网格",
+            RibbonTab::Study => "研究",
+            RibbonTab::Results => "结果",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ResultView {
+    Surface,
+    Slice,
+    Probes,
+    CutLine,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Selection {
+    Parameters,
+    MaterialLibrary,
+    Geometry,
+    GeometryFeature(usize),
+    Materials,
+    Physics,
+    Mesh,
+    Study,
+    Results(ResultView),
+}
+
+impl Selection {
+    pub fn title(self) -> &'static str {
+        match self {
+            Selection::Parameters => "参数",
+            Selection::MaterialLibrary => "材料库",
+            Selection::Geometry => "几何",
+            Selection::GeometryFeature(_) => "几何图元",
+            Selection::Materials => "材料",
+            Selection::Physics => "物理场",
+            Selection::Mesh => "网格",
+            Selection::Study => "研究",
+            Selection::Results(ResultView::Surface) => "3D 表面云图",
+            Selection::Results(ResultView::Slice) => "剖切面云图",
+            Selection::Results(ResultView::Probes) => "点探针",
+            Selection::Results(ResultView::CutLine) => "1D 剖线图",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DockTab {
+    ModelBuilder,
+    Settings,
+    Graphics,
+    Messages,
+    Plots,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogLevel {
+    Info,
+    Success,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogEntry {
+    pub time: String,
+    pub level: LogLevel,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SolutionData {
+    pub cases: Vec<Arc<CaseSolution>>,
+    pub physics: PhysicsKind,
+    pub active_case: usize,
+    pub external: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct OrbitCamera {
+    pub target: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub fov_y: f32,
+    pub radius: f32,
+}
+
+impl Default for OrbitCamera {
+    fn default() -> Self {
+        Self {
+            target: Vec3::ZERO,
+            yaw: -0.93,
+            pitch: 0.52,
+            distance: 0.35,
+            fov_y: 0.5585,
+            radius: 0.07,
+        }
+    }
+}
+
+impl OrbitCamera {
+    pub fn fit(&mut self, center: [f64; 3], radius: f64, aspect: f32) {
+        self.target = Vec3::new(center[0] as f32, center[1] as f32, center[2] as f32);
+        self.radius = (radius as f32).max(1e-4);
+        let half = self.fov_y * 0.5;
+        let mut d = self.radius / half.tan() * 1.16;
+        if aspect < 1.0 {
+            d /= aspect.max(0.45);
+        }
+        self.distance = d.clamp(self.radius * 0.6, self.radius * 100.0);
+        self.yaw = -0.93;
+        self.pitch = 0.52;
+    }
+
+    pub fn eye(&self) -> Vec3 {
+        let cp = self.pitch.cos();
+        self.target
+            + self.distance * Vec3::new(cp * self.yaw.cos(), cp * self.yaw.sin(), self.pitch.sin())
+    }
+
+    pub fn basis(&self) -> (Vec3, Vec3, Vec3) {
+        let forward = (self.target - self.eye()).normalize_or_zero();
+        let right = forward.cross(Vec3::Z).normalize_or_zero();
+        let up = right.cross(forward);
+        (forward, right, up)
+    }
+
+    pub fn view_matrix(&self) -> Mat4 {
+        Mat4::look_at_rh(self.eye(), self.target, Vec3::Z)
+    }
+
+    pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
+        let near = (self.distance * 0.02).max(1e-5);
+        let far = self.distance + self.radius * 12.0 + 1.0;
+        Mat4::perspective_rh(self.fov_y, aspect.max(0.01), near, far)
+    }
+
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        self.proj_matrix(aspect) * self.view_matrix()
+    }
+
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.yaw -= dx * 0.008;
+        self.pitch = (self.pitch - dy * 0.008).clamp(-1.45, 1.45);
+    }
+
+    pub fn pan(&mut self, dx: f32, dy: f32, viewport_height: f32) {
+        let (_, right, up) = self.basis();
+        let wpp = 2.0 * self.distance * (self.fov_y * 0.5).tan() / viewport_height.max(1.0);
+        self.target += (-right * dx + up * dy) * wpp;
+    }
+
+    pub fn zoom(&mut self, scroll: f32) {
+        self.distance = (self.distance * (-scroll * 0.0015).exp())
+            .clamp(self.radius * 0.08, self.radius * 60.0);
+    }
+
+    /// Build a world-space ray from normalised device coordinates (x right, y up).
+    pub fn ray(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> (Vec3, Vec3) {
+        let inv = self.view_proj(aspect).inverse();
+        let near = inv * glam::Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let far = inv * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let near = near.truncate() / near.w;
+        let far = far.truncate() / far.w;
+        (near, (far - near).normalize_or_zero())
+    }
+
+    pub fn project(&self, world: Vec3, rect: Rect, aspect: f32) -> Option<Pos2> {
+        let clip = self.view_proj(aspect) * glam::Vec4::new(world.x, world.y, world.z, 1.0);
+        if clip.w <= 1e-6 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if ndc.z < -0.1 || ndc.z > 1.1 {
+            return None;
+        }
+        Some(Pos2::new(
+            rect.left() + (ndc.x * 0.5 + 0.5) * rect.width(),
+            rect.top() + (1.0 - (ndc.y * 0.5 + 0.5)) * rect.height(),
+        ))
+    }
+}
+
+pub struct SceneCache {
+    pub rev: u64,
+    pub tris: Vec<SurfaceTri>,
+    pub wire: Vec<([f32; 3], [f32; 3])>,
+    pub contour: bool,
+    pub vmin: f32,
+    pub vmax: f32,
+    pub mode: DisplayMode,
+    pub clip_active: bool,
+    pub wire_color: [f32; 4],
+    pub highlight: f32,
+}
+
+impl Default for SceneCache {
+    fn default() -> Self {
+        Self {
+            rev: u64::MAX,
+            tris: Vec::new(),
+            wire: Vec::new(),
+            contour: false,
+            vmin: 0.0,
+            vmax: 1.0,
+            mode: DisplayMode::Geometry,
+            clip_active: false,
+            wire_color: [1.0, 1.0, 1.0, 0.3],
+            highlight: 0.0,
+        }
+    }
+}
+
+pub struct ScreenshotState {
+    pub path: PathBuf,
+    pub frame: u64,
+    pub saved: bool,
+    pub saved_at: u64,
+    pub last_request: Option<u64>,
+}
+
+pub struct WorkbenchApp {
+    pub project: Project,
+    pub project_path: Option<PathBuf>,
+    pub theme_mode: ThemeMode,
+    pub pal: Palette,
+    pub selection: Selection,
+    pub active_ribbon: RibbonTab,
+    /// Mirrors the COMSOL desktop ribbon behaviour: the ribbon can
+    /// collapse to its tab strip and expand again on click/double-click.
+    pub ribbon_minimized: bool,
+    /// Model Builder "Filter Text" query (empty = full tree).
+    pub tree_filter: String,
+    pub expanded: HashSet<String>,
+    pub dock: DockState<DockTab>,
+    pub renderer: Option<ViewportRenderer>,
+    pub render_error: Option<String>,
+    pub camera: OrbitCamera,
+    pub last_viewport_size: [f32; 2],
+    pub params: HashMap<String, f64>,
+    pub param_evals: Vec<ParamEval>,
+    pub features: Vec<ResolvedFeature>,
+    pub geometry_error: Option<String>,
+    pub preview: Option<PreviewScene>,
+    pub mesh: Option<Arc<MeshData>>,
+    pub mesh_stale: bool,
+    pub solution: Option<SolutionData>,
+    pub solving: bool,
+    pub solve_is_external: bool,
+    pub solver_rx: Option<Receiver<SolverMsg>>,
+    pub cancel: Arc<AtomicBool>,
+    pub live_convergence: Vec<ConvergencePoint>,
+    pub live_case: (usize, usize),
+    pub live_iter: usize,
+    pub live_max_iter: u32,
+    pub live_residual: f64,
+    pub live_param_value: Option<f64>,
+    pub logs: VecDeque<LogEntry>,
+    pub start_time: Instant,
+    pub selected_boundary: Option<u32>,
+    pub selected_domain: Option<usize>,
+    pub scene_rev: u64,
+    pub result_cache_rev: u64,
+    pub scene_cache: SceneCache,
+    pub probes: Vec<ProbeEval>,
+    pub cut_line: CutLineResult,
+    pub sweep_plot: Vec<(f64, f64)>,
+    pub screenshot: Option<ScreenshotState>,
+    pub auto_solve_pending: bool,
+    pub font_desc: String,
+    pub show_help: bool,
+}
+
+impl WorkbenchApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: StartupOptions) -> Self {
+        let theme_mode = ThemeMode::Light;
+        let pal = apply_theme(&cc.egui_ctx, theme_mode);
+        let font_desc = fonts::install_fonts(&cc.egui_ctx);
+
+        let (renderer, render_error) = match cc.wgpu_render_state.as_ref() {
+            Some(rs) => match ViewportRenderer::new(rs) {
+                Ok(r) => (Some(r), None),
+                Err(e) => (None, Some(e)),
+            },
+            None => (None, Some("eframe 未提供 wgpu 渲染状态，无法创建离屏视口".to_owned())),
+        };
+
+        let mut app = Self {
+            project: Project::demo(),
+            project_path: None,
+            theme_mode,
+            pal,
+            selection: Selection::Parameters,
+            active_ribbon: RibbonTab::Home,
+            ribbon_minimized: false,
+            tree_filter: String::new(),
+            expanded: default_expanded(),
+            dock: build_dock(),
+            renderer,
+            render_error,
+            camera: OrbitCamera::default(),
+            last_viewport_size: [800.0, 520.0],
+            params: HashMap::new(),
+            param_evals: Vec::new(),
+            features: Vec::new(),
+            geometry_error: None,
+            preview: None,
+            mesh: None,
+            mesh_stale: false,
+            solution: None,
+            solving: false,
+            solve_is_external: false,
+            solver_rx: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            live_convergence: Vec::new(),
+            live_case: (0, 1),
+            live_iter: 0,
+            live_max_iter: 0,
+            live_residual: 1.0,
+            live_param_value: None,
+            logs: VecDeque::new(),
+            start_time: Instant::now(),
+            selected_boundary: None,
+            selected_domain: None,
+            scene_rev: 1,
+            result_cache_rev: 0,
+            scene_cache: SceneCache::default(),
+            probes: Vec::new(),
+            cut_line: CutLineResult::default(),
+            sweep_plot: Vec::new(),
+            screenshot: opts.screenshot.clone().map(|path| ScreenshotState {
+                path,
+                frame: 0,
+                saved: false,
+                saved_at: 0,
+                last_request: None,
+            }),
+            auto_solve_pending: opts.screenshot.is_some(),
+            font_desc,
+            show_help: false,
+        };
+
+        app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
+        app.push_log(
+            LogLevel::Info,
+            if app.renderer.is_some() {
+                "wgpu 离屏渲染器已就绪（Rgba8Unorm + Depth32Float + 4×MSAA）".to_owned()
+            } else {
+                format!("wgpu 渲染器不可用: {}", app.render_error.clone().unwrap_or_default())
+            },
+        );
+
+        let mut loaded = false;
+        if let Some(path) = &opts.open_project {
+            match std::fs::read_to_string(path)
+                .map_err(|e| format!("无法读取工程文件: {e}"))
+                .and_then(|t| Project::from_json(&t))
+            {
+                Ok(p) => {
+                    app.load_project(p, Some(path.clone()));
+                    app.push_log(LogLevel::Success, format!("已打开工程: {}", path.display()));
+                    loaded = true;
+                }
+                Err(e) => app.push_log(LogLevel::Error, format!("打开工程失败: {e}")),
+            }
+        }
+        if !loaded {
+            app.load_project(Project::demo(), None);
+            app.push_log(
+                LogLevel::Info,
+                "已加载内置演示案例：带局部热源与对流散热的 3D 金属散热块。点击“生成网格”→“计算”运行有限元求解。",
+            );
+        }
+        // Optional deterministic scene selection for automated screenshot checks:
+        // WB_SHOT_SCENE = slice | light | params | physics | geometry | mesh | electro | probes | cutline | filter
+        if let Ok(scene) = std::env::var("WB_SHOT_SCENE") {
+            match scene.trim() {
+                "slice" => {
+                    app.project.results.mode = DisplayMode::SliceContour;
+                    app.project.results.clip_enabled = true;
+                    app.project.results.clip_show_slice = true;
+                    app.selection = Selection::Results(ResultView::Slice);
+                    app.active_ribbon = RibbonTab::Results;
+                }
+                "light" => {
+                    if app.theme_mode != ThemeMode::Light {
+                        app.action_toggle_theme(&cc.egui_ctx);
+                    }
+                }
+                "minimized" => {
+                    app.ribbon_minimized = true;
+                }
+                "filter" => {
+                    app.auto_solve_pending = false;
+                    app.tree_filter = "网格".to_owned();
+                    app.selection = Selection::Mesh;
+                    app.active_ribbon = RibbonTab::Mesh;
+                }
+                "dark" => {
+                    if app.theme_mode != ThemeMode::Dark {
+                        app.action_toggle_theme(&cc.egui_ctx);
+                    }
+                }
+                "params" => {
+                    app.auto_solve_pending = false;
+                    app.selection = Selection::Parameters;
+                    app.active_ribbon = RibbonTab::Definitions;
+                }
+                "physics" => {
+                    app.auto_solve_pending = false;
+                    app.selection = Selection::Physics;
+                    app.active_ribbon = RibbonTab::Physics;
+                    app.selected_boundary = Some(6);
+                }
+                "geometry" => {
+                    app.auto_solve_pending = false;
+                    app.selection = Selection::Geometry;
+                    app.active_ribbon = RibbonTab::Geometry;
+                }
+                "mesh" => {
+                    app.auto_solve_pending = false;
+                    app.do_generate_mesh();
+                    app.selection = Selection::Mesh;
+                    app.active_ribbon = RibbonTab::Mesh;
+                }
+                "electro" => {
+                    app.project.physics.kind = PhysicsKind::Electrostatics;
+                    app.selection = Selection::Physics;
+                    app.active_ribbon = RibbonTab::Physics;
+                    app.recompute_model(false);
+                }
+                "probes" => {
+                    app.selection = Selection::Results(ResultView::Probes);
+                    app.active_ribbon = RibbonTab::Results;
+                }
+                "cutline" => {
+                    app.selection = Selection::Results(ResultView::CutLine);
+                    app.active_ribbon = RibbonTab::Results;
+                }
+                "plots" => {
+                    app.selection = Selection::Results(ResultView::CutLine);
+                    app.active_ribbon = RibbonTab::Results;
+                    app.focus_dock_tab(DockTab::Plots);
+                }
+                "sweep" => {
+                    app.project.study.kind = StudyKind::Parametric;
+                    app.project.study.sweep_parameter = "h_conv".into();
+                    app.project.study.sweep_values = "10, 25, 50, 100".into();
+                    app.selection = Selection::Results(ResultView::CutLine);
+                    app.active_ribbon = RibbonTab::Results;
+                    app.focus_dock_tab(DockTab::Plots);
+                }
+                _ => {}
+            }
+            app.invalidate_results();
+        }
+        app
+    }
+
+    pub fn push_log(&mut self, level: LogLevel, text: impl Into<String>) {
+        let time = format!("{:6.1}s", self.start_time.elapsed().as_secs_f32());
+        self.logs.push_back(LogEntry { time, level, text: text.into() });
+        while self.logs.len() > 600 {
+            self.logs.pop_front();
+        }
+    }
+
+    pub fn log_info(&mut self, text: impl Into<String>) {
+        self.push_log(LogLevel::Info, text);
+    }
+
+    pub fn log_success(&mut self, text: impl Into<String>) {
+        self.push_log(LogLevel::Success, text);
+    }
+
+    pub fn log_warn(&mut self, text: impl Into<String>) {
+        self.push_log(LogLevel::Warn, text);
+    }
+
+    pub fn log_error(&mut self, text: impl Into<String>) {
+        self.push_log(LogLevel::Error, text);
+    }
+
+    pub fn invalidate_results(&mut self) {
+        self.scene_rev = self.scene_rev.wrapping_add(1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Model state helpers
+    // -----------------------------------------------------------------------
+
+    pub fn solution_active(&self) -> bool {
+        self.solution.is_some() && self.project.results.mode != DisplayMode::Geometry
+    }
+
+    pub fn active_case(&self) -> Option<&Arc<CaseSolution>> {
+        let sol = self.solution.as_ref()?;
+        if sol.cases.is_empty() {
+            return None;
+        }
+        sol.cases.get(sol.active_case.min(sol.cases.len() - 1))
+    }
+
+    pub fn active_mesh(&self) -> Option<&Arc<MeshData>> {
+        if self.solution_active() {
+            if let Some(c) = self.active_case() {
+                return Some(&c.mesh);
+            }
+        }
+        self.mesh.as_ref()
+    }
+
+    pub fn active_features(&self) -> &[ResolvedFeature] {
+        if self.solution_active() {
+            if let Some(c) = self.active_case() {
+                return &c.features;
+            }
+        }
+        &self.features
+    }
+
+    pub fn active_values(&self) -> Option<&[f64]> {
+        if self.solution_active() {
+            self.active_case().map(|c| c.result.values.as_slice())
+        } else {
+            None
+        }
+    }
+
+    pub fn active_bbox(&self) -> Bounds {
+        if self.solution_active() {
+            if let Some(c) = self.active_case() {
+                if !c.mesh.bbox.is_empty() {
+                    return c.mesh.bbox;
+                }
+            }
+        }
+        let b = features_bbox(&self.features);
+        if b.is_empty() {
+            if let Some(p) = &self.preview {
+                return p.bbox;
+            }
+        }
+        b
+    }
+
+    pub fn active_field_label(&self) -> String {
+        if let Some(c) = self.active_case() {
+            c.result.label_with_unit()
+        } else {
+            format!(
+                "{} {} [{}]",
+                self.project.physics.kind.field_name(),
+                self.project.physics.kind.field_symbol(),
+                self.project.physics.kind.unit()
+            )
+        }
+    }
+
+    /// Re-evaluate parameters, geometry and preview; invalidate mesh/solution as needed.
+    pub fn recompute_model(&mut self, geometry_edit: bool) {
+        if self.project.geometry.is_empty() {
+            let (params, evals) = evaluate_parameters(&self.project.parameters);
+            self.params = params;
+            self.param_evals = evals;
+            self.geometry_error = None;
+            self.features.clear();
+            self.preview = None;
+            self.mesh = None;
+            self.mesh_stale = false;
+            self.solution = None;
+            self.live_convergence.clear();
+            self.selected_boundary = None;
+            self.selected_domain = None;
+            if !matches!(self.selection, Selection::Geometry) {
+                self.selection = Selection::Geometry;
+            }
+            self.invalidate_results();
+            return;
+        }
+        let (params, evals) = evaluate_parameters(&self.project.parameters);
+        self.params = params;
+        self.param_evals = evals;
+        match resolve_features(&self.project, &self.params) {
+            Ok(new_features) => {
+                self.geometry_error = None;
+                let old_sig = geometry_signature(&self.features);
+                let new_sig = geometry_signature(&new_features);
+                let changed = geometry_edit
+                    || self.features.len() != new_features.len()
+                    || old_sig != new_sig;
+                let new_count = new_features.len();
+                self.features = new_features;
+                if changed {
+                    self.mesh = None;
+                    self.mesh_stale = false;
+                    self.solution = None;
+                    self.live_convergence.clear();
+                    self.selected_boundary = self.selected_boundary.filter(|id| *id <= (new_count as u32) * 6);
+                    self.selected_domain = self.selected_domain.filter(|d| *d < new_count);
+                    self.preview = Some(build_preview(&self.features));
+                    self.project.ensure_domain_conditions(new_count);
+                } else if self.solution.is_some() {
+                    self.solution = None;
+                    self.live_convergence.clear();
+                }
+                if let Selection::GeometryFeature(i) = self.selection {
+                    if i >= self.project.geometry.len() {
+                        self.selection = Selection::Geometry;
+                    }
+                }
+            }
+            Err(e) => {
+                self.geometry_error = Some(e);
+                self.mesh = None;
+                self.mesh_stale = false;
+                self.solution = None;
+                self.live_convergence.clear();
+            }
+        }
+        self.invalidate_results();
+    }
+
+    pub fn refresh_result_cache(&mut self) {
+        let params = self.params.clone();
+        let probes_def = self.project.results.probes.clone();
+        let cut_def = self.project.results.cut_line.clone();
+        let (probes, cut) = {
+            let mesh: Option<&MeshData> = if self.solution_active() {
+                self.active_case().map(|c| c.mesh.as_ref())
+            } else {
+                self.mesh.as_deref()
+            };
+            let values: Option<&[f64]> = if self.solution_active() {
+                self.active_case().map(|c| c.result.values.as_slice())
+            } else {
+                None
+            };
+            let probes = evaluate_probes(&probes_def, &params, mesh, values);
+            let cut = compute_cut_line(&cut_def, &params, mesh, values);
+            (probes, cut)
+        };
+        self.probes = probes;
+        self.cut_line = cut;
+        self.sweep_plot.clear();
+        if let Some(sol) = &self.solution {
+            if sol.cases.len() > 1 {
+                for c in &sol.cases {
+                    if let Some(p) = c.param_value {
+                        self.sweep_plot.push((p, c.result.max));
+                    }
+                }
+            }
+        }
+        self.result_cache_rev = self.scene_rev;
+    }
+
+    pub fn rebuild_scene_cpu(&mut self) {
+        let pal = self.pal;
+        let sol_active = self.solution_active();
+        let results = self.project.results.clone();
+        let mut tris: Vec<SurfaceTri> = Vec::new();
+        let mut wire: Vec<([f32; 3], [f32; 3])> = Vec::new();
+        let mut contour = false;
+        let mut vmin = 0.0f32;
+        let mut vmax = 1.0f32;
+        let mut clip_active = false;
+        let mut mode = DisplayMode::Geometry;
+        let mut highlight = 0.0f32;
+        let mut used_solution = false;
+
+        if sol_active {
+            if let Some(case) = self.active_case().cloned() {
+                used_solution = true;
+                mode = results.mode;
+                contour = true;
+                vmin = case.result.min as f32;
+                vmax = case.result.max as f32;
+                if (vmax - vmin).abs() < 1e-9 {
+                    vmin -= 0.5;
+                    vmax += 0.5;
+                }
+                tris = case.mesh.surface_tris(&case.features, Some(&case.result.values));
+                clip_active = results.clip_enabled || results.mode == DisplayMode::SliceContour;
+                let slice_on = clip_active
+                    && (results.clip_show_slice || results.mode == DisplayMode::SliceContour);
+                if slice_on {
+                    let slice = build_slice_tris(&case.mesh, &case.result.values, results.clip_axis, results.clip_offset);
+                    tris.extend(slice);
+                }
+                if self.project.mesh.show_wireframe {
+                    wire = case.mesh.wire_segments();
+                }
+                if self.selected_boundary.is_some() {
+                    highlight = 0.62;
+                }
+            }
+        }
+        if !used_solution {
+            if let Some(mesh) = &self.mesh {
+                tris = mesh.surface_tris(&self.features, None);
+                if self.project.mesh.show_wireframe {
+                    wire = mesh.wire_segments();
+                }
+            } else if let Some(preview) = &self.preview {
+                tris = preview.tris.clone();
+                if self.project.mesh.show_wireframe {
+                    wire = preview.wire.clone();
+                }
+            }
+            if self.selected_boundary.is_some() && !tris.is_empty() {
+                highlight = 0.55;
+            }
+        }
+
+        let wire_color = if used_solution {
+            pal.wire_color
+        } else {
+            [pal.wire_color[0], pal.wire_color[1], pal.wire_color[2], (pal.wire_color[3] + 0.14).min(0.8)]
+        };
+        self.scene_cache = SceneCache {
+            rev: self.scene_rev,
+            tris,
+            wire,
+            contour,
+            vmin,
+            vmax,
+            mode,
+            clip_active,
+            wire_color,
+            highlight,
+        };
+        if self.result_cache_rev != self.scene_rev {
+            self.refresh_result_cache();
+        }
+    }
+
+    /// Build the wgpu frame uniforms from the current camera, clip plane and scene.
+    pub fn frame_uniforms(&self, aspect: f32) -> FrameUniforms {
+        let bbox = self.active_bbox();
+        let eye = self.camera.eye();
+        let light_dir = (self.camera.eye() - self.camera.target).normalize_or_zero() * 0.45
+            + Vec3::new(-0.35, -0.55, 0.75);
+        let light_dir = light_dir.normalize_or_zero();
+        let mut clip_normal = [1.0f32, 0.0, 0.0];
+        let mut clip_d = 0.0f32;
+        let active = self.scene_cache.clip_active;
+        if active && !bbox.is_empty() {
+            let axis = self.project.results.clip_axis;
+            let ai = axis.index();
+            let center = bbox.center();
+            let plane_coord = slice_plane_coord(bbox, axis, self.project.results.clip_offset);
+            let eye_axis = [eye.x as f64, eye.y as f64, eye.z as f64][ai];
+            let s = if eye_axis >= center[ai] { 1.0 } else { -1.0 };
+            clip_normal = [0.0; 3];
+            clip_normal[ai] = s as f32;
+            clip_d = (s * plane_coord) as f32;
+        }
+        FrameUniforms {
+            view_proj: self.camera.view_proj(aspect).to_cols_array_2d(),
+            camera_pos: [eye.x, eye.y, eye.z],
+            light_dir: [light_dir.x, light_dir.y, light_dir.z],
+            clip_normal,
+            clip_d,
+            clip_enabled: active,
+            selected_boundary: self.selected_boundary.unwrap_or(0),
+            contour: self.scene_cache.contour,
+            vmin: self.scene_cache.vmin,
+            vmax: self.scene_cache.vmax,
+            colormap: self.project.results.colormap.gpu_id(),
+            highlight_strength: self.scene_cache.highlight,
+            // Alpha carries the dark-theme flag for the viewport background shader.
+            bg: [
+                self.pal.viewport_bg[0],
+                self.pal.viewport_bg[1],
+                self.pal.viewport_bg[2],
+                if self.pal.dark { 1.0 } else { 0.0 },
+            ],
+        }
+    }
+
+    pub fn fit_view(&mut self) {
+        let bbox = self.active_bbox();
+        let aspect = if self.last_viewport_size[1] > 1.0 {
+            self.last_viewport_size[0] / self.last_viewport_size[1]
+        } else {
+            1.5
+        };
+        if bbox.is_empty() {
+            self.camera.fit([0.0, 0.0, 0.0], 0.1, aspect);
+        } else {
+            let c = bbox.center();
+            self.camera.fit([c.x, c.y, c.z], bbox.radius(), aspect);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Project / file actions
+    // -----------------------------------------------------------------------
+
+    fn cancel_background(&mut self) {
+        if self.solving {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.solving = false;
+            self.solver_rx = None;
+            self.cancel = Arc::new(AtomicBool::new(false));
+        }
+    }
+
+    pub fn load_project(&mut self, mut project: Project, path: Option<PathBuf>) {
+        self.cancel_background();
+        project.results.active_case = 0;
+        self.project = project;
+        self.project_path = path;
+        self.mesh = None;
+        self.mesh_stale = false;
+        self.solution = None;
+        self.features.clear();
+        self.preview = None;
+        self.params.clear();
+        self.param_evals.clear();
+        self.geometry_error = None;
+        self.selected_boundary = None;
+        self.selected_domain = None;
+        self.live_convergence.clear();
+        self.sweep_plot.clear();
+        self.solving = false;
+        self.solve_is_external = false;
+        self.expanded = default_expanded();
+        self.selection = Selection::Parameters;
+        self.active_ribbon = RibbonTab::Home;
+        self.camera = OrbitCamera::default();
+        self.recompute_model(true);
+        self.fit_view();
+        self.invalidate_results();
+    }
+
+    pub fn action_new_project(&mut self) {
+        self.load_project(Project::blank(), None);
+        self.push_log(LogLevel::Success, "已新建空白工程（金属块稳态传热）");
+    }
+
+    pub fn action_load_demo(&mut self) {
+        self.load_project(Project::demo(), None);
+        self.push_log(
+            LogLevel::Success,
+            "已加载演示案例：带局部热源与对流散热的 3D 金属散热块（铝，L×W×H = 120×80×20 mm）",
+        );
+    }
+
+    pub fn action_open_project(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("多物理场工程 (*.json)", &["json"])
+            .pick_file();
+        if let Some(path) = picked {
+            match std::fs::read_to_string(&path)
+                .map_err(|e| format!("无法读取文件: {e}"))
+                .and_then(|t| Project::from_json(&t))
+            {
+                Ok(p) => {
+                    self.load_project(p, Some(path.clone()));
+                    self.push_log(LogLevel::Success, format!("已打开工程: {}", path.display()));
+                }
+                Err(e) => self.push_log(LogLevel::Error, format!("打开工程失败: {e}")),
+            }
+        }
+    }
+
+    pub fn action_save_project(&mut self, save_as: bool) {
+        let path = if !save_as {
+            self.project_path.clone()
+        } else {
+            None
+        };
+        let path = match path {
+            Some(p) => p,
+            None => {
+                let default_name = format!("{}.json", sanitize_filename(&self.project.name));
+                match rfd::FileDialog::new()
+                    .add_filter("多物理场工程 (*.json)", &["json"])
+                    .set_file_name(default_name)
+                    .save_file()
+                {
+                    Some(p) => {
+                        let mut p = p;
+                        if p.extension().is_none() {
+                            p.set_extension("json");
+                        }
+                        p
+                    }
+                    None => return,
+                }
+            }
+        };
+        self.project.results.active_case = self
+            .solution
+            .as_ref()
+            .map(|s| s.active_case)
+            .unwrap_or(0);
+        match self.project.to_json() {
+            Ok(text) => match std::fs::write(&path, text) {
+                Ok(()) => {
+                    self.project_path = Some(path.clone());
+                    self.push_log(LogLevel::Success, format!("工程已保存: {}", path.display()));
+                }
+                Err(e) => self.push_log(LogLevel::Error, format!("保存工程失败: {e}")),
+            },
+            Err(e) => self.push_log(LogLevel::Error, e),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Geometry actions
+    // -----------------------------------------------------------------------
+
+    fn next_feature_name(&self, base: &str) -> String {
+        let mut n = self.project.geometry.len() + 1;
+        loop {
+            let name = format!("{base} {n}");
+            if !self.project.geometry.iter().any(|g| g.name == name) {
+                return name;
+            }
+            n += 1;
+        }
+    }
+
+    fn next_free_x(&self, half_width: f64) -> f64 {
+        let b = features_bbox(&self.features);
+        if b.is_empty() {
+            0.0
+        } else {
+            b.max.x + 0.01 + half_width
+        }
+    }
+
+    pub fn action_add_box(&mut self) {
+        let idx = self.project.geometry.len();
+        let half = 0.02;
+        let x = self.next_free_x(half);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y };
+        let z = if self.features.is_empty() { 0.02 } else { features_bbox(&self.features).center().z };
+        let mat = if self.project.materials.len() > 1 { 1 } else { 0 };
+        let feat = GeometryFeature {
+            name: self.next_feature_name("长方体"),
+            kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
+            material: mat,
+        };
+        self.project.geometry.push(feat);
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已添加参数化长方体（域 {}）", idx + 1));
+    }
+
+    pub fn action_add_cylinder(&mut self) {
+        let idx = self.project.geometry.len();
+        let half = 0.025;
+        let x = self.next_free_x(half);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y };
+        let z = if self.features.is_empty() { 0.03 } else { features_bbox(&self.features).center().z };
+        let mat = if self.project.materials.len() > 1 { 1 } else { 0 };
+        let feat = GeometryFeature {
+            name: self.next_feature_name("圆柱体"),
+            kind: GeometryKind::Cylinder { radius: "0.025".into(), height: "0.06".into() },
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
+            material: mat,
+        };
+        self.project.geometry.push(feat);
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已添加参数化圆柱体（域 {}）", idx + 1));
+    }
+
+    pub fn action_add_sphere(&mut self) {
+        let idx = self.project.geometry.len();
+        let half = 0.03;
+        let x = self.next_free_x(half);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y };
+        let z = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().z };
+        let mat = if self.project.materials.len() > 1 { 1 } else { 0 };
+        let feat = GeometryFeature {
+            name: self.next_feature_name("球体"),
+            kind: GeometryKind::Sphere { radius: "0.03".into() },
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
+            material: mat,
+        };
+        self.project.geometry.push(feat);
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已添加参数化球体（域 {}）", idx + 1));
+    }
+
+    pub fn action_import_geometry(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("网格文件 (*.stl, *.obj)", &["stl", "obj"])
+            .pick_file();
+        let Some(path) = picked else { return };
+        match import_mesh_file(&path) {
+            Ok((source, triangles)) => {
+                let idx = self.project.geometry.len();
+                let mat = if self.project.materials.len() > 1 { 1 } else { 0 };
+                let feat = GeometryFeature {
+                    name: format!("导入: {source}"),
+                    kind: GeometryKind::Imported { source, triangles: triangles.clone() },
+                    position: ["0".into(), "0".into(), "0".into()],
+                    material: mat,
+                };
+                self.project.geometry.push(feat);
+                self.project.add_domain_defaults(idx);
+                self.selection = Selection::GeometryFeature(idx);
+                self.active_ribbon = RibbonTab::Geometry;
+                self.recompute_model(true);
+                self.fit_view();
+                self.push_log(
+                    LogLevel::Success,
+                    format!("已导入 {}（{} 个三角形）。体积网格采用体素化剖分，建议使用“较粗/标准”预设。", path.display(), triangles.len()),
+                );
+            }
+            Err(e) => self.push_log(LogLevel::Error, format!("导入网格失败: {e}")),
+        }
+    }
+
+    pub fn action_delete_feature(&mut self, idx: usize) {
+        if idx >= self.project.geometry.len() {
+            return;
+        }
+        let name = self.project.geometry[idx].name.clone();
+        self.project.remove_domain(idx);
+        self.project.geometry.remove(idx);
+        self.selected_boundary = None;
+        self.selected_domain = None;
+        self.selection = Selection::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已删除几何图元: {name}"));
+    }
+
+    pub fn action_assign_material(&mut self, mat_idx: usize) {
+        if self.project.materials.is_empty() {
+            return;
+        }
+        let mat_idx = mat_idx.min(self.project.materials.len() - 1);
+        let domain = match self.selection {
+            Selection::GeometryFeature(i) => i,
+            _ => self.selected_domain.unwrap_or(0),
+        };
+        let Some(feat) = self.project.geometry.get_mut(domain) else {
+            self.push_log(LogLevel::Warn, "没有可指派材料的几何域，请先添加几何图元");
+            return;
+        };
+        feat.material = mat_idx;
+        let mat_name = self.project.materials[mat_idx].name.clone();
+        self.recompute_model(false);
+        self.push_log(
+            LogLevel::Success,
+            format!("已为域 {} 指派材料: {mat_name}", domain + 1),
+        );
+    }
+
+    pub fn action_add_parameter(&mut self) {
+        let mut n = self.project.parameters.len() + 1;
+        let name = loop {
+            let candidate = format!("p{n}");
+            if !self.project.parameters.iter().any(|p| p.name == candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.project.parameters.push(Parameter {
+            name,
+            expression: "1".into(),
+            description: "新参数".into(),
+        });
+        self.selection = Selection::Parameters;
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(false);
+    }
+
+    pub fn action_set_physics(&mut self, kind: PhysicsKind) {
+        if self.project.physics.kind != kind {
+            self.project.physics.kind = kind;
+            self.solution = None;
+            self.live_convergence.clear();
+            self.invalidate_results();
+            self.push_log(
+                LogLevel::Success,
+                format!("已切换物理场接口: {}（物理场与材料表达式已联动）", kind.label()),
+            );
+        }
+        self.selection = Selection::Physics;
+        self.active_ribbon = RibbonTab::Physics;
+    }
+
+    pub fn action_toggle_theme(&mut self, ctx: &egui::Context) {
+        self.theme_mode = self.theme_mode.toggled();
+        self.pal = apply_theme(ctx, self.theme_mode);
+        self.invalidate_results();
+    }
+
+    pub fn action_reset_layout(&mut self) {
+        self.dock = build_dock();
+        self.ribbon_minimized = false;
+    }
+
+    // -----------------------------------------------------------------------
+    // Mesh / solver / external actions
+    // -----------------------------------------------------------------------
+
+    pub fn do_generate_mesh(&mut self) -> bool {
+        if let Some(err) = self.geometry_error.clone() {
+            self.push_log(LogLevel::Error, format!("无法生成网格：{err}"));
+            return false;
+        }
+        if self.project.geometry.is_empty() {
+            self.push_log(LogLevel::Error, "无法生成网格：几何为空，请先添加几何图元或加载演示案例");
+            return false;
+        }
+        match generate_mesh(&self.project, &self.params) {
+            Ok(mesh) => {
+                let nodes = mesh.nodes.len();
+                let tets = mesh.tets.len();
+                let faces = mesh.boundary_faces.len();
+                let ms = mesh.generation_ms;
+                let preset = mesh.preset.label();
+                self.mesh = Some(mesh);
+                self.mesh_stale = false;
+                self.solution = None;
+                self.live_convergence.clear();
+                self.project.mesh.show_wireframe = true;
+                self.selected_boundary = None;
+                self.invalidate_results();
+                self.push_log(
+                    LogLevel::Success,
+                    format!("网格生成完成（{preset}）：{nodes} 节点，{tets} 四面体单元，{faces} 边界三角形，耗时 {ms:.1} ms"),
+                );
+                true
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("网格生成失败：{e}"));
+                false
+            }
+        }
+    }
+
+    pub fn start_internal_solve(&mut self, ctx: &egui::Context) {
+        if self.solving {
+            self.push_log(LogLevel::Warn, "已有求解任务正在运行");
+            return;
+        }
+        if let Some(err) = self.geometry_error.clone() {
+            self.push_log(LogLevel::Error, format!("无法求解：{err}"));
+            return;
+        }
+        if self.project.geometry.is_empty() {
+            self.push_log(LogLevel::Error, "无法求解：几何为空");
+            return;
+        }
+        self.solution = None;
+        self.sweep_plot.clear();
+        self.live_convergence.clear();
+        self.live_case = (0, 1);
+        self.live_iter = 0;
+        self.live_max_iter = self.project.study.max_iterations;
+        self.live_residual = 1.0;
+        self.live_param_value = None;
+        self.solving = true;
+        self.solve_is_external = false;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel();
+        self.solver_rx = Some(rx);
+        let project = self.project.clone();
+        let cancel = self.cancel.clone();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            run_study(project, tx, cancel);
+            ctx2.request_repaint();
+        });
+        self.invalidate_results();
+        let kind_label = self.project.physics.kind.label();
+        let study_label = self.project.study.kind.label();
+        self.push_log(
+            LogLevel::Info,
+            format!("开始内置有限元求解：{kind_label} · {study_label} · 网格预设“{}”", self.project.mesh.preset.label()),
+        );
+        ctx.request_repaint();
+    }
+
+    pub fn start_external_solve(&mut self, ctx: &egui::Context) {
+        if self.solving {
+            self.push_log(LogLevel::Warn, "已有求解任务正在运行");
+            return;
+        }
+        let command = self.project.external.command.trim().to_owned();
+        if command.is_empty() {
+            self.selection = Selection::Study;
+            self.active_ribbon = RibbonTab::Study;
+            self.push_log(
+                LogLevel::Error,
+                "尚未配置外部求解器命令。请在“设置 → 研究 → 外部求解器”中填写命令，例如：python external/example_solver.py {job}",
+            );
+            return;
+        }
+        if self.mesh.is_none() || self.mesh_stale {
+            if !self.do_generate_mesh() {
+                return;
+            }
+        }
+        let mesh = match self.mesh.clone() {
+            Some(m) => m,
+            None => return,
+        };
+        let features = self.features.clone();
+        let job_raw = PathBuf::from(self.project.external.job_path.trim());
+        let abs_job = if job_raw.is_absolute() {
+            job_raw
+        } else {
+            std::env::current_dir().unwrap_or_default().join(job_raw)
+        };
+        let result_path = match write_job_file(&self.project, &self.params, &mesh, &features, &abs_job) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("导出 job.json 失败: {e}"));
+                return;
+            }
+        };
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        match spawn_external_solver(
+            &command,
+            &abs_job,
+            &result_path,
+            mesh,
+            features,
+            self.project.physics.kind,
+            tx,
+            cancel.clone(),
+        ) {
+            Ok(()) => {
+                self.cancel = cancel;
+                self.solver_rx = Some(rx);
+                self.solving = true;
+                self.solve_is_external = true;
+                self.solution = None;
+                self.sweep_plot.clear();
+                self.live_convergence.clear();
+                self.live_case = (0, 1);
+                self.live_iter = 0;
+                self.live_max_iter = 0;
+                self.live_residual = 1.0;
+                self.live_param_value = None;
+                self.invalidate_results();
+                self.push_log(
+                    LogLevel::Success,
+                    format!("已导出 job.json: {}", abs_job.display()),
+                );
+                self.push_log(LogLevel::Info, format!("已启动外部求解器: {command}"));
+                ctx.request_repaint();
+            }
+            Err(e) => self.push_log(LogLevel::Error, format!("启动外部求解器失败: {e}")),
+        }
+    }
+
+    pub fn action_export_job(&mut self) {
+        if self.mesh.is_none() || self.mesh_stale {
+            if !self.do_generate_mesh() {
+                return;
+            }
+        }
+        let Some(mesh) = self.mesh.clone() else { return };
+        let job_raw = PathBuf::from(self.project.external.job_path.trim());
+        let abs_job = if job_raw.is_absolute() {
+            job_raw
+        } else {
+            std::env::current_dir().unwrap_or_default().join(job_raw)
+        };
+        match write_job_file(&self.project, &self.params, &mesh, &self.features, &abs_job) {
+            Ok(result_path) => {
+                self.push_log(LogLevel::Success, format!("已导出 job.json: {}", abs_job.display()));
+                self.push_log(LogLevel::Info, format!("外部求解器应写入结果文件: {}", result_path.display()));
+            }
+            Err(e) => self.push_log(LogLevel::Error, format!("导出 job.json 失败: {e}")),
+        }
+    }
+
+    pub fn action_cancel_solve(&mut self) {
+        if self.solving {
+            self.cancel.store(true, Ordering::Relaxed);
+            self.push_log(LogLevel::Warn, "已请求取消求解…");
+        }
+    }
+
+    fn poll_solver(&mut self, ctx: &egui::Context) {
+        loop {
+            let msg = match self.solver_rx.as_ref() {
+                Some(rx) => match rx.try_recv() {
+                    Ok(m) => Some(m),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => None,
+                },
+                None => break,
+            };
+            match msg {
+                Some(m) => self.handle_solver_msg(m, ctx),
+                None => {
+                    self.solver_rx = None;
+                    if self.solving {
+                        self.solving = false;
+                        self.push_log(LogLevel::Warn, "求解线程已结束");
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    fn handle_solver_msg(&mut self, msg: SolverMsg, ctx: &egui::Context) {
+        match msg {
+            SolverMsg::Log(text) => self.push_log(LogLevel::Info, text),
+            SolverMsg::Progress { case, case_count, iter, max_iter, residual, rel_residual, param_value } => {
+                if iter == 0 || self.live_case.0 != case {
+                    self.live_convergence.clear();
+                }
+                self.live_case = (case, case_count);
+                self.live_iter = iter;
+                self.live_max_iter = max_iter;
+                self.live_residual = rel_residual;
+                self.live_param_value = param_value;
+                self.live_convergence.push(ConvergencePoint { iter, residual, rel_residual });
+                if self.live_convergence.len() > 20_000 {
+                    let drop_n = self.live_convergence.len() - 20_000;
+                    self.live_convergence.drain(0..drop_n);
+                }
+            }
+            SolverMsg::CaseDone { index, solution } => {
+                let external = solution.stats.external;
+                let mut sol = self.solution.take().unwrap_or(SolutionData {
+                    cases: Vec::new(),
+                    physics: solution.physics,
+                    active_case: 0,
+                    external,
+                });
+                if external || sol.external {
+                    sol = SolutionData {
+                        cases: vec![solution.clone()],
+                        physics: solution.physics,
+                        active_case: 0,
+                        external: true,
+                    };
+                } else {
+                    if sol.cases.len() <= index {
+                        sol.cases.resize(index + 1, solution.clone());
+                    }
+                    sol.cases[index] = solution.clone();
+                    sol.active_case = index;
+                    sol.physics = solution.physics;
+                    sol.external = false;
+                }
+                let case_count = sol.cases.len();
+                self.solution = Some(sol);
+                if external || case_count <= 1 {
+                    self.mesh = Some(solution.mesh.clone());
+                    self.mesh_stale = false;
+                }
+                self.project.results.active_case = index;
+                if self.project.results.mode == DisplayMode::Geometry {
+                    self.project.results.mode = DisplayMode::SurfaceContour;
+                }
+                self.invalidate_results();
+                if self.screenshot.is_some() && !external {
+                    self.selection = Selection::Results(if self.project.results.mode == DisplayMode::SliceContour {
+                        ResultView::Slice
+                    } else {
+                        ResultView::Surface
+                    });
+                    self.active_ribbon = RibbonTab::Results;
+                }
+            }
+            SolverMsg::Finished { cases } => {
+                self.solving = false;
+                self.solve_is_external = false;
+                self.solver_rx = None;
+                if cases > 1 {
+                    self.push_log(
+                        LogLevel::Success,
+                        format!("参数扫描完成：共 {cases} 个工况。在“结果 → 表面云图”中切换工况，或在“剖线 / 扫描图”查看最大值随参数变化曲线。"),
+                    );
+                } else {
+                    self.push_log(LogLevel::Success, "求解流程完成。已切换到结果云图，可在“结果”设置中调整色带、剖切与探针。");
+                }
+            }
+            SolverMsg::Failed { message } => {
+                self.solving = false;
+                self.solve_is_external = false;
+                self.solver_rx = None;
+                self.push_log(LogLevel::Error, format!("求解失败：{message}"));
+            }
+            SolverMsg::Cancelled => {
+                self.solving = false;
+                self.solve_is_external = false;
+                self.solver_rx = None;
+                self.push_log(LogLevel::Warn, "求解已取消");
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    // -----------------------------------------------------------------------
+    // Screenshot support
+    // -----------------------------------------------------------------------
+
+    fn screenshot_tick(&mut self, ctx: &egui::Context) {
+        let mut log: Option<(LogLevel, String)> = None;
+        let mut close_now = false;
+        {
+            let Some(ss) = self.screenshot.as_mut() else { return };
+            ss.frame += 1;
+            if !ss.saved {
+                let mut image: Option<Arc<egui::ColorImage>> = None;
+                ctx.input(|i| {
+                    for ev in &i.events {
+                        if let egui::Event::Screenshot { image: img, .. } = ev {
+                            image = Some(img.clone());
+                        }
+                    }
+                });
+                if let Some(img) = image {
+                    match save_png(&ss.path, &img) {
+                        Ok(()) => log = Some((LogLevel::Success, format!("截图已保存: {}", ss.path.display()))),
+                        Err(e) => log = Some((LogLevel::Error, format!("截图保存失败: {e}"))),
+                    }
+                    ss.saved = true;
+                    ss.saved_at = ss.frame;
+                }
+            }
+            if ss.saved {
+                if ss.frame >= ss.saved_at + 3 {
+                    close_now = true;
+                }
+            } else {
+                let request_frame = if self.solving { 124 } else { 104 };
+                let can_request = ss.frame >= request_frame
+                    && ss.last_request.map(|last| ss.frame >= last + 10).unwrap_or(true);
+                if can_request {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                    ss.last_request = Some(ss.frame);
+                }
+                if ss.frame > 180 {
+                    log = Some((LogLevel::Error, "截图超时：窗口未在预期帧数内返回画面".to_owned()));
+                    ss.saved = true;
+                    ss.saved_at = ss.frame;
+                }
+            }
+        }
+        if let Some((level, text)) = log {
+            self.push_log(level, text);
+        }
+        if close_now {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+fn save_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("无法创建目录: {e}"))?;
+        }
+    }
+    let (w, h) = (image.size[0], image.size[1]);
+    let mut raw = Vec::with_capacity(w * h * 4);
+    for px in &image.pixels {
+        raw.extend_from_slice(&px.to_array());
+    }
+    image::save_buffer_with_format(
+        path,
+        &raw,
+        w as u32,
+        h as u32,
+        image::ExtendedColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
+    .map_err(|e| format!("{e}"))
+}
+
+pub fn fmt_expr_num(v: f64) -> String {
+    let s = format!("{v:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.').to_owned();
+    if s == "-0" || s.is_empty() { "0".to_owned() } else { s }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) || c == '\n' || c == '\r' { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() { "model".to_owned() } else { trimmed.chars().take(60).collect() }
+}
+
+fn default_expanded() -> HashSet<String> {
+    // Materials stays collapsed by default (as in a fresh COMSOL model tree),
+    // so the whole workflow — geometry, materials, physics, mesh, study,
+    // results — remains visible without scrolling.
+    ["global", "component", "geometry", "physics", "study", "results"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn build_dock() -> DockState<DockTab> {
+    let mut dock = DockState::new(vec![DockTab::ModelBuilder]);
+    let tree = dock.main_surface_mut();
+    let [_, settings] = tree.split_right(NodeIndex::root(), 0.21, vec![DockTab::Settings]);
+    let [_, _graphics] = tree.split_right(settings, 0.36, vec![DockTab::Graphics]);
+    let [_, _bottom] = tree.split_below(
+        NodeIndex::root(),
+        0.64,
+        vec![DockTab::Messages, DockTab::Plots],
+    );
+    dock
+}
+
+struct WorkbenchTabs<'a> {
+    app: &'a mut WorkbenchApp,
+}
+
+impl TabViewer for WorkbenchTabs<'_> {
+    type Tab = DockTab;
+
+    fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+        egui::Id::new(("dock_tab", *tab as u8))
+    }
+
+    fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+        let text = match tab {
+            DockTab::ModelBuilder => "模型开发器",
+            DockTab::Settings => "设置",
+            DockTab::Graphics => "图形",
+            DockTab::Messages => "消息与收敛",
+            DockTab::Plots => "剖线 / 扫描图",
+        };
+        RichText::new(text).size(13.5).strong().color(self.app.pal.text).into()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        match tab {
+            DockTab::ModelBuilder => self.app.ui_model_builder(ui),
+            DockTab::Settings => self.app.ui_settings(ui),
+            DockTab::Graphics => self.app.ui_graphics(ui),
+            DockTab::Messages => self.app.ui_messages(ui),
+            DockTab::Plots => self.app.ui_plots(ui),
+        }
+    }
+
+    fn is_closeable(&self, _tab: &Self::Tab) -> bool {
+        false
+    }
+}
+
+impl eframe::App for WorkbenchApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_solver(&ctx);
+        if self.auto_solve_pending {
+            self.auto_solve_pending = false;
+            if self.do_generate_mesh() {
+                self.start_internal_solve(&ctx);
+            }
+        }
+
+        self.ui_ribbon(ui);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(self.pal.window_bg).inner_margin(0.0))
+            .show(ui, |ui| {
+                let pal = self.pal;
+                let mut style = egui_dock::Style::from_egui(ui.style());
+                style.dock_area_padding = Some(egui::Margin::same(0));
+                style.separator.width = 1.0;
+                style.separator.extra = 0.0;
+                style.separator.color_idle = pal.stroke;
+                style.separator.color_hovered = pal.accent;
+                style.separator.color_dragged = pal.accent;
+                style.main_surface_border_stroke = egui::Stroke::new(1.0, pal.stroke);
+                style.main_surface_border_rounding = egui::CornerRadius::same(0);
+                style.tab_bar.bg_fill = pal.dock_tab_bg;
+                style.tab_bar.height = 30.0;
+                style.tab_bar.hline_color = pal.stroke;
+                style.tab.active.bg_fill = pal.dock_tab_active;
+                style.tab.active.text_color = pal.text;
+                style.tab.inactive.bg_fill = pal.dock_tab_bg;
+                style.tab.inactive.text_color = pal.text_muted;
+                style.tab.hovered.bg_fill = pal.hover_bg;
+                style.tab.hovered.text_color = pal.text;
+                style.tab.focused.bg_fill = pal.dock_tab_active;
+                style.tab.focused.text_color = pal.text;
+                let mut dock = std::mem::replace(&mut self.dock, DockState::new(Vec::new()));
+                {
+                    let mut viewer = WorkbenchTabs { app: self };
+                    DockArea::new(&mut dock)
+                        .style(style)
+                        .show_close_buttons(false)
+                        .show_add_buttons(false)
+                        .show_add_popup(false)
+                        .show_leaf_close_all_buttons(false)
+                        .show_leaf_collapse_buttons(false)
+                        .show_inside(ui, &mut viewer);
+                }
+                self.dock = dock;
+            });
+
+        self.ui_help_window(&ctx);
+
+        if self.screenshot.is_some() {
+            ctx.request_repaint();
+            self.screenshot_tick(&ctx);
+        }
+    }
+}
+
+impl WorkbenchApp {
+    fn ui_help_window(&mut self, ctx: &egui::Context) {
+        if !self.show_help {
+            return;
+        }
+        let mut open = self.show_help;
+        let mut close_clicked = false;
+        let pal = self.pal;
+        egui::Window::new("使用说明")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(580.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.stroke_strong))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("多物理场仿真工作台 · 快速上手").size(17.0).strong().color(pal.text));
+                ui.add_space(4.0);
+                let sections: [(&str, &str); 6] = [
+                    ("1. 推荐工作流", "加载演示案例（或新建工程）→ 在“模型开发器”中检查参数与几何 → 点击“生成网格” → 点击“计算”。求解在后台线程中运行，日志和残差曲线实时刷新；完成后视口自动切换到 3D 温度（或电势）云图并显示 Colorbar。"),
+                    ("2. 3D 视口操作", "左键拖动旋转，中键或右键拖动平移，滚轮缩放；单击面片可拾取边界并高亮，同时联动“物理场 → 边界条件”列表；双击视口或按 F / Home 归位。右上角按钮可快速归位、切换线框，并用 XY / XZ / YZ 一键切换俯视、前视与侧视。双击 Ribbon 选项卡、按 Ctrl+F1 或点击右侧“收起功能区”可折叠顶部命令区。"),
+                    ("3. 模型开发器", "全局定义 → 参数：名称 / 表达式 / 计算值 / 描述，修改后几何、材料、源项、边界条件实时联动。组件 1 包含几何、材料、物理场（固体传热稳态 / 静电场）与网格。研究 1 支持稳态与单参数扫描；结果包含表面云图、剖切面云图、点探针与 1D 剖线图。"),
+                    ("4. 结果与导出", "结果设置可切换 Viridis / Rainbow / Jet 色带、启用可拖动剖切平面（自动朝向相机裁剪，底部滑块可直接拖动），并配置探针与剖线。可导出节点场 CSV、legacy VTK（ParaView 可打开）与剖线 CSV。JSON 工程可保存并重新加载。"),
+                    ("5. 表达式语法", "支持 + − × ÷ ^、括号、sin/cos/tan/exp/ln/sqrt/min/max/clamp 等函数与常数 pi、e；参数可互相引用并自动检测循环引用。物理场源项与边界条件还可使用空间变量 x、y、z。"),
+                    ("6. 外部求解器协议", "在“研究 → 外部求解器”中配置命令（{job} 替换为 job.json 路径）。程序导出包含网格、材料、物理场与参数的 job.json；外部 CLI 在 stdout 输出 PROGRESS <iter> <residual>、LOG <消息>、RESULT <结果文件>；结果 JSON 至少包含 values[]（可附 field/unit/mesh）。详见 external/PROTOCOL.md 与示例脚本 external/example_solver.py。"),
+                ];
+                for (title, body) in sections {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(title).size(13.5).strong().color(pal.accent));
+                    ui.label(RichText::new(body).size(12.5).color(pal.text));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("知道了").clicked() {
+                        close_clicked = true;
+                    }
+                    ui.label(RichText::new("提示：演示案例的“生成网格 → 计算”端到端流程无需安装任何外部软件。").size(11.5).color(pal.text_muted));
+                });
+            });
+        if close_clicked {
+            open = false;
+        }
+        self.show_help = open;
+    }
+}
+

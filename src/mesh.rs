@@ -1,0 +1,971 @@
+//! 3D tetrahedral mesh generation, surface extraction and point location.
+
+use crate::geometry::{
+    bin_normal, bin_of_boundary, boundary_id, boundary_name, classify_normal, features_bbox,
+    point_in_closed_mesh, resolve_features, Bounds, BoundaryInfo, ResolvedFeature,
+    Shape, SurfaceTri,
+};
+use crate::model::{MeshPreset, Project};
+use glam::{DMat3, DVec3};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Clone, Debug)]
+pub struct BoundaryFace {
+    pub tri: [u32; 3],
+    pub boundary_id: u32,
+    pub domain: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct DomainInfo {
+    pub index: usize,
+    pub name: String,
+    pub material: usize,
+    pub node_offset: u32,
+    pub node_count: u32,
+    pub bbox: Bounds,
+}
+
+#[derive(Clone, Debug)]
+pub struct TetLocator {
+    pub min: DVec3,
+    pub cell: DVec3,
+    pub dims: [usize; 3],
+    pub cells: Vec<Vec<u32>>,
+}
+
+impl TetLocator {
+    pub fn build(nodes: &[[f64; 3]], tets: &[[u32; 4]], bbox: Bounds) -> Self {
+        let res = ((tets.len() as f32).cbrt().round() as usize).clamp(3, 18);
+        let ext = bbox.extents().max(DVec3::splat(1e-12));
+        let cell = DVec3::new(ext.x / res as f64, ext.y / res as f64, ext.z / res as f64);
+        let mut cells = vec![Vec::new(); res * res * res];
+        for (ti, tet) in tets.iter().enumerate() {
+            let mut tmin = DVec3::splat(f64::INFINITY);
+            let mut tmax = DVec3::splat(f64::NEG_INFINITY);
+            for &n in tet {
+                let p = nodes[n as usize];
+                let p = DVec3::new(p[0], p[1], p[2]);
+                tmin = tmin.min(p);
+                tmax = tmax.max(p);
+            }
+            let lo = Self::grid_index(tmin, bbox.min, cell, res);
+            let hi = Self::grid_index(tmax, bbox.min, cell, res);
+            for z in lo.2..=hi.2 {
+                for y in lo.1..=hi.1 {
+                    for x in lo.0..=hi.0 {
+                        cells[x + res * (y + res * z)].push(ti as u32);
+                    }
+                }
+            }
+        }
+        Self {
+            min: bbox.min,
+            cell,
+            dims: [res, res, res],
+            cells,
+        }
+    }
+
+    fn grid_index(p: DVec3, min: DVec3, cell: DVec3, res: usize) -> (usize, usize, usize) {
+        let ix = ((p.x - min.x) / cell.x).floor().clamp(0.0, (res - 1) as f64) as usize;
+        let iy = ((p.y - min.y) / cell.y).floor().clamp(0.0, (res - 1) as f64) as usize;
+        let iz = ((p.z - min.z) / cell.z).floor().clamp(0.0, (res - 1) as f64) as usize;
+        (ix, iy, iz)
+    }
+
+    pub fn candidates(&self, p: DVec3) -> Option<&[u32]> {
+        let (ix, iy, iz) = Self::grid_index(p, self.min, self.cell, self.dims[0]);
+        Some(&self.cells[ix + self.dims[0] * (iy + self.dims[0] * iz)])
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MeshData {
+    pub nodes: Vec<[f64; 3]>,
+    pub tets: Vec<[u32; 4]>,
+    pub tet_domain: Vec<u32>,
+    pub boundary_faces: Vec<BoundaryFace>,
+    pub boundaries: Vec<BoundaryInfo>,
+    pub domains: Vec<DomainInfo>,
+    pub bbox: Bounds,
+    /// Unique edges of the boundary surface, used for wireframe overlay.
+    pub edges: Vec<[u32; 2]>,
+    pub locator: TetLocator,
+    pub generation_ms: f64,
+    pub preset: MeshPreset,
+}
+
+impl MeshData {
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn tet_count(&self) -> usize {
+        self.tets.len()
+    }
+
+    pub fn node_vec(&self, i: u32) -> DVec3 {
+        let p = self.nodes[i as usize];
+        DVec3::new(p[0], p[1], p[2])
+    }
+
+    /// Locate the tetrahedron containing `p` and return (tet index, barycentric weights).
+    pub fn locate(&self, p: DVec3) -> Option<(usize, [f64; 4])> {
+        let cands = self.locator.candidates(p)?;
+        for &ti in cands {
+            let tet = self.tets[ti as usize];
+            let p0 = self.node_vec(tet[0]);
+            let p1 = self.node_vec(tet[1]);
+            let p2 = self.node_vec(tet[2]);
+            let p3 = self.node_vec(tet[3]);
+            let j = DMat3::from_cols(p1 - p0, p2 - p0, p3 - p0);
+            let det = j.determinant();
+            if det.abs() < 1e-28 {
+                continue;
+            }
+            let l = j.inverse() * (p - p0);
+            let l0 = 1.0 - l.x - l.y - l.z;
+            let tol = -1e-6;
+            if l0 >= tol && l.x >= tol && l.y >= tol && l.z >= tol {
+                let b = [l0.max(0.0), l.x.max(0.0), l.y.max(0.0), l.z.max(0.0)];
+                let s = b.iter().sum::<f64>();
+                if s > 0.0 {
+                    return Some((ti as usize, [b[0] / s, b[1] / s, b[2] / s, b[3] / s]));
+                }
+            }
+        }
+        None
+    }
+
+    /// Interpolate a nodal field at a world point. Returns None outside the mesh.
+    pub fn interpolate(&self, values: &[f64], p: DVec3) -> Option<f64> {
+        if values.len() != self.nodes.len() {
+            return None;
+        }
+        let (ti, b) = self.locate(p)?;
+        let tet = self.tets[ti];
+        Some(
+            b[0] * values[tet[0] as usize]
+                + b[1] * values[tet[1] as usize]
+                + b[2] * values[tet[2] as usize]
+                + b[3] * values[tet[3] as usize],
+        )
+    }
+
+    /// Build the renderable boundary surface, optionally with nodal scalar values.
+    pub fn surface_tris(
+        &self,
+        features: &[ResolvedFeature],
+        values: Option<&[f64]>,
+    ) -> Vec<SurfaceTri> {
+        let mut out = Vec::with_capacity(self.boundary_faces.len());
+        for face in &self.boundary_faces {
+            let [ia, ib, ic] = face.tri;
+            let pa = self.node_vec(ia);
+            let pb = self.node_vec(ib);
+            let pc = self.node_vec(ic);
+            let cross = (pb - pa).cross(pc - pa);
+            let fnorm = if cross.length_squared() > 1e-30 {
+                cross.normalize()
+            } else {
+                DVec3::Z
+            };
+            let domain = face.domain as usize;
+            let feat = features.get(domain);
+            let bin = bin_of_boundary(face.boundary_id);
+            let color = feat.map(|f| f.color).unwrap_or([0.55, 0.65, 0.78]);
+            let mut normals = [[fnorm.x as f32, fnorm.y as f32, fnorm.z as f32]; 3];
+            if let Some(f) = feat {
+                match &f.shape {
+                    Shape::Box { .. } => {
+                        let n = bin_normal(bin);
+                        let nf = [n.x as f32, n.y as f32, n.z as f32];
+                        normals = [nf; 3];
+                    }
+                    Shape::Cylinder { .. } => {
+                        if bin == 4 {
+                            normals = [[0.0, 0.0, -1.0]; 3];
+                        } else if bin == 5 {
+                            normals = [[0.0, 0.0, 1.0]; 3];
+                        } else {
+                            for (k, p) in [pa, pb, pc].iter().enumerate() {
+                                let d = DVec3::new(p.x - f.center.x, p.y - f.center.y, 0.0);
+                                if d.length_squared() > 1e-24 {
+                                    let n = d.normalize();
+                                    normals[k] = [n.x as f32, n.y as f32, n.z as f32];
+                                }
+                            }
+                        }
+                    }
+                    Shape::Sphere { .. } => {
+                        for (k, p) in [pa, pb, pc].iter().enumerate() {
+                            let d = *p - f.center;
+                            if d.length_squared() > 1e-24 {
+                                let n = d.normalize();
+                                normals[k] = [n.x as f32, n.y as f32, n.z as f32];
+                            }
+                        }
+                    }
+                    Shape::Imported { .. } => {}
+                }
+            }
+            let scalar = match values {
+                Some(v) if v.len() == self.nodes.len() => {
+                    [v[ia as usize] as f32, v[ib as usize] as f32, v[ic as usize] as f32]
+                }
+                _ => [0.0; 3],
+            };
+            out.push(SurfaceTri {
+                p: [
+                    [pa.x as f32, pa.y as f32, pa.z as f32],
+                    [pb.x as f32, pb.y as f32, pb.z as f32],
+                    [pc.x as f32, pc.y as f32, pc.z as f32],
+                ],
+                n: normals,
+                boundary_id: face.boundary_id,
+                domain: face.domain,
+                color,
+                scalar,
+            });
+        }
+        out
+    }
+
+    /// Wireframe segments of the boundary surface (slightly offset along an
+    /// arbitrary direction is not needed; the line pipeline uses LessEqual depth).
+    pub fn wire_segments(&self) -> Vec<([f32; 3], [f32; 3])> {
+        let mut out = Vec::with_capacity(self.edges.len());
+        for e in &self.edges {
+            let a = self.nodes[e[0] as usize];
+            let b = self.nodes[e[1] as usize];
+            out.push(([a[0] as f32, a[1] as f32, a[2] as f32], [b[0] as f32, b[1] as f32, b[2] as f32]));
+        }
+        out
+    }
+}
+
+/// Rebuild MeshData from arbitrary nodes/tets (used when an external solver
+/// returns its own mesh). Boundary faces are derived from single-use faces and
+/// tagged with boundary id 0 (not linked to model boundary conditions).
+pub fn mesh_from_external(nodes: Vec<[f64; 3]>, tets: Vec<[u32; 4]>) -> Result<MeshData, String> {
+    if nodes.is_empty() || tets.is_empty() {
+        return Err("外部结果网格为空".to_owned());
+    }
+    let mut face_count: HashMap<[u32; 3], u32> = HashMap::new();
+    for tet in &tets {
+        if tet.iter().any(|&i| i as usize >= nodes.len()) {
+            return Err("外部结果网格的单元引用了不存在的节点".to_owned());
+        }
+        for f in [[tet[0], tet[1], tet[2]], [tet[0], tet[1], tet[3]], [tet[0], tet[2], tet[3]], [tet[1], tet[2], tet[3]]] {
+            let mut sorted = f;
+            sorted.sort_unstable();
+            *face_count.entry(sorted).or_insert(0) += 1;
+        }
+    }
+    let mut boundary_faces = Vec::new();
+    let mut seen: HashSet<[u32; 3]> = HashSet::new();
+    for tet in &tets {
+        for f in [[tet[0], tet[1], tet[2]], [tet[0], tet[1], tet[3]], [tet[0], tet[2], tet[3]], [tet[1], tet[2], tet[3]]] {
+            let mut sorted = f;
+            sorted.sort_unstable();
+            if face_count.get(&sorted) == Some(&1) && seen.insert(sorted) {
+                boundary_faces.push(BoundaryFace { tri: sorted, boundary_id: 0, domain: 0 });
+            }
+        }
+    }
+    let mut bbox = Bounds::empty();
+    for p in &nodes {
+        bbox.union_point(DVec3::new(p[0], p[1], p[2]));
+    }
+    let mut edge_set: HashSet<(u32, u32)> = HashSet::new();
+    for f in &boundary_faces {
+        for (a, b) in [(f.tri[0], f.tri[1]), (f.tri[1], f.tri[2]), (f.tri[2], f.tri[0])] {
+            let e = if a < b { (a, b) } else { (b, a) };
+            edge_set.insert(e);
+        }
+    }
+    let edges: Vec<[u32; 2]> = edge_set.into_iter().map(|(a, b)| [a, b]).collect();
+    let locator = TetLocator::build(&nodes, &tets, bbox);
+    let tet_domain = vec![0u32; tets.len()];
+    let domains = vec![DomainInfo {
+        index: 0,
+        name: "外部网格".into(),
+        material: 0,
+        node_offset: 0,
+        node_count: nodes.len() as u32,
+        bbox,
+    }];
+    Ok(MeshData {
+        nodes,
+        tets,
+        tet_domain,
+        boundary_faces,
+        boundaries: Vec::new(),
+        domains,
+        bbox,
+        edges,
+        locator,
+        generation_ms: 0.0,
+        preset: MeshPreset::Normal,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Builder
+// ---------------------------------------------------------------------------
+
+struct MeshBuilder {
+    nodes: Vec<[f64; 3]>,
+    tets: Vec<[u32; 4]>,
+    tet_domain: Vec<u32>,
+    boundary_faces: Vec<BoundaryFace>,
+    domains: Vec<DomainInfo>,
+}
+
+impl MeshBuilder {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::new(),
+            tets: Vec::new(),
+            tet_domain: Vec::new(),
+            boundary_faces: Vec::new(),
+            domains: Vec::new(),
+        }
+    }
+
+    fn add_node(&mut self, p: DVec3) -> u32 {
+        let id = self.nodes.len() as u32;
+        self.nodes.push([p.x, p.y, p.z]);
+        id
+    }
+
+    fn add_tet(&mut self, a: u32, b: u32, c: u32, d: u32, domain: usize) {
+        let pa = DVec3::from_array(self.nodes[a as usize]);
+        let pb = DVec3::from_array(self.nodes[b as usize]);
+        let pc = DVec3::from_array(self.nodes[c as usize]);
+        let pd = DVec3::from_array(self.nodes[d as usize]);
+        let vol6 = (pb - pa).dot((pc - pa).cross(pd - pa));
+        if vol6.abs() < 1e-24 {
+            return;
+        }
+        let tet = if vol6 > 0.0 { [a, b, c, d] } else { [a, c, b, d] };
+        self.tets.push(tet);
+        self.tet_domain.push(domain as u32);
+    }
+
+    fn add_face(&mut self, a: u32, b: u32, c: u32, domain: usize, bin: usize) {
+        self.boundary_faces.push(BoundaryFace {
+            tri: [a, b, c],
+            boundary_id: boundary_id(domain, bin),
+            domain: domain as u32,
+        });
+    }
+}
+
+/// Generate a 3D tetrahedral mesh for the project using the configured preset.
+pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result<Arc<MeshData>, String> {
+    let start = Instant::now();
+    let features = resolve_features(project, params)?;
+    if features.is_empty() {
+        return Err("几何为空，无法生成网格".to_owned());
+    }
+    let bbox = features_bbox(&features);
+    let ext = bbox.extents();
+    let max_extent = ext.max_element();
+    if !max_extent.is_finite() || max_extent <= 0.0 {
+        return Err("几何包围盒无效，无法生成网格".to_owned());
+    }
+    let preset = project.mesh.preset;
+    let h_target = max_extent / preset.factor();
+
+    let mut b = MeshBuilder::new();
+    for feat in &features {
+        match &feat.shape {
+            Shape::Box { half } => mesh_box(&mut b, feat, *half, h_target),
+            Shape::Cylinder { radius, half_height } => {
+                mesh_cylinder(&mut b, feat, *radius, *half_height, h_target)
+            }
+            Shape::Sphere { radius } => mesh_sphere(&mut b, feat, *radius, h_target),
+            Shape::Imported { triangles } => mesh_imported(&mut b, feat, triangles, h_target)?,
+        }
+    }
+    if b.tets.is_empty() {
+        return Err("网格生成失败：没有得到有效的四面体单元".to_owned());
+    }
+
+    // Boundary info with areas.
+    let mut areas: HashMap<u32, f64> = HashMap::new();
+    for f in &b.boundary_faces {
+        let a = DVec3::from_array(b.nodes[f.tri[0] as usize]);
+        let bb = DVec3::from_array(b.nodes[f.tri[1] as usize]);
+        let c = DVec3::from_array(b.nodes[f.tri[2] as usize]);
+        *areas.entry(f.boundary_id).or_insert(0.0) += (bb - a).cross(c - a).length() * 0.5;
+    }
+    let mut boundaries = Vec::new();
+    for (d, feat) in features.iter().enumerate() {
+        for bin in 0..6 {
+            let id = boundary_id(d, bin);
+            boundaries.push(BoundaryInfo {
+                id,
+                domain: d,
+                bin,
+                name: boundary_name(&feat.shape, d, bin),
+                area: *areas.get(&id).unwrap_or(&0.0),
+            });
+        }
+    }
+
+    let mut edge_set: HashSet<(u32, u32)> = HashSet::new();
+    for f in &b.boundary_faces {
+        for (x, y) in [(f.tri[0], f.tri[1]), (f.tri[1], f.tri[2]), (f.tri[2], f.tri[0])] {
+            let e = if x < y { (x, y) } else { (y, x) };
+            edge_set.insert(e);
+        }
+    }
+    let mut edges: Vec<[u32; 2]> = edge_set.into_iter().map(|(a, c)| [a, c]).collect();
+    edges.sort_unstable();
+
+    let locator = TetLocator::build(&b.nodes, &b.tets, bbox);
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    Ok(Arc::new(MeshData {
+        nodes: b.nodes,
+        tets: b.tets,
+        tet_domain: b.tet_domain,
+        boundary_faces: b.boundary_faces,
+        boundaries,
+        domains: b.domains,
+        bbox,
+        edges,
+        locator,
+        generation_ms: ms,
+        preset,
+    }))
+}
+
+fn divisions(extent: f64, h: f64, max_div: usize) -> usize {
+    ((extent / h).round() as usize).clamp(1, max_div)
+}
+
+fn mesh_box(b: &mut MeshBuilder, feat: &ResolvedFeature, half: DVec3, h: f64) {
+    let domain = feat.index;
+    let dims = half * 2.0;
+    let mut nx = divisions(dims.x, h, 40);
+    let mut ny = divisions(dims.y, h, 40);
+    let mut nz = divisions(dims.z, h, 24);
+    // Keep a single-domain cell count in a comfortable interactive range.
+    while nx * ny * nz > 36_000 {
+        if nx >= ny && nx >= nz && nx > 2 {
+            nx -= 1;
+        } else if ny >= nz && ny > 2 {
+            ny -= 1;
+        } else if nz > 1 {
+            nz -= 1;
+        } else {
+            break;
+        }
+    }
+    let base = b.nodes.len() as u32;
+    let node_at = |i: usize, j: usize, k: usize| -> u32 {
+        base + (i + (nx + 1) * (j + (ny + 1) * k)) as u32
+    };
+    let min = feat.center - half;
+    let step = DVec3::new(dims.x / nx as f64, dims.y / ny as f64, dims.z / nz as f64);
+    for k in 0..=nz {
+        for j in 0..=ny {
+            for i in 0..=nx {
+                let p = min + DVec3::new(step.x * i as f64, step.y * j as f64, step.z * k as f64);
+                b.add_node(p);
+            }
+        }
+    }
+    let perms = [
+        [0usize, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c000 = node_at(i, j, k);
+                let c100 = node_at(i + 1, j, k);
+                let c010 = node_at(i, j + 1, k);
+                let c001 = node_at(i, j, k + 1);
+                let c110 = node_at(i + 1, j + 1, k);
+                let c101 = node_at(i + 1, j, k + 1);
+                let c011 = node_at(i, j + 1, k + 1);
+                let c111 = node_at(i + 1, j + 1, k + 1);
+                let steps = [c100, c010, c001];
+                let corners = [c000, c100, c010, c110, c001, c101, c011, c111];
+                for perm in perms {
+                    let v1 = steps[perm[0]];
+                    let v2 = corners[(1usize << perm[0]) | (1usize << perm[1])];
+                    b.add_tet(c000, v1, v2, c111, domain);
+                }
+            }
+        }
+    }
+    // Six boundary faces.
+    for j in 0..ny {
+        for k in 0..nz {
+            // -X
+            let (p0, p1, p2, p3) = (node_at(0, j, k), node_at(0, j + 1, k), node_at(0, j + 1, k + 1), node_at(0, j, k + 1));
+            b.add_face(p0, p1, p2, domain, 0);
+            b.add_face(p0, p2, p3, domain, 0);
+            // +X
+            let (p0, p1, p2, p3) = (node_at(nx, j, k), node_at(nx, j, k + 1), node_at(nx, j + 1, k + 1), node_at(nx, j + 1, k));
+            b.add_face(p0, p1, p2, domain, 1);
+            b.add_face(p0, p2, p3, domain, 1);
+        }
+    }
+    for i in 0..nx {
+        for k in 0..nz {
+            // -Y
+            let (p0, p1, p2, p3) = (node_at(i, 0, k), node_at(i, 0, k + 1), node_at(i + 1, 0, k + 1), node_at(i + 1, 0, k));
+            b.add_face(p0, p1, p2, domain, 2);
+            b.add_face(p0, p2, p3, domain, 2);
+            // +Y
+            let (p0, p1, p2, p3) = (node_at(i, ny, k), node_at(i + 1, ny, k), node_at(i + 1, ny, k + 1), node_at(i, ny, k + 1));
+            b.add_face(p0, p1, p2, domain, 3);
+            b.add_face(p0, p2, p3, domain, 3);
+        }
+    }
+    for i in 0..nx {
+        for j in 0..ny {
+            // -Z
+            let (p0, p1, p2, p3) = (node_at(i, j, 0), node_at(i + 1, j, 0), node_at(i + 1, j + 1, 0), node_at(i, j + 1, 0));
+            b.add_face(p0, p1, p2, domain, 4);
+            b.add_face(p0, p2, p3, domain, 4);
+            // +Z
+            let (p0, p1, p2, p3) = (node_at(i, j, nz), node_at(i, j + 1, nz), node_at(i + 1, j + 1, nz), node_at(i + 1, j, nz));
+            b.add_face(p0, p1, p2, domain, 5);
+            b.add_face(p0, p2, p3, domain, 5);
+        }
+    }
+    let node_count = b.nodes.len() as u32 - base;
+    b.domains.push(DomainInfo {
+        index: domain,
+        name: feat.name.clone(),
+        material: feat.material,
+        node_offset: base,
+        node_count,
+        bbox: feat.bbox,
+    });
+}
+
+fn mesh_cylinder(b: &mut MeshBuilder, feat: &ResolvedFeature, radius: f64, half_height: f64, h: f64) {
+    let domain = feat.index;
+    let mut n_theta = (((std::f64::consts::TAU * radius / h).round() as usize + 2) / 4 * 4).clamp(16, 48);
+    let mut nr = ((radius / h).round() as usize).clamp(2, 10);
+    let mut nz = ((2.0 * half_height / h).round() as usize).clamp(1, 14);
+    while (nz + 1) * (1 + nr * n_theta) > 26_000 {
+        if nz > 2 {
+            nz -= 1;
+        } else if nr > 2 {
+            nr -= 1;
+        } else if n_theta > 12 {
+            n_theta -= 4;
+        } else {
+            break;
+        }
+    }
+    n_theta = (n_theta / 4 * 4).max(8);
+    let layer_size = 1 + nr * n_theta;
+    let base = b.nodes.len() as u32;
+    let layer_base = |k: usize| -> u32 { base + (k * layer_size) as u32 };
+    let ring_local = |ring: usize, j: usize| -> u32 { (1 + (ring - 1) * n_theta + (j % n_theta)) as u32 };
+
+    for k in 0..=nz {
+        let z = -half_height + 2.0 * half_height * k as f64 / nz as f64;
+        b.add_node(feat.center + DVec3::new(0.0, 0.0, z));
+        for ring in 1..=nr {
+            let rr = radius * ring as f64 / nr as f64;
+            for j in 0..n_theta {
+                let a = std::f64::consts::TAU * j as f64 / n_theta as f64;
+                b.add_node(feat.center + DVec3::new(rr * a.cos(), rr * a.sin(), z));
+            }
+        }
+    }
+    // Triangulation of a single disk layer (local indices).
+    let mut disk: Vec<[u32; 3]> = Vec::new();
+    for j in 0..n_theta {
+        disk.push([0, ring_local(1, j), ring_local(1, j + 1)]);
+    }
+    for ring in 1..nr {
+        for j in 0..n_theta {
+            let i0 = ring_local(ring, j);
+            let i1 = ring_local(ring, j + 1);
+            let o0 = ring_local(ring + 1, j);
+            let o1 = ring_local(ring + 1, j + 1);
+            disk.push([i0, o0, o1]);
+            disk.push([i0, o1, i1]);
+        }
+    }
+    // Connect consecutive layers with 3-tet prisms.
+    for k in 0..nz {
+        let lb = layer_base(k);
+        let lt = layer_base(k + 1);
+        for [a, bb, c] in &disk {
+            let (ak, bk, ck) = (lb + a, lb + bb, lb + c);
+            let (at, bt, ct) = (lt + a, lt + bb, lt + c);
+            b.add_tet(ak, bk, ck, ct, domain);
+            b.add_tet(ak, bk, bt, ct, domain);
+            b.add_tet(ak, at, bt, ct, domain);
+        }
+    }
+    // Caps.
+    let lb = layer_base(0);
+    for [a, bb, c] in &disk {
+        b.add_face(lb + a, lb + bb, lb + c, domain, 4);
+    }
+    let lt = layer_base(nz);
+    for [a, bb, c] in &disk {
+        b.add_face(lt + a, lt + bb, lt + c, domain, 5);
+    }
+    // Side surface.
+    for k in 0..nz {
+        for j in 0..n_theta {
+            let bj = layer_base(k) + ring_local(nr, j);
+            let bj1 = layer_base(k) + ring_local(nr, j + 1);
+            let tj = layer_base(k + 1) + ring_local(nr, j);
+            let tj1 = layer_base(k + 1) + ring_local(nr, j + 1);
+            let mid = std::f64::consts::TAU * (j as f64 + 0.5) / n_theta as f64;
+            let bin = classify_normal(DVec3::new(mid.cos(), mid.sin(), 0.0));
+            b.add_face(bj, bj1, tj1, domain, bin);
+            b.add_face(bj, tj1, tj, domain, bin);
+        }
+    }
+    let node_count = b.nodes.len() as u32 - base;
+    b.domains.push(DomainInfo {
+        index: domain,
+        name: feat.name.clone(),
+        material: feat.material,
+        node_offset: base,
+        node_count,
+        bbox: feat.bbox,
+    });
+}
+
+fn mesh_sphere(b: &mut MeshBuilder, feat: &ResolvedFeature, radius: f64, h: f64) {
+    let domain = feat.index;
+    let level = ((std::f64::consts::SQRT_2 * radius / h).log2().ceil() as i32).clamp(2, 4) as u32;
+    let mut n_shells = ((radius / h).round() as usize).clamp(2, 7);
+    // Unit directions and outer triangles from a subdivided octahedron.
+    let mut dirs: Vec<DVec3> = vec![
+        DVec3::X,
+        -DVec3::X,
+        DVec3::Y,
+        -DVec3::Y,
+        DVec3::Z,
+        -DVec3::Z,
+    ];
+    let mut tris: Vec<[u32; 3]> = vec![
+        [4, 0, 2],
+        [4, 2, 1],
+        [4, 1, 3],
+        [4, 3, 0],
+        [5, 2, 0],
+        [5, 1, 2],
+        [5, 3, 1],
+        [5, 0, 3],
+    ];
+    for _ in 0..level {
+        let mut mid_cache: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut next = Vec::with_capacity(tris.len() * 4);
+        for [a, bb, c] in tris {
+            let mid = |x: u32, y: u32, dirs: &mut Vec<DVec3>, cache: &mut HashMap<(u32, u32), u32>| -> u32 {
+                let key = if x < y { (x, y) } else { (y, x) };
+                if let Some(&m) = cache.get(&key) {
+                    return m;
+                }
+                let d = (dirs[x as usize] + dirs[y as usize]).normalize();
+                let id = dirs.len() as u32;
+                dirs.push(d);
+                cache.insert(key, id);
+                id
+            };
+            let ab = mid(a, bb, &mut dirs, &mut mid_cache);
+            let bc = mid(bb, c, &mut dirs, &mut mid_cache);
+            let ca = mid(c, a, &mut dirs, &mut mid_cache);
+            next.push([a, ab, ca]);
+            next.push([ab, bb, bc]);
+            next.push([ca, bc, c]);
+            next.push([ab, bc, ca]);
+        }
+        tris = next;
+    }
+    // Keep mesh size bounded.
+    while 1 + n_shells * dirs.len() > 28_000 && n_shells > 1 {
+        n_shells -= 1;
+    }
+    let n_dirs = dirs.len() as u32;
+    let base = b.nodes.len() as u32;
+    let center_id = b.add_node(feat.center);
+    let shell_node = |shell: usize, v: u32| -> u32 { base + 1 + ((shell - 1) as u32) * n_dirs + v };
+    for s in 1..=n_shells {
+        let rr = radius * s as f64 / n_shells as f64;
+        for d in &dirs {
+            b.add_node(feat.center + *d * rr);
+        }
+    }
+    for [a, bb, c] in &tris {
+        b.add_tet(center_id, shell_node(1, *a), shell_node(1, *bb), shell_node(1, *c), domain);
+    }
+    for s in 1..n_shells {
+        for [a, bb, c] in &tris {
+            let (a0, b0, c0) = (shell_node(s, *a), shell_node(s, *bb), shell_node(s, *c));
+            let (a1, b1, c1) = (shell_node(s + 1, *a), shell_node(s + 1, *bb), shell_node(s + 1, *c));
+            b.add_tet(a0, b0, c0, c1, domain);
+            b.add_tet(a0, b0, b1, c1, domain);
+            b.add_tet(a0, a1, b1, c1, domain);
+        }
+    }
+    for [a, bb, c] in &tris {
+        let n = (dirs[*a as usize] + dirs[*bb as usize] + dirs[*c as usize]).normalize();
+        let bin = classify_normal(n);
+        b.add_face(shell_node(n_shells, *a), shell_node(n_shells, *bb), shell_node(n_shells, *c), domain, bin);
+    }
+    let node_count = b.nodes.len() as u32 - base;
+    b.domains.push(DomainInfo {
+        index: domain,
+        name: feat.name.clone(),
+        material: feat.material,
+        node_offset: base,
+        node_count,
+        bbox: feat.bbox,
+    });
+}
+
+fn mesh_imported(
+    b: &mut MeshBuilder,
+    feat: &ResolvedFeature,
+    triangles: &[[[f32; 3]; 3]],
+    h: f64,
+) -> Result<(), String> {
+    let domain = feat.index;
+    let bbox = feat.bbox;
+    let ext = bbox.extents().max(DVec3::splat(1e-9));
+    let mut nx = divisions(ext.x, h, 28);
+    let mut ny = divisions(ext.y, h, 28);
+    let mut nz = divisions(ext.z, h, 28);
+    while nx * ny * nz > 6000 {
+        if nx >= ny && nx >= nz && nx > 1 {
+            nx -= 1;
+        } else if ny >= nz && ny > 1 {
+            ny -= 1;
+        } else if nz > 1 {
+            nz -= 1;
+        } else {
+            break;
+        }
+    }
+    let cell = DVec3::new(ext.x / nx as f64, ext.y / ny as f64, ext.z / nz as f64);
+    let mut active: HashSet<(usize, usize, usize)> = HashSet::new();
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = bbox.min
+                    + DVec3::new((i as f64 + 0.5) * cell.x, (j as f64 + 0.5) * cell.y, (k as f64 + 0.5) * cell.z);
+                if point_in_closed_mesh(c, triangles) {
+                    active.insert((i, j, k));
+                }
+            }
+        }
+    }
+    if active.is_empty() {
+        return Err(format!(
+            "[{}] 无法在导入网格内部生成体素，请确认它是封闭表面或尝试更粗/更细的网格预设",
+            feat.name
+        ));
+    }
+    let base = b.nodes.len() as u32;
+    let mut corner_map: HashMap<(usize, usize, usize), u32> = HashMap::new();
+    let corner = |i: usize, j: usize, k: usize, b: &mut MeshBuilder, map: &mut HashMap<(usize, usize, usize), u32>| -> u32 {
+        if let Some(&id) = map.get(&(i, j, k)) {
+            return id;
+        }
+        let p = bbox.min + DVec3::new(cell.x * i as f64, cell.y * j as f64, cell.z * k as f64);
+        let id = b.add_node(p);
+        map.insert((i, j, k), id);
+        id
+    };
+    let dirs: [(i32, i32, i32); 6] = [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)];
+    let mut sorted_cells: Vec<(usize, usize, usize)> = active.iter().copied().collect();
+    sorted_cells.sort_unstable();
+    for &(i, j, k) in &sorted_cells {
+        let c000 = corner(i, j, k, b, &mut corner_map);
+        let c100 = corner(i + 1, j, k, b, &mut corner_map);
+        let c010 = corner(i, j + 1, k, b, &mut corner_map);
+        let c001 = corner(i, j, k + 1, b, &mut corner_map);
+        let c110 = corner(i + 1, j + 1, k, b, &mut corner_map);
+        let c101 = corner(i + 1, j, k + 1, b, &mut corner_map);
+        let c011 = corner(i, j + 1, k + 1, b, &mut corner_map);
+        let c111 = corner(i + 1, j + 1, k + 1, b, &mut corner_map);
+        let steps = [c100, c010, c001];
+        let corners = [c000, c100, c010, c110, c001, c101, c011, c111];
+        for perm in [[0usize, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let v1 = steps[perm[0]];
+            let v2 = corners[(1usize << perm[0]) | (1usize << perm[1])];
+            b.add_tet(c000, v1, v2, c111, domain);
+        }
+        for (d, (di, dj, dk)) in dirs.iter().enumerate() {
+            let ni = i as i32 + di;
+            let nj = j as i32 + dj;
+            let nk = k as i32 + dk;
+            let is_inside = ni >= 0
+                && nj >= 0
+                && nk >= 0
+                && (ni as usize) < nx
+                && (nj as usize) < ny
+                && (nk as usize) < nz
+                && active.contains(&(ni as usize, nj as usize, nk as usize));
+            if is_inside {
+                continue;
+            }
+            let bin = match d {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4 => 4,
+                _ => 5,
+            };
+            let (q0, q1, q2, q3) = match d {
+                0 => (c000, c010, c011, c001),
+                1 => (c100, c101, c111, c110),
+                2 => (c000, c001, c101, c100),
+                3 => (c010, c110, c111, c011),
+                4 => (c000, c100, c110, c010),
+                _ => (c001, c011, c111, c101),
+            };
+            b.add_face(q0, q1, q2, domain, bin);
+            b.add_face(q0, q2, q3, domain, bin);
+        }
+    }
+    let node_count = b.nodes.len() as u32 - base;
+    b.domains.push(DomainInfo {
+        index: domain,
+        name: feat.name.clone(),
+        material: feat.material,
+        node_offset: base,
+        node_count,
+        bbox,
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::resolve_features;
+
+    #[test]
+    fn demo_box_mesh_is_consistent() {
+        let mut project = Project::demo();
+        project.mesh.preset = MeshPreset::Coarser;
+        let params = project.param_map();
+        let mesh = generate_mesh(&project, &params).unwrap();
+        // 12 x 8 x 2 cells -> 13*9*3 nodes, 6 tets per cell.
+        assert_eq!(mesh.nodes.len(), 13 * 9 * 3);
+        assert_eq!(mesh.tets.len(), 12 * 8 * 2 * 6);
+        assert_eq!(mesh.boundary_faces.len(), 4 * (12 * 8 + 12 * 2 + 8 * 2));
+        let area: f64 = mesh.boundaries.iter().map(|b| b.area).sum();
+        let (l, w, h) = (0.12, 0.08, 0.02);
+        let expected = 2.0 * (l * w + l * h + w * h);
+        assert!((area - expected).abs() < 1e-10, "area {area} vs {expected}");
+        let center = DVec3::new(0.0, 0.0, 0.01);
+        assert!(mesh.locate(center).is_some());
+        let values: Vec<f64> = mesh.nodes.iter().map(|p| p[2] * 100.0).collect();
+        let v = mesh.interpolate(&values, center).unwrap();
+        assert!((v - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn imported_stl_cube_meshes() {
+        use crate::geometry::import_mesh_file;
+        use crate::model::{GeometryFeature, GeometryKind};
+        // ASCII STL for a 40 mm cube [0, 0.04]^3: 12 outward-oriented triangles.
+        let a = 0.04f32;
+        let mut stl = String::from("solid cube\n");
+        let quads: [[[f32; 3]; 4]; 6] = [
+            [[0.0, 0.0, 0.0], [0.0, 0.0, a], [0.0, a, a], [0.0, a, 0.0]],
+            [[a, 0.0, 0.0], [a, a, 0.0], [a, a, a], [a, 0.0, a]],
+            [[0.0, 0.0, 0.0], [a, 0.0, 0.0], [a, 0.0, a], [0.0, 0.0, a]],
+            [[0.0, a, 0.0], [0.0, a, a], [a, a, a], [a, a, 0.0]],
+            [[0.0, 0.0, 0.0], [0.0, a, 0.0], [a, a, 0.0], [a, 0.0, 0.0]],
+            [[0.0, 0.0, a], [a, 0.0, a], [a, a, a], [0.0, a, a]],
+        ];
+        for q in quads {
+            for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                stl.push_str("  facet normal 0 0 1\n    outer loop\n");
+                for v in tri {
+                    stl.push_str(&format!("      vertex {} {} {}\n", v[0], v[1], v[2]));
+                }
+                stl.push_str("    endloop\n  endfacet\n");
+            }
+        }
+        stl.push_str("endsolid cube\n");
+        let dir = std::env::temp_dir().join("comsolui_stl_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cube.stl");
+        std::fs::write(&path, stl).unwrap();
+        let (source, triangles) = import_mesh_file(&path).unwrap();
+        assert_eq!(triangles.len(), 12);
+        let mut project = Project::demo();
+        project.mesh.preset = MeshPreset::Coarser;
+        project.geometry = vec![GeometryFeature {
+            name: "导入立方体".into(),
+            kind: GeometryKind::Imported { source, triangles },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 1,
+        }];
+        let params = project.param_map();
+        let mesh = generate_mesh(&project, &params).unwrap();
+        assert!(!mesh.tets.is_empty());
+        assert!(mesh.locate(DVec3::new(0.02, 0.02, 0.02)).is_some());
+        let area: f64 = mesh.boundaries.iter().map(|b| b.area).sum();
+        assert!((area - 6.0 * 0.04 * 0.04).abs() < 1e-6, "voxel boundary area {area}");
+        assert_eq!(mesh.nodes.len(), 13 * 13 * 13); // 40 mm cube / (40 mm / 12) = 12 cells per side
+        assert_eq!(mesh.tets.len(), 12 * 12 * 12 * 6);
+    }
+
+    #[test]
+    fn cylinder_and_sphere_meshes_generate() {
+        let mut project = Project::demo();
+        project.mesh.preset = MeshPreset::Coarser;
+        project.geometry = vec![
+            crate::model::GeometryFeature {
+                name: "圆柱".into(),
+                kind: crate::model::GeometryKind::Cylinder { radius: "0.04".into(), height: "0.06".into() },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 1,
+            },
+            crate::model::GeometryFeature {
+                name: "球".into(),
+                kind: crate::model::GeometryKind::Sphere { radius: "0.03".into() },
+                position: ["0.12".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+        ];
+        let params = project.param_map();
+        let features = resolve_features(&project, &params).unwrap();
+        assert_eq!(features.len(), 2);
+        let mesh = generate_mesh(&project, &params).unwrap();
+        assert!(mesh.tets.len() > 500);
+        assert!(mesh.boundaries.iter().all(|b| b.area >= 0.0));
+        let cyl_vol = std::f64::consts::PI * 0.04 * 0.04 * 0.06;
+        let sph_vol = 4.0 / 3.0 * std::f64::consts::PI * 0.03f64.powi(3);
+        let mut vol = 0.0;
+        for tet in &mesh.tets {
+            let p: Vec<DVec3> = tet.iter().map(|&i| mesh.node_vec(i)).collect();
+            vol += (p[1] - p[0]).dot((p[2] - p[0]).cross(p[3] - p[0])).abs() / 6.0;
+        }
+        let expected = cyl_vol + sph_vol;
+        assert!((vol - expected).abs() / expected < 0.06, "volume {vol} vs {expected}");
+    }
+}

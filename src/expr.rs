@@ -1,0 +1,476 @@
+//! Small, dependency-free math expression parser and evaluator.
+//!
+//! Supports numbers (including scientific notation), parameters/variables,
+//! constants (`pi`, `e`, `tau`), unary/binary operators and a set of common
+//! math functions. Used by the parameter table, geometry dimensions, material
+//! properties, physics sources, boundary conditions, probes and cut lines.
+
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Num(f64),
+    Var(String),
+    Neg(Box<Expr>),
+    Bin(BinOp, Box<Expr>, Box<Expr>),
+    Call(String, Vec<Expr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Num(f64),
+    Ident(String),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Caret,
+    LParen,
+    RParen,
+    Comma,
+    End,
+}
+
+/// Parse an expression into an AST.
+pub fn parse(source: &str) -> Result<Expr, String> {
+    let tokens = tokenize(source)?;
+    let mut parser = Parser { tokens, pos: 0 };
+    let expr = parser.parse_expr()?;
+    match parser.peek() {
+        Tok::End => Ok(expr),
+        other => Err(format!("表达式末尾有多余内容: {:?}", other)),
+    }
+}
+
+/// Validate syntax without needing any variable values.
+pub fn check_syntax(source: &str) -> Result<(), String> {
+    parse(source).map(|_| ())
+}
+
+/// Evaluate an expression using a plain variable map.
+pub fn eval(source: &str, vars: &HashMap<String, f64>) -> Result<f64, String> {
+    let ast = parse(source)?;
+    eval_ast(&ast, &mut |name| {
+        builtin_constant(name).or_else(|| vars.get(name).copied())
+    })
+}
+
+/// Evaluate an already parsed AST with a custom lookup function.
+pub fn eval_ast(ast: &Expr, lookup: &mut dyn FnMut(&str) -> Option<f64>) -> Result<f64, String> {
+    match ast {
+        Expr::Num(v) => Ok(*v),
+        Expr::Var(name) => lookup(name).ok_or_else(|| format!("未知变量或参数: {name}")),
+        Expr::Neg(inner) => Ok(-eval_ast(inner, lookup)?),
+        Expr::Bin(op, a, b) => {
+            let a = eval_ast(a, lookup)?;
+            let b = eval_ast(b, lookup)?;
+            let out = match op {
+                BinOp::Add => a + b,
+                BinOp::Sub => a - b,
+                BinOp::Mul => a * b,
+                BinOp::Div => {
+                    if b.abs() < 1e-300 {
+                        return Err("除数为零".to_owned());
+                    }
+                    a / b
+                }
+                BinOp::Rem => {
+                    if b.abs() < 1e-300 {
+                        return Err("取余的除数为零".to_owned());
+                    }
+                    a % b
+                }
+                BinOp::Pow => a.powf(b),
+            };
+            finite(out)
+        }
+        Expr::Call(name, args) => {
+            let mut vals = Vec::with_capacity(args.len());
+            for arg in args {
+                vals.push(eval_ast(arg, lookup)?);
+            }
+            call_function(name, &vals)
+        }
+    }
+}
+
+fn finite(v: f64) -> Result<f64, String> {
+    if v.is_finite() {
+        Ok(v)
+    } else {
+        Err("计算结果不是有限数值（检查定义域或是否除以零）".to_owned())
+    }
+}
+
+/// Mathematical constants available inside every expression.
+pub fn builtin_constant(name: &str) -> Option<f64> {
+    match name {
+        "pi" | "PI" | "π" => Some(std::f64::consts::PI),
+        "e" | "E" => Some(std::f64::consts::E),
+        "tau" => Some(std::f64::consts::TAU),
+        _ => None,
+    }
+}
+
+fn call_function(name: &str, a: &[f64]) -> Result<f64, String> {
+    let lname = name.to_ascii_lowercase();
+    let need = |n: usize| -> Result<(), String> {
+        if a.len() == n {
+            Ok(())
+        } else {
+            Err(format!("函数 {name} 需要 {n} 个参数，但提供了 {} 个", a.len()))
+        }
+    };
+    let one = |f: fn(f64) -> f64| -> Result<f64, String> {
+        need(1)?;
+        finite(f(a[0]))
+    };
+    match lname.as_str() {
+        "sin" => one(f64::sin),
+        "cos" => one(f64::cos),
+        "tan" => one(f64::tan),
+        "asin" => one(f64::asin),
+        "acos" => one(f64::acos),
+        "atan" => one(f64::atan),
+        "sinh" => one(f64::sinh),
+        "cosh" => one(f64::cosh),
+        "tanh" => one(f64::tanh),
+        "exp" => one(f64::exp),
+        "exp2" => one(f64::exp2),
+        "ln" => {
+            need(1)?;
+            if a[0] <= 0.0 {
+                return Err("ln 的参数必须大于 0".to_owned());
+            }
+            finite(a[0].ln())
+        }
+        "log" | "log10" => {
+            need(1)?;
+            if a[0] <= 0.0 {
+                return Err("log10 的参数必须大于 0".to_owned());
+            }
+            finite(a[0].log10())
+        }
+        "log2" => {
+            need(1)?;
+            if a[0] <= 0.0 {
+                return Err("log2 的参数必须大于 0".to_owned());
+            }
+            finite(a[0].log2())
+        }
+        "sqrt" => {
+            need(1)?;
+            if a[0] < 0.0 {
+                return Err("sqrt 的参数不能为负数".to_owned());
+            }
+            finite(a[0].sqrt())
+        }
+        "abs" => one(f64::abs),
+        "floor" => one(f64::floor),
+        "ceil" => one(f64::ceil),
+        "round" => one(f64::round),
+        "sign" => one(f64::signum),
+        "atan2" => {
+            need(2)?;
+            finite(a[0].atan2(a[1]))
+        }
+        "pow" => {
+            need(2)?;
+            finite(a[0].powf(a[1]))
+        }
+        "hypot" => {
+            need(2)?;
+            finite(a[0].hypot(a[1]))
+        }
+        "min" => {
+            if a.is_empty() {
+                return Err("min 至少需要 1 个参数".to_owned());
+            }
+            finite(a.iter().copied().fold(f64::INFINITY, f64::min))
+        }
+        "max" => {
+            if a.is_empty() {
+                return Err("max 至少需要 1 个参数".to_owned());
+            }
+            finite(a.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+        }
+        "clamp" => {
+            need(3)?;
+            finite(a[0].clamp(a[1].min(a[2]), a[1].max(a[2])))
+        }
+        "step" => {
+            need(1)?;
+            Ok(if a[0] >= 0.0 { 1.0 } else { 0.0 })
+        }
+        "gauss" => {
+            // gauss(x, sigma) = exp(-x^2 / (2 sigma^2))
+            need(2)?;
+            if a[1] == 0.0 {
+                return Err("gauss 的 sigma 不能为 0".to_owned());
+            }
+            finite((-a[0] * a[0] / (2.0 * a[1] * a[1])).exp())
+        }
+        _ => Err(format!("未知函数: {name}")),
+    }
+}
+
+/// True if `name` can be used as a parameter identifier.
+pub fn is_valid_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_') {
+        return false;
+    }
+    if !chars.all(|c| c.is_alphanumeric() || c == '_') {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    !matches!(
+        lower.as_str(),
+        "pi" | "e" | "tau" | "x" | "y" | "z" | "sin" | "cos" | "tan" | "exp" | "sqrt" | "ln"
+            | "log" | "log10" | "abs" | "min" | "max" | "pow" | "atan2" | "gauss" | "step"
+    )
+}
+
+fn tokenize(source: &str) -> Result<Vec<Tok>, String> {
+    let chars: Vec<char> = source.chars().collect();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit())
+        {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                i += 1;
+            }
+            if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                let save = i;
+                i += 1;
+                if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+                    i += 1;
+                }
+                let exp_start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == exp_start {
+                    i = save;
+                }
+            }
+            let text: String = chars[start..i].iter().collect();
+            let value: f64 = text
+                .parse()
+                .map_err(|_| format!("无效数字: {text}"))?;
+            if !value.is_finite() {
+                return Err(format!("数字超出范围: {text}"));
+            }
+            out.push(Tok::Num(value));
+            continue;
+        }
+        if c.is_alphabetic() || c == '_' || c == 'π' {
+            let start = i;
+            i += 1;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            out.push(Tok::Ident(chars[start..i].iter().collect()));
+            continue;
+        }
+        let tok = match c {
+            '+' => Tok::Plus,
+            '-' | '−' => Tok::Minus,
+            '*' | '×' | '·' => Tok::Star,
+            '/' | '÷' => Tok::Slash,
+            '%' => Tok::Percent,
+            '^' => Tok::Caret,
+            '(' | '（' => Tok::LParen,
+            ')' | '）' => Tok::RParen,
+            ',' | '，' => Tok::Comma,
+            _ => return Err(format!("无法识别的字符: '{c}'")),
+        };
+        out.push(tok);
+        i += 1;
+    }
+    out.push(Tok::End);
+    Ok(out)
+}
+
+struct Parser {
+    tokens: Vec<Tok>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> &Tok {
+        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    }
+
+    fn bump(&mut self) -> Tok {
+        let tok = self.peek().clone();
+        if self.pos < self.tokens.len() - 1 {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_term()?;
+        loop {
+            match self.peek() {
+                Tok::Plus => {
+                    self.bump();
+                    let rhs = self.parse_term()?;
+                    lhs = Expr::Bin(BinOp::Add, Box::new(lhs), Box::new(rhs));
+                }
+                Tok::Minus => {
+                    self.bump();
+                    let rhs = self.parse_term()?;
+                    lhs = Expr::Bin(BinOp::Sub, Box::new(lhs), Box::new(rhs));
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_term(&mut self) -> Result<Expr, String> {
+        let mut lhs = self.parse_unary()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Star => BinOp::Mul,
+                Tok::Slash => BinOp::Div,
+                Tok::Percent => BinOp::Rem,
+                _ => break,
+            };
+            self.bump();
+            let rhs = self.parse_unary()?;
+            lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, String> {
+        match self.peek() {
+            Tok::Minus => {
+                self.bump();
+                Ok(Expr::Neg(Box::new(self.parse_unary()?)))
+            }
+            Tok::Plus => {
+                self.bump();
+                self.parse_unary()
+            }
+            _ => self.parse_power(),
+        }
+    }
+
+    fn parse_power(&mut self) -> Result<Expr, String> {
+        let base = self.parse_primary()?;
+        if matches!(self.peek(), Tok::Caret) {
+            self.bump();
+            // Right associative; allows a^-2 because unary is parsed on the rhs.
+            let exp = self.parse_unary()?;
+            Ok(Expr::Bin(BinOp::Pow, Box::new(base), Box::new(exp)))
+        } else {
+            Ok(base)
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, String> {
+        match self.bump() {
+            Tok::Num(v) => Ok(Expr::Num(v)),
+            Tok::Ident(name) => {
+                if matches!(self.peek(), Tok::LParen) {
+                    self.bump();
+                    let mut args = Vec::new();
+                    if matches!(self.peek(), Tok::RParen) {
+                        self.bump();
+                        return Ok(Expr::Call(name, args));
+                    }
+                    loop {
+                        args.push(self.parse_expr()?);
+                        match self.peek() {
+                            Tok::Comma => {
+                                self.bump();
+                            }
+                            Tok::RParen => {
+                                self.bump();
+                                break;
+                            }
+                            _ => return Err(format!("函数 {name} 的参数列表缺少逗号或右括号")),
+                        }
+                    }
+                    Ok(Expr::Call(name, args))
+                } else {
+                    Ok(Expr::Var(name))
+                }
+            }
+            Tok::LParen => {
+                let inner = self.parse_expr()?;
+                match self.bump() {
+                    Tok::RParen => Ok(inner),
+                    _ => Err("缺少右括号 ')'".to_owned()),
+                }
+            }
+            Tok::Minus => Ok(Expr::Neg(Box::new(self.parse_unary()?))),
+            Tok::Plus => self.parse_unary(),
+            Tok::End => Err("表达式不完整".to_owned()),
+            other => Err(format!("此处不应出现 {other:?}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arithmetic_and_precedence() {
+        let vars = HashMap::new();
+        assert_eq!(eval("1 + 2 * 3", &vars).unwrap(), 7.0);
+        assert_eq!(eval("(1 + 2) * 3", &vars).unwrap(), 9.0);
+        assert_eq!(eval("2^3^2", &vars).unwrap(), 512.0);
+        assert_eq!(eval("-2^2", &vars).unwrap(), -4.0);
+        assert_eq!(eval("2^-2", &vars).unwrap(), 0.25);
+        assert_eq!(eval("1e-3 * 2", &vars).unwrap(), 0.002);
+    }
+
+    #[test]
+    fn variables_and_functions() {
+        let mut vars = HashMap::new();
+        vars.insert("L".to_owned(), 0.12);
+        vars.insert("H".to_owned(), 0.02);
+        assert!((eval("L/2", &vars).unwrap() - 0.06).abs() < 1e-12);
+        assert!((eval("sqrt(L^2 + H^2)", &vars).unwrap() - (0.12f64 * 0.12 + 0.02 * 0.02).sqrt()).abs() < 1e-12);
+        assert!((eval("max(3, L, 5)", &vars).unwrap() - 5.0).abs() < 1e-12);
+        assert!((eval("exp(0)", &vars).unwrap() - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn errors_are_reported() {
+        let vars = HashMap::new();
+        assert!(eval("1 +", &vars).is_err());
+        assert!(eval("foo(1)", &vars).is_err());
+        assert!(eval("nope + 1", &vars).is_err());
+        assert!(eval("1/0", &vars).is_err());
+        assert!(eval("sqrt(-1)", &vars).is_err());
+        assert!(eval("(1 + 2", &vars).is_err());
+    }
+}

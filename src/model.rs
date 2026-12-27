@@ -1,0 +1,1125 @@
+//! Serializable project model: parameters, geometry features, materials,
+//! physics interfaces, mesh/study/result settings and the built-in demo.
+
+use crate::expr;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub const PROJECT_FORMAT: &str = "multifield-workbench-project";
+pub const PROJECT_VERSION: u32 = 1;
+/// Vacuum permittivity [F/m].
+pub const EPS0: f64 = 8.854_187_812_8e-12;
+
+// ---------------------------------------------------------------------------
+// Parameters
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Parameter {
+    pub name: String,
+    pub expression: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ParamEval {
+    pub value: Option<f64>,
+    pub error: Option<String>,
+}
+
+/// Resolve all parameters, allowing references to parameters defined later and
+/// detecting cycles / duplicates / syntax errors.
+pub fn evaluate_parameters(params: &[Parameter]) -> (HashMap<String, f64>, Vec<ParamEval>) {
+    let n = params.len();
+    let mut name_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut duplicate = vec![false; n];
+    for (i, p) in params.iter().enumerate() {
+        let name = p.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if name_to_idx.contains_key(name) {
+            duplicate[i] = true;
+        } else {
+            name_to_idx.insert(name.to_owned(), i);
+        }
+    }
+
+    let mut state = vec![0u8; n]; // 0 = new, 1 = visiting, 2 = done
+    let mut out_vals: Vec<Option<f64>> = vec![None; n];
+    let mut out_errs: Vec<Option<String>> = vec![None; n];
+
+    for i in 0..n {
+        resolve_param(
+            i,
+            params,
+            &name_to_idx,
+            &duplicate,
+            &mut state,
+            &mut out_vals,
+            &mut out_errs,
+        );
+    }
+
+    let mut map = HashMap::new();
+    let mut evals = Vec::with_capacity(n);
+    for i in 0..n {
+        let name = params[i].name.trim();
+        if !duplicate[i] && out_vals[i].is_some() {
+            map.insert(name.to_owned(), out_vals[i].unwrap());
+        }
+        evals.push(ParamEval {
+            value: out_vals[i],
+            error: out_errs[i].clone(),
+        });
+    }
+    (map, evals)
+}
+
+fn resolve_param(
+    idx: usize,
+    params: &[Parameter],
+    name_to_idx: &HashMap<String, usize>,
+    duplicate: &[bool],
+    state: &mut [u8],
+    out_vals: &mut [Option<f64>],
+    out_errs: &mut [Option<String>],
+) {
+    if state[idx] == 2 {
+        return;
+    }
+    if state[idx] == 1 {
+        if out_errs[idx].is_none() {
+            out_errs[idx] = Some("检测到循环引用".to_owned());
+        }
+        state[idx] = 2;
+        return;
+    }
+    state[idx] = 1;
+    let p = &params[idx];
+    let name = p.name.trim();
+    if name.is_empty() {
+        out_errs[idx] = Some("参数名不能为空".to_owned());
+        state[idx] = 2;
+        return;
+    }
+    if !expr::is_valid_identifier(name) {
+        out_errs[idx] = Some("无效参数名（须以字母/下划线开头，不能与函数或 x/y/z 重名）".to_owned());
+        state[idx] = 2;
+        return;
+    }
+    if duplicate[idx] {
+        out_errs[idx] = Some("参数名重复".to_owned());
+        state[idx] = 2;
+        return;
+    }
+    if p.expression.trim().is_empty() {
+        out_errs[idx] = Some("表达式为空".to_owned());
+        state[idx] = 2;
+        return;
+    }
+    let ast = match expr::parse(&p.expression) {
+        Ok(a) => a,
+        Err(e) => {
+            out_errs[idx] = Some(e);
+            state[idx] = 2;
+            return;
+        }
+    };
+    let mut cycle = false;
+    let result = {
+        let mut lookup = |var: &str| -> Option<f64> {
+            if let Some(&j) = name_to_idx.get(var) {
+                if state[j] == 1 {
+                    cycle = true;
+                    return None;
+                }
+                resolve_param(j, params, name_to_idx, duplicate, state, out_vals, out_errs);
+                return out_vals[j];
+            }
+            expr::builtin_constant(var)
+        };
+        expr::eval_ast(&ast, &mut lookup)
+    };
+    match result {
+        Ok(v) => {
+            out_vals[idx] = Some(v);
+            out_errs[idx] = None;
+        }
+        Err(e) => {
+            out_vals[idx] = None;
+            out_errs[idx] = Some(if cycle { "检测到循环引用".to_owned() } else { e });
+        }
+    }
+    state[idx] = 2;
+}
+
+/// Parse a parameter-sweep list. Accepts `a, b, c`, `a b c`, or `range(start, step, stop)`.
+pub fn parse_sweep_values(text: &str, vars: &HashMap<String, f64>) -> Result<Vec<f64>, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("请输入扫描取值，例如：10, 25, 50, 100".to_owned());
+    }
+    if let Some(inner) = t.strip_prefix("range(").and_then(|s| s.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+        if parts.len() != 3 {
+            return Err("range 需要 3 个参数：range(起点, 步长, 终点)".to_owned());
+        }
+        let start = expr::eval(parts[0], vars).map_err(|e| format!("起点: {e}"))?;
+        let step = expr::eval(parts[1], vars).map_err(|e| format!("步长: {e}"))?;
+        let stop = expr::eval(parts[2], vars).map_err(|e| format!("终点: {e}"))?;
+        if step == 0.0 || !step.is_finite() {
+            return Err("range 的步长不能为 0".to_owned());
+        }
+        let mut out = Vec::new();
+        let eps = 1e-9 * (stop.abs().max(start.abs()).max(1.0));
+        let mut v = start;
+        let mut guard = 0;
+        while (step > 0.0 && v <= stop + eps) || (step < 0.0 && v >= stop - eps) {
+            out.push(v);
+            guard += 1;
+            if guard > 64 {
+                return Err("扫描取值超过 64 个，请减少数量".to_owned());
+            }
+            v = start + step * guard as f64;
+        }
+        if out.is_empty() {
+            return Err("range 没有产生任何取值（检查起点/终点方向）".to_owned());
+        }
+        return Ok(out);
+    }
+    let tokens: Vec<&str> = if t.contains(',') || t.contains(';') || t.contains('，') {
+        t.split(|c| c == ',' || c == ';' || c == '，')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        t.split_whitespace().collect()
+    };
+    if tokens.is_empty() {
+        return Err("没有可用的扫描取值".to_owned());
+    }
+    if tokens.len() > 64 {
+        return Err("扫描取值超过 64 个，请减少数量".to_owned());
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        let v = expr::eval(tok, vars).map_err(|e| format!("取值 '{tok}': {e}"))?;
+        out.push(v);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+impl Axis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Axis::X => "X",
+            Axis::Y => "Y",
+            Axis::Z => "Z",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum GeometryKind {
+    Box {
+        width: String,
+        depth: String,
+        height: String,
+    },
+    Cylinder {
+        radius: String,
+        height: String,
+    },
+    Sphere {
+        radius: String,
+    },
+    Imported {
+        #[serde(default)]
+        source: String,
+        triangles: Vec<[[f32; 3]; 3]>,
+    },
+}
+
+impl GeometryKind {
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            GeometryKind::Box { .. } => "长方体",
+            GeometryKind::Cylinder { .. } => "圆柱体",
+            GeometryKind::Sphere { .. } => "球体",
+            GeometryKind::Imported { .. } => "导入网格",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GeometryFeature {
+    pub name: String,
+    pub kind: GeometryKind,
+    /// Center position expressions (x, y, z) in metres.
+    pub position: [String; 3],
+    /// Index into `Project::materials`.
+    pub material: usize,
+}
+
+impl GeometryFeature {
+    pub fn box_feature(name: &str, w: &str, d: &str, h: &str, material: usize) -> Self {
+        Self {
+            name: name.to_owned(),
+            kind: GeometryKind::Box {
+                width: w.to_owned(),
+                depth: d.to_owned(),
+                height: h.to_owned(),
+            },
+            position: ["0".to_owned(), "0".to_owned(), format!("({h})/2")],
+            material,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct MaterialDef {
+    pub name: String,
+    /// Thermal conductivity [W/(m*K)].
+    pub k: String,
+    /// Density [kg/m^3].
+    pub rho: String,
+    /// Specific heat capacity [J/(kg*K)].
+    pub cp: String,
+    /// Relative permittivity [-].
+    pub eps_r: String,
+    /// Electrical conductivity [S/m].
+    pub sigma: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+impl MaterialDef {
+    pub fn new(
+        name: &str,
+        k: &str,
+        rho: &str,
+        cp: &str,
+        eps_r: &str,
+        sigma: &str,
+        note: &str,
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            k: k.to_owned(),
+            rho: rho.to_owned(),
+            cp: cp.to_owned(),
+            eps_r: eps_r.to_owned(),
+            sigma: sigma.to_owned(),
+            note: note.to_owned(),
+        }
+    }
+}
+
+/// Built-in material library (also copied into new projects).
+pub fn builtin_materials() -> Vec<MaterialDef> {
+    vec![
+        MaterialDef::new(
+            "铜",
+            "400",
+            "8960",
+            "385",
+            "1.0",
+            "5.96e7",
+            "高导热、高导电金属，常用于散热与电极",
+        ),
+        MaterialDef::new(
+            "铝",
+            "k_al",
+            "2700",
+            "900",
+            "1.0",
+            "3.77e7",
+            "轻质散热结构常用材料",
+        ),
+        MaterialDef::new(
+            "水",
+            "0.60",
+            "998",
+            "4182",
+            "80.1",
+            "5.5e-6",
+            "高比热、高相对介电常数液体",
+        ),
+        MaterialDef::new(
+            "空气",
+            "0.026",
+            "1.204",
+            "1005",
+            "1.0006",
+            "1e-12",
+            "自然对流与绝缘环境介质",
+        ),
+        MaterialDef::new(
+            "硅",
+            "148",
+            "2330",
+            "712",
+            "11.7",
+            "1e-12",
+            "半导体芯片衬底材料",
+        ),
+        MaterialDef::new(
+            "玻璃",
+            "1.05",
+            "2500",
+            "840",
+            "4.5",
+            "1e-14",
+            "常见绝缘与封装材料",
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Physics
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PhysicsKind {
+    HeatTransfer,
+    Electrostatics,
+}
+
+impl PhysicsKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer => "固体传热（稳态）",
+            PhysicsKind::Electrostatics => "静电场",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer => "固体传热",
+            PhysicsKind::Electrostatics => "静电场",
+        }
+    }
+
+    pub fn field_name(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer => "温度",
+            PhysicsKind::Electrostatics => "电势",
+        }
+    }
+
+    pub fn field_symbol(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer => "T",
+            PhysicsKind::Electrostatics => "V",
+        }
+    }
+
+    pub fn unit(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer => "K",
+            PhysicsKind::Electrostatics => "V",
+        }
+    }
+
+    pub fn source_label(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer => "热源 Q [W/m³]",
+            PhysicsKind::Electrostatics => "体电荷密度 ρ [C/m³]",
+        }
+    }
+
+    pub fn property_label(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer => "导热系数 k [W/(m·K)]",
+            PhysicsKind::Electrostatics => "相对介电常数 εr [-]",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DomainCondition {
+    pub domain: usize,
+    pub expression: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum HeatBcKind {
+    Temperature,
+    HeatFlux,
+    Convection,
+}
+
+impl HeatBcKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            HeatBcKind::Temperature => "固定温度",
+            HeatBcKind::HeatFlux => "向内热通量",
+            HeatBcKind::Convection => "对流换热",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeatBc {
+    pub id: u32,
+    pub boundary: u32,
+    pub kind: HeatBcKind,
+    /// Temperature [K] or inward heat flux [W/m²].
+    pub value: String,
+    /// Convective heat transfer coefficient [W/(m²·K)].
+    pub h: String,
+    /// Ambient temperature [K].
+    pub t_inf: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ElectroBcKind {
+    Ground,
+    Potential,
+    SurfaceCharge,
+}
+
+impl ElectroBcKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ElectroBcKind::Ground => "接地 (V = 0)",
+            ElectroBcKind::Potential => "固定电势",
+            ElectroBcKind::SurfaceCharge => "表面电荷密度",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ElectroBc {
+    pub id: u32,
+    pub boundary: u32,
+    pub kind: ElectroBcKind,
+    /// Potential [V] or surface charge density [C/m²].
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeatPhysics {
+    pub domain_sources: Vec<DomainCondition>,
+    pub boundaries: Vec<HeatBc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ElectroPhysics {
+    pub domain_sources: Vec<DomainCondition>,
+    pub boundaries: Vec<ElectroBc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhysicsConfig {
+    pub kind: PhysicsKind,
+    pub heat: HeatPhysics,
+    pub electro: ElectroPhysics,
+}
+
+// ---------------------------------------------------------------------------
+// Mesh, study, results, external solver
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MeshPreset {
+    ExtremelyCoarse,
+    Coarser,
+    Normal,
+    Finer,
+    ExtremelyFine,
+}
+
+impl MeshPreset {
+    pub const ALL: [MeshPreset; 5] = [
+        MeshPreset::ExtremelyCoarse,
+        MeshPreset::Coarser,
+        MeshPreset::Normal,
+        MeshPreset::Finer,
+        MeshPreset::ExtremelyFine,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MeshPreset::ExtremelyCoarse => "极粗",
+            MeshPreset::Coarser => "较粗",
+            MeshPreset::Normal => "标准",
+            MeshPreset::Finer => "较细",
+            MeshPreset::ExtremelyFine => "极细",
+        }
+    }
+
+    /// Target number of element layers across the longest bounding-box side.
+    pub fn factor(self) -> f64 {
+        match self {
+            MeshPreset::ExtremelyCoarse => 8.0,
+            MeshPreset::Coarser => 12.0,
+            MeshPreset::Normal => 18.0,
+            MeshPreset::Finer => 26.0,
+            MeshPreset::ExtremelyFine => 34.0,
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            MeshPreset::ExtremelyCoarse => "最少的单元数量，适合快速预览",
+            MeshPreset::Coarser => "较粗网格，求解很快",
+            MeshPreset::Normal => "平衡精度与速度的默认网格",
+            MeshPreset::Finer => "更细网格，云图更平滑",
+            MeshPreset::ExtremelyFine => "最细网格，计算量最大",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeshSettings {
+    pub preset: MeshPreset,
+    #[serde(default = "default_true")]
+    pub show_wireframe: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum StudyKind {
+    Stationary,
+    Parametric,
+}
+
+impl StudyKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            StudyKind::Stationary => "稳态",
+            StudyKind::Parametric => "参数扫描",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StudyConfig {
+    pub kind: StudyKind,
+    pub sweep_parameter: String,
+    pub sweep_values: String,
+    pub tolerance: String,
+    pub max_iterations: u32,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DisplayMode {
+    Geometry,
+    SurfaceContour,
+    SliceContour,
+}
+
+impl DisplayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            DisplayMode::Geometry => "几何/网格",
+            DisplayMode::SurfaceContour => "3D 表面云图",
+            DisplayMode::SliceContour => "剖切面云图",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ColormapKind {
+    Viridis,
+    Rainbow,
+    Jet,
+}
+
+impl ColormapKind {
+    pub const ALL: [ColormapKind; 3] = [
+        ColormapKind::Viridis,
+        ColormapKind::Rainbow,
+        ColormapKind::Jet,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ColormapKind::Viridis => "Viridis",
+            ColormapKind::Rainbow => "Rainbow",
+            ColormapKind::Jet => "Jet",
+        }
+    }
+
+    pub fn gpu_id(self) -> f32 {
+        match self {
+            ColormapKind::Viridis => 0.0,
+            ColormapKind::Rainbow => 1.0,
+            ColormapKind::Jet => 2.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ClipAxis {
+    X,
+    Y,
+    Z,
+}
+
+impl ClipAxis {
+    pub fn label(self) -> &'static str {
+        match self {
+            ClipAxis::X => "X",
+            ClipAxis::Y => "Y",
+            ClipAxis::Z => "Z",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            ClipAxis::X => 0,
+            ClipAxis::Y => 1,
+            ClipAxis::Z => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProbeDef {
+    pub name: String,
+    pub x: String,
+    pub y: String,
+    pub z: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CutLineDef {
+    pub start: [String; 3],
+    pub end: [String; 3],
+    pub samples: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResultsConfig {
+    pub mode: DisplayMode,
+    pub colormap: ColormapKind,
+    pub colorbar: bool,
+    pub clip_enabled: bool,
+    pub clip_axis: ClipAxis,
+    /// Fraction in [-1, 1] of the bounding-box half extent along `clip_axis`.
+    pub clip_offset: f32,
+    pub clip_show_slice: bool,
+    pub probes: Vec<ProbeDef>,
+    pub cut_line: CutLineDef,
+    #[serde(default)]
+    pub active_case: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExternalConfig {
+    pub command: String,
+    pub job_path: String,
+}
+
+// ---------------------------------------------------------------------------
+// Project
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Project {
+    pub format: String,
+    pub version: u32,
+    pub name: String,
+    pub parameters: Vec<Parameter>,
+    pub geometry: Vec<GeometryFeature>,
+    pub materials: Vec<MaterialDef>,
+    pub physics: PhysicsConfig,
+    pub mesh: MeshSettings,
+    pub study: StudyConfig,
+    pub results: ResultsConfig,
+    pub external: ExternalConfig,
+}
+
+impl Project {
+    pub fn to_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|e| format!("序列化工程失败: {e}"))
+    }
+
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let p: Project = serde_json::from_str(text).map_err(|e| format!("解析工程文件失败: {e}"))?;
+        if p.format != PROJECT_FORMAT {
+            return Err(format!(
+                "不是受支持的工程文件格式（format = {}）",
+                p.format
+            ));
+        }
+        if p.materials.is_empty() {
+            return Err("工程文件缺少材料定义".to_owned());
+        }
+        Ok(p)
+    }
+
+    /// Resolve parameter values into a map.
+    pub fn param_map(&self) -> HashMap<String, f64> {
+        evaluate_parameters(&self.parameters).0
+    }
+
+    fn default_parameters() -> Vec<Parameter> {
+        vec![
+            Parameter { name: "L".into(), expression: "0.10".into(), description: "模型长度 (X 方向) [m]".into() },
+            Parameter { name: "W".into(), expression: "0.06".into(), description: "模型宽度 (Y 方向) [m]".into() },
+            Parameter { name: "H".into(), expression: "0.02".into(), description: "模型高度 (Z 方向) [m]".into() },
+            Parameter { name: "Q0".into(), expression: "8e6".into(), description: "热源功率密度 [W/m³]".into() },
+            Parameter { name: "Rq".into(), expression: "0.025".into(), description: "高斯热源特征半径 [m]".into() },
+            Parameter { name: "h_conv".into(), expression: "15".into(), description: "表面对流换热系数 [W/(m²·K)]".into() },
+            Parameter { name: "T_amb".into(), expression: "293.15".into(), description: "环境温度 [K]".into() },
+            Parameter { name: "T_base".into(), expression: "293.15".into(), description: "底面固定温度 [K]".into() },
+            Parameter { name: "k_al".into(), expression: "205".into(), description: "铝的导热系数 [W/(m·K)]".into() },
+            Parameter { name: "rho0".into(), expression: "1e-6".into(), description: "体电荷密度 [C/m³]".into() },
+            Parameter { name: "V0".into(), expression: "10".into(), description: "电极电势 [V]".into() },
+        ]
+    }
+
+    fn default_heat(domain_sources: Vec<DomainCondition>, boundaries: Vec<HeatBc>) -> HeatPhysics {
+        HeatPhysics { domain_sources, boundaries }
+    }
+
+    fn default_electro(
+        domain_sources: Vec<DomainCondition>,
+        boundaries: Vec<ElectroBc>,
+    ) -> ElectroPhysics {
+        ElectroPhysics { domain_sources, boundaries }
+    }
+
+    fn default_cut_line() -> CutLineDef {
+        CutLineDef {
+            start: ["-L/2".into(), "0".into(), "H".into()],
+            end: ["L/2".into(), "0".into(), "H".into()],
+            samples: 80,
+        }
+    }
+
+    fn default_probe() -> ProbeDef {
+        ProbeDef { name: "探针 1 · 顶面中心".into(), x: "0".into(), y: "0".into(), z: "H".into() }
+    }
+
+    /// A new, simple, solvable block model.
+    pub fn blank() -> Self {
+        let materials = builtin_materials();
+        let mut p = Self {
+            format: PROJECT_FORMAT.into(),
+            version: PROJECT_VERSION,
+            name: "未命名模型".into(),
+            parameters: Self::default_parameters(),
+            geometry: vec![GeometryFeature::box_feature("金属块", "L", "W", "H", 1)],
+            materials,
+            physics: PhysicsConfig {
+                kind: PhysicsKind::HeatTransfer,
+                heat: Self::default_heat(
+                    vec![DomainCondition { domain: 0, expression: "Q0".into() }],
+                    vec![],
+                ),
+                electro: Self::default_electro(
+                    vec![DomainCondition { domain: 0, expression: "0".into() }],
+                    vec![],
+                ),
+            },
+            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true },
+            study: StudyConfig {
+                kind: StudyKind::Stationary,
+                sweep_parameter: "h_conv".into(),
+                sweep_values: "10, 25, 50, 100".into(),
+                tolerance: "1e-8".into(),
+                max_iterations: 4000,
+            },
+            results: ResultsConfig {
+                mode: DisplayMode::SurfaceContour,
+                colormap: ColormapKind::Viridis,
+                colorbar: true,
+                clip_enabled: false,
+                clip_axis: ClipAxis::X,
+                clip_offset: 0.0,
+                clip_show_slice: true,
+                probes: vec![Self::default_probe()],
+                cut_line: Self::default_cut_line(),
+                active_case: 0,
+            },
+            external: ExternalConfig {
+                command: String::new(),
+                job_path: "comsolui_job/job.json".into(),
+            },
+        };
+        p.add_domain_defaults(0);
+        p
+    }
+
+    /// Built-in one-click demo: aluminium heat-spreader block with a localised
+    /// Gaussian heat source on top of a fixed-temperature base and convective
+    /// cooling on the remaining faces.
+    pub fn demo() -> Self {
+        let materials = builtin_materials();
+        let mut p = Self {
+            format: PROJECT_FORMAT.into(),
+            version: PROJECT_VERSION,
+            name: "演示：带局部热源与对流散热的 3D 金属散热块".into(),
+            parameters: vec![
+                Parameter { name: "L".into(), expression: "0.12".into(), description: "散热块长度 (X) [m]".into() },
+                Parameter { name: "W".into(), expression: "0.08".into(), description: "散热块宽度 (Y) [m]".into() },
+                Parameter { name: "H".into(), expression: "0.02".into(), description: "散热块高度 (Z) [m]".into() },
+                Parameter { name: "Q0".into(), expression: "4.0e7".into(), description: "热源峰值功率密度 [W/m³]".into() },
+                Parameter { name: "Rq".into(), expression: "0.016".into(), description: "高斯热源特征半径 [m]".into() },
+                Parameter { name: "h_conv".into(), expression: "28".into(), description: "表面对流换热系数 [W/(m²·K)]".into() },
+                Parameter { name: "T_amb".into(), expression: "293.15".into(), description: "环境温度 [K]".into() },
+                Parameter { name: "T_base".into(), expression: "293.15".into(), description: "底面固定温度 [K]".into() },
+                Parameter { name: "k_al".into(), expression: "205".into(), description: "铝的导热系数 [W/(m·K)]".into() },
+                Parameter { name: "rho0".into(), expression: "1e-6".into(), description: "体电荷密度 [C/m³]".into() },
+                Parameter { name: "V0".into(), expression: "10".into(), description: "电极电势 [V]".into() },
+            ],
+            geometry: vec![GeometryFeature::box_feature("散热块 (铝)", "L", "W", "H", 1)],
+            materials,
+            physics: PhysicsConfig {
+                kind: PhysicsKind::HeatTransfer,
+                heat: Self::default_heat(
+                    vec![DomainCondition {
+                        domain: 0,
+                        expression: "Q0*exp(-(x^2+y^2)/(2*Rq^2))".into(),
+                    }],
+                    vec![],
+                ),
+                electro: Self::default_electro(
+                    vec![DomainCondition { domain: 0, expression: "0".into() }],
+                    vec![],
+                ),
+            },
+            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true },
+            study: StudyConfig {
+                kind: StudyKind::Stationary,
+                sweep_parameter: "h_conv".into(),
+                sweep_values: "10, 25, 50, 100".into(),
+                tolerance: "1e-8".into(),
+                max_iterations: 4000,
+            },
+            results: ResultsConfig {
+                mode: DisplayMode::SurfaceContour,
+                colormap: ColormapKind::Viridis,
+                colorbar: true,
+                clip_enabled: false,
+                clip_axis: ClipAxis::X,
+                clip_offset: 0.0,
+                clip_show_slice: true,
+                probes: vec![Self::default_probe()],
+                cut_line: Self::default_cut_line(),
+                active_case: 0,
+            },
+            external: ExternalConfig {
+                command: String::new(),
+                job_path: "comsolui_job/job.json".into(),
+            },
+        };
+        p.add_domain_defaults(0);
+        p
+    }
+
+    fn next_bc_id(&self) -> u32 {
+        let mut max_id = 0;
+        for b in &self.physics.heat.boundaries {
+            max_id = max_id.max(b.id);
+        }
+        for b in &self.physics.electro.boundaries {
+            max_id = max_id.max(b.id);
+        }
+        max_id + 1
+    }
+
+    /// Append sensible default boundary conditions for a domain (boundary ids
+    /// `domain*6+1 ..= domain*6+6`, bins -X,+X,-Y,+Y,-Z,+Z).
+    pub fn add_domain_defaults(&mut self, domain: usize) {
+        let base = (domain as u32) * 6;
+        // Heat: bottom fixed temperature, everything else convective cooling.
+        for bin in 0..6u32 {
+            let boundary = base + bin + 1;
+            let bc = if bin == 4 {
+                HeatBc {
+                    id: 0,
+                    boundary,
+                    kind: HeatBcKind::Temperature,
+                    value: "T_base".into(),
+                    h: "h_conv".into(),
+                    t_inf: "T_amb".into(),
+                }
+            } else {
+                HeatBc {
+                    id: 0,
+                    boundary,
+                    kind: HeatBcKind::Convection,
+                    value: "0".into(),
+                    h: "h_conv".into(),
+                    t_inf: "T_amb".into(),
+                }
+            };
+            let id = self.next_bc_id();
+            let mut bc = bc;
+            bc.id = id;
+            self.physics.heat.boundaries.push(bc);
+        }
+        // Electrostatics: ground on -X, potential on +X, neutral elsewhere.
+        for (bin, kind, value) in [(0u32, ElectroBcKind::Ground, "0"), (1, ElectroBcKind::Potential, "V0")] {
+            let id = self.next_bc_id();
+            self.physics.electro.boundaries.push(ElectroBc {
+                id,
+                boundary: base + bin + 1,
+                kind,
+                value: value.into(),
+            });
+        }
+        self.ensure_domain_conditions(domain + 1);
+    }
+
+    pub fn ensure_domain_conditions(&mut self, domains: usize) {
+        for d in 0..domains {
+            if !self.physics.heat.domain_sources.iter().any(|c| c.domain == d) {
+                self.physics.heat.domain_sources.push(DomainCondition { domain: d, expression: "0".into() });
+            }
+            if !self.physics.electro.domain_sources.iter().any(|c| c.domain == d) {
+                self.physics.electro.domain_sources.push(DomainCondition { domain: d, expression: "0".into() });
+            }
+        }
+        self.physics.heat.domain_sources.retain(|c| c.domain < domains);
+        self.physics.electro.domain_sources.retain(|c| c.domain < domains);
+    }
+
+    /// Remove boundary conditions and domain conditions belonging to a removed
+    /// geometry feature, shifting later domains down by one.
+    pub fn remove_domain(&mut self, removed: usize) {
+        let base = (removed as u32) * 6;
+        let lo = base + 1;
+        let hi = base + 6;
+        self.physics.heat.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        for b in &mut self.physics.heat.boundaries {
+            if b.boundary > hi {
+                b.boundary -= 6;
+            }
+        }
+        self.physics.electro.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        for b in &mut self.physics.electro.boundaries {
+            if b.boundary > hi {
+                b.boundary -= 6;
+            }
+        }
+        for conds in [&mut self.physics.heat.domain_sources, &mut self.physics.electro.domain_sources] {
+            conds.retain(|c| c.domain != removed);
+            for c in conds.iter_mut() {
+                if c.domain > removed {
+                    c.domain -= 1;
+                }
+            }
+        }
+    }
+
+    pub fn domain_condition_expr(&self, physics: PhysicsKind, domain: usize) -> &str {
+        let list = match physics {
+            PhysicsKind::HeatTransfer => &self.physics.heat.domain_sources,
+            PhysicsKind::Electrostatics => &self.physics.electro.domain_sources,
+        };
+        list.iter()
+            .find(|c| c.domain == domain)
+            .map(|c| c.expression.as_str())
+            .unwrap_or("0")
+    }
+
+    pub fn set_domain_condition(&mut self, physics: PhysicsKind, domain: usize, expr: String) {
+        let list = match physics {
+            PhysicsKind::HeatTransfer => &mut self.physics.heat.domain_sources,
+            PhysicsKind::Electrostatics => &mut self.physics.electro.domain_sources,
+        };
+        if let Some(c) = list.iter_mut().find(|c| c.domain == domain) {
+            c.expression = expr;
+        } else {
+            list.push(DomainCondition { domain, expression: expr });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parameter_resolution_handles_dependencies_and_cycles() {
+        let params = vec![
+            Parameter { name: "a".into(), expression: "b*2".into(), description: String::new() },
+            Parameter { name: "b".into(), expression: "3".into(), description: String::new() },
+            Parameter { name: "c".into(), expression: "c+1".into(), description: String::new() },
+        ];
+        let (map, evals) = evaluate_parameters(&params);
+        assert_eq!(map.get("a"), Some(&6.0));
+        assert_eq!(map.get("b"), Some(&3.0));
+        assert!(evals[2].error.is_some());
+    }
+
+    #[test]
+    fn demo_parameters_evaluate() {
+        let demo = Project::demo();
+        let (map, evals) = evaluate_parameters(&demo.parameters);
+        assert!(evals.iter().all(|e| e.error.is_none()), "{evals:?}");
+        assert!((map["L"] - 0.12).abs() < 1e-12);
+        assert!((map["h_conv"] - 28.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn sweep_parser() {
+        let vars = HashMap::new();
+        assert_eq!(parse_sweep_values("10, 25, 50", &vars).unwrap(), vec![10.0, 25.0, 50.0]);
+        assert_eq!(parse_sweep_values("range(0, 0.5, 1)", &vars).unwrap(), vec![0.0, 0.5, 1.0]);
+        assert_eq!(parse_sweep_values("1 2 3", &vars).unwrap(), vec![1.0, 2.0, 3.0]);
+        assert!(parse_sweep_values("", &vars).is_err());
+    }
+
+    #[test]
+    fn project_json_roundtrip() {
+        let mut demo = Project::demo();
+        demo.results.colormap = ColormapKind::Rainbow;
+        demo.results.clip_enabled = true;
+        demo.results.clip_axis = ClipAxis::Y;
+        demo.results.clip_offset = 0.25;
+        demo.study.kind = StudyKind::Parametric;
+        let text = demo.to_json().unwrap();
+        let dir = std::env::temp_dir().join("comsolui_project_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("demo_roundtrip.json"), &text).unwrap();
+        let back = Project::from_json(&text).unwrap();
+        assert_eq!(back.name, demo.name);
+        assert_eq!(back.parameters.len(), demo.parameters.len());
+        assert_eq!(back.geometry.len(), demo.geometry.len());
+        assert_eq!(back.results.colormap, ColormapKind::Rainbow);
+        assert!(back.results.clip_enabled);
+        assert_eq!(back.results.clip_axis, ClipAxis::Y);
+        assert!((back.results.clip_offset - 0.25).abs() < 1e-6);
+        assert_eq!(back.study.kind, StudyKind::Parametric);
+        assert_eq!(back.physics.heat.boundaries.len(), demo.physics.heat.boundaries.len());
+        assert!(Project::from_json("{\"format\":\"wrong\"}").is_err());
+    }
+
+    #[test]
+    fn domain_removal_shifts_boundaries() {
+        let mut p = Project::blank();
+        p.geometry.push(GeometryFeature::box_feature("b", "0.05", "0.05", "0.05", 0));
+        p.add_domain_defaults(1);
+        assert!(p.physics.heat.boundaries.iter().any(|b| b.boundary == 12));
+        p.remove_domain(0);
+        assert!(p.physics.heat.boundaries.iter().all(|b| b.boundary <= 6));
+        assert!(p.physics.heat.domain_sources.iter().all(|c| c.domain == 0));
+    }
+}
