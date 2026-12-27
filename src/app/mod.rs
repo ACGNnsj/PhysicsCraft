@@ -22,8 +22,8 @@ use crate::model::{
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
-    build_slice_tris, compute_cut_line, evaluate_probes, slice_plane_coord, CutLineResult,
-    ProbeEval,
+    build_slice_tris, compute_cut_line, evaluate_dataset, evaluate_plot_group, evaluate_probes,
+    slice_plane_coord, CutLineResult, DatasetSource, ProbeEval, ResolvedDataset,
 };
 use crate::theme::{apply_theme, Palette, ThemeMode};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Vec2};
@@ -86,6 +86,8 @@ pub enum ResultView {
     Slice,
     Probes,
     CutLine,
+    Dataset(usize),
+    PlotGroup(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,6 +126,8 @@ impl Selection {
             Selection::Results(ResultView::Slice) => "剖切面云图",
             Selection::Results(ResultView::Probes) => "点探针",
             Selection::Results(ResultView::CutLine) => "1D 剖线图",
+            Selection::Results(ResultView::Dataset(_)) => "数据集",
+            Selection::Results(ResultView::PlotGroup(_)) => "绘图组",
         }
     }
 }
@@ -874,11 +878,23 @@ impl WorkbenchApp {
         self.invalidate_results();
     }
 
+    pub(super) fn dataset_source(&self) -> DatasetSource<'_> {
+        let cases = self
+            .solution
+            .as_ref()
+            .map(|s| s.cases.as_slice())
+            .unwrap_or(&[]);
+        DatasetSource {
+            cases,
+            fallback_mesh: self.mesh.as_deref(),
+        }
+    }
+
     pub fn refresh_result_cache(&mut self) {
         let params = self.params.clone();
         let probes_def = self.project.results.probes.clone();
         let cut_def = self.project.results.cut_line.clone();
-        let (probes, cut) = {
+        let (mut probes, mut cut) = {
             let mesh: Option<&MeshData> = if self.solution_active() {
                 self.active_case().map(|c| c.mesh.as_ref())
             } else {
@@ -893,6 +909,34 @@ impl WorkbenchApp {
             let cut = compute_cut_line(&cut_def, &params, mesh, values);
             (probes, cut)
         };
+        let resolved_override = match self.selection {
+            Selection::Results(ResultView::Dataset(i)) => self
+                .project
+                .results
+                .datasets
+                .get(i)
+                .and_then(|ds| {
+                    let src = self.dataset_source();
+                    evaluate_dataset(&ds.id, &self.project.results.datasets, &src, &params).ok()
+                }),
+            Selection::Results(ResultView::PlotGroup(i)) => self
+                .project
+                .results
+                .plot_groups
+                .get(i)
+                .and_then(|pg| {
+                    let src = self.dataset_source();
+                    evaluate_plot_group(&pg.id, &self.project.results, &src, &params)
+                        .ok()
+                        .map(|o| o.dataset)
+                }),
+            _ => None,
+        };
+        match resolved_override {
+            Some(ResolvedDataset::CutLine { cut: ds_cut, .. }) => cut = ds_cut,
+            Some(ResolvedDataset::Probes { evals, .. }) => probes = evals,
+            _ => {}
+        }
         self.probes = probes;
         self.cut_line = cut;
         self.sweep_plot.clear();
@@ -923,26 +967,49 @@ impl WorkbenchApp {
         let mut used_solution = false;
 
         if sol_active {
-            if let Some(case) = self.active_case().cloned() {
+            let plot_scene = results
+                .active_plot_group
+                .as_deref()
+                .and_then(|pg_id| {
+                    let src = self.dataset_source();
+                    evaluate_plot_group(pg_id, &results, &src, &self.params).ok()
+                })
+                .and_then(|out| match out.dataset {
+                    ResolvedDataset::Volume { mesh, features, result } => {
+                        Some((out.mode, mesh, features, result, None))
+                    }
+                    ResolvedDataset::Slice { mesh, features, result, tris: slice_tris, .. } => {
+                        Some((out.mode, mesh, features, result, Some(slice_tris)))
+                    }
+                    _ => None,
+                })
+                .or_else(|| {
+                    self.active_case().cloned().map(|case| {
+                        (results.mode, case.mesh.clone(), case.features.clone(), case.result.clone(), None)
+                    })
+                });
+            if let Some((pg_mode, mesh, features, result, precomputed_slice)) = plot_scene {
                 used_solution = true;
-                mode = results.mode;
+                mode = pg_mode;
                 contour = true;
-                vmin = case.result.min as f32;
-                vmax = case.result.max as f32;
+                vmin = result.min as f32;
+                vmax = result.max as f32;
                 if (vmax - vmin).abs() < 1e-9 {
                     vmin -= 0.5;
                     vmax += 0.5;
                 }
-                tris = case.mesh.surface_tris(&case.features, Some(&case.result.values));
-                clip_active = results.clip_enabled || results.mode == DisplayMode::SliceContour;
-                let slice_on = clip_active
-                    && (results.clip_show_slice || results.mode == DisplayMode::SliceContour);
-                if slice_on {
-                    let slice = build_slice_tris(&case.mesh, &case.result.values, results.clip_axis, results.clip_offset);
-                    tris.extend(slice);
+                tris = mesh.surface_tris(&features, Some(&result.values));
+                if let Some(slice_tris) = precomputed_slice {
+                    clip_active = true;
+                    tris.extend(slice_tris);
+                } else {
+                    clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
+                    if clip_active && (results.clip_show_slice || mode == DisplayMode::SliceContour) {
+                        tris.extend(build_slice_tris(&mesh, &result.values, results.clip_axis, results.clip_offset));
+                    }
                 }
                 if self.project.mesh.show_wireframe {
-                    wire = case.mesh.wire_segments();
+                    wire = mesh.wire_segments();
                 }
                 if self.selected_boundary.is_some() {
                     highlight = 0.62;
@@ -1063,6 +1130,7 @@ impl WorkbenchApp {
     pub fn load_project(&mut self, mut project: Project, path: Option<PathBuf>) {
         self.cancel_background();
         project.results.active_case = 0;
+        project.results.ensure_defaults();
         self.project = project;
         self.project_path = path;
         self.mesh = None;
@@ -2195,7 +2263,7 @@ fn default_expanded() -> HashSet<String> {
     // Materials stays collapsed by default (as in a fresh COMSOL model tree),
     // so the whole workflow — geometry, materials, physics, mesh, study,
     // results — remains visible without scrolling.
-    ["global", "component", "geometry", "physics", "study", "results"]
+    ["global", "component", "geometry", "physics", "study", "results", "results_datasets", "results_plots"]
         .iter()
         .map(|s| s.to_string())
         .collect()

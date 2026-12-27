@@ -9,10 +9,13 @@ use super::*;
 use crate::expr;
 use crate::geometry::{boundary_id, domain_of_boundary};
 use crate::model::{
-    builtin_materials, parse_sweep_values, ClipAxis, ColormapKind, DisplayMode, ElectroBc, ElectroBcKind,
-    GeometryKind, HeatBc, HeatBcKind, MaterialDef, MeshPreset, ProbeDef, StudyKind,
+    builtin_materials, parse_sweep_values, ClipAxis, ColormapKind, CutLineDef, DatasetDef,
+    DatasetKind, DisplayMode, ElectroBc, ElectroBcKind, GeometryKind, HeatBc, HeatBcKind,
+    MaterialDef, MeshPreset, PlotGroupDef, PlotGroupKind, ProbeDef, StudyKind,
 };
-use crate::results::{export_cutline_csv, fmt_smart};
+use crate::results::{
+    evaluate_dataset, export_cutline_csv, export_resolved_dataset_csv, fmt_smart, ResolvedDataset,
+};
 use crate::theme::Palette;
 
 /// Evaluate an expression that may use x/y/z (when `sample` is Some) plus parameters.
@@ -132,6 +135,8 @@ fn icon_for_selection(sel: Selection) -> Icon {
         Selection::Results(ResultView::Slice) => Icon::Slice,
         Selection::Results(ResultView::Probes) => Icon::Probe,
         Selection::Results(ResultView::CutLine) => Icon::Curve,
+        Selection::Results(ResultView::Dataset(_)) => Icon::Library,
+        Selection::Results(ResultView::PlotGroup(_)) => Icon::Results,
     }
 }
 
@@ -213,6 +218,20 @@ impl WorkbenchApp {
             }
             Selection::Mesh => ("网格 1".into(), format!("组件 1 · 预设“{}”", self.project.mesh.preset.label())),
             Selection::Study => ("研究 1".into(), format!("研究 · {}", self.project.study.kind.label())),
+            Selection::Results(ResultView::Dataset(i)) => {
+                if let Some(ds) = self.project.results.datasets.get(i) {
+                    (ds.name.clone(), format!("结果 · 数据集 ({} · {})", ds.id, ds.kind_badge()))
+                } else {
+                    ("数据集".into(), "结果 · 数据集".into())
+                }
+            }
+            Selection::Results(ResultView::PlotGroup(i)) => {
+                if let Some(pg) = self.project.results.plot_groups.get(i) {
+                    (pg.name.clone(), format!("结果 · 绘图组 ({} → {})", pg.id, pg.dataset_id))
+                } else {
+                    ("绘图组".into(), "结果 · 绘图组".into())
+                }
+            }
             Selection::Results(v) => (v_title(v).into(), "结果 · 后处理与导出".into()),
         }
     }
@@ -2022,6 +2041,7 @@ impl WorkbenchApp {
                 sol.active_case = i;
             }
             self.project.results.active_case = i;
+            self.project.results.sync_defaults_from_legacy();
             self.invalidate_results();
         }
 
@@ -2054,6 +2074,377 @@ impl WorkbenchApp {
                 self.results_probes_section(ui, pal);
                 self.results_export_section(ui, pal);
             }
+            ResultView::Dataset(idx) => {
+                self.results_dataset_section(ui, pal, idx);
+            }
+            ResultView::PlotGroup(idx) => {
+                self.results_plot_group_section(ui, pal, idx);
+            }
+        }
+    }
+
+    fn results_dataset_section(&mut self, ui: &mut egui::Ui, pal: &Palette, idx: usize) {
+        ui.add_space(4.0);
+        section_title(ui, pal, "数据集管理 (Datasets)");
+        let mut add_kind: Option<(&'static str, &'static str, DatasetKind)> = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("+ 截平面").clicked() {
+                add_kind = Some((
+                    "cpl",
+                    "三维截平面",
+                    DatasetKind::CutPlane {
+                        source: "dset1".into(),
+                        axis: ClipAxis::Z,
+                        offset: 0.0,
+                    },
+                ));
+            }
+            if ui.button("+ 截线").clicked() {
+                add_kind = Some((
+                    "cln",
+                    "三维截线",
+                    DatasetKind::CutLine3D {
+                        source: "dset1".into(),
+                        cut_line: CutLineDef {
+                            start: ["0".into(), "W/2".into(), "H/2".into()],
+                            end: ["L".into(), "W/2".into(), "H/2".into()],
+                            samples: 60,
+                        },
+                    },
+                ));
+            }
+            if ui.button("+ 截点").clicked() {
+                add_kind = Some((
+                    "cpt",
+                    "三维截点",
+                    DatasetKind::CutPoint3D {
+                        source: "dset1".into(),
+                        probes: self.project.results.probes.clone(),
+                    },
+                ));
+            }
+            if ui.button("+ 解").clicked() {
+                add_kind = Some((
+                    "dset",
+                    "求解数据集",
+                    DatasetKind::Solution { case_index: 0 },
+                ));
+            }
+        });
+        if let Some((prefix, base_name, kind)) = add_kind {
+            let id = self.project.results.next_dataset_id(prefix);
+            let n = self.project.results.datasets.len() + 1;
+            self.project.results.datasets.push(DatasetDef {
+                id,
+                name: format!("{base_name} {n}"),
+                kind,
+            });
+            let new_idx = self.project.results.datasets.len() - 1;
+            self.select_node(Selection::Results(ResultView::Dataset(new_idx)), RibbonTab::Results);
+            return;
+        }
+
+        let Some(ds_snapshot) = self.project.results.datasets.get(idx).cloned() else {
+            hint_card(ui, pal, "选中的数据集不存在。");
+            return;
+        };
+        let ds_choices: Vec<(String, String)> = self
+            .project
+            .results
+            .datasets
+            .iter()
+            .filter(|d| d.id != ds_snapshot.id)
+            .map(|d| (d.id.clone(), format!("{} ({})", d.name, d.id)))
+            .collect();
+        let case_count = self.solution.as_ref().map(|s| s.cases.len()).unwrap_or(1).max(1);
+
+        let can_delete = self.project.results.datasets.len() > 1;
+        let mut changed = false;
+        let mut delete_clicked = false;
+        card(ui, pal, |ui| {
+            let ds = &mut self.project.results.datasets[idx];
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("名称").size(12.0).color(pal.text_muted));
+                changed |= ui.text_edit_singleline(&mut ds.name).changed();
+                badge(ui, pal, &ds.id, pal.accent);
+            });
+            ui.add_space(4.0);
+            match &mut ds.kind {
+                DatasetKind::Solution { case_index } => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("工况索引").size(12.0).color(pal.text_muted));
+                        let max_idx = case_count.saturating_sub(1);
+                        changed |= ui
+                            .add(egui::DragValue::new(case_index).range(0..=max_idx))
+                            .changed();
+                    });
+                }
+                DatasetKind::CutPlane { source, axis, offset } => {
+                    changed |= dataset_source_combo(ui, pal, ("ds_src", idx), source, &ds_choices);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("剖切轴").size(12.0).color(pal.text_muted));
+                        for a in [ClipAxis::X, ClipAxis::Y, ClipAxis::Z] {
+                            if pill_button(ui, pal, a.label(), *axis == a, true).clicked() {
+                                *axis = a;
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("偏移").size(12.0).color(pal.text_muted));
+                        changed |= ui.add(egui::Slider::new(offset, -1.0..=1.0)).changed();
+                    });
+                }
+                DatasetKind::CutLine3D { source, cut_line } => {
+                    changed |= dataset_source_combo(ui, pal, ("ds_src", idx), source, &ds_choices);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("起点").size(12.0).color(pal.text_muted));
+                        for (k, v) in ["x", "y", "z"].iter().zip(cut_line.start.iter_mut()) {
+                            changed |= expr_edit(ui, pal, ("ds_cl_s", idx, *k), v, 56.0).changed();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("终点").size(12.0).color(pal.text_muted));
+                        for (k, v) in ["x", "y", "z"].iter().zip(cut_line.end.iter_mut()) {
+                            changed |= expr_edit(ui, pal, ("ds_cl_e", idx, *k), v, 56.0).changed();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("采样点").size(12.0).color(pal.text_muted));
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut cut_line.samples).range(2..=500))
+                            .changed();
+                    });
+                }
+                DatasetKind::CutPoint3D { source, probes } => {
+                    changed |= dataset_source_combo(ui, pal, ("ds_src", idx), source, &ds_choices);
+                    ui.label(
+                        RichText::new(format!("包含 {} 个采样点", probes.len()))
+                            .size(12.0)
+                            .color(pal.text_muted),
+                    );
+                    if ui.button("从全局点探针同步").clicked() {
+                        *probes = self.project.results.probes.clone();
+                        changed = true;
+                    }
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(can_delete, egui::Button::new("删除数据集")).clicked() {
+                    delete_clicked = true;
+                }
+            });
+        });
+
+        if delete_clicked {
+            self.project.results.datasets.remove(idx);
+            let next = idx.saturating_sub(1);
+            self.select_node(Selection::Results(ResultView::Dataset(next)), RibbonTab::Results);
+            return;
+        }
+        if changed {
+            self.invalidate_results();
+        }
+
+        // Evaluate and offer CSV export
+        let ds_id = self.project.results.datasets[idx].id.clone();
+        let eval_res = {
+            let src = self.dataset_source();
+            evaluate_dataset(&ds_id, &self.project.results.datasets, &src, &self.params)
+        };
+        ui.add_space(4.0);
+        match eval_res {
+            Ok(resolved) => {
+                let summary = match &resolved {
+                    ResolvedDataset::Volume { mesh, result, .. } => format!(
+                        "体数据已就绪：{} 节点 / {} 四面体，范围 {} ~ {} {}",
+                        mesh.nodes.len(),
+                        mesh.tets.len(),
+                        fmt_smart(result.min),
+                        fmt_smart(result.max),
+                        result.unit
+                    ),
+                    ResolvedDataset::Slice { tris, axis, offset, .. } => format!(
+                        "截平面已就绪：{} 轴（{:+.0}%），{} 个剖面三角形",
+                        axis.label(),
+                        offset * 100.0,
+                        tris.len()
+                    ),
+                    ResolvedDataset::CutLine { cut, .. } => format!(
+                        "截线已就绪：{} 个采样点，长度 {} m",
+                        cut.points.len(),
+                        fmt_smart(cut.length)
+                    ),
+                    ResolvedDataset::Probes { evals, .. } => {
+                        format!("截点已就绪：共 {} 个探针点", evals.len())
+                    }
+                };
+                hint_card(ui, pal, &summary);
+                if ui.button("导出此数据集 CSV…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("CSV (*.csv)", &["csv"])
+                        .set_file_name(format!("{ds_id}.csv"))
+                        .save_file()
+                    {
+                        match export_resolved_dataset_csv(&path, &resolved) {
+                            Ok(()) => self.push_log(
+                                LogLevel::Success,
+                                format!("已导出数据集 {ds_id} 到 {}", path.display()),
+                            ),
+                            Err(e) => self.push_log(LogLevel::Error, e),
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                hint_card(ui, pal, &format!("数据集暂不可用：{e}"));
+            }
+        }
+    }
+
+    fn results_plot_group_section(&mut self, ui: &mut egui::Ui, pal: &Palette, idx: usize) {
+        ui.add_space(4.0);
+        section_title(ui, pal, "绘图组管理 (Plot Groups)");
+        let mut add_pg: Option<(&'static str, String, PlotGroupKind)> = None;
+        let default_ds = self
+            .project
+            .results
+            .datasets
+            .first()
+            .map(|d| d.id.clone())
+            .unwrap_or_else(|| "dset1".into());
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("+ 3D 表面").clicked() {
+                add_pg = Some((
+                    "3D 表面云图",
+                    default_ds.clone(),
+                    PlotGroupKind::Surface3D {
+                        colormap: self.project.results.colormap,
+                        colorbar: true,
+                    },
+                ));
+            }
+            if ui.button("+ 3D 剖切面").clicked() {
+                let cpl_ds = self
+                    .project
+                    .results
+                    .datasets
+                    .iter()
+                    .find(|d| matches!(d.kind, DatasetKind::CutPlane { .. }))
+                    .map(|d| d.id.clone())
+                    .unwrap_or_else(|| default_ds.clone());
+                add_pg = Some((
+                    "剖切面云图",
+                    cpl_ds,
+                    PlotGroupKind::Slice3D {
+                        colormap: self.project.results.colormap,
+                        colorbar: true,
+                    },
+                ));
+            }
+            if ui.button("+ 1D 剖线").clicked() {
+                let cln_ds = self
+                    .project
+                    .results
+                    .datasets
+                    .iter()
+                    .find(|d| matches!(d.kind, DatasetKind::CutLine3D { .. }))
+                    .map(|d| d.id.clone())
+                    .unwrap_or_else(|| default_ds.clone());
+                add_pg = Some(("1D 剖线图", cln_ds, PlotGroupKind::LineGraph1D));
+            }
+            if ui.button("+ 点求值").clicked() {
+                let cpt_ds = self
+                    .project
+                    .results
+                    .datasets
+                    .iter()
+                    .find(|d| matches!(d.kind, DatasetKind::CutPoint3D { .. }))
+                    .map(|d| d.id.clone())
+                    .unwrap_or_else(|| default_ds.clone());
+                add_pg = Some(("点探针求值", cpt_ds, PlotGroupKind::PointEval));
+            }
+        });
+        if let Some((base_name, dataset_id, kind)) = add_pg {
+            let id = self.project.results.next_plot_group_id();
+            let n = self.project.results.plot_groups.len() + 1;
+            self.project.results.plot_groups.push(PlotGroupDef {
+                id,
+                name: format!("{base_name} {n}"),
+                dataset_id,
+                kind,
+            });
+            let new_idx = self.project.results.plot_groups.len() - 1;
+            self.select_node(Selection::Results(ResultView::PlotGroup(new_idx)), RibbonTab::Results);
+            return;
+        }
+
+        if idx >= self.project.results.plot_groups.len() {
+            hint_card(ui, pal, "选中的绘图组不存在。");
+            return;
+        }
+        let ds_choices: Vec<(String, String)> = self
+            .project
+            .results
+            .datasets
+            .iter()
+            .map(|d| (d.id.clone(), format!("{} ({})", d.name, d.id)))
+            .collect();
+
+        let can_delete = self.project.results.plot_groups.len() > 1;
+        let mut changed = false;
+        let mut delete_clicked = false;
+        card(ui, pal, |ui| {
+            let pg = &mut self.project.results.plot_groups[idx];
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("名称").size(12.0).color(pal.text_muted));
+                changed |= ui.text_edit_singleline(&mut pg.name).changed();
+                badge(ui, pal, &pg.id, pal.accent);
+            });
+            ui.add_space(4.0);
+            changed |= dataset_source_combo(ui, pal, ("pg_ds", idx), &mut pg.dataset_id, &ds_choices);
+            match &mut pg.kind {
+                PlotGroupKind::Surface3D { colormap, colorbar }
+                | PlotGroupKind::Slice3D { colormap, colorbar } => {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("色带").size(12.0).color(pal.text_muted));
+                    for cm in ColormapKind::ALL {
+                        ui.horizontal(|ui| {
+                            if pill_button(ui, pal, cm.label(), *colormap == cm, true).clicked() {
+                                *colormap = cm;
+                                changed = true;
+                            }
+                            colormap_preview(ui, cm, 120.0, 14.0);
+                        });
+                    }
+                    changed |= ui.checkbox(colorbar, "显示 Colorbar 图例").changed();
+                }
+                PlotGroupKind::LineGraph1D => {
+                    hint_card(ui, pal, "此绘图组绑定 1D 截线数据集，曲线将在底部“绘图”标签页实时显示。");
+                }
+                PlotGroupKind::PointEval => {
+                    hint_card(ui, pal, "此绘图组绑定三维截点数据集，探针结果可在“点探针”视图查看或导出。");
+                }
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(can_delete, egui::Button::new("删除绘图组")).clicked() {
+                    delete_clicked = true;
+                }
+            });
+        });
+
+        if delete_clicked {
+            self.project.results.plot_groups.remove(idx);
+            let next = idx.saturating_sub(1);
+            self.select_node(Selection::Results(ResultView::PlotGroup(next)), RibbonTab::Results);
+            return;
+        }
+        if changed {
+            let pg_id = self.project.results.plot_groups[idx].id.clone();
+            self.project.results.apply_plot_group(&pg_id);
+            self.invalidate_results();
         }
     }
 
@@ -2130,11 +2521,13 @@ impl WorkbenchApp {
         }
         if let Some(cm) = new_cm {
             self.project.results.colormap = cm;
+            self.project.results.sync_defaults_from_legacy();
             self.invalidate_results();
         }
         let mut colorbar = self.project.results.colorbar;
         if ui.checkbox(&mut colorbar, "显示 Colorbar 图例").changed() {
             self.project.results.colorbar = colorbar;
+            self.project.results.sync_defaults_from_legacy();
             self.invalidate_results();
         }
         let mut wire = self.project.mesh.show_wireframe;
@@ -2168,6 +2561,7 @@ impl WorkbenchApp {
         });
         if let Some(a) = new_axis {
             self.project.results.clip_axis = a;
+            self.project.results.sync_defaults_from_legacy();
             self.invalidate_results();
         }
         let mut offset = self.project.results.clip_offset;
@@ -2176,6 +2570,7 @@ impl WorkbenchApp {
             let resp = ui.add(egui::Slider::new(&mut offset, -1.0..=1.0).show_value(false));
             if resp.changed() {
                 self.project.results.clip_offset = offset;
+                self.project.results.sync_defaults_from_legacy();
                 self.invalidate_results();
             }
         });
@@ -2393,11 +2788,43 @@ fn show_eval(text: &str, params: &HashMap<String, f64>) -> String {
     }
 }
 
+fn dataset_source_combo(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    id: impl std::hash::Hash,
+    selected: &mut String,
+    choices: &[(String, String)],
+) -> bool {
+    let mut changed = false;
+    let label = choices
+        .iter()
+        .find(|(cid, _)| cid == selected)
+        .map(|(_, l)| l.clone())
+        .unwrap_or_else(|| selected.clone());
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("数据集").size(12.0).color(pal.text_muted));
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(label)
+            .width(170.0)
+            .show_ui(ui, |ui| {
+                for (cid, clabel) in choices {
+                    if ui.selectable_label(selected == cid, clabel).clicked() {
+                        *selected = cid.clone();
+                        changed = true;
+                    }
+                }
+            });
+    });
+    changed
+}
+
 fn v_title(v: ResultView) -> &'static str {
     match v {
         ResultView::Surface => "3D 表面云图",
         ResultView::Slice => "剖切面云图",
         ResultView::Probes => "点探针",
         ResultView::CutLine => "1D 剖线图",
+        ResultView::Dataset(_) => "数据集",
+        ResultView::PlotGroup(_) => "绘图组",
     }
 }
