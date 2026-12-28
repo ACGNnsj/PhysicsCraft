@@ -3119,8 +3119,9 @@ impl WorkbenchApp {
                                     .background_color(pal.input_bg),
                             );
                             ui.label(RichText::new("BDF").size(11.5).color(pal.text_muted));
-                            ui.selectable_value(&mut self.elmer_bdf_order, 1, "1");
-                            ui.selectable_value(&mut self.elmer_bdf_order, 2, "2");
+                            for order in 1..=5 {
+                                ui.selectable_value(&mut self.elmer_bdf_order, order, order.to_string());
+                            }
                         });
                     }
                 }

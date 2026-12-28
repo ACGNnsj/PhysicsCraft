@@ -293,10 +293,10 @@ pub fn write_elmer_case_with_options(
     if mesh.nodes.is_empty() || mesh.tets.is_empty() {
         return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
     }
-    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建导出目录: {e}"))?;
     let mortar_plan = plan_elmer_mortar(project, mesh, resolved)?;
-    write_elmer_mesh(mesh, &mortar_plan, dir)?;
     let sif = build_sif_with_plan(project, params, mesh, &mortar_plan, options, resolved)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建导出目录: {e}"))?;
+    write_elmer_mesh(mesh, &mortar_plan, dir)?;
     let sif_path = dir.join("case.sif");
     std::fs::write(&sif_path, sif).map_err(|e| format!("写入 case.sif 失败: {e}"))?;
     std::fs::write(dir.join("ELMERSOLVER_STARTINFO"), "case.sif\n")
@@ -460,7 +460,9 @@ pub fn expr_to_matc(ast: &Expr, params: &HashMap<String, f64>) -> Result<String,
                 BinOp::Mul => format!("({ma} * {mb})"),
                 BinOp::Div => format!("({ma} / {mb})"),
                 BinOp::Pow => format!("({ma} ^ {mb})"),
-                BinOp::Rem => format!("({ma} - floor({ma} / {mb}) * {mb})"),
+                BinOp::Rem => format!(
+                    "({ma} - (if (({ma} / {mb}) >= 0) floor({ma} / {mb}); else ceil({ma} / {mb});) * {mb})"
+                ),
             };
             Ok(out)
         }
@@ -500,21 +502,23 @@ pub fn expr_to_matc(ast: &Expr, params: &HashMap<String, f64>) -> Result<String,
 /// emitting `Variable Coordinate` + `Real MATC "..."` when the expression
 /// references `x`, `y`, or `z`. Optional `scale_denom` divides the value (e.g.
 /// `rho` to convert volumetric heat source `Q [W/m³]` into specific `W/kg`).
+/// Empty, unparseable, or unevaluable expressions return a contextual Chinese
+/// error instead of silently substituting defaults.
 fn format_scalar_sif_clause(
     keyword: &str,
     expr_str: &str,
     params: &HashMap<String, f64>,
     scale_denom: Option<f64>,
-    default: f64,
     label: &str,
 ) -> Result<String, String> {
     let trimmed = expr_str.trim();
     if trimmed.is_empty() {
-        return Ok(format!("  {keyword} = Real {}\n", fmt_sif(default)));
+        return Err(format!("{label}表达式为空"));
     }
     let ast = crate::expr::parse(trimmed).map_err(|e| format!("{label}表达式解析失败: {e}"))?;
     if uses_spatial_coords(&ast) {
-        let matc = expr_to_matc(&ast, params)?;
+        let matc = expr_to_matc(&ast, params)
+            .map_err(|e| format!("{label} MATC 转换失败: {e}"))?;
         let final_expr = match scale_denom {
             Some(d) if d.abs() > 0.0 => format!("({matc}) / {}", fmt_sif(d)),
             _ => matc,
@@ -523,12 +527,45 @@ fn format_scalar_sif_clause(
             "  {keyword} = Variable Coordinate\n    Real MATC \"{final_expr}\"\n"
         ));
     }
-    let val = eval_or(params, trimmed, default);
+    let val = crate::expr::eval(trimmed, params)
+        .map_err(|e| format!("{label}表达式求值失败: {e}"))?;
+    if !val.is_finite() {
+        return Err(format!("{label}表达式结果非有限数值"));
+    }
     let scaled = match scale_denom {
         Some(d) if d.abs() > 0.0 => val / d,
         _ => val,
     };
     Ok(format!("  {keyword} = Real {}\n", fmt_sif(scaled)))
+}
+
+/// Evaluate a positive scalar material property expression, propagating parse,
+/// spatial, evaluation, and positivity errors with contextual Chinese messages.
+fn eval_material_prop(
+    mat_name: &str,
+    prop_label: &str,
+    expr_str: &str,
+    params: &HashMap<String, f64>,
+) -> Result<f64, String> {
+    let trimmed = expr_str.trim();
+    if trimmed.is_empty() {
+        return Err(format!("材料「{mat_name}」的{prop_label}表达式为空"));
+    }
+    let ast = crate::expr::parse(trimmed)
+        .map_err(|e| format!("材料「{mat_name}」的{prop_label}表达式解析失败: {e}"))?;
+    if uses_spatial_coords(&ast) {
+        return Err(format!(
+            "材料「{mat_name}」的{prop_label}表达式（{trimmed}）包含空间坐标，当前 Elmer 导出仅支持常数或参数材料物性"
+        ));
+    }
+    let val = crate::expr::eval(trimmed, params)
+        .map_err(|e| format!("材料「{mat_name}」的{prop_label}表达式求值失败: {e}"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!(
+            "材料「{mat_name}」的{prop_label}必须大于 0（当前为 {val}）"
+        ));
+    }
+    Ok(val)
 }
 
 /// Per-face boundary ID remapping for Elmer Mortar BCs so each active FormAssembly identity pair
@@ -556,16 +593,45 @@ fn plan_elmer_mortar(
         });
     }
 
-    let mut explicit_bnds: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    if resolved.uses_heat() {
-        for bc in &project.physics.heat.boundaries {
-            explicit_bnds.insert(bc.boundary);
+    let heat_bnds: std::collections::HashSet<u32> = project
+        .physics
+        .heat
+        .boundaries
+        .iter()
+        .map(|bc| bc.boundary)
+        .collect();
+    let electro_bnds: std::collections::HashSet<u32> = project
+        .physics
+        .electro
+        .boundaries
+        .iter()
+        .map(|bc| bc.boundary)
+        .collect();
+    if resolved == ResolvedElmerPhysics::JouleHeating {
+        for pair in &active {
+            for &bid in pair
+                .source_boundaries
+                .iter()
+                .chain(pair.destination_boundaries.iter())
+            {
+                let has_h = heat_bnds.contains(&bid);
+                let has_e = electro_bnds.contains(&bid);
+                if has_h != has_e {
+                    let field_name = if has_h { "热学" } else { "电学" };
+                    return Err(format!(
+                        "焦耳热耦合模式下，一致对 ap{} 的接触边界 {bid} 仅设置了{field_name}边界条件；Elmer 的共享 Mortar BC 无法在单一接触面上仅断开一个物理场而保持另一物理场连续，请移除该接触面上的显式边界条件或禁用此一致对。",
+                        pair.id
+                    ));
+                }
+            }
         }
     }
+    let mut explicit_bnds: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    if resolved.uses_heat() {
+        explicit_bnds.extend(&heat_bnds);
+    }
     if resolved.uses_electro() {
-        for bc in &project.physics.electro.boundaries {
-            explicit_bnds.insert(bc.boundary);
-        }
+        explicit_bnds.extend(&electro_bnds);
     }
     let normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
     let tol = mesh.contact_tol;
@@ -729,54 +795,109 @@ fn emit_linear_solver_block(
     ));
 }
 
+fn combine_sum_exprs(exprs: &[&str]) -> String {
+    if exprs.len() == 1 {
+        exprs[0].trim().to_owned()
+    } else {
+        exprs
+            .iter()
+            .map(|e| format!("({})", e.trim()))
+            .collect::<Vec<_>>()
+            .join(" + ")
+    }
+}
+
 fn format_heat_bc_clauses(
     project: &Project,
     params: &HashMap<String, f64>,
     bid: u32,
-    t0: f64,
 ) -> Result<String, String> {
-    let applied = project
+    let applied: Vec<&crate::model::HeatBc> = project
         .physics
         .heat
         .boundaries
         .iter()
-        .find(|bc| bc.boundary == bid);
-    match applied.map(|bc| &bc.kind) {
-        Some(HeatBcKind::Temperature) => {
-            let bc = applied.unwrap();
-            format_scalar_sif_clause("Temperature", &bc.value, params, None, t0, "温度边界")
-        }
-        Some(HeatBcKind::HeatFlux) => {
-            let bc = applied.unwrap();
-            let flux =
-                format_scalar_sif_clause("Heat Flux", &bc.value, params, None, 0.0, "热通量边界")?;
-            Ok(format!("  Heat Flux BC = Logical True\n{flux}"))
-        }
-        Some(HeatBcKind::Convection) => {
-            let bc = applied.unwrap();
-            let h = format_scalar_sif_clause(
-                "Heat Transfer Coefficient",
-                &bc.h,
-                params,
-                None,
-                0.0,
-                "对流系数边界",
-            )?;
-            let ti = format_scalar_sif_clause(
-                "External Temperature",
-                &bc.t_inf,
-                params,
-                None,
-                t0,
-                "环境温度边界",
-            )?;
-            Ok(format!("{h}{ti}"))
-        }
-        None => Ok(
+        .filter(|bc| bc.boundary == bid)
+        .collect();
+    if applied.is_empty() {
+        return Ok(
             "  ! Default adiabatic face\n  Heat Flux BC = Logical True\n  Heat Flux = Real 0.0\n"
                 .to_owned(),
-        ),
+        );
     }
+    let temps: Vec<&crate::model::HeatBc> = applied
+        .iter()
+        .copied()
+        .filter(|bc| matches!(bc.kind, HeatBcKind::Temperature))
+        .collect();
+    if temps.len() > 1 {
+        return Err(format!(
+            "边界 {bid} 设置了多个固定温度边界条件，Elmer 无法在同一边界上同时施加多个 Dirichlet 温度"
+        ));
+    }
+    if let Some(bc) = temps.first() {
+        return format_scalar_sif_clause(
+            "Temperature",
+            &bc.value,
+            params,
+            None,
+            &format!("边界 {bid} 温度"),
+        );
+    }
+    let fluxes: Vec<&crate::model::HeatBc> = applied
+        .iter()
+        .copied()
+        .filter(|bc| matches!(bc.kind, HeatBcKind::HeatFlux))
+        .collect();
+    let convs: Vec<&crate::model::HeatBc> = applied
+        .iter()
+        .copied()
+        .filter(|bc| matches!(bc.kind, HeatBcKind::Convection))
+        .collect();
+    if convs.len() > 1 {
+        return Err(format!(
+            "边界 {bid} 设置了多个对流换热条件，Elmer 单边界仅支持一个对流系数/环境温度组合"
+        ));
+    }
+    let mut out = String::new();
+    if !fluxes.is_empty() {
+        let mut parts: Vec<&str> = Vec::with_capacity(fluxes.len());
+        for bc in &fluxes {
+            let trimmed = bc.value.trim();
+            if trimmed.is_empty() {
+                return Err(format!("边界 {bid} 热通量表达式为空"));
+            }
+            parts.push(trimmed);
+        }
+        let combined = combine_sum_exprs(&parts);
+        let flux = format_scalar_sif_clause(
+            "Heat Flux",
+            &combined,
+            params,
+            None,
+            &format!("边界 {bid} 热通量"),
+        )?;
+        out.push_str(&format!("  Heat Flux BC = Logical True\n{flux}"));
+    }
+    if let Some(bc) = convs.first() {
+        let h = format_scalar_sif_clause(
+            "Heat Transfer Coefficient",
+            &bc.h,
+            params,
+            None,
+            &format!("边界 {bid} 对流系数"),
+        )?;
+        let ti = format_scalar_sif_clause(
+            "External Temperature",
+            &bc.t_inf,
+            params,
+            None,
+            &format!("边界 {bid} 环境温度"),
+        )?;
+        out.push_str(&h);
+        out.push_str(&ti);
+    }
+    Ok(out)
 }
 
 fn format_electro_bc_clauses(
@@ -784,50 +905,73 @@ fn format_electro_bc_clauses(
     params: &HashMap<String, f64>,
     bid: u32,
     is_current_mode: bool,
-) -> Result<String, String> {
-    let applied = project
+) -> Result<(String, bool), String> {
+    let applied: Vec<&crate::model::ElectroBc> = project
         .physics
         .electro
         .boundaries
         .iter()
-        .find(|bc| bc.boundary == bid);
-    match applied.map(|bc| &bc.kind) {
-        Some(ElectroBcKind::Ground) => Ok("  Potential = Real 0.0\n".to_owned()),
-        Some(ElectroBcKind::Potential) => {
-            let bc = applied.unwrap();
-            format_scalar_sif_clause("Potential", &bc.value, params, None, 0.0, "电势边界")
-        }
-        Some(ElectroBcKind::SurfaceCharge) => {
-            let bc = applied.unwrap();
-            if is_current_mode {
-                format_scalar_sif_clause(
-                    "Current Density",
-                    &bc.value,
-                    params,
-                    None,
-                    0.0,
-                    "法向电流密度边界",
-                )
-            } else {
-                format_scalar_sif_clause(
-                    "Surface Charge Density",
-                    &bc.value,
-                    params,
-                    None,
-                    0.0,
-                    "表面电荷密度边界",
-                )
-            }
-        }
-        None => {
-            let comment = if is_current_mode {
-                "  ! Default electric insulation\n"
-            } else {
-                "  ! Default zero charge\n"
-            };
-            Ok(comment.to_owned())
-        }
+        .filter(|bc| bc.boundary == bid)
+        .collect();
+    if applied.is_empty() {
+        let comment = if is_current_mode {
+            "  ! Default electric insulation\n"
+        } else {
+            "  ! Default zero charge\n"
+        };
+        return Ok((comment.to_owned(), false));
     }
+    let dirichlets: Vec<&crate::model::ElectroBc> = applied
+        .iter()
+        .copied()
+        .filter(|bc| matches!(bc.kind, ElectroBcKind::Ground | ElectroBcKind::Potential))
+        .collect();
+    let charges: Vec<&crate::model::ElectroBc> = applied
+        .iter()
+        .copied()
+        .filter(|bc| matches!(bc.kind, ElectroBcKind::SurfaceCharge))
+        .collect();
+    if is_current_mode && !charges.is_empty() {
+        return Err(format!(
+            "边界 {bid} 设置了表面电荷密度（C/m²），不能直接作为静电流场/焦耳热模式的法向电流密度（A/m²）导出；请改用接地或固定电势边界。"
+        ));
+    }
+    if dirichlets.len() > 1 {
+        return Err(format!(
+            "边界 {bid} 设置了多个接地/固定电势条件，Elmer 无法在同一边界上同时施加多个电势 Dirichlet 条件"
+        ));
+    }
+    if let Some(bc) = dirichlets.first() {
+        let clause = match bc.kind {
+            ElectroBcKind::Ground => "  Potential = Real 0.0\n".to_owned(),
+            ElectroBcKind::Potential => format_scalar_sif_clause(
+                "Potential",
+                &bc.value,
+                params,
+                None,
+                &format!("边界 {bid} 电势"),
+            )?,
+            ElectroBcKind::SurfaceCharge => unreachable!(),
+        };
+        return Ok((clause, true));
+    }
+    let mut parts: Vec<&str> = Vec::with_capacity(charges.len());
+    for bc in &charges {
+        let trimmed = bc.value.trim();
+        if trimmed.is_empty() {
+            return Err(format!("边界 {bid} 表面电荷密度表达式为空"));
+        }
+        parts.push(trimmed);
+    }
+    let combined = combine_sum_exprs(&parts);
+    let clause = format_scalar_sif_clause(
+        "Surface Charge Density",
+        &combined,
+        params,
+        None,
+        &format!("边界 {bid} 表面电荷密度"),
+    )?;
+    Ok((clause, false))
 }
 
 fn build_sif_with_plan(
@@ -838,30 +982,48 @@ fn build_sif_with_plan(
     options: &ElmerExportOptions,
     resolved: ResolvedElmerPhysics,
 ) -> Result<String, String> {
-    let t0 = eval_or(
-        params,
-        &project
+    // Preserve spatial initial expressions via MATC when the reference BC is
+    // spatially varying; otherwise use standard defaults when absent.
+    let init_temp_clause = if resolved.uses_heat() {
+        match project
             .physics
             .heat
             .boundaries
             .iter()
             .find(|b| matches!(b.kind, HeatBcKind::Temperature))
-            .map(|b| b.value.clone())
-            .unwrap_or_else(|| "293.15".into()),
-        293.15,
-    );
-    let v0 = eval_or(
-        params,
-        &project
+        {
+            Some(bc) => format_scalar_sif_clause(
+                "Temperature",
+                &bc.value,
+                params,
+                None,
+                &format!("初始温度（来自边界 {}）", bc.boundary),
+            )?,
+            None => format!("  Temperature = Real {}\n", fmt_sif(293.15)),
+        }
+    } else {
+        String::new()
+    };
+    let init_pot_clause = if resolved.uses_electro() {
+        match project
             .physics
             .electro
             .boundaries
             .iter()
             .find(|b| matches!(b.kind, ElectroBcKind::Potential))
-            .map(|b| b.value.clone())
-            .unwrap_or_else(|| "0.0".into()),
-        0.0,
-    );
+        {
+            Some(bc) => format_scalar_sif_clause(
+                "Potential",
+                &bc.value,
+                params,
+                None,
+                &format!("初始电势（来自边界 {}）", bc.boundary),
+            )?,
+            None => "  Potential = Real 0.0\n".to_owned(),
+        }
+    } else {
+        String::new()
+    };
 
     let mut s = String::new();
     s.push_str("Header\n  CHECK KEYWORDS Warn\n  Mesh DB \".\" \"mesh\"\nEnd\n\n");
@@ -910,6 +1072,7 @@ fn build_sif_with_plan(
     // Body / Body Force / Initial Condition sections stay 1-based over domains.
     let mut mats = String::new();
     let mut mat_ids: Vec<usize> = Vec::new();
+    let mut mat_rho: HashMap<usize, f64> = HashMap::new();
     for d in 0..n_domains {
         let mid = material_of(d);
         if !mat_ids.contains(&mid) {
@@ -924,22 +1087,17 @@ fn build_sif_with_plan(
             + 1
     };
     for (i, mid) in mat_ids.iter().enumerate() {
-        let mat = project.materials.get(*mid);
-        let name = mat.map(|x| x.name.as_str()).unwrap_or("solid");
+        let mat = project
+            .materials
+            .get(*mid)
+            .ok_or_else(|| format!("缺少材料定义（索引 {mid}）"))?;
+        let name = mat.name.as_str();
         mats.push_str(&format!("Material {}\n  Name = \"{name}\"\n", i + 1));
         if resolved.uses_heat() {
-            let k = mat.map(|x| eval_or(params, &x.k, 1.0)).unwrap_or(1.0);
-            let rho = mat.map(|x| eval_or(params, &x.rho, 1.0)).unwrap_or(1.0);
-            let cp = mat.map(|x| eval_or(params, &x.cp, 1.0)).unwrap_or(1.0);
-            if !k.is_finite() || k <= 0.0 {
-                return Err(format!("材料「{name}」的导热系数 k 必须大于 0（当前为 {k}）"));
-            }
-            if !rho.is_finite() || rho <= 0.0 {
-                return Err(format!("材料「{name}」的密度 ρ 必须大于 0（当前为 {rho}）"));
-            }
-            if !cp.is_finite() || cp <= 0.0 {
-                return Err(format!("材料「{name}」的比热容 Cp 必须大于 0（当前为 {cp}）"));
-            }
+            let k = eval_material_prop(name, "导热系数 k", &mat.k, params)?;
+            let rho = eval_material_prop(name, "密度 ρ", &mat.rho, params)?;
+            let cp = eval_material_prop(name, "比热容 Cp", &mat.cp, params)?;
+            mat_rho.insert(*mid, rho);
             mats.push_str(&format!(
                 "  Heat Conductivity = Real {}\n  Density = Real {}\n  Specific Heat = Real {}\n",
                 fmt_sif(k),
@@ -948,24 +1106,14 @@ fn build_sif_with_plan(
             ));
         }
         if resolved == ResolvedElmerPhysics::Electrostatics {
-            let eps_r = mat.map(|x| eval_or(params, &x.eps_r, 1.0)).unwrap_or(1.0);
-            if !eps_r.is_finite() || eps_r <= 0.0 {
-                return Err(format!(
-                    "材料「{name}」的相对介电常数 εr 必须大于 0（当前为 {eps_r}）"
-                ));
-            }
+            let eps_r = eval_material_prop(name, "相对介电常数 εr", &mat.eps_r, params)?;
             mats.push_str(&format!("  Relative Permittivity = Real {}\n", fmt_sif(eps_r)));
         }
         if matches!(
             resolved,
             ResolvedElmerPhysics::ElectricCurrents | ResolvedElmerPhysics::JouleHeating
         ) {
-            let sigma = mat.map(|x| eval_or(params, &x.sigma, 1.0)).unwrap_or(1.0);
-            if !sigma.is_finite() || sigma <= 0.0 {
-                return Err(format!(
-                    "材料「{name}」的电导率 σ 必须大于 0（当前为 {sigma}）"
-                ));
-            }
+            let sigma = eval_material_prop(name, "电导率 σ", &mat.sigma, params)?;
             mats.push_str(&format!(
                 "  Electric Conductivity = Real {}\n",
                 fmt_sif(sigma)
@@ -1015,46 +1163,46 @@ fn build_sif_with_plan(
             let mut bf = String::new();
             match resolved {
                 ResolvedElmerPhysics::HeatTransfer => {
-                    let expr_str = project
+                    let rho = mat_rho.get(&material_of(d - 1)).copied().unwrap_or(1.0);
+                    match project
                         .physics
                         .heat
                         .domain_sources
                         .iter()
                         .find(|c| c.domain == d - 1)
-                        .map(|c| c.expression.as_str())
-                        .unwrap_or("0");
-                    let rho = project
-                        .materials
-                        .get(material_of(d - 1))
-                        .map(|m| eval_or(params, &m.rho, 1.0))
-                        .unwrap_or(1.0);
-                    // Elmer's `Heat Source` is specific (per-mass): RHS = rho * Heat Source.
-                    bf.push_str(&format_scalar_sif_clause(
-                        "Heat Source",
-                        expr_str,
-                        params,
-                        Some(rho),
-                        0.0,
-                        "热源",
-                    )?);
+                    {
+                        Some(cond) => {
+                            // Elmer's `Heat Source` is specific (per-mass): RHS = rho * Heat Source.
+                            bf.push_str(&format_scalar_sif_clause(
+                                "Heat Source",
+                                &cond.expression,
+                                params,
+                                Some(rho),
+                                &format!("域 {d} 热源"),
+                            )?);
+                        }
+                        None => bf.push_str("  Heat Source = Real 0.0\n"),
+                    }
                 }
                 ResolvedElmerPhysics::Electrostatics => {
-                    let expr_str = project
+                    match project
                         .physics
                         .electro
                         .domain_sources
                         .iter()
                         .find(|c| c.domain == d - 1)
-                        .map(|c| c.expression.as_str())
-                        .unwrap_or("0");
-                    bf.push_str(&format_scalar_sif_clause(
-                        "Charge Density",
-                        expr_str,
-                        params,
-                        None,
-                        0.0,
-                        "体电荷密度",
-                    )?);
+                    {
+                        Some(cond) => {
+                            bf.push_str(&format_scalar_sif_clause(
+                                "Charge Density",
+                                &cond.expression,
+                                params,
+                                None,
+                                &format!("域 {d} 体电荷密度"),
+                            )?);
+                        }
+                        None => bf.push_str("  Charge Density = Real 0.0\n"),
+                    }
                 }
                 ResolvedElmerPhysics::JouleHeating => {
                     bf.push_str("  Joule Heat = Logical True\n");
@@ -1065,20 +1213,16 @@ fn build_sif_with_plan(
                         .iter()
                         .find(|c| c.domain == d - 1)
                     {
-                        if !cond.expression.trim().is_empty() && cond.expression.trim() != "0" {
-                            let rho = project
-                                .materials
-                                .get(material_of(d - 1))
-                                .map(|m| eval_or(params, &m.rho, 1.0))
-                                .unwrap_or(1.0);
-                            bf.push_str(&format_scalar_sif_clause(
-                                "Heat Source",
-                                &cond.expression,
-                                params,
-                                Some(rho),
-                                0.0,
-                                "附加体热源",
-                            )?);
+                        let rho = mat_rho.get(&material_of(d - 1)).copied().unwrap_or(1.0);
+                        let clause = format_scalar_sif_clause(
+                            "Heat Source",
+                            &cond.expression,
+                            params,
+                            Some(rho),
+                            &format!("域 {d} 附加体热源"),
+                        )?;
+                        if clause != "  Heat Source = Real 0.0\n" {
+                            bf.push_str(&clause);
                         }
                     }
                 }
@@ -1091,10 +1235,10 @@ fn build_sif_with_plan(
     for d in 1..=n_domains {
         s.push_str(&format!("Initial Condition {d}\n"));
         if resolved.uses_electro() {
-            s.push_str(&format!("  Potential = Real {}\n", fmt_sif(v0)));
+            s.push_str(&init_pot_clause);
         }
         if resolved.uses_heat() {
-            s.push_str(&format!("  Temperature = Real {}\n", fmt_sif(t0)));
+            s.push_str(&init_temp_clause);
         }
         s.push_str("End\n\n");
     }
@@ -1178,6 +1322,7 @@ fn build_sif_with_plan(
         resolved,
         ResolvedElmerPhysics::ElectricCurrents | ResolvedElmerPhysics::JouleHeating
     );
+    let mut has_electro_dirichlet = false;
     let mut bc_no = 1u32;
     let mut seen: Vec<u32> = Vec::new();
     for b in &mesh.boundaries {
@@ -1187,16 +1332,27 @@ fn build_sif_with_plan(
         seen.push(b.id);
         let mut clauses = String::new();
         if resolved.uses_electro() {
-            clauses.push_str(&format_electro_bc_clauses(project, params, b.id, is_current_mode)?);
+            let (e_clauses, is_dirichlet) =
+                format_electro_bc_clauses(project, params, b.id, is_current_mode)?;
+            if is_dirichlet {
+                has_electro_dirichlet = true;
+            }
+            clauses.push_str(&e_clauses);
         }
         if resolved.uses_heat() {
-            clauses.push_str(&format_heat_bc_clauses(project, params, b.id, t0)?);
+            clauses.push_str(&format_heat_bc_clauses(project, params, b.id)?);
         }
         s.push_str(&format!(
             "Boundary Condition {bc_no}\n  Name = \"{}\"\n  Target Boundaries(1) = {}\n{clauses}End\n\n",
             b.name, b.id
         ));
         bc_no += 1;
+    }
+    if resolved.uses_electro() && !has_electro_dirichlet {
+        return Err(
+            "静电场/静电流场/焦耳热模式至少需要在一个有效边界上设置接地或固定电势条件，否则电势无唯一解"
+                .to_owned(),
+        );
     }
     for &(pair_id, src_bid, dst_bid) in &mortar_plan.pairs {
         let dest_bc_no = bc_no;
@@ -1211,10 +1367,6 @@ fn build_sif_with_plan(
         bc_no += 1;
     }
     Ok(s)
-}
-
-fn eval_or(params: &HashMap<String, f64>, expr: &str, default: f64) -> f64 {
-    crate::expr::eval(expr, params).unwrap_or(default)
 }
 
 /// Parse one line of ElmerSolver's stdout.
@@ -1713,8 +1865,8 @@ mod tests {
             ElectroBc {
                 id: 2,
                 boundary: 2,
-                kind: ElectroBcKind::SurfaceCharge,
-                value: "500".into(),
+                kind: ElectroBcKind::Potential,
+                value: "3.3".into(),
                 selection: None,
             },
         ];
@@ -1727,8 +1879,22 @@ mod tests {
         assert!(deck.contains("Electric Conductivity = Real "));
         assert!(deck.contains("Calculate Volume Current = Logical True"));
         assert!(deck.contains("Calculate Joule Heating = Logical True"));
-        assert!(deck.contains("Current Density = Real 500.000000000"));
+        assert!(deck.contains("Potential = Real 3.300000000"));
         assert!(!deck.contains("Body Force 1"));
+
+        // SurfaceCharge (C/m²) must be rejected in current-based modes instead of reinterpreted as A/m².
+        project.physics.electro.boundaries.push(ElectroBc {
+            id: 3,
+            boundary: 3,
+            kind: ElectroBcKind::SurfaceCharge,
+            value: "1e-6".into(),
+            selection: None,
+        });
+        assert!(build_sif_with_options(&project, &params, &mesh, &opts).is_err());
+
+        // Electrical export with no Ground/Potential Dirichlet BC must be rejected.
+        project.physics.electro.boundaries.clear();
+        assert!(build_sif_with_options(&project, &params, &mesh, &opts).is_err());
     }
 
     #[test]
@@ -1921,6 +2087,107 @@ mod tests {
         // Both StatCurrentSolver (Solver 1) and HeatSolver (Solver 2) enable Mortar BCs.
         assert_eq!(jh_sif.matches("Apply Mortar BCs = Logical True").count(), 2);
         assert!(jh_sif.contains("Mortar BC = Integer "));
+
+        // Setting a thermal BC on only one field of a JouleHeating contact face must fail loudly.
+        let contact_bid = mesh.identity_pairs[0].source_boundaries[0];
+        p.physics.heat.boundaries.push(HeatBc {
+            id: 2,
+            boundary: contact_bid,
+            kind: HeatBcKind::Temperature,
+            value: "350".into(),
+            h: "0".into(),
+            t_inf: "300".into(),
+            selection: None,
+        });
+        assert!(build_sif_with_options(
+            &p,
+            &params,
+            mesh.as_ref(),
+            &ElmerExportOptions {
+                mode: ElmerPhysicsMode::JouleHeating,
+                time: ElmerTimeMode::SteadyState,
+            },
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn elmer_export_strict_validation_and_multi_bc_merging() {
+        use crate::model::{ElectroBc, ElectroBcKind, HeatBc, HeatBcKind};
+        let (mut project, params, mesh) = demo_case();
+
+        // 1. Multiple HeatFlux + Convection BCs on the same boundary must all be preserved.
+        project.physics.heat.boundaries = vec![
+            HeatBc {
+                id: 1,
+                boundary: 1,
+                kind: HeatBcKind::Temperature,
+                value: "320 + 10*x".into(),
+                h: "0".into(),
+                t_inf: "293.15".into(),
+                selection: None,
+            },
+            HeatBc {
+                id: 2,
+                boundary: 2,
+                kind: HeatBcKind::HeatFlux,
+                value: "100".into(),
+                h: "0".into(),
+                t_inf: "293.15".into(),
+                selection: None,
+            },
+            HeatBc {
+                id: 3,
+                boundary: 2,
+                kind: HeatBcKind::HeatFlux,
+                value: "50".into(),
+                h: "0".into(),
+                t_inf: "293.15".into(),
+                selection: None,
+            },
+            HeatBc {
+                id: 4,
+                boundary: 2,
+                kind: HeatBcKind::Convection,
+                value: "0".into(),
+                h: "20".into(),
+                t_inf: "300".into(),
+                selection: None,
+            },
+        ];
+        let deck = build_sif(&project, &params, &mesh).unwrap();
+        // Spatial initial temperature must be preserved via MATC, not substituted with 293.15.
+        assert!(deck.contains("Initial Condition 1\n  Temperature = Variable Coordinate"));
+        let bc2_pos = deck.find("Target Boundaries(1) = 2\n").unwrap();
+        let bc2_end = deck[bc2_pos..].find("End\n").unwrap() + bc2_pos;
+        let bc2 = &deck[bc2_pos..bc2_end];
+        assert!(bc2.contains("Heat Flux = Real 150.000000000"));
+        assert!(bc2.contains("Heat Transfer Coefficient = Real 20.000000000"));
+
+        // 2. Multiple SurfaceCharge BCs on one boundary accumulate in Electrostatics.
+        project.physics.kind = PhysicsKind::Electrostatics;
+        project.physics.electro.boundaries = vec![
+            ElectroBc { id: 1, boundary: 1, kind: ElectroBcKind::Ground, value: "0".into(), selection: None },
+            ElectroBc { id: 2, boundary: 2, kind: ElectroBcKind::SurfaceCharge, value: "1e-9".into(), selection: None },
+            ElectroBc { id: 3, boundary: 2, kind: ElectroBcKind::SurfaceCharge, value: "2e-9".into(), selection: None },
+        ];
+        let es_deck = build_sif(&project, &params, &mesh).unwrap();
+        assert!(es_deck.contains("Surface Charge Density = Real 3.0000000000e-9"));
+
+        // 3. Spatial material expression must be rejected instead of falling back to 1.0.
+        let mid = mesh.domains[0].material;
+        project.materials[mid].eps_r = "2 + x".into();
+        assert!(build_sif(&project, &params, &mesh).is_err());
+        project.materials[mid].eps_r = "1.0".into();
+
+        // 4. Undefined parameter in non-spatial BC must fail instead of falling back to default.
+        project.physics.electro.boundaries[1].value = "missing_param".into();
+        assert!(build_sif(&project, &params, &mesh).is_err());
+
+        // 5. Remainder in MATC must use truncation-toward-zero (floor/ceil branch).
+        let rem_ast = crate::expr::parse("(x - 1) % 2").unwrap();
+        let rem_matc = expr_to_matc(&rem_ast, &params).unwrap();
+        assert!(rem_matc.contains("floor(") && rem_matc.contains("ceil("));
     }
 
     #[test]
