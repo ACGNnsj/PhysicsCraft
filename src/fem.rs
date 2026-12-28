@@ -1963,6 +1963,28 @@ struct SolidAssembly {
     coupled_edges: Vec<(u32, u32)>,
 }
 
+pub(crate) fn eval_tet_elasticity(
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    mat_exprs: &[(Expr, Expr)],
+    params: &HashMap<String, f64>,
+    ti: usize,
+    centroid: DVec3,
+) -> Result<(f64, [[f64; 6]; 6]), String> {
+    let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+    let mat_idx = features
+        .get(dom)
+        .map(|f| f.material)
+        .unwrap_or(0)
+        .min(mat_exprs.len() - 1);
+    let e_val = eval_spatial(&mat_exprs[mat_idx].0, params, centroid)
+        .map_err(|e| format!("杨氏模量求值失败: {e}"))?;
+    let nu_val = eval_spatial(&mat_exprs[mat_idx].1, params, centroid)
+        .map_err(|e| format!("泊松比求值失败: {e}"))?;
+    let d_mat = lame_elasticity_matrix(e_val, nu_val)?;
+    Ok((e_val, d_mat))
+}
+
 fn assemble_solid_volume(
     mesh: &MeshData,
     features: &[ResolvedFeature],
@@ -1999,16 +2021,7 @@ fn assemble_solid_volume(
 
         let centroid = (p0 + p1 + p2 + p3) * 0.25;
         let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
-        let mat_idx = features
-            .get(dom)
-            .map(|f| f.material)
-            .unwrap_or(0)
-            .min(mat_exprs.len() - 1);
-        let e_val = eval_spatial(&mat_exprs[mat_idx].0, params, centroid)
-            .map_err(|e| format!("杨氏模量求值失败: {e}"))?;
-        let nu_val = eval_spatial(&mat_exprs[mat_idx].1, params, centroid)
-            .map_err(|e| format!("泊松比求值失败: {e}"))?;
-        let d_mat = lame_elasticity_matrix(e_val, nu_val)?;
+        let (e_val, d_mat) = eval_tet_elasticity(mesh, features, mat_exprs, params, ti, centroid)?;
         if let Some(slot) = dom_e.get_mut(dom) {
             *slot = slot.max(e_val);
         }
@@ -2408,15 +2421,7 @@ fn compute_solid_von_mises(
             + mesh.node_vec(tet[2])
             + mesh.node_vec(tet[3]))
             * 0.25;
-        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
-        let mat_idx = features
-            .get(dom)
-            .map(|f| f.material)
-            .unwrap_or(0)
-            .min(mat_exprs.len() - 1);
-        let e_val = eval_spatial(&mat_exprs[mat_idx].0, params, centroid).unwrap_or(7.0e10);
-        let nu_val = eval_spatial(&mat_exprs[mat_idx].1, params, centroid).unwrap_or(0.33);
-        let d_mat = lame_elasticity_matrix(e_val, nu_val)?;
+        let (_, d_mat) = eval_tet_elasticity(mesh, features, mat_exprs, params, ti, centroid)?;
         let Some((vol, stress)) = tet_stress_voigt(mesh, disp, tet, &d_mat) else {
             continue;
         };

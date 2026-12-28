@@ -1274,6 +1274,14 @@ fn eval_derived_surface_flux(
     }
     let mesh = case.mesh.as_ref();
     let values = &case.result.values;
+    let solid_mats = if case.physics == PhysicsKind::SolidMechanics {
+        match crate::fem::parse_solid_materials(ctx.project) {
+            Ok(m) => Some(m),
+            Err(e) => return (None, None, Some(e)),
+        }
+    } else {
+        None
+    };
     let mut area_sum = 0.0f64;
     let mut flux_sum = 0.0f64;
     let mut count = 0usize;
@@ -1306,13 +1314,9 @@ fn eval_derived_surface_flux(
         else {
             continue;
         };
-        if case.physics == PhysicsKind::SolidMechanics {
+        if let Some(mat_exprs) = solid_mats.as_deref() {
             let Some(disp) = case.result.displacement.as_deref() else {
                 return (None, None, Some("缺少节点位移矢量场，无法计算面法向合力".to_owned()));
-            };
-            let mat_exprs = match crate::fem::parse_solid_materials(ctx.project) {
-                Ok(m) => m,
-                Err(e) => return (None, None, Some(e)),
             };
             let tet = mesh.tets[ti];
             let centroid = (mesh.node_vec(tet[0])
@@ -1320,27 +1324,15 @@ fn eval_derived_surface_flux(
                 + mesh.node_vec(tet[2])
                 + mesh.node_vec(tet[3]))
                 * 0.25;
-            let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
-            let mat_idx = case
-                .features
-                .get(dom)
-                .map(|f| f.material)
-                .unwrap_or(0)
-                .min(mat_exprs.len() - 1);
-            let mut local = params.clone();
-            local.insert("x".into(), centroid.x);
-            local.insert("y".into(), centroid.y);
-            local.insert("z".into(), centroid.z);
-            let e_val = match expr::eval_ast(&mat_exprs[mat_idx].0, &mut |k| local.get(k).copied()) {
-                Ok(v) => v,
-                Err(e) => return (None, None, Some(format!("杨氏模量求值失败: {e}"))),
-            };
-            let nu_val = match expr::eval_ast(&mat_exprs[mat_idx].1, &mut |k| local.get(k).copied()) {
-                Ok(v) => v,
-                Err(e) => return (None, None, Some(format!("泊松比求值失败: {e}"))),
-            };
-            let d_mat = match crate::fem::lame_elasticity_matrix(e_val, nu_val) {
-                Ok(d) => d,
+            let d_mat = match crate::fem::eval_tet_elasticity(
+                mesh,
+                &case.features,
+                mat_exprs,
+                params,
+                ti,
+                centroid,
+            ) {
+                Ok((_, d)) => d,
                 Err(e) => return (None, None, Some(e)),
             };
             let Some((_, s)) = crate::fem::tet_stress_voigt(mesh, disp, tet, &d_mat) else {
@@ -1987,6 +1979,100 @@ pub fn build_deformed_wire_segments(
 // ---------------------------------------------------------------------------
 
 /// Compute `count` evenly spaced interior iso-levels between min and max of `values`.
+
+pub fn deformed_bbox(mesh: &MeshData, disp: &[[f64; 3]], scale: f32) -> crate::geometry::Bounds {
+    if disp.len() != mesh.nodes.len() || mesh.nodes.is_empty() {
+        return mesh.bbox;
+    }
+    let s = scale as f64;
+    let mut bmin = DVec3::splat(f64::INFINITY);
+    let mut bmax = DVec3::splat(f64::NEG_INFINITY);
+    for (i, n) in mesh.nodes.iter().enumerate() {
+        let p = DVec3::new(n[0] + disp[i][0] * s, n[1] + disp[i][1] * s, n[2] + disp[i][2] * s);
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+    }
+    crate::geometry::Bounds { min: bmin, max: bmax }
+}
+
+pub fn build_deformed_slice_tris(
+    mesh: &MeshData,
+    values: &[f64],
+    axis: ClipAxis,
+    offset: f32,
+    disp: &[[f64; 3]],
+    scale: f32,
+) -> Vec<SurfaceTri> {
+    if values.len() != mesh.nodes.len() || disp.len() != mesh.nodes.len() {
+        return build_slice_tris(mesh, values, axis, offset);
+    }
+    let bbox = deformed_bbox(mesh, disp, scale);
+    let plane = slice_plane_coord(bbox, axis, offset);
+    let ai = axis.index();
+    let s = scale as f64;
+    let mut nrm = [0.0f32; 3];
+    nrm[ai] = 1.0;
+    let mut out = Vec::new();
+    for tet in &mesh.tets {
+        let pts = [
+            displaced_node_pos(mesh, disp, tet[0], s),
+            displaced_node_pos(mesh, disp, tet[1], s),
+            displaced_node_pos(mesh, disp, tet[2], s),
+            displaced_node_pos(mesh, disp, tet[3], s),
+        ];
+        let coords = [pts[0][ai], pts[1][ai], pts[2][ai], pts[3][ai]];
+        let cmin = coords[0].min(coords[1]).min(coords[2]).min(coords[3]);
+        let cmax = coords[0].max(coords[1]).max(coords[2]).max(coords[3]);
+        if !(plane > cmin && plane <= cmax) {
+            continue;
+        }
+        let vals = [
+            values[tet[0] as usize],
+            values[tet[1] as usize],
+            values[tet[2] as usize],
+            values[tet[3] as usize],
+        ];
+        let (mut above, mut below, mut na, mut nb) = ([0usize; 4], [0usize; 4], 0, 0);
+        for i in 0..4 {
+            if coords[i] >= plane {
+                above[na] = i;
+                na += 1;
+            } else {
+                below[nb] = i;
+                nb += 1;
+            }
+        }
+        let interp = |a: usize, b: usize| -> ([f32; 3], f32) {
+            let denom = coords[b] - coords[a];
+            let t = if denom.abs() > 1e-18 { ((plane - coords[a]) / denom).clamp(0.0, 1.0) } else { 0.5 };
+            let p = pts[a] + (pts[b] - pts[a]) * t;
+            let v = vals[a] + (vals[b] - vals[a]) * t;
+            ([p.x as f32, p.y as f32, p.z as f32], v as f32)
+        };
+        let push = |out: &mut Vec<SurfaceTri>, a: ([f32; 3], f32), b: ([f32; 3], f32), c: ([f32; 3], f32)| {
+            out.push(SurfaceTri {
+                p: [a.0, b.0, c.0],
+                n: [nrm; 3],
+                boundary_id: 0,
+                domain: 0,
+                color: [0.78, 0.80, 0.84],
+                scalar: [a.1, b.1, c.1],
+            });
+        };
+        if na == 1 {
+            push(&mut out, interp(above[0], below[0]), interp(above[0], below[1]), interp(above[0], below[2]));
+        } else if nb == 1 {
+            push(&mut out, interp(below[0], above[0]), interp(below[0], above[1]), interp(below[0], above[2]));
+        } else if na == 2 {
+            let (q00, q01) = (interp(above[0], below[0]), interp(above[0], below[1]));
+            let (q11, q10) = (interp(above[1], below[1]), interp(above[1], below[0]));
+            push(&mut out, q00, q01, q11);
+            push(&mut out, q00, q11, q10);
+        }
+    }
+    out
+}
+
 pub fn compute_auto_iso_levels(values: &[f64], count: usize) -> Vec<f64> {
     let n = count.clamp(1, 24);
     let mut vmin = f64::INFINITY;

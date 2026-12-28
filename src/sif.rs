@@ -2166,6 +2166,30 @@ struct ElmerRunStats {
 /// residuals into `SolverMsg::Progress`, honoring `cancel`, and reading back
 /// the resulting ASCII `.vtu` temperature field as `SolverMsg::CaseDone`.
 #[allow(clippy::too_many_arguments)]
+fn load_elmer_vtu_result(
+    vtu: &Path,
+    vtu_field: &str,
+    expected_nodes: usize,
+    resolved: ResolvedElmerPhysics,
+    display_physics: PhysicsKind,
+) -> Result<FieldResult, String> {
+    if resolved == ResolvedElmerPhysics::SolidMechanics {
+        let disp = read_vtu_vector3(vtu, vtu_field, expected_nodes)?;
+        let mag: Vec<f64> = disp
+            .iter()
+            .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+            .collect();
+        let mut r = FieldResult::from_values(mag, display_physics)?;
+        r.displacement = Some(Arc::new(disp));
+        if let Ok(vm) = read_vtu_scalar(vtu, "vonmises", expected_nodes) {
+            r.von_mises = Some(Arc::new(vm));
+        }
+        return Ok(r);
+    }
+    let values = read_vtu_scalar(vtu, vtu_field, expected_nodes)?;
+    FieldResult::from_values(values, display_physics)
+}
+
 pub fn spawn_elmer_solver(
     solver_path: &str,
     case_dir: &Path,
@@ -2279,44 +2303,11 @@ pub fn spawn_elmer_solver(
                 return;
             }
         };
-        let result = if resolved == ResolvedElmerPhysics::SolidMechanics {
-            let disp = match read_vtu_vector3(&vtu, vtu_field, mesh.nodes.len()) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = tx.send(SolverMsg::Failed { message: e });
-                    return;
-                }
-            };
-            let mag: Vec<f64> = disp
-                .iter()
-                .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
-                .collect();
-            let mut r = match FieldResult::from_values(mag, display_physics) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.send(SolverMsg::Failed { message: e });
-                    return;
-                }
-            };
-            r.displacement = Some(Arc::new(disp));
-            if let Ok(vm) = read_vtu_scalar(&vtu, "vonmises", mesh.nodes.len()) {
-                r.von_mises = Some(Arc::new(vm));
-            }
-            r
-        } else {
-            let values = match read_vtu_scalar(&vtu, vtu_field, mesh.nodes.len()) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = tx.send(SolverMsg::Failed { message: e });
-                    return;
-                }
-            };
-            match FieldResult::from_values(values, display_physics) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.send(SolverMsg::Failed { message: e });
-                    return;
-                }
+        let result = match load_elmer_vtu_result(&vtu, vtu_field, mesh.nodes.len(), resolved, display_physics) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+                return;
             }
         };
         let run_stats = stats

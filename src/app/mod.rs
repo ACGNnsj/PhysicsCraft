@@ -23,7 +23,7 @@ use crate::model::{
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
-    build_deformed_surface_tris, build_deformed_wire_segments, build_isosurface_tris,
+    build_deformed_slice_tris, build_deformed_surface_tris, build_deformed_wire_segments, deformed_bbox, build_isosurface_tris,
     build_slice_tris, build_streamline_segments, build_vector_arrows, compute_auto_iso_levels,
     compute_cut_line, compute_plot_nodal_values, evaluate_plot_group, evaluate_probes,
     resolve_deform_scale, slice_plane_coord, CutLineResult, DatasetSource, DerivedSweepRow,
@@ -1213,9 +1213,14 @@ impl WorkbenchApp {
                     } else {
                         mesh.wire_segments()
                     };
+                    let active_bbox = if deform_active {
+                        deformed_bbox(mesh, disp_ref.unwrap(), eff_deform_scale)
+                    } else {
+                        mesh.bbox
+                    };
                     clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
                     if clip_active {
-                        clip_plane = Some((results.clip_axis, results.clip_offset, mesh.bbox));
+                        clip_plane = Some((results.clip_axis, results.clip_offset, active_bbox));
                     }
                 } else {
                     if deform_active {
@@ -1246,26 +1251,33 @@ impl WorkbenchApp {
                             wire = mesh.wire_segments();
                         }
                     }
+                    let active_bbox = if deform_active {
+                        deformed_bbox(mesh, disp_ref.unwrap(), eff_deform_scale)
+                    } else {
+                        mesh.bbox
+                    };
+                    let make_slice = |axis: ClipAxis, offset: f32| {
+                        if deform_active {
+                            build_deformed_slice_tris(mesh, &active_values, axis, offset, disp_ref.unwrap(), eff_deform_scale)
+                        } else {
+                            build_slice_tris(mesh, &active_values, axis, offset)
+                        }
+                    };
                     if let Some((s_axis, s_offset, slice_tris)) = precomputed_slice {
                         clip_active = true;
-                        clip_plane = Some((s_axis, s_offset, mesh.bbox));
+                        clip_plane = Some((s_axis, s_offset, active_bbox));
                         if custom_qty_applied || deform_active {
-                            tris.extend(build_slice_tris(mesh, &active_values, s_axis, s_offset));
+                            tris.extend(make_slice(s_axis, s_offset));
                         } else {
                             tris.extend(slice_tris);
                         }
                     } else {
                         clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
                         if clip_active {
-                            clip_plane = Some((results.clip_axis, results.clip_offset, mesh.bbox));
+                            clip_plane = Some((results.clip_axis, results.clip_offset, active_bbox));
                         }
                         if clip_active && (results.clip_show_slice || mode == DisplayMode::SliceContour) {
-                            tris.extend(build_slice_tris(
-                                mesh,
-                                &active_values,
-                                results.clip_axis,
-                                results.clip_offset,
-                            ));
+                            tris.extend(make_slice(results.clip_axis, results.clip_offset));
                         }
                     }
                 }
