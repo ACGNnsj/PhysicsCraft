@@ -405,6 +405,8 @@ pub struct WorkbenchApp {
     pub active_solve_is_transient: bool,
     pub deform_anim_playing: bool,
     pub deform_anim_active: bool,
+    pub deform_anim_case_ptr: usize,
+    pub deform_anim_tick_only: bool,
     pub deform_anim_phase: f32,
     pub deform_anim_speed: f32,
     pub deform_anim_last_tick: Instant,
@@ -524,6 +526,8 @@ impl WorkbenchApp {
             active_solve_is_transient: false,
             deform_anim_playing: false,
             deform_anim_active: false,
+            deform_anim_case_ptr: 0,
+            deform_anim_tick_only: false,
             deform_anim_phase: 0.0,
             deform_anim_speed: 1.0,
             deform_anim_last_tick: Instant::now(),
@@ -817,6 +821,7 @@ impl WorkbenchApp {
     }
 
     pub fn invalidate_results(&mut self) {
+        self.deform_anim_tick_only = false;
         self.scene_rev = self.scene_rev.wrapping_add(1);
     }
 
@@ -1154,10 +1159,19 @@ impl WorkbenchApp {
         let pal = self.pal;
         let sol_active = self.solution_active();
         let results = self.project.results.clone();
+        let anim_only = std::mem::take(&mut self.deform_anim_tick_only);
         let mut tris: Vec<SurfaceTri> = Vec::new();
         let mut wire: Vec<([f32; 3], [f32; 3])> = Vec::new();
-        let mut arrows: Vec<([f32; 3], [f32; 3])> = Vec::new();
-        let mut colored_lines: Vec<([f32; 3], [f32; 3], [f32; 4])> = Vec::new();
+        let mut arrows: Vec<([f32; 3], [f32; 3])> = if anim_only {
+            std::mem::take(&mut self.scene_cache.arrows)
+        } else {
+            Vec::new()
+        };
+        let mut colored_lines: Vec<([f32; 3], [f32; 3], [f32; 4])> = if anim_only {
+            std::mem::take(&mut self.scene_cache.colored_lines)
+        } else {
+            Vec::new()
+        };
         let mut field_symbol = String::new();
         let mut field_unit = String::new();
         let mut contour = false;
@@ -1205,9 +1219,12 @@ impl WorkbenchApp {
                 let disp_ref = result.displacement.as_deref();
                 let deform_active = results.deform_enabled
                     && disp_ref.is_some_and(|d| d.len() == mesh.nodes.len());
+                let cur_case_ptr = Arc::as_ptr(&case) as usize;
+                let anim_for_case = self.deform_anim_case_ptr == cur_case_ptr
+                    && (self.deform_anim_playing || self.deform_anim_active);
                 let eff_deform_scale = if deform_active {
                     let base = resolve_deform_scale(mesh, disp_ref.unwrap(), results.deform_scale);
-                    if self.deform_anim_playing || self.deform_anim_active {
+                    if anim_for_case {
                         let factor = if result.eigenfrequency_hz.is_some() {
                             self.deform_anim_phase.cos()
                         } else {
@@ -1255,7 +1272,7 @@ impl WorkbenchApp {
                         if self.project.mesh.show_wireframe {
                             wire = build_deformed_wire_segments(mesh, disp, eff_deform_scale);
                         }
-                        if results.deform_show_undeformed {
+                        if results.deform_show_undeformed && !anim_only {
                             let ghost = if pal.dark {
                                 [0.72, 0.78, 0.88, 0.28]
                             } else {
@@ -1301,29 +1318,31 @@ impl WorkbenchApp {
                         }
                     }
                 }
-                if results.vector_overlay {
-                    match build_vector_arrows(
-                        &case,
-                        &self.project,
-                        &eff_params,
-                        results.arrow_scale,
-                        results.arrow_max_count,
-                    ) {
-                        Ok(segs) => arrows = segs,
-                        Err(e) => self.plot_eval_error = Some(e),
+                if !anim_only {
+                    if results.vector_overlay {
+                        match build_vector_arrows(
+                            &case,
+                            &self.project,
+                            &eff_params,
+                            results.arrow_scale,
+                            results.arrow_max_count,
+                        ) {
+                            Ok(segs) => arrows = segs,
+                            Err(e) => self.plot_eval_error = Some(e),
+                        }
                     }
-                }
-                if results.streamline_enabled {
-                    match build_streamline_segments(
-                        &case,
-                        &self.project,
-                        &eff_params,
-                        results.colormap,
-                        results.streamline_count,
-                        results.streamline_max_steps,
-                    ) {
-                        Ok(segs) => colored_lines.extend(segs),
-                        Err(e) => self.plot_eval_error = Some(e),
+                    if results.streamline_enabled {
+                        match build_streamline_segments(
+                            &case,
+                            &self.project,
+                            &eff_params,
+                            results.colormap,
+                            results.streamline_count,
+                            results.streamline_max_steps,
+                        ) {
+                            Ok(segs) => colored_lines.extend(segs),
+                            Err(e) => self.plot_eval_error = Some(e),
+                        }
                     }
                 }
                 if self.selected_boundary.is_some() {
@@ -1378,7 +1397,9 @@ impl WorkbenchApp {
             wire_color,
             highlight,
         };
-        if self.result_cache_rev != self.scene_rev {
+        if anim_only {
+            self.result_cache_rev = self.scene_rev;
+        } else if self.result_cache_rev != self.scene_rev {
             self.refresh_result_cache();
         }
     }
@@ -2771,23 +2792,31 @@ impl eframe::App for WorkbenchApp {
                 self.invalidate_results();
             }
         }
-        if self.deform_anim_playing {
-            let can_anim = self.project.results.deform_enabled
-                && self
-                    .active_case()
-                    .is_some_and(|c| c.result.displacement.is_some());
-            if can_anim {
+        if self.deform_anim_active || self.deform_anim_playing {
+            let cur_ptr = self
+                .active_case()
+                .filter(|c| c.result.displacement.is_some())
+                .map_or(0, |c| Arc::as_ptr(c) as usize);
+            if !self.project.results.deform_enabled
+                || cur_ptr == 0
+                || cur_ptr != self.deform_anim_case_ptr
+            {
+                self.deform_anim_playing = false;
+                self.deform_anim_active = false;
+                self.deform_anim_phase = 0.0;
+                self.deform_anim_case_ptr = 0;
+            } else if self.deform_anim_playing && self.solution_active() {
                 let dt = self.deform_anim_last_tick.elapsed().as_secs_f32().min(0.1);
                 if dt >= 0.03 {
                     self.deform_anim_phase =
                         (self.deform_anim_phase + dt * 2.6 * self.deform_anim_speed) % std::f32::consts::TAU;
                     self.deform_anim_last_tick = Instant::now();
-                    self.invalidate_results();
+                    let can_anim_only = self.scene_cache.rev == self.scene_rev
+                        && self.result_cache_rev == self.scene_rev;
+                    self.scene_rev = self.scene_rev.wrapping_add(1);
+                    self.deform_anim_tick_only = can_anim_only;
                 }
                 ctx.request_repaint_after(std::time::Duration::from_millis(33));
-            } else {
-                self.deform_anim_playing = false;
-                self.deform_anim_active = false;
             }
         }
         if self.auto_solve_pending {

@@ -3161,7 +3161,8 @@ fn jacobi_symmetric_eigen(mut a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
     for i in 0..p {
         v[i][i] = 1.0;
     }
-    for _sweep in 0..120 {
+    let max_rot = (20 * p * p).max(120);
+    for _rot in 0..max_rot {
         let mut max_off = 0.0f64;
         let mut pi = 0usize;
         let mut qi = 0usize;

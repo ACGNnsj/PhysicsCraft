@@ -2192,6 +2192,11 @@ impl WorkbenchApp {
                     1.0,
                     "",
                 ) {
+                    self.solution = None;
+                    self.deform_anim_playing = false;
+                    self.deform_anim_active = false;
+                    self.deform_anim_phase = 0.0;
+                    self.deform_anim_case_ptr = 0;
                     self.invalidate_results();
                 }
                 ui.label(RichText::new("无热应变基准温度 T_ref（热应变 ε_th = α·(T − T_ref)）。").size(11.0).color(pal.text_faint));
@@ -3453,6 +3458,9 @@ impl WorkbenchApp {
                             self.deform_anim_playing = !self.deform_anim_playing;
                             if self.deform_anim_playing {
                                 self.deform_anim_active = true;
+                                self.deform_anim_case_ptr = self
+                                    .active_case()
+                                    .map_or(0, |c| std::sync::Arc::as_ptr(c) as usize);
                                 self.deform_anim_last_tick = std::time::Instant::now();
                             }
                             vec_changed = true;
@@ -3460,6 +3468,7 @@ impl WorkbenchApp {
                         if self.deform_anim_active && !self.deform_anim_playing && ui.button("↺ 重置").clicked() {
                             self.deform_anim_active = false;
                             self.deform_anim_phase = 0.0;
+                            self.deform_anim_case_ptr = 0;
                             vec_changed = true;
                         }
                         if self.deform_anim_playing {
