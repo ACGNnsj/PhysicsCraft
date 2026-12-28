@@ -1013,6 +1013,98 @@ fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
     Ok(())
 }
 
+/// Exact Separating Axis Theorem (SAT) test for strict 3D interior overlap between two tetrahedra.
+/// Returns `false` if the two tetrahedra are disjoint or only touch on a vertex, edge, or face (within `eps`).
+fn tets_strictly_overlap(a: [DVec3; 4], b: [DVec3; 4], eps: f64) -> bool {
+    let separated_on = |axis: DVec3| -> bool {
+        let len2 = axis.length_squared();
+        if len2 <= 1e-24 {
+            return false;
+        }
+        let n = axis / len2.sqrt();
+        let (mut min_a, mut max_a) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_b, mut max_b) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &p in &a {
+            let v = p.dot(n);
+            min_a = min_a.min(v);
+            max_a = max_a.max(v);
+        }
+        for &p in &b {
+            let v = p.dot(n);
+            min_b = min_b.min(v);
+            max_b = max_b.max(v);
+        }
+        max_a <= min_b + eps || max_b <= min_a + eps
+    };
+    const FACES: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
+    const EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+    for f in FACES {
+        if separated_on((a[f[1]] - a[f[0]]).cross(a[f[2]] - a[f[0]])) {
+            return false;
+        }
+        if separated_on((b[f[1]] - b[f[0]]).cross(b[f[2]] - b[f[0]])) {
+            return false;
+        }
+    }
+    for (ai, aj) in EDGES {
+        let ea = a[aj] - a[ai];
+        for (bi, bj) in EDGES {
+            if separated_on(ea.cross(b[bj] - b[bi])) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn domains_have_overlapping_tets(
+    nodes: &[[f64; 3]],
+    tets: &[[u32; 4]],
+    tet_domain: &[u32],
+    dom_a: u32,
+    dom_b: u32,
+    eps: f64,
+) -> bool {
+    let collect_tets = |dom: u32| -> Vec<([DVec3; 4], DVec3, DVec3)> {
+        tets.iter()
+            .zip(tet_domain)
+            .filter_map(|(tet, &d)| {
+                if d != dom {
+                    return None;
+                }
+                let pts = [
+                    DVec3::from_array(nodes[tet[0] as usize]),
+                    DVec3::from_array(nodes[tet[1] as usize]),
+                    DVec3::from_array(nodes[tet[2] as usize]),
+                    DVec3::from_array(nodes[tet[3] as usize]),
+                ];
+                let mn = pts[0].min(pts[1]).min(pts[2]).min(pts[3]);
+                let mx = pts[0].max(pts[1]).max(pts[2]).max(pts[3]);
+                Some((pts, mn, mx))
+            })
+            .collect()
+    };
+    let ta = collect_tets(dom_a);
+    let tb = collect_tets(dom_b);
+    for &(pa, mna, mxa) in &ta {
+        for &(pb, mnb, mxb) in &tb {
+            if mxa.x <= mnb.x + eps
+                || mxb.x <= mna.x + eps
+                || mxa.y <= mnb.y + eps
+                || mxb.y <= mna.y + eps
+                || mxa.z <= mnb.z + eps
+                || mxb.z <= mna.z + eps
+            {
+                continue;
+            }
+            if tets_strictly_overlap(pa, pb, eps) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns true only when two bounding boxes touch on *exactly one* axis (within `tol`)
 /// while overlapping with positive area on the other two axes (true planar face contact).
 fn bboxes_touch_on_plane(a: Bounds, b: Bounds, tol: f64) -> Option<(usize, f64)> {
@@ -1203,26 +1295,11 @@ fn weld_shared_nodes_and_interfaces(
                 features[j].shape,
                 Shape::Box { .. } | Shape::Cylinder { .. } | Shape::Sphere { .. }
             );
-            // For any two analytic primitives, !shapes_provably_disjoint is exact 3D overlap
-            // (independent of mesh resolution, catching arbitrarily shallow overlaps).
+            // For analytic primitives, !shapes_provably_disjoint is exact 3D overlap.
+            // For Boolean/Imported domains, use exact SAT tetrahedron-tetrahedron interior intersection
+            // so complementary voxelized Booleans never false-positive and arbitrarily shallow overlaps are caught.
             let has_vol_overlap = both_primitives
-                || b.tets.iter().zip(&b.tet_domain).any(|(tet, &dom)| {
-                    let other = if dom as usize == i {
-                        j
-                    } else if dom as usize == j {
-                        i
-                    } else {
-                        return false;
-                    };
-                    let p0 = DVec3::from_array(b.nodes[tet[0] as usize]);
-                    let p1 = DVec3::from_array(b.nodes[tet[1] as usize]);
-                    let p2 = DVec3::from_array(b.nodes[tet[2] as usize]);
-                    let p3 = DVec3::from_array(b.nodes[tet[3] as usize]);
-                    let c = (p0 + p1 + p2 + p3) * 0.25;
-                    [c, p0.lerp(c, 0.02), p1.lerp(c, 0.02), p2.lerp(c, 0.02), p3.lerp(c, 0.02)]
-                        .iter()
-                        .any(|&pt| shape_contains_point(&features[other], pt))
-                });
+                || domains_have_overlapping_tets(&b.nodes, &b.tets, &b.tet_domain, i as u32, j as u32, tol);
             if has_vol_overlap {
                 return Err(format!(
                     "形成联合体失败：域 {} ({}) 与域 {} ({}) 存在三维体积重叠。请先使用布尔并集/差集，或将几何完成方式切换为“形成装配”。",
