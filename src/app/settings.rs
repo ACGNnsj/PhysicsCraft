@@ -3126,6 +3126,51 @@ impl WorkbenchApp {
         hint_card(ui, pal, "CSV 包含节点坐标与场值；VTK 为 legacy ASCII UNSTRUCTURED_GRID（4 节点四面体，单元类型 10），可在 ParaView 中直接打开。");
     }
 
+    fn derived_values_cache_sig(&self) -> Option<u64> {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let sol = self.solution.as_ref()?;
+        let mut h = DefaultHasher::new();
+        sol.cases.len().hash(&mut h);
+        for c in &sol.cases {
+            (Arc::as_ptr(c) as usize).hash(&mut h);
+        }
+        std::mem::discriminant(&sol.physics).hash(&mut h);
+        sol.sweep_parameter.hash(&mut h);
+        for def in &self.project.results.derived_values {
+            def.id.hash(&mut h);
+            def.name.hash(&mut h);
+            std::mem::discriminant(&def.kind).hash(&mut h);
+            def.domain.hash(&mut h);
+            def.boundary.hash(&mut h);
+            def.point.hash(&mut h);
+        }
+        let mut sorted_params: Vec<(&str, u64)> = self
+            .params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.to_bits()))
+            .collect();
+        sorted_params.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        sorted_params.hash(&mut h);
+        for mat in &self.project.materials {
+            mat.name.hash(&mut h);
+            mat.k.hash(&mut h);
+            mat.eps_r.hash(&mut h);
+            mat.sigma.hash(&mut h);
+        }
+        std::mem::discriminant(&self.project.geometry_finalization).hash(&mut h);
+        for ip in &self.project.identity_pairs {
+            ip.id.hash(&mut h);
+            ip.enabled.hash(&mut h);
+            ip.domain_a.hash(&mut h);
+            ip.domain_b.hash(&mut h);
+            ip.source_boundaries.hash(&mut h);
+            ip.destination_boundaries.hash(&mut h);
+        }
+        Some(h.finish())
+    }
+
     fn results_derived_values_section(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         section_title(ui, pal, "衍生值与全局求值 (Derived Values)");
         hint_card(
@@ -3134,22 +3179,26 @@ impl WorkbenchApp {
             "计算选定域/边界的体积或面积平均、积分、最值、法向通量积分（总热功率 W / 总电荷 C / 总电流 A）及点探针，支持参数扫描结果表与 CSV 导出。",
         );
 
-        let sweep_param = if self.project.study.kind == StudyKind::Parametric {
-            Some(self.project.study.sweep_parameter.clone())
+        let cache_sig = self.derived_values_cache_sig();
+        if let (Some(sig), Some(sol)) = (cache_sig, &self.solution) {
+            if self.derived_eval_cache.as_ref().map(|(s, _)| *s) != Some(sig) {
+                let rows = evaluate_derived_values_sweep(
+                    &self.project.results.derived_values,
+                    &self.project,
+                    &self.params,
+                    &sol.cases,
+                    sol.sweep_parameter.as_deref(),
+                );
+                self.derived_eval_cache = Some((sig, rows));
+            }
         } else {
-            None
-        };
-        let sweep_rows = if let Some(sol) = &self.solution {
-            evaluate_derived_values_sweep(
-                &self.project.results.derived_values,
-                &self.project,
-                &self.params,
-                &sol.cases,
-                sweep_param.as_deref(),
-            )
-        } else {
-            Vec::new()
-        };
+            self.derived_eval_cache = None;
+        }
+        let sweep_rows = self
+            .derived_eval_cache
+            .as_ref()
+            .map(|(_, rows)| rows.clone())
+            .unwrap_or_default();
         let active_idx = self
             .solution
             .as_ref()
@@ -3170,7 +3219,7 @@ impl WorkbenchApp {
                 self.project.results.add_derived_value(DerivedValueKind::PointProbe);
             }
             if ui
-                .add_enabled(!sweep_rows.is_empty(), egui::Button::new("导出 CSV..."))
+                .add_enabled(!sweep_rows.is_empty() && !self.project.results.derived_values.is_empty(), egui::Button::new("导出 CSV..."))
                 .clicked()
             {
                 if let Some(path) = rfd::FileDialog::new()
@@ -3283,9 +3332,9 @@ impl WorkbenchApp {
                     if let Some(v) = ev.value {
                         let meas = ev.measure.map(|m| {
                             if def.kind.is_volume() {
-                                format!("  (V = {} m³)", fmt_smart(m))
+                                format!("  (体积 = {} m³)", fmt_smart(m))
                             } else {
-                                format!("  (A = {} m²)", fmt_smart(m))
+                                format!("  (面积 = {} m²)", fmt_smart(m))
                             }
                         }).unwrap_or_default();
                         ui.label(

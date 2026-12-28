@@ -24,7 +24,7 @@ use crate::model::{
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
     build_slice_tris, compute_cut_line, evaluate_plot_group, evaluate_probes,
-    slice_plane_coord, CutLineResult, DatasetSource, ProbeEval, ResolvedDataset,
+    slice_plane_coord, CutLineResult, DatasetSource, DerivedSweepRow, ProbeEval, ResolvedDataset,
 };
 use crate::theme::{apply_theme, Palette, ThemeMode};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Vec2};
@@ -363,6 +363,7 @@ pub struct WorkbenchApp {
     pub cut_line: CutLineResult,
     pub sweep_plot: Vec<(f64, f64)>,
     pub dataset_eval_cache: Option<(u64, String, Result<Arc<ResolvedDataset>, String>)>,
+    pub derived_eval_cache: Option<(u64, Vec<DerivedSweepRow>)>,
     pub plot_eval_error: Option<String>,
     pub active_solve_sweep_param: Option<String>,
     solve_scene_rev: u64,
@@ -472,6 +473,7 @@ impl WorkbenchApp {
             cut_line: CutLineResult::default(),
             sweep_plot: Vec::new(),
             dataset_eval_cache: None,
+            derived_eval_cache: None,
             plot_eval_error: None,
             active_solve_sweep_param: None,
             solve_scene_rev: 0,
@@ -1262,6 +1264,7 @@ impl WorkbenchApp {
         self.live_convergence.clear();
         self.sweep_plot.clear();
         self.dataset_eval_cache = None;
+        self.derived_eval_cache = None;
         self.plot_eval_error = None;
         self.active_solve_sweep_param = None;
         self.solving = false;

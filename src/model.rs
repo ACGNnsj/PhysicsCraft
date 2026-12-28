@@ -1189,7 +1189,7 @@ impl ResultsConfig {
             .max()
             .unwrap_or(4);
         self.next_pg_seq = self.next_pg_seq.max(max_pg + 1);
-        if self.derived_values.is_empty() {
+        if self.derived_values.is_empty() && self.next_dv_seq == 0 {
             self.derived_values = vec![
                 DerivedValueDef {
                     id: "dv1".into(),
@@ -1625,6 +1625,55 @@ impl Project {
             return Err("工程文件缺少材料定义".to_owned());
         }
         p.ensure_domain_conditions(p.geometry.len().max(1));
+        if p.physics.current.boundaries.is_empty() && !p.geometry.is_empty() {
+            let mut next_id = p.next_bc_id();
+            for eb in &p.physics.electro.boundaries {
+                match eb.kind {
+                    ElectroBcKind::Ground => {
+                        p.physics.current.boundaries.push(CurrentBc {
+                            id: next_id,
+                            boundary: eb.boundary,
+                            kind: CurrentBcKind::Ground,
+                            value: "0".into(),
+                            selection: eb.selection.clone(),
+                        });
+                        next_id += 1;
+                    }
+                    ElectroBcKind::Potential => {
+                        p.physics.current.boundaries.push(CurrentBc {
+                            id: next_id,
+                            boundary: eb.boundary,
+                            kind: CurrentBcKind::Potential,
+                            value: eb.value.clone(),
+                            selection: eb.selection.clone(),
+                        });
+                        next_id += 1;
+                    }
+                    ElectroBcKind::SurfaceCharge => {}
+                }
+            }
+            if p.physics.current.boundaries.is_empty() {
+                let pot_val = if p.parameters.iter().any(|par| par.name == "V0") {
+                    "V0".to_owned()
+                } else {
+                    "10".to_owned()
+                };
+                p.physics.current.boundaries.push(CurrentBc {
+                    id: next_id,
+                    boundary: 1,
+                    kind: CurrentBcKind::Ground,
+                    value: "0".into(),
+                    selection: None,
+                });
+                p.physics.current.boundaries.push(CurrentBc {
+                    id: next_id + 1,
+                    boundary: 2,
+                    kind: CurrentBcKind::Potential,
+                    value: pot_val,
+                    selection: None,
+                });
+            }
+        }
         p.results.ensure_defaults();
         Ok(p)
     }
@@ -1965,6 +2014,12 @@ impl Project {
                 b.boundary -= 6;
             }
         }
+        self.results.derived_values.retain(|dv| {
+            let domain_removed = dv.kind.is_volume() && dv.domain == Some(removed);
+            let boundary_removed =
+                dv.kind.is_surface() && dv.boundary.is_some_and(|bid| bid >= lo && bid <= hi);
+            !domain_removed && !boundary_removed
+        });
         for dv in &mut self.results.derived_values {
             if let Some(d) = dv.domain {
                 if d == removed {

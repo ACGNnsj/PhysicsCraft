@@ -103,7 +103,7 @@ const EPS0_ELMER: f64 = 8.8541878128e-12;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ElmerPhysicsMode {
     /// Follow the project's active `PhysicsKind` (`HeatTransfer` → `HeatSolve`,
-    /// `Electrostatics` → `StatElecSolve`).
+    /// `Electrostatics` → `StatElecSolve`, `ElectricCurrents` → `StatCurrentSolve`).
     #[default]
     Auto,
     /// Steady or transient solid heat transfer (`HeatSolve` / `HeatSolver`).
@@ -1146,38 +1146,50 @@ fn build_sif_with_plan(
     } else {
         String::new()
     };
-    let init_pot_clause = if resolved == ResolvedElmerPhysics::Electrostatics {
-        match project
-            .physics
-            .electro
-            .boundaries
-            .iter()
-            .find(|b| matches!(b.kind, ElectroBcKind::Potential))
-        {
-            Some(bc) => format_scalar_sif_clause(
-                "Potential",
-                &bc.value,
-                params,
-                None,
-                &format!("初始电势（来自边界 {}）", bc.boundary),
-            )?,
-            None => "  Potential = Real 0.0\n".to_owned(),
-        }
-    } else if resolved.uses_current() {
-        match project
-            .physics
-            .current
-            .boundaries
-            .iter()
-            .find(|b| matches!(b.kind, CurrentBcKind::Potential))
-        {
-            Some(bc) => format_scalar_sif_clause(
-                "Potential",
-                &bc.value,
-                params,
-                None,
-                &format!("初始电势（来自边界 {}）", bc.boundary),
-            )?,
+    let init_pot_clause = if resolved.uses_electro() {
+        let ref_bc = if resolved == ResolvedElmerPhysics::Electrostatics {
+            project
+                .physics
+                .electro
+                .boundaries
+                .iter()
+                .find(|b| matches!(b.kind, ElectroBcKind::Potential))
+                .map(|b| (b.boundary, b.value.as_str()))
+        } else {
+            project
+                .physics
+                .current
+                .boundaries
+                .iter()
+                .find(|b| matches!(b.kind, CurrentBcKind::Potential))
+                .map(|b| (b.boundary, b.value.as_str()))
+        };
+        match ref_bc {
+            Some((bid, expr_str)) => {
+                let trimmed = expr_str.trim();
+                if let Ok(ast) = crate::expr::parse(trimmed) {
+                    if uses_spatial_coords(&ast) {
+                        // Keep boundary-only spatial expressions (e.g. 1/x) out of body-wide ICs.
+                        "  Potential = Real 0.0\n".to_owned()
+                    } else {
+                        format_scalar_sif_clause(
+                            "Potential",
+                            trimmed,
+                            params,
+                            None,
+                            &format!("初始电势（来自边界 {bid}）"),
+                        )?
+                    }
+                } else {
+                    format_scalar_sif_clause(
+                        "Potential",
+                        expr_str,
+                        params,
+                        None,
+                        &format!("初始电势（来自边界 {bid}）"),
+                    )?
+                }
+            }
             None => "  Potential = Real 0.0\n".to_owned(),
         }
     } else {
@@ -1292,17 +1304,15 @@ fn build_sif_with_plan(
                 .iter()
                 .find(|c| c.domain == idx)
             {
-                if !cond.expression.trim().is_empty() {
-                    let clause = format_scalar_sif_clause(
-                        "Current Source",
-                        &cond.expression,
-                        params,
-                        None,
-                        &format!("域 {} 体电流源", idx + 1),
-                    )?;
-                    if clause != "  Current Source = Real 0.0\n" {
-                        *slot = Some(clause);
-                    }
+                let clause = format_scalar_sif_clause(
+                    "Current Source",
+                    &cond.expression,
+                    params,
+                    None,
+                    &format!("域 {} 体电流源", idx + 1),
+                )?;
+                if clause != "  Current Source = Real 0.0\n" {
+                    *slot = Some(clause);
                 }
             }
         }
