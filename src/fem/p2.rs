@@ -534,11 +534,37 @@ pub(super) fn assemble_solid_p2_system(
                 .collect::<std::collections::HashSet<_>>()
                 .into_iter()
                 .collect();
+            if src_mids.is_empty() || dst_mids.is_empty() {
+                continue;
+            }
+            let tol = tol2.sqrt();
+            // Pick the coordinate axis with the largest spread on dst_mids so
+            // binary-search windowing stays O(S log D) even on axis-aligned YZ/XZ planes.
+            let mut min_c = [f64::INFINITY; 3];
+            let mut max_c = [f64::NEG_INFINITY; 3];
+            for &d in &dst_mids {
+                let pt = p2.nodes[d as usize];
+                for k in 0..3 {
+                    min_c[k] = min_c[k].min(pt[k]);
+                    max_c[k] = max_c[k].max(pt[k]);
+                }
+            }
+            let axis = (0..3)
+                .max_by(|&a, &b| (max_c[a] - min_c[a]).total_cmp(&(max_c[b] - min_c[b])))
+                .unwrap_or(0);
+            let mut dst_sorted: Vec<(f64, u32)> = dst_mids
+                .iter()
+                .map(|&d| (p2.nodes[d as usize][axis], d))
+                .collect();
+            dst_sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
             for &sm in &src_mids {
                 let ps = DVec3::from_array(p2.nodes[sm as usize]);
-                if let Some(&dm) = dst_mids
+                let key = p2.nodes[sm as usize][axis];
+                let lo = dst_sorted.partition_point(|e| e.0 < key - tol);
+                if let Some(&(_, dm)) = dst_sorted[lo..]
                     .iter()
-                    .find(|&&d| ps.distance_squared(DVec3::from_array(p2.nodes[d as usize])) <= tol2)
+                    .take_while(|e| e.0 <= key + tol)
+                    .find(|e| ps.distance_squared(DVec3::from_array(p2.nodes[e.1 as usize])) <= tol2)
                 {
                     let bs = 3 * (sm as usize);
                     let bd = 3 * (dm as usize);

@@ -2612,6 +2612,12 @@ impl Project {
                 }
             }
         }
+        self.physics.fluid.fluid_domains.retain(|&d| d != removed);
+        for d in &mut self.physics.fluid.fluid_domains {
+            if *d > removed {
+                *d -= 1;
+            }
+        }
         self.identity_pairs.retain(|p| p.domain_a != removed && p.domain_b != removed);
         for p in &mut self.identity_pairs {
             if p.domain_a > removed {
