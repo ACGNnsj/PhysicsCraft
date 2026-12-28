@@ -822,6 +822,9 @@ fn format_summed_scalar_sif_clause(
                 return Err(format!("{label}表达式结果非有限数值"));
             }
             scalar_sum += val;
+            if !scalar_sum.is_finite() {
+                return Err(format!("{label}表达式之和非有限数值"));
+            }
         }
     }
     if spatial_terms.is_empty() {
@@ -844,6 +847,8 @@ fn format_nonneg_scalar_sif_clause(
     keyword: &str,
     expr_str: &str,
     params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    bid: u32,
     label: &str,
 ) -> Result<String, String> {
     let trimmed = expr_str.trim();
@@ -852,6 +857,26 @@ fn format_nonneg_scalar_sif_clause(
     }
     let ast = crate::expr::parse(trimmed).map_err(|e| format!("{label}表达式解析失败: {e}"))?;
     if uses_spatial_coords(&ast) {
+        for f in mesh.boundary_faces.iter().filter(|f| f.boundary_id == bid) {
+            let p0 = mesh.nodes[f.tri[0] as usize];
+            let p1 = mesh.nodes[f.tri[1] as usize];
+            let p2 = mesh.nodes[f.tri[2] as usize];
+            let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
+            let cy = (p0[1] + p1[1] + p2[1]) / 3.0;
+            let cz = (p0[2] + p1[2] + p2[2]) / 3.0;
+            let val = crate::expr::eval_ast(&ast, &mut |name| match name {
+                "x" => Some(cx),
+                "y" => Some(cy),
+                "z" => Some(cz),
+                other => params.get(other).copied(),
+            })
+            .map_err(|e| format!("{label}空间表达式求值失败: {e}"))?;
+            if !val.is_finite() || val < 0.0 {
+                return Err(format!(
+                    "{label}在边界 {bid} 上出现负数或非有限数值（{val}）"
+                ));
+            }
+        }
         let matc = expr_to_matc(&ast, params)
             .map_err(|e| format!("{label} MATC 转换失败: {e}"))?;
         return Ok(format!(
@@ -869,6 +894,7 @@ fn format_nonneg_scalar_sif_clause(
 fn format_heat_bc_clauses(
     project: &Project,
     params: &HashMap<String, f64>,
+    mesh: &MeshData,
     bid: u32,
 ) -> Result<String, String> {
     let applied: Vec<&crate::model::HeatBc> = project
@@ -939,6 +965,8 @@ fn format_heat_bc_clauses(
             "Heat Transfer Coefficient",
             &bc.h,
             params,
+            mesh,
+            bid,
             &format!("边界 {bid} 对流系数"),
         )?;
         let ti = format_scalar_sif_clause(
@@ -1392,7 +1420,7 @@ fn build_sif_with_plan(
             clauses.push_str(&e_clauses);
         }
         if resolved.uses_heat() {
-            clauses.push_str(&format_heat_bc_clauses(project, params, b.id)?);
+            clauses.push_str(&format_heat_bc_clauses(project, params, mesh, b.id)?);
         }
         s.push_str(&format!(
             "Boundary Condition {bc_no}\n  Name = \"{}\"\n  Target Boundaries(1) = {}\n{clauses}End\n\n",
@@ -2292,6 +2320,41 @@ mod tests {
                 boundary: 1,
                 kind: HeatBcKind::HeatFlux,
                 value: "50".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+                selection: None,
+            },
+        ];
+        assert!(build_sif(&project, &params, &mesh).is_err());
+
+        // 9. Spatial convection coefficient that evaluates negative on the boundary must be rejected.
+        project.physics.heat.boundaries = vec![HeatBc {
+            id: 1,
+            boundary: 1,
+            kind: HeatBcKind::Convection,
+            value: "0".into(),
+            h: "-10 + 0*x".into(),
+            t_inf: "300".into(),
+            selection: None,
+        }];
+        assert!(build_sif(&project, &params, &mesh).is_err());
+
+        // 10. Overflowing sum of finite boundary loads must be rejected.
+        project.physics.heat.boundaries = vec![
+            HeatBc {
+                id: 1,
+                boundary: 1,
+                kind: HeatBcKind::HeatFlux,
+                value: "1e308".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+                selection: None,
+            },
+            HeatBc {
+                id: 2,
+                boundary: 1,
+                kind: HeatBcKind::HeatFlux,
+                value: "1e308".into(),
                 h: "0".into(),
                 t_inf: "300".into(),
                 selection: None,

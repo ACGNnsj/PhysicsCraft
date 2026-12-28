@@ -3077,7 +3077,7 @@ impl WorkbenchApp {
                 let resolved_mode = self.elmer_mode.resolve(self.project.physics.kind);
                 if resolved_mode == crate::sif::ResolvedElmerPhysics::JouleHeating {
                     ui.label(
-                        RichText::new("焦耳热耦合：同时导出电学边界（接地/电势/电流）与热学边界（温度/热通量/对流），使用材料电导率 σ 与热物性。")
+                        RichText::new("焦耳热耦合：同时导出电学边界（接地/固定电势）与热学边界（温度/热通量/对流），使用材料电导率 σ 与热物性。")
                             .size(11.0)
                             .color(pal.text_muted),
                     );
