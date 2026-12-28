@@ -1872,7 +1872,7 @@ pub fn solve_transient_cases(
     let t_end = cfg.steps as f64 * cfg.dt;
     let dt_min = (cfg.dt * 0.05).max(1e-9);
     let dt_max = cfg.dt * 4.0;
-    let max_adaptive_steps = (cfg.steps * 4).clamp(cfg.steps, 400);
+    let max_adaptive_steps = (cfg.steps.saturating_mul(4)).min(2000).max(cfg.steps);
 
     let mut t_cur = 0.0f64;
     let mut dt_cur = cfg.dt;
@@ -5848,5 +5848,23 @@ mod tests {
         assert!((last_t - 10.0).abs() < 1e-6, "adaptive solver should reach t_end = 10 s, got {last_t}");
         let err_adapt = (c_adapt.last().unwrap().result.avg - t_ref).abs();
         assert!(err_adapt < err_bdf1, "adaptive BDF2 error ({err_adapt}) should beat coarse BDF1 ({err_bdf1})");
+    }
+
+    #[test]
+    fn transient_over_400_steps_does_not_panic() {
+        let mut p = Project::demo_heatsink_cht();
+        p.physics.kind = PhysicsKind::HeatTransfer;
+        p.study.kind = crate::model::StudyKind::Transient;
+        p.study.time_step = "0.01".into();
+        p.study.time_steps = 405;
+        p.study.adaptive_time_step = false;
+        p.study.initial_temp = "300.0".into();
+        p.mesh.preset = crate::model::MeshPreset::Coarser;
+        let params = evaluate_project_parameters(&p).0;
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let cancel = AtomicBool::new(false);
+        let cases = solve_transient_cases(&p, &params, &mesh, &features, &cancel, |_, _, _| {}, |_, _, _, _, _, _| {}).unwrap();
+        assert_eq!(cases.len(), 406);
     }
 }
