@@ -654,30 +654,43 @@ impl WorkbenchApp {
             }
         };
         let kind = self.project.physics.kind;
-        let (title, pde, pde_latex, weak_latex) = match kind {
-            PhysicsKind::HeatTransfer => (
+        let is_transient = self.project.study.kind == StudyKind::Transient;
+        let (title, pde, pde_latex, weak_latex) = match (kind, is_transient) {
+            (PhysicsKind::HeatTransfer, false) => (
                 "固体传热 (ht · 稳态)",
                 "−∇·( k ∇T ) = Q(x, y, z)    in Ω",
                 r"-\nabla \cdot (k \nabla T) = Q(x, y, z) \quad (\Omega)",
                 r"\int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} Q v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
             ),
-            PhysicsKind::Electrostatics => (
+            (PhysicsKind::HeatTransfer, true) => (
+                "固体传热 (ht · 瞬态 BDF1)",
+                "ρ Cp ∂T/∂t − ∇·( k ∇T ) = Q(x, y, z)    in Ω",
+                r"\rho C_p \frac{\partial T}{\partial t} - \nabla \cdot (k \nabla T) = Q(x, y, z) \quad (\Omega)",
+                r"\int_{\Omega} \rho C_p \frac{\partial T}{\partial t} v \,\mathrm{d}\Omega + \int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} Q v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
+            ),
+            (PhysicsKind::Electrostatics, _) => (
                 "静电场 (es · 稳态)",
                 "−∇·( ε0 εr ∇V ) = ρ(x, y, z)    in Ω",
                 r"-\nabla \cdot (\varepsilon_0 \varepsilon_r \nabla V) = \rho(x, y, z) \quad (\Omega)",
                 r"\int_{\Omega} \varepsilon_0 \varepsilon_r \nabla V \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} \rho v \,\mathrm{d}\Omega + \int_{\partial\Omega} D_n v \,\mathrm{d}S",
             ),
-            PhysicsKind::ElectricCurrents => (
+            (PhysicsKind::ElectricCurrents, _) => (
                 "静电流场 (ec · 稳态)",
                 "−∇·( σ ∇V ) = Qj(x, y, z)    in Ω",
                 r"-\nabla \cdot (\sigma \nabla V) = Q_j(x, y, z) \quad (\Omega)",
                 r"\int_{\Omega} \sigma \nabla V \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} Q_j v \,\mathrm{d}\Omega + \int_{\partial\Omega} J_n v \,\mathrm{d}S",
             ),
-            PhysicsKind::JouleHeating => (
-                "焦耳热耦合 (jh · ec + ht)",
+            (PhysicsKind::JouleHeating, false) => (
+                "焦耳热耦合 (jh · 稳态 ec + ht)",
                 "−∇·( σ ∇V ) = Qj,  −∇·( k ∇T ) = Q + σ|∇V|²    in Ω",
                 r"-\nabla \cdot (\sigma \nabla V) = Q_j,\; -\nabla \cdot (k \nabla T) = Q + \sigma |\nabla V|^2",
                 r"\int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} (Q + \sigma |\nabla V|^2) v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
+            ),
+            (PhysicsKind::JouleHeating, true) => (
+                "焦耳热耦合 (jh · 瞬态 ec + ht)",
+                "−∇·( σ ∇V ) = Qj,  ρ Cp ∂T/∂t − ∇·( k ∇T ) = Q + σ|∇V|²    in Ω",
+                r"-\nabla \cdot (\sigma \nabla V) = Q_j,\; \rho C_p \frac{\partial T}{\partial t} - \nabla \cdot (k \nabla T) = Q + \sigma |\nabla V|^2",
+                r"\int_{\Omega} \rho C_p \frac{\partial T}{\partial t} v \,\mathrm{d}\Omega + \int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} (Q + \sigma |\nabla V|^2) v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
             ),
         };
         ui.label(RichText::new(title).size(13.5).strong().color(pal.accent));
@@ -3034,6 +3047,10 @@ impl WorkbenchApp {
                 .and_then(|c| c.result.secondary_values.as_ref())
                 .is_some();
             let mut qty_changed = false;
+            if self.project.results.plot_quantity == PlotQuantity::ElectricPotential && !has_secondary {
+                self.project.results.plot_quantity = PlotQuantity::Primary;
+                qty_changed = true;
+            }
             ui.horizontal(|ui| {
                 ui.label(RichText::new("标量场").size(12.0).color(pal.text_muted));
                 egui::ComboBox::from_id_salt("plot_quantity_combo")

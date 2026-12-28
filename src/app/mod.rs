@@ -168,6 +168,21 @@ fn next_solution_gen() -> u64 {
     NEXT_GEN.fetch_add(1, Ordering::Relaxed)
 }
 
+fn finite_minmax(vals: &[f64]) -> (f32, f32) {
+    let mut mn = f64::INFINITY;
+    let mut mx = f64::NEG_INFINITY;
+    for &v in vals {
+        if v.is_finite() {
+            mn = mn.min(v);
+            mx = mx.max(v);
+        }
+    }
+    (
+        if mn.is_finite() { mn as f32 } else { 0.0 },
+        if mx.is_finite() { mx as f32 } else { 1.0 },
+    )
+}
+
 #[derive(Clone, Debug)]
 pub struct SolutionData {
     pub generation: u64,
@@ -386,7 +401,7 @@ pub struct WorkbenchApp {
     pub active_solve_is_transient: bool,
     pub transient_playing: bool,
     pub transient_last_tick: Instant,
-    pub plot_series_idx: Option<usize>,
+    pub plot_series_id: Option<String>,
     solve_scene_rev: u64,
     pub screenshot: Option<ScreenshotState>,
     pub auto_solve_pending: bool,
@@ -500,7 +515,7 @@ impl WorkbenchApp {
             active_solve_is_transient: false,
             transient_playing: false,
             transient_last_tick: Instant::now(),
-            plot_series_idx: None,
+            plot_series_id: None,
             solve_scene_rev: 0,
             screenshot: opts.screenshot.clone().map(|path| ScreenshotState {
                 path,
@@ -1058,6 +1073,69 @@ impl WorkbenchApp {
         self.result_cache_rev = self.scene_rev;
     }
 
+    fn effective_case_params(&self, case: &CaseSolution) -> HashMap<String, f64> {
+        let mut eff = self.params.clone();
+        if let (Some(sol), Some(pval)) = (&self.solution, case.param_value) {
+            if let Some(pname) = sol.sweep_parameter.as_deref() {
+                if !pname.is_empty() {
+                    eff.insert(pname.to_owned(), pval);
+                }
+            }
+        }
+        eff
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolve_3d_plot_scene(
+        &mut self,
+        results: &crate::model::ResultsConfig,
+    ) -> Option<(
+        DisplayMode,
+        Arc<CaseSolution>,
+        HashMap<String, f64>,
+        Option<(ClipAxis, f32, Vec<SurfaceTri>)>,
+    )> {
+        let active_3d_pg = results.active_plot_group.as_deref().filter(|pg_id| {
+            results
+                .plot_groups
+                .iter()
+                .find(|p| p.id == *pg_id)
+                .map(|p| p.kind.is_3d())
+                .unwrap_or(false)
+        });
+        if let Some(pg_id) = active_3d_pg {
+            let eval = {
+                let src = self.dataset_source();
+                evaluate_plot_group(pg_id, results, &src, &self.params)
+            };
+            match eval {
+                Ok(out) => {
+                    self.plot_eval_error = None;
+                    match out.dataset {
+                        ResolvedDataset::Volume { case, case_params, .. } => {
+                            let eff = case_params.unwrap_or_else(|| self.effective_case_params(&case));
+                            Some((out.mode, case, eff, None))
+                        }
+                        ResolvedDataset::Slice { case, case_params, axis, offset, tris, .. } => {
+                            let eff = case_params.unwrap_or_else(|| self.effective_case_params(&case));
+                            Some((out.mode, case, eff, Some((axis, offset, tris))))
+                        }
+                        _ => None,
+                    }
+                }
+                Err(e) => {
+                    self.plot_eval_error = Some(e);
+                    None
+                }
+            }
+        } else {
+            self.plot_eval_error = None;
+            let case = self.active_case()?.clone();
+            let eff = self.effective_case_params(&case);
+            Some((results.mode, case, eff, None))
+        }
+    }
+
     pub fn rebuild_scene_cpu(&mut self) {
         let pal = self.pal;
         let sol_active = self.solution_active();
@@ -1077,55 +1155,10 @@ impl WorkbenchApp {
         let mut used_solution = false;
 
         if sol_active {
-            let active_3d_pg = results.active_plot_group.as_deref().filter(|pg_id| {
-                results
-                    .plot_groups
-                    .iter()
-                    .find(|p| p.id == *pg_id)
-                    .map(|p| p.kind.is_3d())
-                    .unwrap_or(false)
-            });
-            let plot_scene = if let Some(pg_id) = active_3d_pg {
-                let eval = {
-                    let src = self.dataset_source();
-                    evaluate_plot_group(pg_id, &results, &src, &self.params)
-                };
-                match eval {
-                    Ok(out) => {
-                        self.plot_eval_error = None;
-                        match out.dataset {
-                            ResolvedDataset::Volume { mesh, features, result } => {
-                                Some((out.mode, mesh, features, result, None))
-                            }
-                            ResolvedDataset::Slice {
-                                mesh,
-                                features,
-                                result,
-                                axis,
-                                offset,
-                                tris: slice_tris,
-                            } => Some((
-                                out.mode,
-                                mesh,
-                                features,
-                                result,
-                                Some((axis, offset, slice_tris)),
-                            )),
-                            _ => None,
-                        }
-                    }
-                    Err(e) => {
-                        self.plot_eval_error = Some(e);
-                        None
-                    }
-                }
-            } else {
-                self.plot_eval_error = None;
-                self.active_case().cloned().map(|case| {
-                    (results.mode, case.mesh.clone(), case.features.clone(), case.result.clone(), None)
-                })
-            };
-            if let Some((pg_mode, mesh, features, result, precomputed_slice)) = plot_scene {
+            if let Some((pg_mode, case, eff_params, precomputed_slice)) = self.resolve_3d_plot_scene(&results) {
+                let mesh = &case.mesh;
+                let features = &case.features;
+                let result = &case.result;
                 used_solution = true;
                 mode = pg_mode;
                 contour = true;
@@ -1134,46 +1167,32 @@ impl WorkbenchApp {
                 let mut active_values = result.values.clone();
                 let mut custom_qty_applied = false;
                 if results.plot_quantity != PlotQuantity::Primary {
-                    if let Some(case) = self.active_case().cloned() {
-                        match compute_plot_nodal_values(&case, &self.project, &self.params, results.plot_quantity) {
-                            Ok((vals, lbl, unit)) if vals.len() == mesh.nodes.len() => {
-                                active_values = vals;
-                                field_symbol = lbl;
-                                field_unit = unit;
-                                custom_qty_applied = true;
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                self.plot_eval_error = Some(e);
-                            }
+                    match compute_plot_nodal_values(&case, &self.project, &eff_params, results.plot_quantity) {
+                        Ok((vals, lbl, unit)) if vals.len() == mesh.nodes.len() => {
+                            active_values = vals;
+                            field_symbol = lbl;
+                            field_unit = unit;
+                            custom_qty_applied = true;
                         }
+                        Ok(_) => {}
+                        Err(e) => self.plot_eval_error = Some(e),
                     }
                 }
-                if custom_qty_applied {
-                    let mut mn = f64::INFINITY;
-                    let mut mx = f64::NEG_INFINITY;
-                    for &v in &active_values {
-                        if v.is_finite() {
-                            mn = mn.min(v);
-                            mx = mx.max(v);
-                        }
-                    }
-                    vmin = if mn.is_finite() { mn as f32 } else { 0.0 };
-                    vmax = if mx.is_finite() { mx as f32 } else { 1.0 };
+                (vmin, vmax) = if custom_qty_applied {
+                    finite_minmax(&active_values)
                 } else {
-                    vmin = result.min as f32;
-                    vmax = result.max as f32;
-                }
+                    (result.min as f32, result.max as f32)
+                };
                 if (vmax - vmin).abs() < 1e-9 {
                     vmin -= 0.5;
                     vmax += 0.5;
                 }
-                tris = mesh.surface_tris(&features, Some(&active_values));
+                tris = mesh.surface_tris(features, Some(&active_values));
                 if let Some((s_axis, s_offset, slice_tris)) = precomputed_slice {
                     clip_active = true;
                     clip_plane = Some((s_axis, s_offset, mesh.bbox));
                     if custom_qty_applied {
-                        tris.extend(build_slice_tris(&mesh, &active_values, s_axis, s_offset));
+                        tris.extend(build_slice_tris(mesh, &active_values, s_axis, s_offset));
                     } else {
                         tris.extend(slice_tris);
                     }
@@ -1183,21 +1202,19 @@ impl WorkbenchApp {
                         clip_plane = Some((results.clip_axis, results.clip_offset, mesh.bbox));
                     }
                     if clip_active && (results.clip_show_slice || mode == DisplayMode::SliceContour) {
-                        tris.extend(build_slice_tris(&mesh, &active_values, results.clip_axis, results.clip_offset));
+                        tris.extend(build_slice_tris(mesh, &active_values, results.clip_axis, results.clip_offset));
                     }
                 }
                 if results.vector_overlay {
-                    if let Some(case) = self.active_case().cloned() {
-                        match build_vector_arrows(
-                            &case,
-                            &self.project,
-                            &self.params,
-                            results.arrow_scale,
-                            results.arrow_max_count,
-                        ) {
-                            Ok(segs) => arrows = segs,
-                            Err(e) => self.plot_eval_error = Some(e),
-                        }
+                    match build_vector_arrows(
+                        &case,
+                        &self.project,
+                        &eff_params,
+                        results.arrow_scale,
+                        results.arrow_max_count,
+                    ) {
+                        Ok(segs) => arrows = segs,
+                        Err(e) => self.plot_eval_error = Some(e),
                     }
                 }
                 if self.project.mesh.show_wireframe {
@@ -2007,6 +2024,11 @@ impl WorkbenchApp {
     pub fn action_set_physics(&mut self, kind: PhysicsKind) {
         if self.project.physics.kind != kind {
             self.project.physics.kind = kind;
+            if kind != PhysicsKind::JouleHeating
+                && self.project.results.plot_quantity == PlotQuantity::ElectricPotential
+            {
+                self.project.results.plot_quantity = PlotQuantity::Primary;
+            }
             self.solution = None;
             self.live_convergence.clear();
             self.invalidate_results();
@@ -2399,6 +2421,11 @@ impl WorkbenchApp {
                     self.mesh_stale = false;
                 }
                 self.project.results.set_legacy_case(index);
+                if self.project.results.plot_quantity == PlotQuantity::ElectricPotential
+                    && solution.result.secondary_values.is_none()
+                {
+                    self.project.results.plot_quantity = PlotQuantity::Primary;
+                }
                 if self.project.results.mode == DisplayMode::Geometry {
                     self.project.results.mode = DisplayMode::SurfaceContour;
                 }
@@ -2417,10 +2444,18 @@ impl WorkbenchApp {
                 self.solve_is_external = false;
                 self.solver_rx = None;
                 if cases > 1 {
-                    self.push_log(
-                        LogLevel::Success,
-                        format!("参数扫描完成：共 {cases} 个工况。在“结果 → 表面云图”中切换工况，或在“剖线 / 扫描图”查看最大值随参数变化曲线。"),
-                    );
+                    let is_transient = self.solution.as_ref().map(|s| s.is_transient).unwrap_or(false);
+                    if is_transient {
+                        self.push_log(
+                            LogLevel::Success,
+                            format!("瞬态求解完成：共 {cases} 个时间步。可在“结果 → 表面云图”中播放或切换时间步，或在“剖线 / 扫描图”查看随时间演化曲线。"),
+                        );
+                    } else {
+                        self.push_log(
+                            LogLevel::Success,
+                            format!("参数扫描完成：共 {cases} 个工况。在“结果 → 表面云图”中切换工况，或在“剖线 / 扫描图”查看最大值随参数变化曲线。"),
+                        );
+                    }
                 } else {
                     self.push_log(LogLevel::Success, "求解流程完成。已切换到结果云图，可在“结果”设置中调整色带、剖切与探针。");
                 }

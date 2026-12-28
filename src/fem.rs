@@ -22,7 +22,7 @@ pub const CANCELLED_MSG: &str = "已取消求解";
 pub struct FieldResult {
     pub values: Vec<f64>,
     /// Secondary coupled field (e.g. electric potential V [V] in JouleHeating mode).
-    pub secondary_values: Option<Vec<f64>>,
+    pub secondary_values: Option<Arc<Vec<f64>>>,
     pub field: String,
     pub field_name: String,
     pub unit: String,
@@ -97,7 +97,7 @@ pub struct ConvergencePoint {
 #[derive(Clone, Debug)]
 pub struct CaseSolution {
     pub mesh: Arc<MeshData>,
-    pub features: Vec<ResolvedFeature>,
+    pub features: Arc<Vec<ResolvedFeature>>,
     pub result: FieldResult,
     pub stats: SolveStats,
     pub convergence: Vec<ConvergencePoint>,
@@ -1023,7 +1023,7 @@ pub fn solve_case(
             cancel,
             progress,
         )?;
-        t_res.secondary_values = Some(v_res.values);
+        t_res.secondary_values = Some(Arc::new(v_res.values));
         t_stats.iterations += v_stats.iterations;
         t_stats.converged = t_stats.converged && v_stats.converged;
         t_stats.time_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1078,8 +1078,8 @@ pub fn solve_transient_cases(
         return Err("网格为空，无法求解".to_owned());
     }
 
-    let (v_values, q_joule) = if kind == PhysicsKind::JouleHeating {
-        let (v_res, _, _) = solve_single_steady(
+    let (v_values, q_joule, ec_converged, ec_rel_res) = if kind == PhysicsKind::JouleHeating {
+        let (v_res, ec_stats, _) = solve_single_steady(
             project,
             params,
             mesh,
@@ -1090,9 +1090,14 @@ pub fn solve_transient_cases(
             &mut |_, _, _| {},
         )?;
         let qj = compute_joule_heating_per_tet(project, params, mesh, features, &v_res.values)?;
-        (Some(v_res.values), Some(qj))
+        (
+            Some(Arc::new(v_res.values)),
+            Some(qj),
+            ec_stats.converged,
+            ec_stats.final_rel_residual,
+        )
     } else {
-        (None, None)
+        (None, None, true, 0.0)
     };
 
     let sys = assemble_scalar_system(
@@ -1105,6 +1110,120 @@ pub fn solve_transient_cases(
         cancel,
     )?;
 
+    let mass_triplets = assemble_thermal_mass_triplets(project, params, mesh, features)?;
+    let mass_csr = Csr::from_triplets(n, mass_triplets.clone())?;
+    let inv_dt = 1.0 / dt;
+    let mut a_triplets = sys.triplets;
+    a_triplets.reserve(mass_triplets.len());
+    for (r, c, v) in mass_triplets {
+        a_triplets.push((r, c, v * inv_dt));
+    }
+    let mut a_mat = Csr::from_triplets(n, a_triplets)?;
+    let nnz = a_mat.values.len();
+    let dirichlet_nodes = sys.is_dirichlet.iter().filter(|b| **b).count();
+
+    let mut base_rhs = sys.rhs;
+    a_mat.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut base_rhs);
+
+    let shared_features = Arc::new(features.to_vec());
+    let total_cases = steps + 1;
+    let mut out = Vec::with_capacity(total_cases);
+    let mut all_converged = ec_converged;
+
+    let mut t_prev = vec![t0; n];
+    let mut res0 = FieldResult::from_values(t_prev.clone(), kind)?;
+    res0.secondary_values = v_values.clone();
+    let case0 = Arc::new(CaseSolution {
+        mesh: mesh.clone(),
+        features: shared_features.clone(),
+        result: res0,
+        stats: SolveStats {
+            iterations: 0,
+            final_rel_residual: if ec_converged { 0.0 } else { ec_rel_res },
+            initial_residual: 0.0,
+            time_ms: 0.0,
+            dof: n,
+            nnz,
+            dirichlet_nodes,
+            converged: all_converged,
+            max_iterations: max_iter,
+            external: false,
+        },
+        convergence: Vec::new(),
+        param_value: Some(0.0),
+        physics: kind,
+        case_label: "t = 0 s".to_owned(),
+    });
+    on_step(0, total_cases, case0.clone());
+    out.push(case0);
+
+    let mut m_prev = vec![0.0f64; n];
+    let mut step_rhs = vec![0.0f64; n];
+    for step in 1..=steps {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MSG.to_owned());
+        }
+        let step_start = Instant::now();
+        let t_now = step as f64 * dt;
+        mass_csr.matvec(&t_prev, &mut m_prev);
+        for i in 0..n {
+            step_rhs[i] = if sys.is_dirichlet[i] {
+                sys.dir_value[i]
+            } else {
+                base_rhs[i] + m_prev[i] * inv_dt
+            };
+        }
+        let mut step_cb = |iter: usize, residual: f64, rel: f64| {
+            progress(step, total_cases, iter, residual, rel, t_now);
+        };
+        let (t_next, conv, step_converged) = solve_cg(
+            &a_mat,
+            &step_rhs,
+            &sys.is_dirichlet,
+            &sys.dir_value,
+            tol,
+            max_iter,
+            cancel,
+            &mut step_cb,
+        )?;
+        all_converged &= step_converged;
+        let mut res = FieldResult::from_values(t_next.clone(), kind)?;
+        res.secondary_values = v_values.clone();
+        let case = Arc::new(CaseSolution {
+            mesh: mesh.clone(),
+            features: shared_features.clone(),
+            result: res,
+            stats: SolveStats {
+                iterations: conv.last().map(|c| c.iter).unwrap_or(0),
+                final_rel_residual: conv.last().map(|c| c.rel_residual).unwrap_or(0.0),
+                initial_residual: conv.first().map(|c| c.residual).unwrap_or(0.0),
+                time_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                dof: n,
+                nnz,
+                dirichlet_nodes,
+                converged: all_converged,
+                max_iterations: max_iter,
+                external: false,
+            },
+            convergence: conv,
+            param_value: Some(t_now),
+            physics: kind,
+            case_label: format!("t = {} s", fmt_num(t_now)),
+        });
+        on_step(step, total_cases, case.clone());
+        out.push(case);
+        t_prev = t_next;
+    }
+
+    Ok(out)
+}
+
+fn assemble_thermal_mass_triplets(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+) -> Result<Vec<(u32, u32, f64)>, String> {
     let mut rho_cp_asts: HashMap<usize, (Expr, Expr)> = HashMap::new();
     for feat in features {
         let mi = feat.material;
@@ -1146,7 +1265,10 @@ pub fn solve_transient_cases(
             .map_err(|e| format!("域 {} 比热容 Cp 求值失败: {e}", domain + 1))?;
         let cap = rho * cp;
         if !(cap > 0.0) || !cap.is_finite() {
-            return Err(format!("域 {} 热容 ρ·Cp 必须为正有限数值（当前 {cap:.4e}）", domain + 1));
+            return Err(format!(
+                "域 {} 热容 ρ·Cp 必须为正有限数值（当前 {cap:.4e}）",
+                domain + 1
+            ));
         }
         let m_base = cap * vol / 20.0;
         for a in 0..4 {
@@ -1156,109 +1278,7 @@ pub fn solve_transient_cases(
             }
         }
     }
-
-    let mass_csr = Csr::from_triplets(n, mass_triplets.clone())?;
-    let inv_dt = 1.0 / dt;
-    let mut a_triplets = sys.triplets;
-    a_triplets.reserve(mass_triplets.len());
-    for (r, c, v) in mass_triplets {
-        a_triplets.push((r, c, v * inv_dt));
-    }
-    let mut a_mat = Csr::from_triplets(n, a_triplets)?;
-    let nnz = a_mat.values.len();
-    let dirichlet_nodes = sys.is_dirichlet.iter().filter(|b| **b).count();
-
-    let mut base_rhs = sys.rhs;
-    a_mat.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut base_rhs);
-
-    let total_cases = steps + 1;
-    let mut out = Vec::with_capacity(total_cases);
-
-    let mut t_prev = vec![t0; n];
-    let mut res0 = FieldResult::from_values(t_prev.clone(), kind)?;
-    res0.secondary_values = v_values.clone();
-    let case0 = Arc::new(CaseSolution {
-        mesh: mesh.clone(),
-        features: features.to_vec(),
-        result: res0,
-        stats: SolveStats {
-            iterations: 0,
-            final_rel_residual: 0.0,
-            initial_residual: 0.0,
-            time_ms: 0.0,
-            dof: n,
-            nnz,
-            dirichlet_nodes,
-            converged: true,
-            max_iterations: max_iter,
-            external: false,
-        },
-        convergence: Vec::new(),
-        param_value: Some(0.0),
-        physics: kind,
-        case_label: "t = 0 s".to_owned(),
-    });
-    on_step(0, total_cases, case0.clone());
-    out.push(case0);
-
-    let mut m_prev = vec![0.0f64; n];
-    let mut step_rhs = vec![0.0f64; n];
-    for step in 1..=steps {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(CANCELLED_MSG.to_owned());
-        }
-        let step_start = Instant::now();
-        let t_now = step as f64 * dt;
-        mass_csr.matvec(&t_prev, &mut m_prev);
-        for i in 0..n {
-            if sys.is_dirichlet[i] {
-                step_rhs[i] = sys.dir_value[i];
-            } else {
-                step_rhs[i] = base_rhs[i] + m_prev[i] * inv_dt;
-            }
-        }
-        let mut step_cb = |iter: usize, residual: f64, rel: f64| {
-            progress(step, total_cases, iter, residual, rel, t_now);
-        };
-        let (t_next, conv, converged) = solve_cg(
-            &a_mat,
-            &step_rhs,
-            &sys.is_dirichlet,
-            &sys.dir_value,
-            tol,
-            max_iter,
-            cancel,
-            &mut step_cb,
-        )?;
-        let mut res = FieldResult::from_values(t_next.clone(), kind)?;
-        res.secondary_values = v_values.clone();
-        let case = Arc::new(CaseSolution {
-            mesh: mesh.clone(),
-            features: features.to_vec(),
-            result: res,
-            stats: SolveStats {
-                iterations: conv.last().map(|c| c.iter).unwrap_or(0),
-                final_rel_residual: conv.last().map(|c| c.rel_residual).unwrap_or(0.0),
-                initial_residual: conv.first().map(|c| c.residual).unwrap_or(0.0),
-                time_ms: step_start.elapsed().as_secs_f64() * 1000.0,
-                dof: n,
-                nnz,
-                dirichlet_nodes,
-                converged,
-                max_iterations: max_iter,
-                external: false,
-            },
-            convergence: conv,
-            param_value: Some(t_now),
-            physics: kind,
-            case_label: format!("t = {} s", fmt_num(t_now)),
-        });
-        on_step(step, total_cases, case.clone());
-        out.push(case);
-        t_prev = t_next;
-    }
-
-    Ok(out)
+    Ok(mass_triplets)
 }
 
 fn fmt_num(v: f64) -> String {
@@ -1448,6 +1468,7 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
             mesh.generation_ms
         )));
         let max_iter = project.study.max_iterations.clamp(10, 50_000);
+        let mut unconverged_steps: Vec<String> = Vec::new();
         let res = solve_transient_cases(
             &project,
             &params,
@@ -1455,8 +1476,14 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
             &features,
             &cancel,
             |idx, total, sol| {
+                let conv_note = if sol.stats.converged {
+                    ""
+                } else {
+                    unconverged_steps.push(sol.case_label.clone());
+                    " [未完全收敛]"
+                };
                 let _ = tx.send(SolverMsg::Log(format!(
-                    "时间步 {}/{total}（{}）：范围 [{:.4}, {:.4}] {}",
+                    "时间步 {}/{total}（{}）：范围 [{:.4}, {:.4}] {}{conv_note}",
                     idx + 1,
                     sol.case_label,
                     sol.result.min,
@@ -1479,6 +1506,13 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
         );
         match res {
             Ok(solved_cases) => {
+                if !unconverged_steps.is_empty() {
+                    let _ = tx.send(SolverMsg::Log(format!(
+                        "警告：瞬态求解中共有 {} 个时间步未完全收敛（首个：{}），建议增大最大迭代次数或减小时间步长。",
+                        unconverged_steps.len(),
+                        unconverged_steps[0]
+                    )));
+                }
                 let _ = tx.send(SolverMsg::Finished { cases: solved_cases.len() });
             }
             Err(e) if e == CANCELLED_MSG => {
@@ -1584,7 +1618,7 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
                 )));
                 let solution = CaseSolution {
                     mesh,
-                    features,
+                    features: Arc::new(features),
                     result,
                     stats,
                     convergence,

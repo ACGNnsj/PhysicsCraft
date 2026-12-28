@@ -1356,21 +1356,31 @@ fn build_sif_with_plan(
     // Preserve spatial initial expressions via MATC when the reference BC is
     // spatially varying; otherwise use standard defaults when absent.
     let init_temp_clause = if resolved.uses_heat() {
-        match project
-            .physics
-            .heat
-            .boundaries
-            .iter()
-            .find(|b| matches!(b.kind, HeatBcKind::Temperature))
-        {
-            Some(bc) => format_scalar_sif_clause(
+        if matches!(options.time, ElmerTimeMode::Transient { .. }) {
+            format_scalar_sif_clause(
                 "Temperature",
-                &bc.value,
+                &project.study.initial_temp,
                 params,
                 None,
-                &format!("初始温度（来自边界 {}）", bc.boundary),
-            )?,
-            None => format!("  Temperature = Real {}\n", fmt_sif(293.15)),
+                "瞬态初始温度",
+            )?
+        } else {
+            match project
+                .physics
+                .heat
+                .boundaries
+                .iter()
+                .find(|b| matches!(b.kind, HeatBcKind::Temperature))
+            {
+                Some(bc) => format_scalar_sif_clause(
+                    "Temperature",
+                    &bc.value,
+                    params,
+                    None,
+                    &format!("初始温度（来自边界 {}）", bc.boundary),
+                )?,
+                None => format!("  Temperature = Real {}\n", fmt_sif(293.15)),
+            }
         }
     } else {
         String::new()
@@ -1640,18 +1650,16 @@ fn build_sif_with_plan(
                         .iter()
                         .find(|c| c.domain == d - 1)
                     {
-                        if !cond.expression.trim().is_empty() {
-                            let rho = mat_rho.get(&material_of(d - 1)).copied().unwrap_or(1.0);
-                            let clause = format_scalar_sif_clause(
-                                "Heat Source",
-                                &cond.expression,
-                                params,
-                                Some(rho),
-                                &format!("域 {d} 附加体热源"),
-                            )?;
-                            if clause != "  Heat Source = Real 0.0\n" {
-                                bf.push_str(&clause);
-                            }
+                        let rho = mat_rho.get(&material_of(d - 1)).copied().unwrap_or(1.0);
+                        let clause = format_scalar_sif_clause(
+                            "Heat Source",
+                            &cond.expression,
+                            params,
+                            Some(rho),
+                            &format!("域 {d} 附加体热源"),
+                        )?;
+                        if clause != "  Heat Source = Real 0.0\n" {
+                            bf.push_str(&clause);
                         }
                     }
                 }
@@ -2112,7 +2120,7 @@ pub fn spawn_elmer_solver(
         )));
         let sol = CaseSolution {
             mesh: mesh.clone(),
-            features,
+            features: Arc::new(features),
             result,
             stats: SolveStats {
                 iterations: run_stats.iterations,
@@ -3158,5 +3166,26 @@ End
         assert!(sif.contains("StatCurrentSolve"), "missing StatCurrentSolve in JouleHeating SIF");
         assert!(sif.contains("HeatSolve"), "missing HeatSolve in JouleHeating SIF");
         assert!(sif.contains("Joule Heating = Logical True"), "missing Joule Heating flag in SIF");
+
+        // Transient export preserves project.study.initial_temp.
+        p.study.initial_temp = "315.5".into();
+        let trans_opts = ElmerExportOptions {
+            mode: ElmerPhysicsMode::Auto,
+            time: ElmerTimeMode::Transient {
+                timestep_size: 0.5,
+                timestep_intervals: 5,
+                output_interval: 1,
+                bdf_order: 1,
+            },
+        };
+        let trans_sif = build_sif_with_options(&p, &params, mesh.as_ref(), &trans_opts).unwrap();
+        assert!(trans_sif.contains("Temperature = Real 315.500000000"), "transient SIF must use study.initial_temp");
+
+        // Blank additional heat source in JouleHeating must be rejected like internal FEM.
+        p.physics.heat.domain_sources = vec![crate::model::DomainCondition {
+            domain: 0,
+            expression: "   ".into(),
+        }];
+        assert!(build_sif(&p, &params, mesh.as_ref()).is_err());
     }
 }

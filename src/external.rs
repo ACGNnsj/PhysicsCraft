@@ -586,7 +586,7 @@ pub fn parse_external_result_json(
     };
     Ok(CaseSolution {
         mesh,
-        features,
+        features: Arc::new(features),
         result,
         stats,
         convergence: Vec::new(),

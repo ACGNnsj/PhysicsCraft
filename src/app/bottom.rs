@@ -297,13 +297,16 @@ impl WorkbenchApp {
             .unwrap_or_else(|| self.project.physics.kind.field_symbol().to_owned());
         let is_transient = self.solution.as_ref().map(|s| s.is_transient).unwrap_or(false);
         let derived_defs = self.project.results.derived_values.clone();
-        if let Some(idx) = self.plot_series_idx {
-            if idx >= derived_defs.len() {
-                self.plot_series_idx = None;
+        if let Some(id) = self.plot_series_id.as_deref() {
+            if !derived_defs.iter().any(|d| d.id == id) {
+                self.plot_series_id = None;
             }
         }
-        let selected_series = self.plot_series_idx;
-        let (series_pts, series_name, series_unit) = if let Some(dv_idx) = selected_series {
+        let selected_idx = self
+            .plot_series_id
+            .as_deref()
+            .and_then(|id| derived_defs.iter().position(|d| d.id == id));
+        let (series_pts, series_name, series_unit) = if let Some(dv_idx) = selected_idx {
             let rows = self.ensure_derived_eval_cache();
             let mut pts = Vec::new();
             let mut y_unit = unit.clone();
@@ -410,15 +413,16 @@ impl WorkbenchApp {
 
                     // Sweep / Transient plot
                     let ui = &mut cols[1];
-                    let mut next_series = self.plot_series_idx;
+                    let mut next_series = self.plot_series_id.clone();
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(plot_title).size(12.5).strong().color(pal.text));
                         badge(ui, &pal, &sweep_label, if series_pts.len() > 1 { pal.success } else { pal.text_muted });
                         if !derived_defs.is_empty() {
-                            let cur_label = match next_series {
+                            let cur_label = match next_series.as_deref() {
                                 None => "主场最大值".to_owned(),
-                                Some(i) => derived_defs
-                                    .get(i)
+                                Some(id) => derived_defs
+                                    .iter()
+                                    .find(|d| d.id == id)
                                     .map(|d| d.name.clone())
                                     .unwrap_or_else(|| "衍生值".to_owned()),
                             };
@@ -427,13 +431,13 @@ impl WorkbenchApp {
                                 .width(120.0)
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(&mut next_series, None, "主场最大值");
-                                    for (i, dv) in derived_defs.iter().enumerate() {
-                                        ui.selectable_value(&mut next_series, Some(i), &dv.name);
+                                    for dv in &derived_defs {
+                                        ui.selectable_value(&mut next_series, Some(dv.id.clone()), &dv.name);
                                     }
                                 });
                         }
                     });
-                    self.plot_series_idx = next_series;
+                    self.plot_series_id = next_series;
                     ui.add_space(2.0);
                     if series_pts.len() < 2 {
                         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), plot_h), Sense::hover());
