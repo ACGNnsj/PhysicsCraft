@@ -201,7 +201,7 @@ impl WorkbenchApp {
                 });
                 ui.add_space(4.0);
                 if expand_all {
-                    for k in ["global", "component", "geometry", "materials", "physics", "study", "results"] {
+                    for k in ["global", "component", "geometry", "materials", "physics", "study", "results", "pairs"] {
                         self.expanded.insert(k.to_owned());
                     }
                 }
@@ -520,6 +520,58 @@ impl WorkbenchApp {
                 let out = tree_row(ui, pal, 2, Icon::Sigma, pal.cat_blue, &name, false, None, None, None);
                 if out.clicked {
                     self.select_node(Selection::Variables, RibbonTab::Definitions);
+                }
+            }
+        }
+
+        // 一致对 (组件 1 › 定义 › 对，在形成装配模式下自动生成)
+        if self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly
+            || !self.project.identity_pairs.is_empty()
+        {
+            let pairs_open = is_expanded(&self.expanded, "pairs");
+            let pair_badge = format!("{}", self.project.identity_pairs.len());
+            let out = tree_row(
+                ui,
+                pal,
+                1,
+                Icon::Layout,
+                pal.cat_blue,
+                "一致对",
+                self.selection == Selection::IdentityPairs,
+                Some(pairs_open),
+                Some((&pair_badge, pal.text_muted)),
+                None,
+            );
+            if out.arrow_clicked {
+                toggle_set(&mut self.expanded, "pairs");
+            } else if out.clicked {
+                self.expanded.insert("pairs".into());
+                self.select_node(Selection::IdentityPairs, RibbonTab::Definitions);
+            }
+            if pairs_open {
+                let items: Vec<(String, bool)> = self
+                    .project
+                    .identity_pairs
+                    .iter()
+                    .map(|p| (p.name.clone(), p.enabled))
+                    .collect();
+                for (name, enabled) in items {
+                    let badge = if enabled { ("启用", pal.accent) } else { ("禁用", pal.text_muted) };
+                    let out = tree_row(
+                        ui,
+                        pal,
+                        2,
+                        Icon::Layout,
+                        if enabled { pal.cat_blue } else { pal.text_muted },
+                        &name,
+                        false,
+                        None,
+                        Some(badge),
+                        None,
+                    );
+                    if out.clicked {
+                        self.select_node(Selection::IdentityPairs, RibbonTab::Definitions);
+                    }
                 }
             }
         }
@@ -963,6 +1015,14 @@ impl WorkbenchApp {
         }
         for c in &self.project.coord_systems {
             entries.push((c.name.clone(), Icon::Layout, pal.cat_blue, Selection::CoordSystems, RibbonTab::Definitions, Some("csys"), None));
+        }
+        if self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly
+            || !self.project.identity_pairs.is_empty()
+        {
+            entries.push(("一致对".into(), Icon::Layout, pal.cat_blue, Selection::IdentityPairs, RibbonTab::Definitions, Some("pairs"), None));
+            for p in &self.project.identity_pairs {
+                entries.push((p.name.clone(), Icon::Layout, pal.cat_blue, Selection::IdentityPairs, RibbonTab::Definitions, Some("pairs"), None));
+            }
         }
         for (i, ds) in self.project.results.datasets.iter().enumerate() {
             entries.push((ds.name.clone(), Icon::Library, pal.cat_purple, Selection::Results(ResultView::Dataset(i)), RibbonTab::Results, Some("results_datasets"), Some(ds.id.clone())));

@@ -98,6 +98,7 @@ pub enum Selection {
     Variables,
     EquationView,
     CoordSystems,
+    IdentityPairs,
     MaterialLibrary,
     Geometry,
     GeometryFeature(usize),
@@ -116,6 +117,7 @@ impl Selection {
             Selection::Variables => "变量",
             Selection::EquationView => "方程视图",
             Selection::CoordSystems => "坐标系",
+            Selection::IdentityPairs => "一致对",
             Selection::MaterialLibrary => "材料库",
             Selection::Geometry => "几何",
             Selection::GeometryFeature(_) => "几何图元",
@@ -361,6 +363,7 @@ pub struct WorkbenchApp {
     pub dataset_eval_cache: Option<(u64, String, Result<Arc<ResolvedDataset>, String>)>,
     pub plot_eval_error: Option<String>,
     pub active_solve_sweep_param: Option<String>,
+    solve_scene_rev: u64,
     pub screenshot: Option<ScreenshotState>,
     pub auto_solve_pending: bool,
     pub font_desc: String,
@@ -463,6 +466,7 @@ impl WorkbenchApp {
             dataset_eval_cache: None,
             plot_eval_error: None,
             active_solve_sweep_param: None,
+            solve_scene_rev: 0,
             screenshot: opts.screenshot.clone().map(|path| ScreenshotState {
                 path,
                 frame: 0,
@@ -1941,6 +1945,8 @@ impl WorkbenchApp {
                 let faces = mesh.boundary_faces.len();
                 let ms = mesh.generation_ms;
                 let preset = mesh.preset.label();
+                let pair_count = mesh.identity_pairs.len();
+                self.project.sync_identity_pairs(mesh.identity_pairs.clone());
                 self.mesh = Some(mesh);
                 self.mesh_stale = false;
                 self.solution = None;
@@ -1948,9 +1954,14 @@ impl WorkbenchApp {
                 self.project.mesh.show_wireframe = true;
                 self.selected_boundary = None;
                 self.invalidate_results();
+                let pair_note = if self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly {
+                    format!("，检测到 {pair_count} 个装配一致对")
+                } else {
+                    String::new()
+                };
                 self.push_log(
                     LogLevel::Success,
-                    format!("网格生成完成（{preset}）：{nodes} 节点，{tets} 四面体单元，{faces} 边界三角形，耗时 {ms:.1} ms"),
+                    format!("网格生成完成（{preset}）：{nodes} 节点，{tets} 四面体单元，{faces} 边界三角形{pair_note}，耗时 {ms:.1} ms"),
                 );
                 true
             }
@@ -2001,6 +2012,7 @@ impl WorkbenchApp {
             ctx2.request_repaint();
         });
         self.invalidate_results();
+        self.solve_scene_rev = self.scene_rev;
         let kind_label = self.project.physics.kind.label();
         let study_label = self.project.study.kind.label();
         self.push_log(
@@ -2249,6 +2261,10 @@ impl WorkbenchApp {
                 let case_count = sol.cases.len();
                 self.solution = Some(sol);
                 if external || case_count <= 1 {
+                    let is_sweep = self.active_solve_sweep_param.is_some() || solution.param_value.is_some();
+                    if !external && !is_sweep && self.scene_rev == self.solve_scene_rev {
+                        self.project.sync_identity_pairs(solution.mesh.identity_pairs.clone());
+                    }
                     self.mesh = Some(solution.mesh.clone());
                     self.mesh_stale = false;
                 }
@@ -2523,6 +2539,11 @@ impl WorkbenchApp {
     pub(super) fn action_set_finalization(&mut self, mode: crate::model::GeometryFinalization) {
         if self.project.geometry_finalization != mode {
             self.project.geometry_finalization = mode;
+            if mode == crate::model::GeometryFinalization::FormUnion {
+                self.project.identity_pairs.clear();
+            } else {
+                self.project.identity_pairs_initialized = true;
+            }
             if self.mesh.is_some() {
                 self.mesh_stale = true;
             }

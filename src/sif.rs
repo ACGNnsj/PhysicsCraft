@@ -24,7 +24,7 @@ use crate::external::{
 };
 use crate::fem::{CaseSolution, ConvergencePoint, FieldResult, SolveStats, SolverMsg};
 use crate::geometry::ResolvedFeature;
-use crate::mesh::MeshData;
+use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, MeshData, UniformGrid3D};
 use crate::model::{HeatBcKind, HeatPhysics, PhysicsKind, Project};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -120,8 +120,9 @@ pub fn write_elmer_case(
         return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("无法创建导出目录: {e}"))?;
-    write_elmer_mesh(mesh, dir)?;
-    let sif = build_sif(project, params, mesh)?;
+    let mortar_plan = plan_elmer_mortar(project, mesh)?;
+    write_elmer_mesh(mesh, &mortar_plan, dir)?;
+    let sif = build_sif_with_plan(project, params, mesh, &mortar_plan)?;
     let sif_path = dir.join("case.sif");
     std::fs::write(&sif_path, sif).map_err(|e| format!("写入 case.sif 失败: {e}"))?;
     std::fs::write(dir.join("ELMERSOLVER_STARTINFO"), "case.sif\n")
@@ -131,7 +132,7 @@ pub fn write_elmer_case(
 
 /// Write the native Elmer mesh under `dir/mesh/`: `mesh.header`, `mesh.nodes`,
 /// `mesh.elements`, `mesh.boundary` (with parent bulk elements) and `mesh.names`.
-fn write_elmer_mesh(mesh: &MeshData, dir: &Path) -> Result<(), String> {
+fn write_elmer_mesh(mesh: &MeshData, mortar_plan: &ElmerMortarPlan, dir: &Path) -> Result<(), String> {
     // Faces of a linear tetrahedron (node indices are 0-based here; the writer
     // adds 1).
     let faces = [[0u32, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
@@ -174,7 +175,7 @@ fn write_elmer_mesh(mesh: &MeshData, dir: &Path) -> Result<(), String> {
         boundary.push_str(&format!(
             "{} {} {} {} 303 {} {} {}\n",
             mesh.tets.len() as u64 + i as u64 + 1,
-            f.boundary_id,
+            mortar_plan.face_boundary_ids[i],
             parents[0],
             parents[1],
             f.tri[0] + 1,
@@ -201,6 +202,9 @@ fn write_elmer_mesh(mesh: &MeshData, dir: &Path) -> Result<(), String> {
     named.push_str("! ----- names for boundaries -----\n");
     for b in &mesh.boundaries {
         named.push_str(&format!("$ {} = {}\n", b.name, b.id));
+    }
+    for (bid, name) in &mortar_plan.extra_names {
+        named.push_str(&format!("$ {name} = {bid}\n"));
     }
     let header = if n_bnd > 0 {
         format!(
@@ -346,11 +350,168 @@ fn format_heat_source_sif(
     Ok(format!("  Heat Source = Real {}\n", fmt(q_mass)))
 }
 
+/// Per-face boundary ID remapping for Elmer Mortar BCs so each active FormAssembly identity pair
+/// targets only its exact contacting triangles (preserving exposed partial-face triangles and
+/// allowing multiple pairs to touch disjoint patches of the same face bin).
+struct ElmerMortarPlan {
+    face_boundary_ids: Vec<u32>,
+    extra_names: Vec<(u32, String)>,
+    /// `(pair_id, src_patch_bid, dst_patch_bid)` for every active mortar pair.
+    pairs: Vec<(u32, u32, u32)>,
+}
+
+fn plan_elmer_mortar(project: &Project, mesh: &MeshData) -> Result<ElmerMortarPlan, String> {
+    let mut face_boundary_ids: Vec<u32> = mesh.boundary_faces.iter().map(|f| f.boundary_id).collect();
+    let active = project.active_identity_pairs(&mesh.identity_pairs);
+    if active.is_empty() {
+        return Ok(ElmerMortarPlan {
+            face_boundary_ids,
+            extra_names: Vec::new(),
+            pairs: Vec::new(),
+        });
+    }
+
+    let explicit_bnds: std::collections::HashSet<u32> = project
+        .physics
+        .heat
+        .boundaries
+        .iter()
+        .map(|bc| bc.boundary)
+        .collect();
+    let normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
+    let tol = mesh.contact_tol;
+    let pad = glam::DVec3::splat(tol);
+
+    let mut next_bid = mesh
+        .boundaries
+        .iter()
+        .map(|b| b.id)
+        .chain(mesh.boundary_faces.iter().map(|f| f.boundary_id))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let mut claimed_face: Vec<Option<u32>> = vec![None; mesh.boundary_faces.len()];
+    let mut extra_names = Vec::new();
+    let mut pairs = Vec::new();
+
+    struct FaceItem {
+        face_idx: usize,
+        pts: [glam::DVec3; 3],
+        outward: glam::DVec3,
+        mn: glam::DVec3,
+        mx: glam::DVec3,
+    }
+
+    let collect_side = |dom: usize, bnds: &[u32]| -> Vec<FaceItem> {
+        let mut out = Vec::new();
+        for (fi, (f, opt_n)) in mesh.boundary_faces.iter().zip(&normals).enumerate() {
+            let Some(outward) = *opt_n else {
+                continue;
+            };
+            if f.domain as usize != dom
+                || !bnds.contains(&f.boundary_id)
+                || explicit_bnds.contains(&f.boundary_id)
+            {
+                continue;
+            }
+            let p0 = glam::DVec3::from_array(mesh.nodes[f.tri[0] as usize]);
+            let p1 = glam::DVec3::from_array(mesh.nodes[f.tri[1] as usize]);
+            let p2 = glam::DVec3::from_array(mesh.nodes[f.tri[2] as usize]);
+            out.push(FaceItem {
+                face_idx: fi,
+                pts: [p0, p1, p2],
+                outward,
+                mn: p0.min(p1).min(p2),
+                mx: p0.max(p1).max(p2),
+            });
+        }
+        out
+    };
+
+    for pair in active {
+        let src_items = collect_side(pair.domain_a, &pair.source_boundaries);
+        let dst_items = collect_side(pair.domain_b, &pair.destination_boundaries);
+        if src_items.is_empty() || dst_items.is_empty() {
+            continue;
+        }
+        let mut c_min = glam::DVec3::splat(f64::INFINITY);
+        let mut c_max = glam::DVec3::splat(f64::NEG_INFINITY);
+        for it in src_items.iter().chain(dst_items.iter()) {
+            c_min = c_min.min(it.mn);
+            c_max = c_max.max(it.mx);
+        }
+        let mut grid = UniformGrid3D::new(c_min - pad, c_max + pad, dst_items.len(), 24);
+        for (ti, it) in dst_items.iter().enumerate() {
+            grid.insert(it.mn - pad, it.mx + pad, ti);
+        }
+        let mut visited = vec![0u32; dst_items.len()];
+        let mut stamp = 0u32;
+        let mut src_hits: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut dst_hits: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for s in &src_items {
+            grid.query_unique(s.mn - pad, s.mx + pad, &mut visited, &mut stamp, |ti| {
+                let d = &dst_items[ti];
+                if s.outward.dot(d.outward) > -0.7 {
+                    return false;
+                }
+                if coplanar_triangle_overlap(s.pts, d.pts, tol).is_some() {
+                    src_hits.insert(s.face_idx);
+                    dst_hits.insert(d.face_idx);
+                }
+                false
+            });
+        }
+        if src_hits.is_empty() || dst_hits.is_empty() {
+            continue;
+        }
+        for &fi in src_hits.iter().chain(dst_hits.iter()) {
+            if let Some(prev_pair) = claimed_face[fi] {
+                return Err(format!(
+                    "Elmer 导出失败：域 {} 的同一边界三角形同时参与一致对 ap{prev_pair} 与 ap{} 的接触，无法在单一边界 ID 上表示多个 Mortar BC；请细化网格或切换为“形成联合体”。",
+                    mesh.boundary_faces[fi].domain + 1,
+                    pair.id
+                ));
+            }
+        }
+        let dst_bid = next_bid;
+        next_bid += 1;
+        let src_bid = next_bid;
+        next_bid += 1;
+        for &fi in &dst_hits {
+            claimed_face[fi] = Some(pair.id);
+            face_boundary_ids[fi] = dst_bid;
+        }
+        for &fi in &src_hits {
+            claimed_face[fi] = Some(pair.id);
+            face_boundary_ids[fi] = src_bid;
+        }
+        extra_names.push((dst_bid, format!("ap{}_destination", pair.id)));
+        extra_names.push((src_bid, format!("ap{}_source", pair.id)));
+        pairs.push((pair.id, src_bid, dst_bid));
+    }
+
+    Ok(ElmerMortarPlan {
+        face_boundary_ids,
+        extra_names,
+        pairs,
+    })
+}
+
 /// Build the ElmerSolver input deck for a steady heat-transfer project.
 fn build_sif(
     project: &Project,
     params: &HashMap<String, f64>,
     mesh: &MeshData,
+) -> Result<String, String> {
+    let plan = plan_elmer_mortar(project, mesh)?;
+    build_sif_with_plan(project, params, mesh, &plan)
+}
+
+fn build_sif_with_plan(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    mortar_plan: &ElmerMortarPlan,
 ) -> Result<String, String> {
     let heat: &HeatPhysics = &project.physics.heat;
     let t0 = eval_or(
@@ -449,13 +610,20 @@ fn build_sif(
     s.push_str(
         "Solver 2\n  Exec Solver = After Saving\n  Equation = ResultOutput\n  Procedure = \"ResultOutputSolve\" \"ResultOutputSolver\"\n  Output File Name = case\n  Output Format = Vtu\n  Ascii Output = Logical True\n  Binary Output = Logical False\n  Single Precision = Logical False\nEnd\n\n",
     );
-    s.push_str(
-        "Solver 1\n  Equation = Heat\n  Procedure = \"HeatSolve\" \"HeatSolver\"\n  Variable = Temperature\n  Variable DOFs = 1\n  Steady State Convergence Tolerance = 1.0e-6\n  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n  Exec Solver = Always\nEnd\n\n",
-    );
+    let remaining_bnds: std::collections::HashSet<u32> =
+        mortar_plan.face_boundary_ids.iter().copied().collect();
+    let mortar_solver_kw = if mortar_plan.pairs.is_empty() {
+        ""
+    } else {
+        "  Apply Mortar BCs = Logical True\n"
+    };
+    s.push_str(&format!(
+        "Solver 1\n  Equation = Heat\n  Procedure = \"HeatSolve\" \"HeatSolver\"\n  Variable = Temperature\n  Variable DOFs = 1\n  Steady State Convergence Tolerance = 1.0e-6\n  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n{mortar_solver_kw}  Exec Solver = Always\nEnd\n\n"
+    ));
     let mut bc_no = 1u32;
     let mut seen: Vec<u32> = Vec::new();
     for b in &mesh.boundaries {
-        if seen.contains(&b.id) {
+        if seen.contains(&b.id) || !remaining_bnds.contains(&b.id) {
             continue;
         }
         seen.push(b.id);
@@ -494,6 +662,18 @@ fn build_sif(
         s.push_str(&format!(
             "Boundary Condition {bc_no}\n  Name = \"{name}\"\n  Target Boundaries(1) = {}\n{comment}{body}End\n\n",
             b.id
+        ));
+        bc_no += 1;
+    }
+    for &(pair_id, src_bid, dst_bid) in &mortar_plan.pairs {
+        let dest_bc_no = bc_no;
+        s.push_str(&format!(
+            "Boundary Condition {dest_bc_no}\n  Name = \"ap{pair_id} destination\"\n  Target Boundaries(1) = {dst_bid}\nEnd\n\n"
+        ));
+        bc_no += 1;
+        let src_bc_no = bc_no;
+        s.push_str(&format!(
+            "Boundary Condition {src_bc_no}\n  Name = \"ap{pair_id} source\"\n  Target Boundaries(1) = {src_bid}\n  Mortar BC = Integer {dest_bc_no}\nEnd\n\n"
         ));
         bc_no += 1;
     }
@@ -1086,5 +1266,129 @@ mod tests {
             (min_e - min_i).abs() < 1e-3 && (max_e - max_i).abs() / delta_i < 0.05,
             "spatial demo min/max differ: elmer {min_e}/{max_e} vs internal {min_i}/{max_i}"
         );
+    }
+
+    #[test]
+    fn elmer_export_emits_mortar_bc_for_enabled_identity_pair() {
+        use crate::mesh::generate_mesh;
+        use crate::model::{
+            GeometryFeature, GeometryFinalization, GeometryKind, HeatBc, HeatBcKind,
+        };
+        let mut p = Project::demo();
+        p.geometry_finalization = GeometryFinalization::FormAssembly;
+        p.geometry = vec![
+            GeometryFeature {
+                name: "左块".into(),
+                material: 0,
+                kind: GeometryKind::Box {
+                    width: "0.05".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.0".into(), "0.0".into(), "0.0".into()],
+            },
+            GeometryFeature {
+                name: "右块".into(),
+                material: 0,
+                kind: GeometryKind::Box {
+                    width: "0.05".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.05".into(), "0.0".into(), "0.0".into()],
+            },
+        ];
+        p.physics.heat.boundaries = vec![
+            HeatBc {
+                id: 1,
+                selection: None,
+                boundary: 1,
+                kind: HeatBcKind::Temperature,
+                value: "300".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+            },
+            HeatBc {
+                id: 2,
+                selection: None,
+                boundary: 8,
+                kind: HeatBcKind::Temperature,
+                value: "400".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+            },
+        ];
+        p.mesh.preset = MeshPreset::Coarser;
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        assert_eq!(mesh.identity_pairs.len(), 1);
+        p.sync_identity_pairs(mesh.identity_pairs.clone());
+
+        let sif_on = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(sif_on.contains("Apply Mortar BCs = Logical True"));
+        assert!(sif_on.contains(r#"Name = "ap1 destination""#));
+        assert!(sif_on.contains(r#"Name = "ap1 source""#));
+        assert!(sif_on.contains("Mortar BC = Integer "));
+
+        // Disabled pair must emit neither Apply Mortar BCs nor Mortar BC.
+        p.identity_pairs[0].enabled = false;
+        let sif_off = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(!sif_off.contains("Apply Mortar BCs"));
+        assert!(!sif_off.contains("Mortar BC"));
+    }
+
+    #[test]
+    fn elmer_export_preserves_multiple_contacts_on_shared_boundary() {
+        use crate::mesh::generate_mesh;
+        use crate::model::{
+            GeometryFeature, GeometryFinalization, GeometryKind, HeatBc, HeatBcKind,
+        };
+        let mut p = Project::demo();
+        p.geometry_finalization = GeometryFinalization::FormAssembly;
+        // Large block A (+X face = boundary 2) touched by two separated blocks B and C.
+        p.geometry = vec![
+            GeometryFeature {
+                name: "母块A".into(),
+                material: 0,
+                kind: GeometryKind::Box { width: "0.05".into(), depth: "0.12".into(), height: "0.04".into() },
+                position: ["0.0".into(), "0.0".into(), "0.0".into()],
+            },
+            GeometryFeature {
+                name: "子块B".into(),
+                material: 0,
+                kind: GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+                position: ["0.05".into(), "-0.04".into(), "0.0".into()],
+            },
+            GeometryFeature {
+                name: "子块C".into(),
+                material: 0,
+                kind: GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+                position: ["0.05".into(), "0.04".into(), "0.0".into()],
+            },
+        ];
+        p.physics.heat.boundaries = vec![
+            HeatBc {
+                id: 1,
+                boundary: 1,
+                selection: None,
+                kind: HeatBcKind::Temperature,
+                value: "300".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+            },
+        ];
+        p.mesh.preset = MeshPreset::Coarser;
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        assert_eq!(mesh.identity_pairs.len(), 2, "expected 2 pairs sharing A's +X boundary");
+        p.sync_identity_pairs(mesh.identity_pairs.clone());
+
+        let sif = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(sif.contains("Apply Mortar BCs = Logical True"));
+        assert!(sif.contains(r#"Name = "ap1 destination""#));
+        assert!(sif.contains(r#"Name = "ap1 source""#));
+        assert!(sif.contains(r#"Name = "ap2 destination""#));
+        assert!(sif.contains(r#"Name = "ap2 source""#));
+        assert_eq!(sif.matches("Mortar BC = Integer ").count(), 2);
     }
 }

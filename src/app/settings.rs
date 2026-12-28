@@ -124,6 +124,7 @@ fn icon_for_selection(sel: Selection) -> Icon {
         Selection::Variables => Icon::Sigma,
         Selection::EquationView => Icon::Info,
         Selection::CoordSystems => Icon::Layout,
+        Selection::IdentityPairs => Icon::Layout,
         Selection::MaterialLibrary => Icon::Library,
         Selection::Geometry => Icon::Cube,
         Selection::GeometryFeature(_) => Icon::Cube,
@@ -163,6 +164,7 @@ impl WorkbenchApp {
                             Selection::Variables => self.settings_variables(ui, &pal),
                             Selection::EquationView => self.settings_equation_view(ui, &pal),
                             Selection::CoordSystems => self.settings_coord_systems(ui, &pal),
+                            Selection::IdentityPairs => self.settings_identity_pairs(ui, &pal),
                             Selection::MaterialLibrary => self.settings_material_library(ui, &pal),
                             Selection::Geometry => self.settings_geometry(ui, &pal),
                             Selection::GeometryFeature(i) => self.settings_geometry_feature(ui, &pal, i),
@@ -184,6 +186,7 @@ impl WorkbenchApp {
             Selection::Variables => ("变量 1".into(), "组件 1 · 定义 · 由参数与函数推导的变量".into()),
             Selection::EquationView => ("方程视图".into(), "全局定义 · 控制方程与已代入的模型数据".into()),
             Selection::CoordSystems => ("坐标系".into(), "全局定义 · 局部坐标系（原点与绕 Z 旋转角）".into()),
+            Selection::IdentityPairs => ("一致对 (Identity Pairs)".into(), "组件定义 · 形成装配接触面连续性（内部求解器 / Elmer Mortar BC）".into()),
             Selection::MaterialLibrary => ("材料库".into(), "全局定义 · 内置材料".into()),
             Selection::Geometry => ("几何 1".into(), "组件 1 · 参数化图元".into()),
             Selection::GeometryFeature(i) => {
@@ -1033,6 +1036,111 @@ impl WorkbenchApp {
     // Geometry
     // -----------------------------------------------------------------------
 
+    fn settings_identity_pairs(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let is_assembly = self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly;
+        if !is_assembly {
+            hint_card(
+                ui,
+                pal,
+                "当前几何完成方式为“形成联合体”，相邻域已在网格层共形焊接，无需一致对。切换为“形成装配”并重新生成网格后，系统会为接触面自动创建一致对。",
+            );
+            ui.add_space(4.0);
+            if ui.add_enabled(!self.solving, egui::Button::new("切换为“形成装配”并生成网格")).clicked() {
+                self.action_set_finalization(crate::model::GeometryFinalization::FormAssembly);
+                self.do_generate_mesh();
+            }
+            return;
+        }
+        hint_card(
+            ui,
+            pal,
+            "形成装配模式下，接触面两侧保持独立节点。启用一致对后，内部求解器通过对称连续性耦合、Elmer 导出通过 Mortar BC 保持场量跨界面连续；禁用则等效为绝热/绝缘断开。",
+        );
+        ui.add_space(4.0);
+        if self.project.identity_pairs.is_empty() {
+            card(ui, pal, |ui| {
+                ui.label(
+                    RichText::new("尚未检测到装配一致对。请确保至少有两个接触的几何域，并点击下方按钮生成网格以自动检测。")
+                        .size(11.5)
+                        .color(pal.text_muted),
+                );
+                ui.add_space(4.0);
+                if ui.add_enabled(!self.solving, egui::Button::new("重新生成网格并检测一致对")).clicked() {
+                    self.do_generate_mesh();
+                }
+            });
+            return;
+        }
+        let geom_names: Vec<String> = self.project.geometry.iter().map(|g| g.name.clone()).collect();
+        let solving = self.solving;
+        let mut toggled: Option<(usize, bool)> = None;
+        for (idx, pair) in self.project.identity_pairs.iter_mut().enumerate() {
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    let mut en = pair.enabled;
+                    if ui.add_enabled(!solving, egui::Checkbox::new(&mut en, "")).changed() {
+                        pair.enabled = en;
+                        toggled = Some((idx, en));
+                    }
+                    ui.label(RichText::new(&pair.name).strong().size(12.5).color(pal.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let status = if pair.enabled { "已启用 (连续)" } else { "已禁用 (断开)" };
+                        let col = if pair.enabled { pal.accent } else { pal.text_muted };
+                        ui.label(RichText::new(status).size(11.0).color(col));
+                    });
+                });
+                let na = geom_names
+                    .get(pair.domain_a)
+                    .cloned()
+                    .unwrap_or_else(|| format!("域 {}", pair.domain_a + 1));
+                let nb = geom_names
+                    .get(pair.domain_b)
+                    .cloned()
+                    .unwrap_or_else(|| format!("域 {}", pair.domain_b + 1));
+                let src_str = pair
+                    .source_boundaries
+                    .iter()
+                    .map(|b| b.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let dst_str = pair
+                    .destination_boundaries
+                    .iter()
+                    .map(|b| b.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui.label(
+                    RichText::new(format!(
+                        "接触域: 域 {} ({na})  ↔  域 {} ({nb})",
+                        pair.domain_a + 1,
+                        pair.domain_b + 1
+                    ))
+                    .size(11.5)
+                    .color(pal.text_muted),
+                );
+                ui.label(
+                    RichText::new(format!("源边界: [{src_str}]   →   目标边界: [{dst_str}]"))
+                        .size(11.5)
+                        .color(pal.text_muted),
+                );
+            });
+        }
+        if let Some((idx, en)) = toggled {
+            let name = self.project.identity_pairs[idx].name.clone();
+            self.project.identity_pairs_initialized = true;
+            self.solution = None;
+            self.live_convergence.clear();
+            self.invalidate_results();
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "{name} 已{}，请重新求解以更新结果。",
+                    if en { "启用" } else { "禁用" }
+                ),
+            );
+        }
+    }
+
     fn settings_geometry(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let mut add_box = false;
         let mut add_cyl = false;
@@ -1168,6 +1276,19 @@ impl WorkbenchApp {
             });
             ui.add_space(2.0);
             ui.label(RichText::new(cur.short_desc()).size(11.5).color(pal.text_muted));
+            if cur == crate::model::GeometryFinalization::FormAssembly {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("当前已检测 {} 个一致对", self.project.identity_pairs.len()))
+                            .size(11.5)
+                            .color(pal.accent),
+                    );
+                    if ui.small_button("查看一致对").clicked() {
+                        self.select_node(Selection::IdentityPairs, RibbonTab::Definitions);
+                    }
+                });
+            }
         });
         if let Some(mode) = next_fin {
             self.action_set_finalization(mode);

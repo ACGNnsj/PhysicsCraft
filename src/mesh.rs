@@ -5,7 +5,7 @@ use crate::geometry::{
     point_in_closed_mesh, resolve_features, shape_contains_point, shapes_provably_disjoint, Bounds, BoundaryInfo,
     ResolvedFeature, Shape, SurfaceTri,
 };
-use crate::model::{GeometryFinalization, MeshPreset, Project};
+use crate::model::{GeometryFinalization, IdentityPair, MeshPreset, Project};
 use glam::{DMat3, DVec3};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -98,6 +98,10 @@ pub struct MeshData {
     pub locator: TetLocator,
     pub generation_ms: f64,
     pub preset: MeshPreset,
+    /// Automatically detected touching-interface identity pairs under FormAssembly.
+    pub identity_pairs: Vec<IdentityPair>,
+    /// Geometry-based coincidence tolerance used consistently for contact detection and coupling.
+    pub contact_tol: f64,
 }
 
 impl MeshData {
@@ -313,6 +317,8 @@ pub fn mesh_from_external(nodes: Vec<[f64; 3]>, tets: Vec<[u32; 4]>) -> Result<M
         locator,
         generation_ms: 0.0,
         preset: MeshPreset::Normal,
+        identity_pairs: Vec::new(),
+        contact_tol: (bbox.extents().max_element() * 1e-6).max(1e-9),
     })
 }
 
@@ -454,6 +460,23 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
     let mut edges: Vec<[u32; 2]> = edge_set.into_iter().map(|(a, c)| [a, c]).collect();
     edges.sort_unstable();
 
+    // Geometry-based coincidence tolerance independent of mesh preset so small positive clearances
+    // are never turned into conducting interfaces by coarser meshing.
+    let contact_tol = (max_extent * 1e-6).max(1e-9);
+    let identity_pairs = if project.geometry_finalization == GeometryFinalization::FormAssembly && features.len() > 1 {
+        detect_identity_pairs(
+            &b.nodes,
+            &b.tets,
+            &b.boundary_faces,
+            &features,
+            &project.identity_pairs,
+            project.identity_pairs_initialized,
+            contact_tol,
+        )
+    } else {
+        Vec::new()
+    };
+
     let locator = TetLocator::build(&b.nodes, &b.tets, bbox);
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok(Arc::new(MeshData {
@@ -468,6 +491,8 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
         locator,
         generation_ms: ms,
         preset,
+        identity_pairs,
+        contact_tol,
     }))
 }
 
@@ -1064,6 +1089,94 @@ fn tets_strictly_overlap(a: [DVec3; 4], b: [DVec3; 4], eps: f64) -> bool {
     true
 }
 
+/// Reusable 3D uniform spatial grid for AABB broad-phase queries (shared across overlap checks,
+/// identity-pair detection, FEM interface coupling, and Elmer Mortar BC patch partitioning).
+pub(crate) struct UniformGrid3D {
+    origin: DVec3,
+    extent: DVec3,
+    dims: [usize; 3],
+    cells: Vec<Vec<usize>>,
+}
+
+impl UniformGrid3D {
+    pub(crate) fn new(min: DVec3, max: DVec3, item_count: usize, max_res: usize) -> Self {
+        let extent = (max - min).max(DVec3::splat(1e-12));
+        let max_ext = extent.max_element();
+        let cap = max_res.max(1) as f64;
+        let base_n = (item_count as f64 / 4.0).cbrt().ceil().clamp(2.0, cap);
+        let nx = ((extent.x / max_ext) * base_n).ceil().clamp(1.0, cap) as usize;
+        let ny = ((extent.y / max_ext) * base_n).ceil().clamp(1.0, cap) as usize;
+        let nz = ((extent.z / max_ext) * base_n).ceil().clamp(1.0, cap) as usize;
+        Self {
+            origin: min,
+            extent,
+            dims: [nx, ny, nz],
+            cells: vec![Vec::new(); nx * ny * nz],
+        }
+    }
+
+    fn cell_range(&self, mn: DVec3, mx: DVec3) -> ((usize, usize), (usize, usize), (usize, usize)) {
+        let axis_rng = |lo: f64, hi: f64, origin: f64, span: f64, n: usize| -> (usize, usize) {
+            let c0 = (((lo - origin) / span) * n as f64).floor() as isize;
+            let c1 = (((hi - origin) / span) * n as f64).floor() as isize;
+            (
+                c0.clamp(0, n as isize - 1) as usize,
+                c1.clamp(0, n as isize - 1) as usize,
+            )
+        };
+        (
+            axis_rng(mn.x, mx.x, self.origin.x, self.extent.x, self.dims[0]),
+            axis_rng(mn.y, mx.y, self.origin.y, self.extent.y, self.dims[1]),
+            axis_rng(mn.z, mx.z, self.origin.z, self.extent.z, self.dims[2]),
+        )
+    }
+
+    pub(crate) fn insert(&mut self, mn: DVec3, mx: DVec3, idx: usize) {
+        let ((x0, x1), (y0, y1), (z0, z1)) = self.cell_range(mn, mx);
+        let [nx, ny, _] = self.dims;
+        for iz in z0..=z1 {
+            for iy in y0..=y1 {
+                for ix in x0..=x1 {
+                    self.cells[(iz * ny + iy) * nx + ix].push(idx);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn query_unique(
+        &self,
+        mn: DVec3,
+        mx: DVec3,
+        visited: &mut [u32],
+        stamp: &mut u32,
+        mut f: impl FnMut(usize) -> bool,
+    ) {
+        *stamp = stamp.wrapping_add(1);
+        if *stamp == 0 {
+            visited.fill(0);
+            *stamp = 1;
+        }
+        let s = *stamp;
+        let ((x0, x1), (y0, y1), (z0, z1)) = self.cell_range(mn, mx);
+        let [nx, ny, _] = self.dims;
+        for iz in z0..=z1 {
+            for iy in y0..=y1 {
+                for ix in x0..=x1 {
+                    for &idx in &self.cells[(iz * ny + iy) * nx + ix] {
+                        if visited[idx] == s {
+                            continue;
+                        }
+                        visited[idx] = s;
+                        if f(idx) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn domains_have_overlapping_tets(
     nodes: &[[f64; 3]],
     tets: &[[u32; 4]],
@@ -1106,77 +1219,361 @@ fn domains_have_overlapping_tets(
         return false;
     }
 
-    // Build a 3D uniform spatial grid over the shared AABB overlap region to avoid O(Na * Nb) scans.
-    let extent = (ov_max - ov_min).max(DVec3::splat(eps.max(1e-12)));
-    let max_ext = extent.max_element();
-    let base_n = (fb.len() as f64 / 4.0).cbrt().ceil().clamp(2.0, 32.0);
-    let nx = ((extent.x / max_ext) * base_n).ceil().clamp(1.0, 32.0) as usize;
-    let ny = ((extent.y / max_ext) * base_n).ceil().clamp(1.0, 32.0) as usize;
-    let nz = ((extent.z / max_ext) * base_n).ceil().clamp(1.0, 32.0) as usize;
-    let cell_range = |mn: DVec3, mx: DVec3| -> ((usize, usize), (usize, usize), (usize, usize)) {
-        let axis_rng = |lo: f64, hi: f64, origin: f64, span: f64, n: usize| -> (usize, usize) {
-            let c0 = (((lo - origin) / span) * n as f64).floor() as isize;
-            let c1 = (((hi - origin) / span) * n as f64).floor() as isize;
-            (
-                c0.clamp(0, n as isize - 1) as usize,
-                c1.clamp(0, n as isize - 1) as usize,
-            )
-        };
-        (
-            axis_rng(mn.x, mx.x, ov_min.x, extent.x, nx),
-            axis_rng(mn.y, mx.y, ov_min.y, extent.y, ny),
-            axis_rng(mn.z, mx.z, ov_min.z, extent.z, nz),
-        )
-    };
-
-    let mut grid: Vec<Vec<usize>> = vec![Vec::new(); nx * ny * nz];
+    let mut grid = UniformGrid3D::new(ov_min, ov_max, fb.len(), 32);
     for (idx, &(_, mnb, mxb)) in fb.iter().enumerate() {
-        let ((x0, x1), (y0, y1), (z0, z1)) = cell_range(mnb, mxb);
-        for iz in z0..=z1 {
-            for iy in y0..=y1 {
-                for ix in x0..=x1 {
-                    grid[(iz * ny + iy) * nx + ix].push(idx);
-                }
-            }
-        }
+        grid.insert(mnb, mxb, idx);
     }
-
     let mut visited = vec![0u32; fb.len()];
     let mut stamp = 0u32;
+    let mut found = false;
     for &(pa, mna, mxa) in &fa {
-        stamp = stamp.wrapping_add(1);
-        if stamp == 0 {
-            visited.fill(0);
-            stamp = 1;
-        }
-        let ((x0, x1), (y0, y1), (z0, z1)) = cell_range(mna, mxa);
-        for iz in z0..=z1 {
-            for iy in y0..=y1 {
-                for ix in x0..=x1 {
-                    for &idx in &grid[(iz * ny + iy) * nx + ix] {
-                        if visited[idx] == stamp {
-                            continue;
-                        }
-                        visited[idx] = stamp;
-                        let (pb, mnb, mxb) = fb[idx];
-                        if mxa.x <= mnb.x + eps
-                            || mxb.x <= mna.x + eps
-                            || mxa.y <= mnb.y + eps
-                            || mxb.y <= mna.y + eps
-                            || mxa.z <= mnb.z + eps
-                            || mxb.z <= mna.z + eps
-                        {
-                            continue;
-                        }
-                        if tets_strictly_overlap(pa, pb, eps) {
-                            return true;
-                        }
-                    }
-                }
+        grid.query_unique(mna, mxa, &mut visited, &mut stamp, |idx| {
+            let (pb, mnb, mxb) = fb[idx];
+            if mxa.x <= mnb.x + eps
+                || mxb.x <= mna.x + eps
+                || mxa.y <= mnb.y + eps
+                || mxb.y <= mna.y + eps
+                || mxa.z <= mnb.z + eps
+                || mxb.z <= mna.z + eps
+            {
+                return false;
             }
+            if tets_strictly_overlap(pa, pb, eps) {
+                found = true;
+                return true;
+            }
+            false
+        });
+        if found {
+            return true;
         }
     }
     false
+}
+
+/// Compute barycentric coordinates `[u, v, w]` of point `p` projected onto triangle `(a, b, c)`.
+pub(crate) fn triangle_barycentric(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> Option<[f64; 3]> {
+    let ab = b - a;
+    let ac = c - a;
+    let ab2 = ab.length_squared();
+    let ac2 = ac.length_squared();
+    if ab2 == 0.0 || ac2 == 0.0 {
+        return None;
+    }
+    let n = ab.cross(ac);
+    let area2_sq = n.length_squared();
+    if area2_sq <= 1e-18 * ab2 * ac2 {
+        return None;
+    }
+    let area2 = area2_sq.sqrt();
+    let unit_n = n / area2;
+    let q = p - unit_n * (p - a).dot(unit_n);
+    let u = (b - q).cross(c - q).dot(unit_n) / area2;
+    let v = (c - q).cross(a - q).dot(unit_n) / area2;
+    let w = 1.0 - u - v;
+    if u >= -1e-4 && v >= -1e-4 && w >= -1e-4 {
+        let u = u.max(0.0);
+        let v = v.max(0.0);
+        let w = w.max(0.0);
+        let s = u + v + w;
+        if s > 0.0 {
+            return Some([u / s, v / s, w / s]);
+        }
+    }
+    None
+}
+
+/// Compute the 2D Sutherland-Hodgman overlap polygon of two nearly coplanar triangles `a` and `b`
+/// in 3D space. Returns `Some(polygon_3d)` only when the intersection has strictly positive area
+/// (excluding edge-only or vertex-only touches) and every vertex of the overlap lies within `tol`
+/// of both triangle planes.
+pub(crate) fn coplanar_triangle_overlap(a: [DVec3; 3], b: [DVec3; 3], tol: f64) -> Option<Vec<DVec3>> {
+    let ea1 = a[1] - a[0];
+    let ea2 = a[2] - a[0];
+    let na_raw = ea1.cross(ea2);
+    let na2 = na_raw.length_squared();
+    let scale_a = ea1.length_squared() * ea2.length_squared();
+    if scale_a == 0.0 || na2 <= 1e-18 * scale_a {
+        return None;
+    }
+    let area_a2 = na2.sqrt();
+    let na = na_raw / area_a2;
+
+    let eb1 = b[1] - b[0];
+    let eb2 = b[2] - b[0];
+    let nb_raw = eb1.cross(eb2);
+    let nb2 = nb_raw.length_squared();
+    let scale_b = eb1.length_squared() * eb2.length_squared();
+    if scale_b == 0.0 || nb2 <= 1e-18 * scale_b {
+        return None;
+    }
+    let area_b2 = nb2.sqrt();
+    let nb = nb_raw / area_b2;
+
+    // Quick plane rejection: if all vertices of b lie strictly on one side of plane a beyond tol.
+    let db0 = (b[0] - a[0]).dot(na);
+    let db1 = (b[1] - a[0]).dot(na);
+    let db2 = (b[2] - a[0]).dot(na);
+    if (db0 > tol && db1 > tol && db2 > tol) || (db0 < -tol && db1 < -tol && db2 < -tol) {
+        return None;
+    }
+
+    // Orthonormal 2D basis in plane a.
+    let t1 = ea1.normalize();
+    let t2 = na.cross(t1);
+    let to_2d = |p: DVec3| -> [f64; 2] {
+        let d = p - a[0];
+        [d.dot(t1), d.dot(t2)]
+    };
+
+    let mut poly: Vec<[f64; 2]> = b.iter().map(|&p| to_2d(p)).collect();
+    // Ensure triangle b's 2D projection is counter-clockwise; triangle a is CCW in (t1, t2) since t1 x t2 = na.
+    let tri_a2 = [to_2d(a[0]), to_2d(a[1]), to_2d(a[2])];
+    let cross2 = |o: [f64; 2], p: [f64; 2], q: [f64; 2]| -> f64 {
+        (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+    };
+    if cross2(poly[0], poly[1], poly[2]) < 0.0 {
+        poly.reverse();
+    }
+
+    // Clip `poly` against the 3 directed half-planes of `tri_a2` using scale-relative slack.
+    let clip_eps = 1e-12 * area_a2;
+    let denom_eps = 1e-30 * area_a2;
+    for e in 0..3 {
+        let p0 = tri_a2[e];
+        let p1 = tri_a2[(e + 1) % 3];
+        if poly.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(poly.len() + 1);
+        let mut prev = *poly.last().unwrap();
+        let mut prev_d = cross2(p0, p1, prev);
+        for &curr in &poly {
+            let curr_d = cross2(p0, p1, curr);
+            let prev_in = prev_d >= -clip_eps;
+            let curr_in = curr_d >= -clip_eps;
+            if curr_in != prev_in {
+                let denom = prev_d - curr_d;
+                if denom.abs() > denom_eps {
+                    let t = (prev_d / denom).clamp(0.0, 1.0);
+                    out.push([prev[0] + t * (curr[0] - prev[0]), prev[1] + t * (curr[1] - prev[1])]);
+                }
+            }
+            if curr_in {
+                out.push(curr);
+            }
+            prev = curr;
+            prev_d = curr_d;
+        }
+        poly = out;
+    }
+    if poly.len() < 3 {
+        return None;
+    }
+
+    // Compute 2D overlap area; require strictly positive area to reject edge/vertex-only touches.
+    let mut area2 = 0.0f64;
+    for k in 1..(poly.len() - 1) {
+        area2 += cross2(poly[0], poly[k], poly[k + 1]);
+    }
+    let min_area2 = 1e-10 * area_a2.min(area_b2);
+    if area2.abs() <= min_area2 {
+        return None;
+    }
+
+    // Map back to 3D on plane a and verify every overlap vertex lies within `tol` of plane b as well.
+    let mut poly_3d = Vec::with_capacity(poly.len());
+    for [u, v] in poly {
+        let pt = a[0] + t1 * u + t2 * v;
+        if (pt - b[0]).dot(nb).abs() > tol {
+            return None;
+        }
+        poly_3d.push(pt);
+    }
+    Some(poly_3d)
+}
+
+/// Compute true winding-independent outward unit normals for every boundary face using the
+/// opposite vertex of its parent tetrahedron.
+pub(crate) fn boundary_face_outward_normals(
+    nodes: &[[f64; 3]],
+    tets: &[[u32; 4]],
+    boundary_faces: &[BoundaryFace],
+) -> Vec<Option<DVec3>> {
+    let mut face_opp: HashMap<[u32; 3], DVec3> = HashMap::with_capacity(tets.len() * 2);
+    const TET_FACES: [([usize; 3], usize); 4] = [
+        ([0, 1, 2], 3),
+        ([0, 1, 3], 2),
+        ([0, 2, 3], 1),
+        ([1, 2, 3], 0),
+    ];
+    for tet in tets {
+        for (f, opp) in TET_FACES {
+            let mut key = [tet[f[0]], tet[f[1]], tet[f[2]]];
+            key.sort_unstable();
+            face_opp
+                .entry(key)
+                .or_insert_with(|| DVec3::from_array(nodes[tet[opp] as usize]));
+        }
+    }
+    boundary_faces
+        .iter()
+        .map(|f| {
+            let p0 = DVec3::from_array(nodes[f.tri[0] as usize]);
+            let p1 = DVec3::from_array(nodes[f.tri[1] as usize]);
+            let p2 = DVec3::from_array(nodes[f.tri[2] as usize]);
+            let e1 = p1 - p0;
+            let e2 = p2 - p0;
+            let n = e1.cross(e2);
+            let len2 = n.length_squared();
+            let scale2 = e1.length_squared() * e2.length_squared();
+            if scale2 == 0.0 || len2 <= 1e-18 * scale2 {
+                return None;
+            }
+            let mut outward = n / len2.sqrt();
+            let mut key = f.tri;
+            key.sort_unstable();
+            if let Some(&opp) = face_opp.get(&key) {
+                if (opp - p0).dot(outward) > 0.0 {
+                    outward = -outward;
+                }
+            }
+            Some(outward)
+        })
+        .collect()
+}
+
+/// Automatically detect touching-interface Identity Pairs between distinct domains under FormAssembly.
+/// Uses true outward normals (derived from parent tetrahedra), a 3D uniform spatial grid, and exact
+/// 2D triangle-triangle overlap clipping so narrow partial-face strips are caught while edge-only
+/// touches and positive clearances (> `tol`) are excluded.
+fn detect_identity_pairs(
+    nodes: &[[f64; 3]],
+    tets: &[[u32; 4]],
+    boundary_faces: &[BoundaryFace],
+    features: &[ResolvedFeature],
+    existing: &[IdentityPair],
+    default_enabled: bool,
+    tol: f64,
+) -> Vec<IdentityPair> {
+    let normals = boundary_face_outward_normals(nodes, tets, boundary_faces);
+
+    struct FaceRec {
+        pts: [DVec3; 3],
+        outward: DVec3,
+        boundary_id: u32,
+        mn: DVec3,
+        mx: DVec3,
+    }
+
+    let mut per_dom: Vec<Vec<FaceRec>> = (0..features.len()).map(|_| Vec::new()).collect();
+    for (f, opt_n) in boundary_faces.iter().zip(normals) {
+        let Some(outward) = opt_n else {
+            continue;
+        };
+        let dom = f.domain as usize;
+        if dom >= features.len() {
+            continue;
+        }
+        let p0 = DVec3::from_array(nodes[f.tri[0] as usize]);
+        let p1 = DVec3::from_array(nodes[f.tri[1] as usize]);
+        let p2 = DVec3::from_array(nodes[f.tri[2] as usize]);
+        per_dom[dom].push(FaceRec {
+            pts: [p0, p1, p2],
+            outward,
+            boundary_id: f.boundary_id,
+            mn: p0.min(p1).min(p2),
+            mx: p0.max(p1).max(p2),
+        });
+    }
+
+    let mut pairs = Vec::new();
+    let mut next_id = 1u32;
+    let pad = DVec3::splat(tol);
+
+    for i in 0..features.len() {
+        if per_dom[i].is_empty() {
+            continue;
+        }
+        for j in (i + 1)..features.len() {
+            if per_dom[j].is_empty() {
+                continue;
+            }
+            let c_min = (features[i].bbox.min - pad).max(features[j].bbox.min - pad);
+            let c_max = (features[i].bbox.max + pad).min(features[j].bbox.max + pad);
+            if c_max.x < c_min.x || c_max.y < c_min.y || c_max.z < c_min.z {
+                continue;
+            }
+            let in_box = |mn: DVec3, mx: DVec3| -> bool {
+                mx.x >= c_min.x
+                    && mn.x <= c_max.x
+                    && mx.y >= c_min.y
+                    && mn.y <= c_max.y
+                    && mx.z >= c_min.z
+                    && mn.z <= c_max.z
+            };
+            let fi: Vec<&FaceRec> = per_dom[i].iter().filter(|f| in_box(f.mn, f.mx)).collect();
+            let fj: Vec<&FaceRec> = per_dom[j].iter().filter(|f| in_box(f.mn, f.mx)).collect();
+            if fi.is_empty() || fj.is_empty() {
+                continue;
+            }
+
+            let mut grid = UniformGrid3D::new(c_min, c_max, fj.len(), 24);
+            for (ti, t) in fj.iter().enumerate() {
+                grid.insert(t.mn - pad, t.mx + pad, ti);
+            }
+            let mut visited = vec![0u32; fj.len()];
+            let mut stamp = 0u32;
+            let mut src_set: HashSet<u32> = HashSet::new();
+            let mut dst_set: HashSet<u32> = HashSet::new();
+
+            for q in &fi {
+                grid.query_unique(q.mn - pad, q.mx + pad, &mut visited, &mut stamp, |ti| {
+                    let t = fj[ti];
+                    if q.outward.dot(t.outward) > -0.7 {
+                        return false;
+                    }
+                    if coplanar_triangle_overlap(q.pts, t.pts, tol).is_some() {
+                        src_set.insert(q.boundary_id);
+                        dst_set.insert(t.boundary_id);
+                    }
+                    false
+                });
+            }
+
+            if !src_set.is_empty() && !dst_set.is_empty() {
+                let mut source_boundaries: Vec<u32> = src_set.into_iter().collect();
+                let mut destination_boundaries: Vec<u32> = dst_set.into_iter().collect();
+                source_boundaries.sort_unstable();
+                destination_boundaries.sort_unstable();
+                let key = format!("{i}|{j}");
+                let (enabled, name) = existing
+                    .iter()
+                    .find(|o| (!o.key.is_empty() && o.key == key) || (o.domain_a == i && o.domain_b == j))
+                    .map(|o| {
+                        let nm = if o.name.trim().is_empty() {
+                            format!("一致对 {next_id} (ap{next_id})")
+                        } else {
+                            o.name.clone()
+                        };
+                        (o.enabled, nm)
+                    })
+                    .unwrap_or_else(|| (default_enabled, format!("一致对 {next_id} (ap{next_id})")));
+                pairs.push(IdentityPair {
+                    id: next_id,
+                    name,
+                    enabled,
+                    domain_a: i,
+                    domain_b: j,
+                    source_boundaries,
+                    destination_boundaries,
+                    key,
+                });
+                next_id += 1;
+            }
+        }
+    }
+    pairs
 }
 
 /// Returns true only when two bounding boxes touch on *exactly one* axis (within `tol`)
@@ -1858,5 +2255,114 @@ mod tests {
         v.as_object_mut().unwrap().remove("geometry_finalization");
         let legacy = Project::from_json(&v.to_string()).unwrap();
         assert_eq!(legacy.geometry_finalization, GeometryFinalization::FormAssembly);
+    }
+
+    #[test]
+    fn form_assembly_detects_identity_pair_and_gap_produces_none() {
+        use crate::model::{GeometryFeature, GeometryFinalization, GeometryKind};
+        let make_pair_project = |fin: GeometryFinalization, gap: f64| {
+            let mut p = Project::demo();
+            p.geometry = vec![
+                GeometryFeature {
+                    name: "左块".into(),
+                    material: 0,
+                    kind: GeometryKind::Box {
+                        width: "0.05".into(),
+                        depth: "0.04".into(),
+                        height: "0.04".into(),
+                    },
+                    position: ["0.0".into(), "0.0".into(), "0.0".into()],
+                },
+                GeometryFeature {
+                    name: "右块".into(),
+                    material: 0,
+                    kind: GeometryKind::Box {
+                        width: "0.05".into(),
+                        depth: "0.04".into(),
+                        height: "0.04".into(),
+                    },
+                    position: [format!("{}", 0.05 + gap), "0.0".into(), "0.0".into()],
+                },
+            ];
+            p.geometry_finalization = fin;
+            p.mesh.preset = MeshPreset::Coarser;
+            p
+        };
+
+        // Touching blocks under FormAssembly -> 1 identity pair on the +X (bin 1 -> id 2) / -X (bin 0 -> id 7) interface.
+        let p_asm = make_pair_project(GeometryFinalization::FormAssembly, 0.0);
+        let m_asm = generate_mesh(&p_asm, &p_asm.param_map()).unwrap();
+        assert_eq!(m_asm.identity_pairs.len(), 1, "expected 1 identity pair for touching assembly blocks");
+        let pair = &m_asm.identity_pairs[0];
+        assert!(pair.enabled);
+        assert_eq!(pair.domain_a, 0);
+        assert_eq!(pair.domain_b, 1);
+        assert_eq!(pair.source_boundaries, vec![2]);
+        assert_eq!(pair.destination_boundaries, vec![7]);
+
+        // Separated blocks (gap > 0) -> 0 identity pairs.
+        let p_gap = make_pair_project(GeometryFinalization::FormAssembly, 0.01);
+        let m_gap = generate_mesh(&p_gap, &p_gap.param_map()).unwrap();
+        assert!(m_gap.identity_pairs.is_empty(), "separated blocks must not create an identity pair");
+
+        // Touching blocks under FormUnion -> 0 identity pairs (already conformally welded).
+        let p_union = make_pair_project(GeometryFinalization::FormUnion, 0.0);
+        let m_union = generate_mesh(&p_union, &p_union.param_map()).unwrap();
+        assert!(m_union.identity_pairs.is_empty(), "FormUnion should not emit identity pairs");
+    }
+
+    #[test]
+    fn form_assembly_narrow_strip_small_gap_and_legacy_defaults() {
+        use crate::model::{GeometryFeature, GeometryFinalization, GeometryKind};
+        // 1. Narrow partial-face contact strip (0.001 x 0.001 m) where neither side's centroid lands inside:
+        let mut p_strip = Project::demo();
+        p_strip.geometry_finalization = GeometryFinalization::FormAssembly;
+        p_strip.mesh.preset = MeshPreset::Coarser;
+        p_strip.geometry = vec![
+            GeometryFeature {
+                name: "A".into(),
+                material: 0,
+                kind: GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+                position: ["0.0".into(), "0.0".into(), "0.0".into()],
+            },
+            GeometryFeature {
+                name: "B".into(),
+                material: 0,
+                kind: GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+                position: ["0.05".into(), "0.039".into(), "0.039".into()],
+            },
+        ];
+        let m_strip = generate_mesh(&p_strip, &p_strip.param_map()).unwrap();
+        assert_eq!(m_strip.identity_pairs.len(), 1, "narrow positive-area contact strip must be detected");
+        assert!(m_strip.identity_pairs[0].enabled);
+
+        // 2. Small positive clearance (1e-5 m) between 0.1 m cubes under Coarser must NOT couple:
+        let mut p_gap = Project::demo();
+        p_gap.geometry_finalization = GeometryFinalization::FormAssembly;
+        p_gap.mesh.preset = MeshPreset::Coarser;
+        p_gap.geometry = vec![
+            GeometryFeature {
+                name: "A".into(),
+                material: 0,
+                kind: GeometryKind::Box { width: "0.1".into(), depth: "0.1".into(), height: "0.1".into() },
+                position: ["0.0".into(), "0.0".into(), "0.0".into()],
+            },
+            GeometryFeature {
+                name: "B".into(),
+                material: 0,
+                kind: GeometryKind::Box { width: "0.1".into(), depth: "0.1".into(), height: "0.1".into() },
+                position: ["0.10001".into(), "0.0".into(), "0.0".into()],
+            },
+        ];
+        let m_gap = generate_mesh(&p_gap, &p_gap.param_map()).unwrap();
+        assert!(m_gap.identity_pairs.is_empty(), "1e-5 m positive gap must not create an identity pair");
+
+        // 3. Legacy FormAssembly project (identity_pairs_initialized = false) defaults pairs to disabled:
+        let mut p_legacy = p_strip.clone();
+        p_legacy.identity_pairs_initialized = false;
+        let m_legacy = generate_mesh(&p_legacy, &p_legacy.param_map()).unwrap();
+        assert_eq!(m_legacy.identity_pairs.len(), 1);
+        assert!(!m_legacy.identity_pairs[0].enabled, "legacy FormAssembly project must keep pairs disabled by default");
+        assert!(p_legacy.active_identity_pairs(&m_legacy.identity_pairs).is_empty());
     }
 }
