@@ -1790,9 +1790,20 @@ impl WorkbenchApp {
         let label = ["X", "Y", "Z"][axis];
         fn mirror_feature_axis(feat: &mut GeometryFeature, axis: usize) {
             feat.position[axis] = format!("-({})", feat.position[axis]);
-            if let GeometryKind::Boolean { a, b, .. } = &mut feat.kind {
-                mirror_feature_axis(a, axis);
-                mirror_feature_axis(b, axis);
+            match &mut feat.kind {
+                GeometryKind::Boolean { a, b, .. } => {
+                    mirror_feature_axis(a, axis);
+                    mirror_feature_axis(b, axis);
+                }
+                GeometryKind::Imported { triangles, .. } => {
+                    for tri in triangles.iter_mut() {
+                        for v in tri.iter_mut() {
+                            v[axis] = -v[axis];
+                        }
+                        tri.swap(1, 2);
+                    }
+                }
+                _ => {}
             }
         }
         let mut copy = base.clone();

@@ -417,32 +417,45 @@ fn resolve_single_feature(
         color: DOMAIN_COLORS[idx % DOMAIN_COLORS.len()],
         bbox,
     };
-    if matches!(resolved.shape, Shape::Boolean { op: BooleanOp::Intersection, .. }) && !boolean_has_volume(&resolved) {
-        return Err(format!("[{}] 交集为空：两个几何体实际形状无重叠体积", resolved.name));
+    if let Shape::Boolean { op: BooleanOp::Intersection, a, b } = &resolved.shape {
+        if shapes_provably_disjoint(a, b) {
+            return Err(format!("[{}] 交集为空：两个几何体实际形状无重叠体积", resolved.name));
+        }
     }
     Ok(resolved)
 }
 
-/// Sample a coarse grid inside `feat.bbox` to verify a Boolean solid has non-empty volume.
-fn boolean_has_volume(feat: &ResolvedFeature) -> bool {
-    let ext = feat.bbox.extents();
-    if ext.x <= 1e-12 || ext.y <= 1e-12 || ext.z <= 1e-12 {
-        return false;
+/// Conservative analytic disjointness check: returns `true` only when `a` and `b`
+/// are mathematically guaranteed to have zero intersection volume (never false-positives on thin regions).
+fn shapes_provably_disjoint(a: &ResolvedFeature, b: &ResolvedFeature) -> bool {
+    const EPS: f64 = 1e-12;
+    if a.bbox.max.x <= b.bbox.min.x + EPS
+        || b.bbox.max.x <= a.bbox.min.x + EPS
+        || a.bbox.max.y <= b.bbox.min.y + EPS
+        || b.bbox.max.y <= a.bbox.min.y + EPS
+        || a.bbox.max.z <= b.bbox.min.z + EPS
+        || b.bbox.max.z <= a.bbox.min.z + EPS
+    {
+        return true;
     }
-    const N: usize = 10;
-    let step = ext / N as f64;
-    for k in 0..N {
-        for j in 0..N {
-            for i in 0..N {
-                let p = feat.bbox.min
-                    + DVec3::new((i as f64 + 0.5) * step.x, (j as f64 + 0.5) * step.y, (k as f64 + 0.5) * step.z);
-                if shape_contains_point(feat, p) {
-                    return true;
-                }
-            }
+    match (&a.shape, &b.shape) {
+        (Shape::Sphere { radius: r1 }, Shape::Sphere { radius: r2 }) => {
+            (a.center - b.center).length() >= r1 + r2 - EPS
         }
+        (Shape::Cylinder { radius: r1, .. }, Shape::Cylinder { radius: r2, .. }) => {
+            let dxy = DVec3::new(a.center.x - b.center.x, a.center.y - b.center.y, 0.0).length();
+            dxy >= r1 + r2 - EPS
+        }
+        (Shape::Box { .. }, Shape::Sphere { radius }) => {
+            let closest = b.center.clamp(a.bbox.min, a.bbox.max);
+            (b.center - closest).length() >= radius - EPS
+        }
+        (Shape::Sphere { radius }, Shape::Box { .. }) => {
+            let closest = a.center.clamp(b.bbox.min, b.bbox.max);
+            (a.center - closest).length() >= radius - EPS
+        }
+        _ => false,
     }
-    false
 }
 
 /// Resolve and validate a single candidate geometry feature before mutating a project.
@@ -451,11 +464,7 @@ pub fn validate_feature(
     params: &HashMap<String, f64>,
     material_count: usize,
 ) -> Result<ResolvedFeature, String> {
-    let resolved = resolve_single_feature(feat, 0, DVec3::ZERO, params, material_count)?;
-    if matches!(resolved.shape, Shape::Boolean { .. }) && !boolean_has_volume(&resolved) {
-        return Err(format!("[{}] 布尔运算结果体积为空，请检查两个几何体的位置与尺寸", resolved.name));
-    }
-    Ok(resolved)
+    resolve_single_feature(feat, 0, DVec3::ZERO, params, material_count)
 }
 
 /// Evaluate and validate all geometry features against the current parameters.

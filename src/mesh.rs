@@ -540,6 +540,12 @@ fn build_conforming_box_grid(features: &[ResolvedFeature], h: f64) -> Option<Con
     let xs = subdivide_planes(px, h, tol, 40);
     let ys = subdivide_planes(py, h, tol, 40);
     let zs = subdivide_planes(pz, h, tol, 24);
+    let cells = xs.len().saturating_sub(1)
+        .saturating_mul(ys.len().saturating_sub(1))
+        .saturating_mul(zs.len().saturating_sub(1));
+    if cells == 0 || cells > 60_000 {
+        return None;
+    }
     Some(ConformingBoxGrid { xs, ys, zs, tol })
 }
 
@@ -1007,26 +1013,41 @@ fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
     Ok(())
 }
 
-fn bboxes_share_contact_face(a: Bounds, b: Bounds, tol: f64) -> bool {
-    let ox = a.max.x.min(b.max.x) - a.min.x.max(b.min.x);
-    let oy = a.max.y.min(b.max.y) - a.min.y.max(b.min.y);
-    let oz = a.max.z.min(b.max.z) - a.min.z.max(b.min.z);
-    if ox < -tol || oy < -tol || oz < -tol {
-        return false;
+/// Returns true only when two bounding boxes touch on *exactly one* axis (within `tol`)
+/// while overlapping with positive area on the other two axes (true planar face contact).
+fn bboxes_touch_on_plane(a: Bounds, b: Bounds, tol: f64) -> Option<(usize, f64)> {
+    let min_a = [a.min.x, a.min.y, a.min.z];
+    let max_a = [a.max.x, a.max.y, a.max.z];
+    let min_b = [b.min.x, b.min.y, b.min.z];
+    let max_b = [b.max.x, b.max.y, b.max.z];
+    let ov = [
+        max_a[0].min(max_b[0]) - min_a[0].max(min_b[0]),
+        max_a[1].min(max_b[1]) - min_a[1].max(min_b[1]),
+        max_a[2].min(max_b[2]) - min_a[2].max(min_b[2]),
+    ];
+    for axis in 0..3 {
+        let other1 = (axis + 1) % 3;
+        let other2 = (axis + 2) % 3;
+        if ov[axis].abs() <= tol && ov[other1] > tol && ov[other2] > tol {
+            let plane = if (max_a[axis] - min_b[axis]).abs() <= tol {
+                0.5 * (max_a[axis] + min_b[axis])
+            } else {
+                0.5 * (min_a[axis] + max_b[axis])
+            };
+            return Some((axis, plane));
+        }
     }
-    // At least two axes must have positive overlap (> tol) while the third touches or overlaps.
-    let pos_axes = (ox > tol) as u8 + (oy > tol) as u8 + (oz > tol) as u8;
-    pos_axes >= 2
+    None
 }
 
-/// COMSOL "形成联合体" finalization: weld coincident nodes *across distinct domains* within `tol`
-/// and remove opposite-facing internal interface triangles shared by touching domains.
+/// COMSOL "形成联合体" finalization: weld coincident nodes *across distinct domains* within `tol`,
+/// deduplicate identical tetrahedra, remove internal interface triangles via tet-face incidence
+/// (winding-independent), and reject non-conforming planar contacts.
 fn weld_shared_nodes_and_interfaces(
     b: &mut MeshBuilder,
     features: &[ResolvedFeature],
     tol: f64,
 ) -> Result<(), String> {
-    // Map each pre-weld node index to its owning domain so we never weld intra-domain nodes.
     let mut orig_domain = vec![u32::MAX; b.nodes.len()];
     for d in &b.domains {
         let start = d.node_offset as usize;
@@ -1042,7 +1063,6 @@ fn weld_shared_nodes_and_interfaces(
     let mut new_nodes: Vec<[f64; 3]> = Vec::with_capacity(b.nodes.len());
     let mut canon_domains: Vec<Vec<u32>> = Vec::with_capacity(b.nodes.len());
     let mut remap: Vec<u32> = Vec::with_capacity(b.nodes.len());
-    let mut welded_pairs: HashSet<(u32, u32)> = HashSet::new();
 
     for (idx, &p) in b.nodes.iter().enumerate() {
         let dom = orig_domain[idx];
@@ -1055,7 +1075,6 @@ fn weld_shared_nodes_and_interfaces(
                 for dx in -1..=1 {
                     if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
                         for &cand in bucket {
-                            // Never merge two nodes from the same domain (prevents thin-domain collapse).
                             if canon_domains[cand as usize].contains(&dom) {
                                 continue;
                             }
@@ -1072,10 +1091,6 @@ fn weld_shared_nodes_and_interfaces(
         }
         let id = match found {
             Some(existing) => {
-                for &other_dom in &canon_domains[existing as usize] {
-                    let pair = if dom < other_dom { (dom, other_dom) } else { (other_dom, dom) };
-                    welded_pairs.insert(pair);
-                }
                 canon_domains[existing as usize].push(dom);
                 existing
             }
@@ -1090,113 +1105,101 @@ fn weld_shared_nodes_and_interfaces(
         remap.push(id);
     }
 
-    // Verify touching domain pairs actually achieved shared nodes.
+    if new_nodes.len() < b.nodes.len() {
+        b.nodes = new_nodes;
+        // Remap and deduplicate identical tetrahedra (prevents double-counting overlapping identical solids).
+        let mut seen_tets: HashSet<[u32; 4]> = HashSet::with_capacity(b.tets.len());
+        let mut new_tets = Vec::with_capacity(b.tets.len());
+        let mut new_tet_dom = Vec::with_capacity(b.tet_domain.len());
+        for (mut tet, dom) in b.tets.drain(..).zip(b.tet_domain.drain(..)) {
+            for v in &mut tet {
+                *v = remap[*v as usize];
+            }
+            let mut key = tet;
+            key.sort_unstable();
+            if seen_tets.insert(key) {
+                new_tets.push(tet);
+                new_tet_dom.push(dom);
+            }
+        }
+        b.tets = new_tets;
+        b.tet_domain = new_tet_dom;
+
+        // Count how many surviving tetrahedra share each triangle face (winding-independent).
+        let mut tet_face_count: HashMap<[u32; 3], u8> = HashMap::with_capacity(b.tets.len() * 2);
+        for tet in &b.tets {
+            for tri in [
+                [tet[0], tet[1], tet[2]],
+                [tet[0], tet[1], tet[3]],
+                [tet[0], tet[2], tet[3]],
+                [tet[1], tet[2], tet[3]],
+            ] {
+                let mut key = tri;
+                key.sort_unstable();
+                let e = tet_face_count.entry(key).or_insert(0);
+                *e = e.saturating_add(1);
+            }
+        }
+
+        // Keep each exterior boundary face (incident to exactly 1 surviving tet) at most once.
+        let mut seen_ext: HashSet<[u32; 3]> = HashSet::with_capacity(b.boundary_faces.len());
+        b.boundary_faces.retain_mut(|face| {
+            for v in &mut face.tri {
+                *v = remap[*v as usize];
+            }
+            let mut key = face.tri;
+            key.sort_unstable();
+            tet_face_count.get(&key).copied().unwrap_or(0) == 1 && seen_ext.insert(key)
+        });
+
+        // Refresh per-domain explicit sorted node lists after node welding.
+        let mut dom_nodes: Vec<Vec<u32>> = vec![Vec::new(); b.domains.len()];
+        for (tet, &dom) in b.tets.iter().zip(&b.tet_domain) {
+            if let Some(list) = dom_nodes.get_mut(dom as usize) {
+                list.extend(tet.iter().copied());
+            }
+        }
+        for (d, mut list) in b.domains.iter_mut().zip(dom_nodes) {
+            list.sort_unstable();
+            list.dedup();
+            d.node_offset = list.first().copied().unwrap_or(0);
+            d.node_count = list.len() as u32;
+            d.nodes = list;
+        }
+    }
+
+    // Verify no planar-touching domain pair still has unmatched exterior contact faces
+    // lying on the contact plane inside the neighbor solid (catches 0-node AND single-node partial matches).
     for i in 0..features.len() {
         for j in (i + 1)..features.len() {
-            if bboxes_share_contact_face(features[i].bbox, features[j].bbox, tol)
-                && !welded_pairs.contains(&(i as u32, j as u32))
-            {
+            let Some((axis, plane)) = bboxes_touch_on_plane(features[i].bbox, features[j].bbox, tol) else {
+                continue;
+            };
+            let has_unmatched_contact = b.boundary_faces.iter().any(|face| {
+                let (other_idx, ok) = if face.domain as usize == i {
+                    (j, true)
+                } else if face.domain as usize == j {
+                    (i, true)
+                } else {
+                    (0, false)
+                };
+                if !ok {
+                    return false;
+                }
+                let p0 = DVec3::from_array(b.nodes[face.tri[0] as usize]);
+                let p1 = DVec3::from_array(b.nodes[face.tri[1] as usize]);
+                let p2 = DVec3::from_array(b.nodes[face.tri[2] as usize]);
+                let c = (p0 + p1 + p2) / 3.0;
+                let coord = [c.x, c.y, c.z][axis];
+                (coord - plane).abs() <= tol * 4.0 && shape_contains_point(&features[other_idx], c)
+            });
+            if has_unmatched_contact {
                 return Err(format!(
-                    "形成联合体失败：域 {} ({}) 与域 {} ({}) 的接触面网格不共形，无法焊接共享节点。请先使用布尔并集/组合，或将几何完成方式切换为“形成装配”。",
+                    "形成联合体失败：域 {} ({}) 与域 {} ({}) 的接触面网格不共形，无法完成完整界面焊接。请先使用布尔并集/组合，或将几何完成方式切换为“形成装配”。",
                     i + 1, features[i].name, j + 1, features[j].name
                 ));
             }
         }
-    }
-
-    if new_nodes.len() == b.nodes.len() {
-        return Ok(());
-    }
-
-    b.nodes = new_nodes;
-    for tet in &mut b.tets {
-        for v in tet.iter_mut() {
-            *v = remap[*v as usize];
-        }
-    }
-
-    for face in &mut b.boundary_faces {
-        for v in face.tri.iter_mut() {
-            *v = remap[*v as usize];
-        }
-    }
-
-    // Group boundary faces by sorted vertex triple. Drop opposite-facing cross-domain pairs
-    // (internal welded interfaces), while keeping one copy of same-facing coincident exterior faces.
-    let mut groups: HashMap<[u32; 3], Vec<usize>> = HashMap::with_capacity(b.boundary_faces.len());
-    for (idx, face) in b.boundary_faces.iter().enumerate() {
-        let mut key = face.tri;
-        key.sort_unstable();
-        groups.entry(key).or_default().push(idx);
-    }
-    let mut keep = vec![true; b.boundary_faces.len()];
-    let face_normal = |face: &BoundaryFace, nodes: &[[f64; 3]]| -> DVec3 {
-        let a = DVec3::from_array(nodes[face.tri[0] as usize]);
-        let bb = DVec3::from_array(nodes[face.tri[1] as usize]);
-        let c = DVec3::from_array(nodes[face.tri[2] as usize]);
-        (bb - a).cross(c - a).normalize_or_zero()
-    };
-    for indices in groups.values() {
-        if indices.len() < 2 {
-            continue;
-        }
-        let normals: Vec<DVec3> = indices.iter().map(|&i| face_normal(&b.boundary_faces[i], &b.nodes)).collect();
-        let mut matched = vec![false; indices.len()];
-        // First pass: cancel opposite-facing cross-domain interface pairs.
-        for a in 0..indices.len() {
-            if matched[a] {
-                continue;
-            }
-            for c in (a + 1)..indices.len() {
-                if matched[c] {
-                    continue;
-                }
-                let fa = &b.boundary_faces[indices[a]];
-                let fc = &b.boundary_faces[indices[c]];
-                if fa.domain != fc.domain && normals[a].dot(normals[c]) < -0.5 {
-                    matched[a] = true;
-                    matched[c] = true;
-                    keep[indices[a]] = false;
-                    keep[indices[c]] = false;
-                    break;
-                }
-            }
-        }
-        // Second pass: deduplicate remaining same-facing coincident exterior faces (keep one).
-        for a in 0..indices.len() {
-            if !keep[indices[a]] {
-                continue;
-            }
-            for c in (a + 1)..indices.len() {
-                if !keep[indices[c]] {
-                    continue;
-                }
-                if normals[a].dot(normals[c]) > 0.5 {
-                    keep[indices[c]] = false;
-                }
-            }
-        }
-    }
-    let mut idx = 0usize;
-    b.boundary_faces.retain(|_| {
-        let k = keep[idx];
-        idx += 1;
-        k
-    });
-
-    // Refresh per-domain explicit sorted node lists after node welding.
-    let mut dom_nodes: Vec<Vec<u32>> = vec![Vec::new(); b.domains.len()];
-    for (tet, &dom) in b.tets.iter().zip(&b.tet_domain) {
-        if let Some(list) = dom_nodes.get_mut(dom as usize) {
-            list.extend(tet.iter().copied());
-        }
-    }
-    for (d, mut list) in b.domains.iter_mut().zip(dom_nodes) {
-        list.sort_unstable();
-        list.dedup();
-        d.node_offset = list.first().copied().unwrap_or(0);
-        d.node_count = list.len() as u32;
-        d.nodes = list;
     }
     Ok(())
 }
@@ -1494,6 +1497,62 @@ mod tests {
         p_dup.geometry = vec![b.clone(), b];
         let m_dup = generate_mesh(&p_dup, &p_dup.param_map()).unwrap();
         assert!(!m_dup.boundary_faces.is_empty(), "identical boxes must retain exterior boundary faces");
+        let dup_vol: f64 = m_dup
+            .tets
+            .iter()
+            .map(|tet| {
+                let p0 = m_dup.node_vec(tet[0]);
+                let p1 = m_dup.node_vec(tet[1]);
+                let p2 = m_dup.node_vec(tet[2]);
+                let p3 = m_dup.node_vec(tet[3]);
+                (p1 - p0).dot((p2 - p0).cross(p3 - p0)).abs() / 6.0
+            })
+            .sum();
+        let single_vol = 0.04 * 0.04 * 0.04;
+        assert!(
+            (dup_vol - single_vol).abs() / single_vol < 1e-6,
+            "identical boxes must not double volume: {dup_vol} vs {single_vol}"
+        );
+
+        // 2b. Disjoint diagonal spheres with overlapping AABBs must NOT fail under FormUnion.
+        let mut p_sph = Project::demo();
+        p_sph.mesh.preset = MeshPreset::Coarser;
+        p_sph.geometry_finalization = GeometryFinalization::FormUnion;
+        p_sph.geometry = vec![
+            GeometryFeature {
+                name: "球A".into(),
+                kind: GeometryKind::Sphere { radius: "0.01".into() },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 1,
+            },
+            GeometryFeature {
+                name: "球B".into(),
+                kind: GeometryKind::Sphere { radius: "0.01".into() },
+                position: ["0.015".into(), "0.015".into(), "0".into()],
+                material: 0,
+            },
+        ];
+        assert!(generate_mesh(&p_sph, &p_sph.param_map()).is_ok());
+
+        // 2c. Coaxial touching cylinders with mismatched radii must be rejected under FormUnion.
+        let mut p_cyl = Project::demo();
+        p_cyl.mesh.preset = MeshPreset::Coarser;
+        p_cyl.geometry_finalization = GeometryFinalization::FormUnion;
+        p_cyl.geometry = vec![
+            GeometryFeature {
+                name: "大圆柱".into(),
+                kind: GeometryKind::Cylinder { radius: "0.019".into(), height: "0.06".into() },
+                position: ["0".into(), "0".into(), "-0.03".into()],
+                material: 1,
+            },
+            GeometryFeature {
+                name: "小圆柱".into(),
+                kind: GeometryKind::Cylinder { radius: "0.015".into(), height: "0.06".into() },
+                position: ["0".into(), "0".into(), "0.03".into()],
+                material: 0,
+            },
+        ];
+        assert!(generate_mesh(&p_cyl, &p_cyl.param_map()).is_err());
 
         // 3. Legacy JSON without geometry_finalization deserializes to FormAssembly.
         let mut v: serde_json::Value = serde_json::to_value(Project::demo()).unwrap();
