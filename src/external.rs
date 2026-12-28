@@ -329,9 +329,7 @@ pub(crate) fn wait_child_cancellable(
     outcome
 }
 
-/// Spawn the external CLI solver in a worker thread. Progress and results are
-/// reported through the same `SolverMsg` channel as the internal solver.
-#[allow(clippy::too_many_arguments)]
+/// Parse a JSON progress/result/log line emitted by an external CLI solver.
 fn handle_external_json_line(
     line: &str,
     tx_out: &Sender<SolverMsg>,
@@ -437,6 +435,8 @@ fn resolve_external_result_path(
     }
 }
 
+/// Spawn the external CLI solver in a worker thread. Progress and results are
+/// reported through the same `SolverMsg` channel as the internal solver.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_external_solver(
     command: &str,
