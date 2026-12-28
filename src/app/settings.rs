@@ -9,7 +9,7 @@ use super::*;
 use crate::expr;
 use crate::geometry::{boundary_id, domain_of_boundary};
 use crate::model::{
-    builtin_materials, parse_sweep_values, ClipAxis, ColormapKind, CurrentBc, CurrentBcKind,
+    builtin_materials, parse_sweep_values, ClipAxis, ColormapKind, CurrentBc, CurrentBcKind, SolidBc, SolidBcKind,
     CutLineDef, DatasetDef, DatasetKind, DerivedValueKind, DisplayMode, ElectroBc, ElectroBcKind,
     GeometryKind, HeatBc, HeatBcKind, MaterialDef, MeshPreset, PlotGroupDef, PlotGroupKind,
     PlotQuantity, ProbeDef, StudyKind,
@@ -219,6 +219,7 @@ impl WorkbenchApp {
                             PhysicsKind::Electrostatics => "es",
                             PhysicsKind::ElectricCurrents => "ec",
                             PhysicsKind::JouleHeating => "jh",
+                            PhysicsKind::SolidMechanics => "solid",
                         }
                     ),
                     format!("组件 1 · {}", kind.label()),
@@ -692,6 +693,12 @@ impl WorkbenchApp {
                 r"-\nabla \cdot (\sigma \nabla V) = Q_j,\; \rho C_p \frac{\partial T}{\partial t} - \nabla \cdot (k \nabla T) = Q + \sigma |\nabla V|^2",
                 r"\int_{\Omega} \rho C_p \frac{\partial T}{\partial t} v \,\mathrm{d}\Omega + \int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} (Q + \sigma |\nabla V|^2) v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
             ),
+            (PhysicsKind::SolidMechanics, _) => (
+                "固体力学（线弹性 · 稳态）",
+                "−∇·σ(u) = f,  σ = D(E, ν) : ε(u)    in Ω",
+                r"-\nabla \cdot \boldsymbol{\sigma}(\mathbf{u}) = \mathbf{f},\; \boldsymbol{\sigma} = \mathbf{D}(E,\nu):\boldsymbol{\varepsilon}(\mathbf{u})",
+                r"\int_{\Omega} \boldsymbol{\sigma}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \,\mathrm{d}S",
+            ),
         };
         ui.label(RichText::new(title).size(13.5).strong().color(pal.accent));
         ui.add_space(4.0);
@@ -740,6 +747,11 @@ impl WorkbenchApp {
                             val(&m.sigma, &self.params),
                             val(&m.k, &self.params)
                         ),
+                        PhysicsKind::SolidMechanics => format!(
+                            "E = {}, ν = {}",
+                            val(&m.youngs_modulus, &self.params),
+                            val(&m.poisson_ratio, &self.params)
+                        ),
                     };
                     (m.name.clone(), prop)
                 }
@@ -778,6 +790,14 @@ impl WorkbenchApp {
                     .iter()
                     .find(|c| c.domain == i)
                     .map(|c| format!("Q = {} (+ σ|∇V|²)", val(&c.expression, &self.params))),
+                PhysicsKind::SolidMechanics => self
+                    .project
+                    .physics
+                    .solid
+                    .domain_sources
+                    .iter()
+                    .find(|c| c.domain == i)
+                    .map(|c| format!("f = ({}) N/m³", c.expression)),
             }
             .unwrap_or_else(|| "源项 = 0".to_owned());
             mono(
@@ -812,6 +832,26 @@ impl WorkbenchApp {
                 mono(ui, "    [固体传热 ht]", pal.text_muted);
                 self.render_heat_bc_equations(ui, pal, "      ");
             }
+            PhysicsKind::SolidMechanics => {
+                for b in &self.project.physics.solid.boundaries {
+                    let txt = match b.kind {
+                        SolidBcKind::FixedConstraint => format!("边界 {}: u = (0, 0, 0)（固定约束）", b.boundary),
+                        SolidBcKind::PrescribedDisplacement => format!(
+                            "边界 {}: u = ({}, {}, {})",
+                            b.boundary, b.values[0], b.values[1], b.values[2]
+                        ),
+                        SolidBcKind::BoundaryLoad => format!(
+                            "边界 {}: t = ({}, {}, {}) N/m²",
+                            b.boundary, b.values[0], b.values[1], b.values[2]
+                        ),
+                        SolidBcKind::Roller => format!("边界 {}: u·n = 0（辊支承）", b.boundary),
+                    };
+                    mono(ui, &format!("    {txt}"), pal.text);
+                }
+                if self.project.physics.solid.boundaries.is_empty() {
+                    mono(ui, "    （未显式设置，其余边界默认自由表面）", pal.text_muted);
+                }
+            }
         }
         ui.add_space(8.0);
         mono(ui, "常数", pal.text_muted);
@@ -820,6 +860,7 @@ impl WorkbenchApp {
             PhysicsKind::Electrostatics => mono(ui, "    ε0 = 8.8541878e-12 F/m；εr —— 相对介电常数；ρ —— 体电荷密度 [C/m³]", pal.text_muted),
             PhysicsKind::ElectricCurrents => mono(ui, "    σ —— 材料电导率 [S/m]；Qj —— 体电流源 [A/m³]；J_n —— 向内法向电流密度 [A/m²]", pal.text_muted),
             PhysicsKind::JouleHeating => mono(ui, "    σ —— 电导率 [S/m]；k —— 导热系数 [W/(m·K)]；ρ·Cp —— 体积热容 [J/(m³·K)]；焦耳热源 Q_J = σ|∇V|²", pal.text_muted),
+            PhysicsKind::SolidMechanics => mono(ui, "    E —— 杨氏模量 [Pa]；ν —— 泊松比 [-]；f —— 体积力 [N/m³]；t —— 表面牵引力 [N/m²]", pal.text_muted),
         }
     }
 
@@ -1046,11 +1087,14 @@ impl WorkbenchApp {
                 changed |= expr_field(ui, pal, "比热容 cp", ("mat_cp", i), &mut mat.cp, &params, Some([0.0, 0.0, 0.0]), "J/(kg·K)", 1.0, "");
                 changed |= expr_field(ui, pal, "相对介电 εr", ("mat_eps", i), &mut mat.eps_r, &params, Some([0.0, 0.0, 0.0]), "-", 1.0, "");
                 changed |= expr_field(ui, pal, "电导率 σ", ("mat_sigma", i), &mut mat.sigma, &params, Some([0.0, 0.0, 0.0]), "S/m", 1.0, "");
+                changed |= expr_field(ui, pal, "杨氏模量 E", ("mat_e", i), &mut mat.youngs_modulus, &params, Some([0.0, 0.0, 0.0]), "Pa", 1.0, "");
+                changed |= expr_field(ui, pal, "泊松比 ν", ("mat_nu", i), &mut mat.poisson_ratio, &params, Some([0.0, 0.0, 0.0]), "-", 1.0, "");
                 let active_label = match kind {
                     PhysicsKind::HeatTransfer => "当前接口使用：导热系数 k",
                     PhysicsKind::Electrostatics => "当前接口使用：相对介电常数 εr",
                     PhysicsKind::ElectricCurrents => "当前接口使用：电导率 σ",
                     PhysicsKind::JouleHeating => "当前接口使用：电导率 σ 与导热系数 k",
+                    PhysicsKind::SolidMechanics => "当前接口使用：杨氏模量 E 与泊松比 ν",
                 };
                 ui.label(RichText::new(active_label).size(11.0).color(pal.accent));
             });
@@ -1518,6 +1562,7 @@ impl WorkbenchApp {
                     PhysicsKind::Electrostatics => format!("εr = {}", m.eps_r),
                     PhysicsKind::ElectricCurrents => format!("σ = {}", m.sigma),
                     PhysicsKind::JouleHeating => format!("σ = {}, k = {}", m.sigma, m.k),
+                    PhysicsKind::SolidMechanics => format!("E = {}, ν = {}", m.youngs_modulus, m.poisson_ratio),
                 };
                 ui.label(RichText::new(format!("当前物理场使用: {prop}")).size(11.5).color(pal.text_muted));
             }
@@ -1967,6 +2012,22 @@ impl WorkbenchApp {
                     (parts.join(" | "), true)
                 }
             }
+            PhysicsKind::SolidMechanics => {
+                let mut parts = Vec::new();
+                for b in self.project.physics.solid.boundaries.iter().filter(|b| b.boundary == bid) {
+                    parts.push(match b.kind {
+                        SolidBcKind::FixedConstraint => "固定约束 u=0".to_owned(),
+                        SolidBcKind::PrescribedDisplacement => format!("u=({},{},{})", b.values[0], b.values[1], b.values[2]),
+                        SolidBcKind::BoundaryLoad => format!("t=({},{},{})", b.values[0], b.values[1], b.values[2]),
+                        SolidBcKind::Roller => "辊支承 u·n=0".to_owned(),
+                    });
+                }
+                if parts.is_empty() {
+                    ("默认（自由表面）".to_owned(), false)
+                } else {
+                    (parts.join(" + "), true)
+                }
+            }
         }
     }
 
@@ -1990,6 +2051,9 @@ impl WorkbenchApp {
             if pill_button(ui, pal, "焦耳热耦合", kind == PhysicsKind::JouleHeating, true).clicked() {
                 switch = Some(PhysicsKind::JouleHeating);
             }
+            if pill_button(ui, pal, "固体力学", kind == PhysicsKind::SolidMechanics, true).clicked() {
+                switch = Some(PhysicsKind::SolidMechanics);
+            }
         });
         if let Some(k) = switch {
             if k != kind {
@@ -2005,6 +2069,7 @@ impl WorkbenchApp {
                 PhysicsKind::Electrostatics => "控制方程：−∇·(ε0·εr∇V) = ρ。边界：接地、固定电势、表面电荷密度；未设置时默认零电荷（绝缘）。",
                 PhysicsKind::ElectricCurrents => "控制方程：−∇·(σ∇V) = Qj（稳态传导电流）。边界：接地、固定电势、向内法向电流密度；未设置时默认电绝缘。",
                 PhysicsKind::JouleHeating => "多物理场耦合：先求解静电流场 −∇·(σ∇V) = Qj，自动计算单元焦耳热 Q_J = σ|∇V|²，再耦合求解传热方程 −∇·(k∇T) = Q + Q_J（支持稳态与瞬态）。",
+                PhysicsKind::SolidMechanics => "控制方程：−∇·σ(u) = f（3D 线弹性静力学）。边界：固定约束、指定位移、边界载荷、辊支承；未设置时默认自由表面。",
             },
         );
 
@@ -2027,27 +2092,42 @@ impl WorkbenchApp {
                         PhysicsKind::Electrostatics => ("体电荷 ρ", "C/m³"),
                         PhysicsKind::ElectricCurrents => ("体电流源 Qj", "A/m³"),
                         PhysicsKind::JouleHeating => ("附加体热源 Q", "W/m³"),
+                        PhysicsKind::SolidMechanics => ("体积力 (fx,fy,fz)", "N/m³"),
                     };
-                    changed |= expr_field(ui, pal, label, ("domain_src", d), &mut exprs[d], &params, sample, unit, 1.0, "");
-                    ui.label(RichText::new("可使用 x、y、z 与全局参数，例如 Q0*exp(-(x^2+y^2)/(2*Rq^2))。").size(11.0).color(pal.text_faint));
+                    if kind == PhysicsKind::SolidMechanics {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(label).size(12.0).color(pal.text_muted));
+                            if ui.text_edit_singleline(&mut exprs[d]).changed() {
+                                changed = true;
+                            }
+                            ui.label(RichText::new(unit).size(11.0).color(pal.text_faint));
+                        });
+                        ui.label(RichText::new("逗号分隔三分量，例如 0, 0, -7850*9.81（重力）。").size(11.0).color(pal.text_faint));
+                    } else {
+                        changed |= expr_field(ui, pal, label, ("domain_src", d), &mut exprs[d], &params, sample, unit, 1.0, "");
+                        ui.label(RichText::new("可使用 x、y、z 与全局参数，例如 Q0*exp(-(x^2+y^2)/(2*Rq^2))。").size(11.0).color(pal.text_faint));
+                    }
                     // Live LaTeX preview of the source expression.
-                    if let Some(body) = expr::to_latex_opt(&exprs[d]) {
-                        let lhs = match kind {
-                            PhysicsKind::HeatTransfer => "Q",
-                            PhysicsKind::Electrostatics => r"\rho",
-                            PhysicsKind::ElectricCurrents => "Q_j",
-                            PhysicsKind::JouleHeating => "Q",
-                        };
-                        let latex = format!("{lhs} = {body}");
-                        crate::math_render::equation_box(
-                            ui,
-                            &mut self.math_cache,
-                            &latex,
-                            12.5,
-                            pal.text,
-                            pal.input_bg,
-                            pal.stroke,
-                        );
+                    if kind != PhysicsKind::SolidMechanics {
+                        if let Some(body) = expr::to_latex_opt(&exprs[d]) {
+                            let lhs = match kind {
+                                PhysicsKind::HeatTransfer => "Q",
+                                PhysicsKind::Electrostatics => r"\rho",
+                                PhysicsKind::ElectricCurrents => "Q_j",
+                                PhysicsKind::JouleHeating => "Q",
+                                PhysicsKind::SolidMechanics => "f",
+                            };
+                            let latex = format!("{lhs} = {body}");
+                            crate::math_render::equation_box(
+                                ui,
+                                &mut self.math_cache,
+                                &latex,
+                                12.5,
+                                pal.text,
+                                pal.input_bg,
+                                pal.stroke,
+                            );
+                        }
                     }
                 });
             }
@@ -2144,6 +2224,7 @@ impl WorkbenchApp {
                         ui.label(RichText::new("热学边界条件 (ht)").size(12.0).strong().color(pal.cat_amber));
                         self.heat_bc_editor(ui, pal, bid, &params, sample);
                     }
+                    PhysicsKind::SolidMechanics => self.solid_bc_editor(ui, pal, bid, &params, sample),
                 }
             }
         } else {
@@ -2455,6 +2536,133 @@ impl WorkbenchApp {
     // -----------------------------------------------------------------------
     // Results
     // -----------------------------------------------------------------------
+
+
+    fn solid_bc_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        bid: u32,
+        params: &HashMap<String, f64>,
+        sample: Option<[f64; 3]>,
+    ) {
+        let mut drafts: Vec<SolidBc> = self
+            .project
+            .physics
+            .solid
+            .boundaries
+            .iter()
+            .filter(|b| b.boundary == bid)
+            .cloned()
+            .collect();
+        let next_id = self.project.next_bc_id();
+        if drafts.is_empty() {
+            hint_card(ui, pal, "该边界当前为自由表面（t = 0）。可添加固定约束、指定位移、边界载荷或辊支承。");
+        }
+        let mut changed = false;
+        let mut remove_idx: Option<usize> = None;
+        let mut add_kind: Option<SolidBcKind> = None;
+        for (di, bc) in drafts.iter_mut().enumerate() {
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("力学边界 {}", di + 1)).size(12.5).strong().color(pal.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("移除").size(11.5).color(pal.error)).frame(false)).clicked() {
+                            remove_idx = Some(di);
+                        }
+                    });
+                });
+                let resp = egui::ComboBox::from_id_salt(("sbc_kind", bid, di))
+                    .selected_text(bc.kind.label())
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        let mut c = false;
+                        for k in [
+                            SolidBcKind::FixedConstraint,
+                            SolidBcKind::PrescribedDisplacement,
+                            SolidBcKind::BoundaryLoad,
+                            SolidBcKind::Roller,
+                        ] {
+                            if ui.selectable_value(&mut bc.kind, k, k.label()).changed() {
+                                c = true;
+                            }
+                        }
+                        c
+                    });
+                if resp.inner.unwrap_or(false) {
+                    changed = true;
+                }
+                ui.add_space(2.0);
+                match bc.kind {
+                    SolidBcKind::FixedConstraint => {
+                        ui.label(RichText::new("固定所有位移分量：u_x = u_y = u_z = 0。").size(11.5).color(pal.text_muted));
+                    }
+                    SolidBcKind::Roller => {
+                        ui.label(RichText::new("法向位移为零（u·n = 0），切向允许自由滑动。").size(11.5).color(pal.text_muted));
+                    }
+                    SolidBcKind::PrescribedDisplacement => {
+                        let axes = [("u_x", 0usize), ("u_y", 1), ("u_z", 2)];
+                        for (lbl, ax) in axes {
+                            ui.horizontal(|ui| {
+                                changed |= ui.checkbox(&mut bc.mask[ax], "").changed();
+                                ui.add_enabled_ui(bc.mask[ax], |ui| {
+                                    changed |= expr_field(ui, pal, lbl, ("sbc_disp", bid, di, ax), &mut bc.values[ax], params, sample, "m", 1.0, "");
+                                });
+                            });
+                        }
+                    }
+                    SolidBcKind::BoundaryLoad => {
+                        let axes = [("载荷 t_x", 0usize), ("载荷 t_y", 1), ("载荷 t_z", 2)];
+                        for (lbl, ax) in axes {
+                            changed |= expr_field(ui, pal, lbl, ("sbc_load", bid, di, ax), &mut bc.values[ax], params, sample, "N/m²", 1.0, "");
+                        }
+                    }
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("＋ 固定约束").clicked() {
+                add_kind = Some(SolidBcKind::FixedConstraint);
+            }
+            if ui.button("＋ 边界载荷").clicked() {
+                add_kind = Some(SolidBcKind::BoundaryLoad);
+            }
+            if ui.button("＋ 指定位移").clicked() {
+                add_kind = Some(SolidBcKind::PrescribedDisplacement);
+            }
+            if ui.button("＋ 辊支承").clicked() {
+                add_kind = Some(SolidBcKind::Roller);
+            }
+        });
+        if let Some(ri) = remove_idx {
+            if ri < drafts.len() {
+                drafts.remove(ri);
+                changed = true;
+            }
+        }
+        if let Some(kind) = add_kind {
+            let default_vals = match kind {
+                SolidBcKind::BoundaryLoad => ["0".into(), "0".into(), "-1e6".into()],
+                _ => ["0".into(), "0".into(), "0".into()],
+            };
+            drafts.push(SolidBc {
+                id: next_id,
+                boundary: bid,
+                kind,
+                values: default_vals,
+                mask: [true, true, true],
+                selection: None,
+            });
+            changed = true;
+        }
+        if changed {
+            self.project.physics.solid.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.solid.boundaries.extend(drafts);
+            self.solution = None;
+            self.live_convergence.clear();
+            self.invalidate_results();
+        }
+    }
 
     fn settings_results(&mut self, ui: &mut egui::Ui, pal: &Palette, view: ResultView) {
         let mut switch_view: Option<ResultView> = None;
@@ -3041,8 +3249,14 @@ impl WorkbenchApp {
                 .active_case()
                 .and_then(|c| c.result.secondary_values.as_ref())
                 .is_some();
+            let has_disp = self
+                .active_case()
+                .and_then(|c| c.result.displacement.as_ref())
+                .is_some();
             let mut qty_changed = false;
-            if self.project.results.plot_quantity == PlotQuantity::ElectricPotential && !has_secondary {
+            if !PlotQuantity::available_for(physics).contains(&self.project.results.plot_quantity)
+                || (self.project.results.plot_quantity == PlotQuantity::ElectricPotential && !has_secondary)
+            {
                 self.project.results.plot_quantity = PlotQuantity::Primary;
                 qty_changed = true;
             }
@@ -3050,7 +3264,7 @@ impl WorkbenchApp {
                 ui.label(RichText::new("标量场").size(12.0).color(pal.text_muted));
                 egui::ComboBox::from_id_salt("plot_quantity_combo")
                     .selected_text(self.project.results.plot_quantity.label(physics))
-                    .width(155.0)
+                    .width(165.0)
                     .show_ui(ui, |ui| {
                         for &q in PlotQuantity::available_for(physics) {
                             let enabled = q != PlotQuantity::ElectricPotential || has_secondary;
@@ -3063,9 +3277,35 @@ impl WorkbenchApp {
                     });
             });
             let mut vec_changed = false;
-            vec_changed |= ui
-                .checkbox(&mut self.project.results.vector_overlay, "叠加 3D 通量矢量箭头 (−c∇u)")
-                .changed();
+            if has_disp || physics == PhysicsKind::SolidMechanics {
+                ui.add_space(3.0);
+                vec_changed |= ui
+                    .checkbox(&mut self.project.results.deform_enabled, "3D 变形云图 (x + s·u)")
+                    .changed();
+                if self.project.results.deform_enabled {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("变形倍率").size(11.5).color(pal.text_muted));
+                        vec_changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut self.project.results.deform_scale)
+                                    .range(0.0..=1.0e8)
+                                    .speed(10.0),
+                            )
+                            .changed();
+                        ui.label(RichText::new("(0=自动)").size(10.5).color(pal.text_faint));
+                    });
+                    vec_changed |= ui
+                        .checkbox(&mut self.project.results.deform_show_undeformed, "显示未变形轮廓线")
+                        .changed();
+                }
+            }
+            ui.add_space(3.0);
+            let arrow_lbl = if physics == PhysicsKind::SolidMechanics {
+                "叠加 3D 位移矢量箭头 (u)"
+            } else {
+                "叠加 3D 通量矢量箭头 (−c∇u)"
+            };
+            vec_changed |= ui.checkbox(&mut self.project.results.vector_overlay, arrow_lbl).changed();
             if self.project.results.vector_overlay {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("箭头缩放").size(11.5).color(pal.text_muted));
@@ -3077,6 +3317,35 @@ impl WorkbenchApp {
                     ui.label(RichText::new("最大数量").size(11.5).color(pal.text_muted));
                     vec_changed |= ui
                         .add(egui::DragValue::new(&mut self.project.results.arrow_max_count).range(50..=3000).speed(25))
+                        .changed();
+                });
+            }
+            ui.add_space(3.0);
+            vec_changed |= ui
+                .checkbox(&mut self.project.results.isosurface_enabled, "3D 等值面 (Isosurface)")
+                .changed();
+            if self.project.results.isosurface_enabled {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("等值面层数").size(11.5).color(pal.text_muted));
+                    vec_changed |= ui
+                        .add(egui::Slider::new(&mut self.project.results.isosurface_levels, 1..=16))
+                        .changed();
+                });
+            }
+            vec_changed |= ui
+                .checkbox(&mut self.project.results.streamline_enabled, "叠加 3D 流线 (RK4 Streamlines)")
+                .changed();
+            if self.project.results.streamline_enabled {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("流线数量").size(11.5).color(pal.text_muted));
+                    vec_changed |= ui
+                        .add(egui::Slider::new(&mut self.project.results.streamline_count, 4..=100))
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("积分步数").size(11.5).color(pal.text_muted));
+                    vec_changed |= ui
+                        .add(egui::Slider::new(&mut self.project.results.streamline_max_steps, 30..=300))
                         .changed();
                 });
             }

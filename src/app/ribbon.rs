@@ -417,6 +417,7 @@ impl WorkbenchApp {
                     btn(ui, Icon::Bolt, "静电场", true, false, self.project.physics.kind == PhysicsKind::Electrostatics, "切换到“静电场”接口：-∇·(ε∇V) = ρ", RibbonAction::Physics(PhysicsKind::Electrostatics));
                     btn(ui, Icon::Bolt, "静电流场", true, false, self.project.physics.kind == PhysicsKind::ElectricCurrents, "切换到“静电流场”接口：-∇·(σ∇V) = Qj", RibbonAction::Physics(PhysicsKind::ElectricCurrents));
                     btn(ui, Icon::Heat, "焦耳热", true, false, self.project.physics.kind == PhysicsKind::JouleHeating, "切换到“焦耳热耦合”接口：先求电流场 V，再以 Qj = σ|∇V|² 耦合传热 T", RibbonAction::Physics(PhysicsKind::JouleHeating));
+                    btn(ui, Icon::Cube, "固体力学", true, false, self.project.physics.kind == PhysicsKind::SolidMechanics, "切换到“固体力学（线弹性）”接口：-∇·σ(u) = f，支持 3D 变形与 von Mises 应力", RibbonAction::Physics(PhysicsKind::SolidMechanics));
                 });
                 group(ui, pal, "设置", |ui| {
                     btn(ui, Icon::Boundary, "物理场设置", true, false, false, "编辑域源项与边界条件", RibbonAction::OpenPhysics);

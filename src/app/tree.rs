@@ -506,12 +506,14 @@ impl WorkbenchApp {
         let phys_icon = match kind {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => Icon::Heat,
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => Icon::Bolt,
+            PhysicsKind::SolidMechanics => Icon::Cube,
         };
         let phys_color = match kind {
             PhysicsKind::HeatTransfer => pal.cat_amber,
             PhysicsKind::Electrostatics => pal.cat_blue,
             PhysicsKind::ElectricCurrents => pal.cat_cyan,
             PhysicsKind::JouleHeating => pal.cat_orange,
+            PhysicsKind::SolidMechanics => pal.cat_green,
         };
         let phys_badge = if self.solution_active() { Some(("已求解", pal.success)) } else { None };
         let tag = match kind {
@@ -519,6 +521,7 @@ impl WorkbenchApp {
             PhysicsKind::Electrostatics => "es",
             PhysicsKind::ElectricCurrents => "ec",
             PhysicsKind::JouleHeating => "jh",
+            PhysicsKind::SolidMechanics => "solid",
         };
         let phys_label = format!("{} ({tag})", kind.short_label());
         let out = tree_row(
@@ -545,6 +548,7 @@ impl WorkbenchApp {
             PhysicsKind::JouleHeating => {
                 self.project.physics.heat.boundaries.len() + self.project.physics.current.boundaries.len()
             }
+            PhysicsKind::SolidMechanics => self.project.physics.solid.boundaries.len(),
         };
         let bc_badge = format!("{bc_count}");
         if tree_row(ui, pal, 2, Icon::Boundary, pal.accent, "边界条件", false, None, Some((&bc_badge, pal.text_muted)), None).clicked {
@@ -821,6 +825,7 @@ impl WorkbenchApp {
             PhysicsKind::Electrostatics => ("静电场 (es)".to_owned(), Icon::Bolt, pal.cat_blue),
             PhysicsKind::ElectricCurrents => ("静电流场 (ec)".to_owned(), Icon::Bolt, pal.cat_cyan),
             PhysicsKind::JouleHeating => ("焦耳热耦合 (jh)".to_owned(), Icon::Heat, pal.cat_orange),
+            PhysicsKind::SolidMechanics => ("固体力学 (solid)".to_owned(), Icon::Cube, pal.cat_green),
         };
         let mut entries: Vec<Entry> = vec![
             ("参数 1".into(), Icon::Sigma, pal.cat_blue, Selection::Parameters, RibbonTab::Definitions, Some("global"), None),

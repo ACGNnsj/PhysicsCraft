@@ -364,6 +364,7 @@ impl ViewportRenderer {
     }
 
     /// Upload CPU scene geometry if its revision changed.
+    #[allow(clippy::too_many_arguments)]
     pub fn upload_scene(
         &mut self,
         rev: u64,
@@ -372,6 +373,7 @@ impl ViewportRenderer {
         wire_color: [f32; 4],
         arrows: &[([f32; 3], [f32; 3])],
         arrow_color: [f32; 4],
+        colored_lines: &[([f32; 3], [f32; 3], [f32; 4])],
     ) {
         if self.uploaded_rev == rev {
             return;
@@ -390,7 +392,8 @@ impl ViewportRenderer {
                 });
             }
         }
-        let mut lv: Vec<LineVertex> = Vec::with_capacity((wire.len() + arrows.len()) * 2);
+        let mut lv: Vec<LineVertex> =
+            Vec::with_capacity((wire.len() + arrows.len() + colored_lines.len()) * 2);
         for (a, b) in wire {
             lv.push(LineVertex { pos: *a, color: wire_color });
             lv.push(LineVertex { pos: *b, color: wire_color });
@@ -398,6 +401,10 @@ impl ViewportRenderer {
         for (a, b) in arrows {
             lv.push(LineVertex { pos: *a, color: arrow_color });
             lv.push(LineVertex { pos: *b, color: arrow_color });
+        }
+        for (a, b, col) in colored_lines {
+            lv.push(LineVertex { pos: *a, color: *col });
+            lv.push(LineVertex { pos: *b, color: *col });
         }
         let surface = if sv.is_empty() {
             None

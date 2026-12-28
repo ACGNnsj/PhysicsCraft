@@ -172,6 +172,7 @@ impl WorkbenchApp {
                         self.scene_cache.wire_color,
                         &self.scene_cache.arrows,
                         self.scene_cache.arrow_color,
+                        &self.scene_cache.colored_lines,
                     );
                 }
 

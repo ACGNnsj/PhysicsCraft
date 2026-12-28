@@ -25,7 +25,7 @@ use crate::external::{
 use crate::fem::{CaseSolution, ConvergencePoint, FieldResult, SolveStats, SolverMsg};
 use crate::geometry::ResolvedFeature;
 use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, MeshData, UniformGrid3D};
-use crate::model::{CurrentBcKind, ElectroBcKind, HeatBcKind, PhysicsKind, Project};
+use crate::model::{CurrentBcKind, ElectroBcKind, HeatBcKind, PhysicsKind, Project, SolidBcKind};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -114,15 +114,18 @@ pub enum ElmerPhysicsMode {
     ElectricCurrents,
     /// Coupled Joule heating (`StatCurrentSolve` + `HeatSolve`, `Joule Heat = Logical True`).
     JouleHeating,
+    /// Linear elastic solid mechanics (`StressSolve` / `StressSolver`).
+    SolidMechanics,
 }
 
 impl ElmerPhysicsMode {
-    pub const ALL: [ElmerPhysicsMode; 5] = [
+    pub const ALL: [ElmerPhysicsMode; 6] = [
         ElmerPhysicsMode::Auto,
         ElmerPhysicsMode::HeatTransfer,
         ElmerPhysicsMode::Electrostatics,
         ElmerPhysicsMode::ElectricCurrents,
         ElmerPhysicsMode::JouleHeating,
+        ElmerPhysicsMode::SolidMechanics,
     ];
 
     pub fn label(self) -> &'static str {
@@ -132,6 +135,7 @@ impl ElmerPhysicsMode {
             ElmerPhysicsMode::Electrostatics => "静电场 (StatElecSolve)",
             ElmerPhysicsMode::ElectricCurrents => "静电流场 (StatCurrentSolve)",
             ElmerPhysicsMode::JouleHeating => "焦耳热耦合 (StatCurrent + HeatSolve)",
+            ElmerPhysicsMode::SolidMechanics => "固体力学 (StressSolve)",
         }
     }
 
@@ -142,11 +146,13 @@ impl ElmerPhysicsMode {
                 PhysicsKind::Electrostatics => ResolvedElmerPhysics::Electrostatics,
                 PhysicsKind::ElectricCurrents => ResolvedElmerPhysics::ElectricCurrents,
                 PhysicsKind::JouleHeating => ResolvedElmerPhysics::JouleHeating,
+                PhysicsKind::SolidMechanics => ResolvedElmerPhysics::SolidMechanics,
             },
             ElmerPhysicsMode::HeatTransfer => ResolvedElmerPhysics::HeatTransfer,
             ElmerPhysicsMode::Electrostatics => ResolvedElmerPhysics::Electrostatics,
             ElmerPhysicsMode::ElectricCurrents => ResolvedElmerPhysics::ElectricCurrents,
             ElmerPhysicsMode::JouleHeating => ResolvedElmerPhysics::JouleHeating,
+            ElmerPhysicsMode::SolidMechanics => ResolvedElmerPhysics::SolidMechanics,
         }
     }
 }
@@ -158,6 +164,7 @@ pub enum ResolvedElmerPhysics {
     Electrostatics,
     ElectricCurrents,
     JouleHeating,
+    SolidMechanics,
 }
 
 impl ResolvedElmerPhysics {
@@ -182,6 +189,7 @@ impl ResolvedElmerPhysics {
         match self {
             Self::HeatTransfer | Self::JouleHeating => "temperature",
             Self::Electrostatics | Self::ElectricCurrents => "potential",
+            Self::SolidMechanics => "displacement",
         }
     }
 
@@ -191,6 +199,7 @@ impl ResolvedElmerPhysics {
             Self::HeatTransfer | Self::JouleHeating => PhysicsKind::HeatTransfer,
             Self::Electrostatics => PhysicsKind::Electrostatics,
             Self::ElectricCurrents => PhysicsKind::ElectricCurrents,
+            Self::SolidMechanics => PhysicsKind::SolidMechanics,
         }
     }
 
@@ -200,6 +209,7 @@ impl ResolvedElmerPhysics {
             Self::Electrostatics => "静电场",
             Self::ElectricCurrents => "静电流场",
             Self::JouleHeating => "焦耳热耦合",
+            Self::SolidMechanics => "固体力学",
         }
     }
 }
@@ -1506,6 +1516,18 @@ fn emit_sif_materials(
             let sigma = eval_material_prop(name, "电导率 σ", &mat.sigma, params)?;
             s.push_str(&format!("  Electric Conductivity = Real {}\n", fmt_sif(sigma)));
         }
+        if resolved == ResolvedElmerPhysics::SolidMechanics {
+            let e_val = eval_material_prop(name, "杨氏模量 E", &mat.youngs_modulus, params)?;
+            let nu_val = eval_material_prop(name, "泊松比 ν", &mat.poisson_ratio, params)?;
+            let rho = eval_material_prop(name, "密度 ρ", &mat.rho, params)?;
+            mat_rho.insert(mid, rho);
+            s.push_str(&format!(
+                "  Youngs modulus = Real {}\n  Poisson ratio = Real {}\n  Density = Real {}\n",
+                fmt_sif(e_val),
+                fmt_sif(nu_val),
+                fmt_sif(rho)
+            ));
+        }
         s.push_str("End\n\n");
     }
     Ok((mat_ids, mat_rho))
@@ -1602,6 +1624,22 @@ fn emit_sif_body_forces(
                     bf.push_str("  Current Source = Real 0.0\n");
                 }
             }
+            ResolvedElmerPhysics::SolidMechanics => {
+                let raw = project.domain_condition_expr(PhysicsKind::SolidMechanics, d - 1);
+                let parts: Vec<&str> = raw.split(',').collect();
+                for axis in 0..3 {
+                    let expr_str = parts.get(axis).copied().unwrap_or("0").trim();
+                    let val = crate::expr::eval(if expr_str.is_empty() { "0" } else { expr_str }, params)
+                        .unwrap_or(0.0);
+                    if val.abs() > 0.0 {
+                        bf.push_str(&format!(
+                            "  Stress Bodyforce {} = Real {}\n",
+                            axis + 1,
+                            fmt_sif(val)
+                        ));
+                    }
+                }
+            }
         }
         s.push_str(&format!("Body Force {d}\n{bf}End\n\n"));
     }
@@ -1654,7 +1692,63 @@ fn emit_sif_solvers(s: &mut String, resolved: ResolvedElmerPhysics, has_mortar: 
             );
             emit_linear_solver_block(s, 2, "Heat", "HeatSolve", "HeatSolver", "Temperature", "", has_mortar);
         }
+        ResolvedElmerPhysics::SolidMechanics => {
+            emit_linear_solver_block(
+                s,
+                1,
+                "Linear elasticity",
+                "StressSolve",
+                "StressSolver",
+                "-dofs 3 Displacement",
+                "  Calculate Stresses = Logical True\n",
+                has_mortar,
+            );
+        }
     }
+}
+
+fn format_solid_bc_clauses(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    boundary_id: u32,
+) -> Result<(String, bool), String> {
+    let mut clauses = String::new();
+    let mut has_constraint = false;
+    for bc in &project.physics.solid.boundaries {
+        if bc.boundary != boundary_id {
+            continue;
+        }
+        match bc.kind {
+            SolidBcKind::FixedConstraint => {
+                has_constraint = true;
+                clauses.push_str("  Displacement 1 = Real 0.0\n  Displacement 2 = Real 0.0\n  Displacement 3 = Real 0.0\n");
+            }
+            SolidBcKind::PrescribedDisplacement => {
+                for axis in 0..3 {
+                    if bc.mask[axis] {
+                        has_constraint = true;
+                        let v = crate::expr::eval(&bc.values[axis], params)
+                            .map_err(|e| format!("边界 {boundary_id} 位移分量 {}: {e}", axis + 1))?;
+                        clauses.push_str(&format!("  Displacement {} = Real {}\n", axis + 1, fmt_sif(v)));
+                    }
+                }
+            }
+            SolidBcKind::BoundaryLoad => {
+                for axis in 0..3 {
+                    let v = crate::expr::eval(&bc.values[axis], params)
+                        .map_err(|e| format!("边界 {boundary_id} 载荷分量 {}: {e}", axis + 1))?;
+                    if v.abs() > 0.0 {
+                        clauses.push_str(&format!("  Force {} = Real {}\n", axis + 1, fmt_sif(v)));
+                    }
+                }
+            }
+            SolidBcKind::Roller => {
+                has_constraint = true;
+                clauses.push_str("  Normal-Tangential Displacement = Logical True\n  Displacement 1 = Real 0.0\n");
+            }
+        }
+    }
+    Ok((clauses, has_constraint))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1689,6 +1783,10 @@ fn emit_sif_boundaries_and_mortar(
         }
         if resolved.uses_heat() {
             clauses.push_str(&format_heat_bc_clauses(project, params, mesh, b.id)?);
+        }
+        if resolved == ResolvedElmerPhysics::SolidMechanics {
+            let (s_clauses, _) = format_solid_bc_clauses(project, params, b.id)?;
+            clauses.push_str(&s_clauses);
         }
         s.push_str(&format!(
             "Boundary Condition {bc_no}\n  Name = \"{}\"\n  Target Boundaries(1) = {}\n{clauses}End\n\n",
@@ -1752,6 +1850,7 @@ fn build_sif_with_plan(
         ResolvedElmerPhysics::Electrostatics => "Equation 1\n  Name = \"Electrostatics\"\n  Active Solvers(1) = 1\nEnd\n\n",
         ResolvedElmerPhysics::ElectricCurrents => "Equation 1\n  Name = \"Static Current\"\n  Active Solvers(1) = 1\nEnd\n\n",
         ResolvedElmerPhysics::JouleHeating => "Equation 1\n  Name = \"Joule Heating\"\n  Active Solvers(2) = 1 2\nEnd\n\n",
+        ResolvedElmerPhysics::SolidMechanics => "Equation 1\n  Name = \"Linear Elasticity\"\n  Active Solvers(1) = 1\nEnd\n\n",
     };
     s.push_str(eq_block);
 
@@ -3149,5 +3248,126 @@ End
             expression: "   ".into(),
         }];
         assert!(build_sif(&p, &params, mesh.as_ref()).is_err());
+    }
+
+    #[test]
+    fn elmer_export_solid_mechanics_generates_stress_solve_sif() {
+        use crate::model::{
+            DomainCondition, GeometryFeature, GeometryFinalization, GeometryKind, SolidBc,
+            SolidBcKind,
+        };
+
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::SolidMechanics;
+        p.mesh.preset = MeshPreset::Coarser;
+        p.geometry = vec![GeometryFeature {
+            name: "结构件".into(),
+            material: 6, // 结构钢
+            kind: GeometryKind::Box {
+                width: "0.10".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.05".into(), "0.0".into(), "0.0".into()],
+        }];
+        p.physics.solid.domain_sources = vec![DomainCondition {
+            domain: 0,
+            expression: "0, 0, -7850*9.81".into(),
+        }];
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let bid_of = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+        p.physics.solid.boundaries = vec![
+            SolidBc {
+                id: 1,
+                boundary: bid_of("-X"),
+                selection: None,
+                kind: SolidBcKind::FixedConstraint,
+                values: ["0".into(), "0".into(), "0".into()],
+                mask: [true; 3],
+            },
+            SolidBc {
+                id: 2,
+                boundary: bid_of("+X"),
+                selection: None,
+                kind: SolidBcKind::BoundaryLoad,
+                values: ["0".into(), "0".into(), "-1e6".into()],
+                mask: [true; 3],
+            },
+            SolidBc {
+                id: 3,
+                boundary: bid_of("-Y"),
+                selection: None,
+                kind: SolidBcKind::Roller,
+                values: ["0".into(), "0".into(), "0".into()],
+                mask: [true; 3],
+            },
+        ];
+
+        let deck = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(deck.contains("Procedure = \"StressSolve\" \"StressSolver\""), "missing StressSolve");
+        assert!(deck.contains("Variable = -dofs 3 Displacement"), "missing 3-DOF Displacement variable");
+        assert!(deck.contains("Calculate Stresses = Logical True"), "missing Calculate Stresses");
+        assert!(deck.contains("Youngs modulus = Real "), "missing Youngs modulus");
+        assert!(deck.contains("Poisson ratio = Real "), "missing Poisson ratio");
+        assert!(deck.contains("Stress Bodyforce 3 = Real "), "missing Stress Bodyforce 3");
+        assert!(deck.contains("Displacement 1 = Real 0.0"), "missing FixedConstraint Displacement 1");
+        assert!(deck.contains("Force 3 = Real -1000000"), "missing BoundaryLoad Force 3");
+        assert!(deck.contains("Normal-Tangential Displacement = Logical True"), "missing Roller Normal-Tangential");
+
+        // FormAssembly solid mechanics must emit Mortar BC.
+        let mut pa = Project::demo();
+        pa.physics.kind = PhysicsKind::SolidMechanics;
+        pa.geometry_finalization = GeometryFinalization::FormAssembly;
+        pa.mesh.preset = MeshPreset::Coarser;
+        pa.geometry = vec![
+            GeometryFeature {
+                name: "左块".into(),
+                material: 6,
+                kind: GeometryKind::Box {
+                    width: "0.05".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.025".into(), "0.0".into(), "0.0".into()],
+            },
+            GeometryFeature {
+                name: "右块".into(),
+                material: 6,
+                kind: GeometryKind::Box {
+                    width: "0.05".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.075".into(), "0.0".into(), "0.0".into()],
+            },
+        ];
+        pa.physics.solid.domain_sources.clear();
+        let params_a = pa.param_map();
+        let mesh_a = generate_mesh(&pa, &params_a).unwrap();
+        pa.sync_identity_pairs(mesh_a.identity_pairs.clone());
+        let left_x = mesh_a.boundaries.iter().find(|b| b.domain == 0 && b.name.contains("-X")).unwrap().id;
+        let right_x = mesh_a.boundaries.iter().find(|b| b.domain == 1 && b.name.contains("+X")).unwrap().id;
+        pa.physics.solid.boundaries = vec![
+            SolidBc {
+                id: 1,
+                boundary: left_x,
+                selection: None,
+                kind: SolidBcKind::FixedConstraint,
+                values: ["0".into(), "0".into(), "0".into()],
+                mask: [true; 3],
+            },
+            SolidBc {
+                id: 2,
+                boundary: right_x,
+                selection: None,
+                kind: SolidBcKind::BoundaryLoad,
+                values: ["1e7".into(), "0".into(), "0".into()],
+                mask: [true; 3],
+            },
+        ];
+        let deck_a = build_sif(&pa, &params_a, mesh_a.as_ref()).unwrap();
+        assert!(deck_a.contains("Apply Mortar BCs = Logical True"));
+        assert!(deck_a.contains("Mortar BC = Integer "));
     }
 }
