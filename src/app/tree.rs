@@ -504,9 +504,12 @@ impl WorkbenchApp {
         let phys_open = is_expanded(&self.expanded, "physics");
         let kind = self.project.physics.kind;
         let phys_icon = match kind {
-            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ThermalStress => Icon::Heat,
+            PhysicsKind::HeatTransfer
+            | PhysicsKind::JouleHeating
+            | PhysicsKind::ThermalStress
+            | PhysicsKind::ConjugateHeatTransfer => Icon::Heat,
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents | PhysicsKind::ElectroThermalStress => Icon::Bolt,
-            PhysicsKind::SolidMechanics => Icon::Cube,
+            PhysicsKind::SolidMechanics | PhysicsKind::LaminarFlow => Icon::Cube,
         };
         let phys_color = match kind {
             PhysicsKind::HeatTransfer => pal.cat_amber,
@@ -515,6 +518,8 @@ impl WorkbenchApp {
             PhysicsKind::JouleHeating | PhysicsKind::ThermalStress => pal.cat_orange,
             PhysicsKind::SolidMechanics => pal.cat_green,
             PhysicsKind::ElectroThermalStress => pal.cat_purple,
+            PhysicsKind::LaminarFlow => pal.cat_cyan,
+            PhysicsKind::ConjugateHeatTransfer => pal.cat_orange,
         };
         let phys_badge = if self.solution_active() { Some(("已求解", pal.success)) } else { None };
         let tag = match kind {
@@ -525,6 +530,8 @@ impl WorkbenchApp {
             PhysicsKind::SolidMechanics => "solid",
             PhysicsKind::ThermalStress => "ts",
             PhysicsKind::ElectroThermalStress => "ets",
+            PhysicsKind::LaminarFlow => "spf",
+            PhysicsKind::ConjugateHeatTransfer => "cht",
         };
         let phys_label = format!("{} ({tag})", kind.short_label());
         let out = tree_row(
@@ -559,6 +566,11 @@ impl WorkbenchApp {
                 self.project.physics.current.boundaries.len()
                     + self.project.physics.heat.boundaries.len()
                     + self.project.physics.solid.boundaries.len()
+            }
+            PhysicsKind::LaminarFlow => self.project.physics.fluid.boundaries.len(),
+            PhysicsKind::ConjugateHeatTransfer => {
+                self.project.physics.fluid.boundaries.len()
+                    + self.project.physics.heat.boundaries.len()
             }
         };
         let bc_badge = format!("{bc_count}");
@@ -644,11 +656,13 @@ impl WorkbenchApp {
                     self.project.study.time_step, self.project.study.time_steps
                 ),
                 StudyKind::Eigenfrequency => format!("步骤 1：特征频率 ({} 阶)", self.project.study.eigen_modes),
+                StudyKind::FrequencyDomain => format!("步骤 1：频域扫频 ({} 点)", self.project.study.freq_steps),
             };
             let icon = match kind {
                 StudyKind::Stationary => Icon::Solve,
                 StudyKind::Parametric => Icon::Sweep,
                 StudyKind::Transient | StudyKind::Eigenfrequency => Icon::Study,
+                StudyKind::FrequencyDomain => Icon::Sweep,
             };
             let out = tree_row(ui, pal, 1, icon, pal.cat_cyan, &label, false, None, None, None);
             if out.clicked {
@@ -840,6 +854,8 @@ impl WorkbenchApp {
             PhysicsKind::SolidMechanics => ("固体力学 (solid)".to_owned(), Icon::Cube, pal.cat_green),
             PhysicsKind::ThermalStress => ("热应力耦合 (ts)".to_owned(), Icon::Heat, pal.cat_orange),
             PhysicsKind::ElectroThermalStress => ("电热力耦合 (ets)".to_owned(), Icon::Bolt, pal.cat_purple),
+            PhysicsKind::LaminarFlow => ("层流 (spf)".to_owned(), Icon::Cube, pal.cat_cyan),
+            PhysicsKind::ConjugateHeatTransfer => ("共轭传热 (cht)".to_owned(), Icon::Heat, pal.cat_orange),
         };
         let mut entries: Vec<Entry> = vec![
             ("参数 1".into(), Icon::Sigma, pal.cat_blue, Selection::Parameters, RibbonTab::Definitions, Some("global"), None),

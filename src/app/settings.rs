@@ -11,7 +11,7 @@ use crate::geometry::{boundary_id, domain_of_boundary};
 use crate::model::{
     builtin_materials, parse_sweep_values, ClipAxis, ColormapKind, CurrentBc, CurrentBcKind, SolidBc, SolidBcKind,
     CutLineDef, DatasetDef, DatasetKind, DerivedValueKind, DisplayMode, ElectroBc, ElectroBcKind,
-    GeometryKind, HeatBc, HeatBcKind, MaterialDef, MeshPreset, PlotGroupDef, PlotGroupKind,
+    FluidBc, FluidBcKind, GeometryKind, HeatBc, HeatBcKind, MaterialDef, MeshPreset, PlotGroupDef, PlotGroupKind,
     PlotQuantity, ProbeDef, StudyKind,
 };
 use crate::results::{
@@ -222,6 +222,8 @@ impl WorkbenchApp {
                             PhysicsKind::SolidMechanics => "solid",
                             PhysicsKind::ThermalStress => "ts",
                             PhysicsKind::ElectroThermalStress => "ets",
+                            PhysicsKind::LaminarFlow => "spf",
+                            PhysicsKind::ConjugateHeatTransfer => "cht",
                         }
                     ),
                     format!("组件 1 · {}", kind.label()),
@@ -713,6 +715,18 @@ impl WorkbenchApp {
                 r"-\nabla \cdot (\sigma \nabla V) = Q_j,\; -\nabla \cdot (k\nabla T) = Q + \sigma|\nabla V|^2,\; -\nabla \cdot \boldsymbol{\sigma}(\mathbf{u}, T) = \mathbf{f}",
                 r"\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}}(T) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega",
             ),
+            (PhysicsKind::LaminarFlow, _) => (
+                "层流 (spf · 不可压缩 Navier-Stokes)",
+                "ρ(u·∇)u − ∇·(μ(∇u + ∇uᵀ)) + ∇p = f,   ∇·u = 0    in Ω",
+                r"\rho(\mathbf{u}\cdot\nabla)\mathbf{u} - \nabla\cdot(\mu(\nabla\mathbf{u}+\nabla\mathbf{u}^T)) + \nabla p = \mathbf{f},\; \nabla\cdot\mathbf{u} = 0",
+                r"\int_{\Omega}\left[\rho(\mathbf{u}\cdot\nabla)\mathbf{u}\cdot\mathbf{v} + 2\mu\,\boldsymbol{\varepsilon}(\mathbf{u}):\boldsymbol{\varepsilon}(\mathbf{v}) - p\nabla\cdot\mathbf{v} + q\nabla\cdot\mathbf{u}\right]\mathrm{d}\Omega = \int_{\Omega}\mathbf{f}\cdot\mathbf{v}\,\mathrm{d}\Omega",
+            ),
+            (PhysicsKind::ConjugateHeatTransfer, _) => (
+                "共轭传热 (cht · 层流 + 对流扩散传热)",
+                "ρ(u·∇)u − ∇·(μ(∇u+∇uᵀ)) + ∇p = f,   ρCp u·∇T − ∇·(k∇T) = Q",
+                r"\rho(\mathbf{u}\cdot\nabla)\mathbf{u} - \nabla\cdot(2\mu\boldsymbol{\varepsilon}) + \nabla p = \mathbf{f},\; \rho C_p\,\mathbf{u}\cdot\nabla T - \nabla\cdot(k\nabla T) = Q",
+                r"\int_{\Omega} \rho C_p (\mathbf{u}\cdot\nabla T) w \,\mathrm{d}\Omega + \int_{\Omega} k\nabla T\cdot\nabla w \,\mathrm{d}\Omega = \int_{\Omega} Q w \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n w \,\mathrm{d}S",
+            ),
         };
         ui.label(RichText::new(title).size(13.5).strong().color(pal.accent));
         ui.add_space(4.0);
@@ -780,6 +794,18 @@ impl WorkbenchApp {
                             val(&m.youngs_modulus, &self.params),
                             val(&m.thermal_expansion, &self.params)
                         ),
+                        PhysicsKind::LaminarFlow => format!(
+                            "ρ = {}, μ = {}",
+                            val(&m.rho, &self.params),
+                            val(&m.mu, &self.params)
+                        ),
+                        PhysicsKind::ConjugateHeatTransfer => format!(
+                            "ρ = {}, μ = {}, k = {}, Cp = {}",
+                            val(&m.rho, &self.params),
+                            val(&m.mu, &self.params),
+                            val(&m.k, &self.params),
+                            val(&m.cp, &self.params)
+                        ),
                     };
                     (m.name.clone(), prop)
                 }
@@ -828,6 +854,22 @@ impl WorkbenchApp {
                     .iter()
                     .find(|c| c.domain == i)
                     .map(|c| format!("f = ({}) N/m³", c.expression)),
+                PhysicsKind::LaminarFlow => self
+                    .project
+                    .physics
+                    .fluid
+                    .domain_sources
+                    .iter()
+                    .find(|c| c.domain == i)
+                    .map(|c| format!("f = ({}) N/m³", c.expression)),
+                PhysicsKind::ConjugateHeatTransfer => self
+                    .project
+                    .physics
+                    .heat
+                    .domain_sources
+                    .iter()
+                    .find(|c| c.domain == i)
+                    .map(|c| format!("Q = {}", val(&c.expression, &self.params))),
             }
             .unwrap_or_else(|| "源项 = 0".to_owned());
             mono(
@@ -877,6 +919,13 @@ impl WorkbenchApp {
                 mono(ui, "    [固体力学 solid]", pal.text_muted);
                 self.render_solid_bc_equations(ui, pal, "      ");
             }
+            PhysicsKind::LaminarFlow => self.render_fluid_bc_equations(ui, pal, "    "),
+            PhysicsKind::ConjugateHeatTransfer => {
+                mono(ui, "    [层流 spf]", pal.text_muted);
+                self.render_fluid_bc_equations(ui, pal, "      ");
+                mono(ui, "    [固体传热 ht]", pal.text_muted);
+                self.render_heat_bc_equations(ui, pal, "      ");
+            }
         }
         ui.add_space(8.0);
         mono(ui, "常数", pal.text_muted);
@@ -888,6 +937,27 @@ impl WorkbenchApp {
             PhysicsKind::SolidMechanics => mono(ui, "    E —— 杨氏模量 [Pa]；ν —— 泊松比 [-]；f —— 体积力 [N/m³]；t —— 表面牵引力 [N/m²]", pal.text_muted),
             PhysicsKind::ThermalStress => mono(ui, "    k —— 导热系数；E, ν —— 弹性参数；α —— 热膨胀系数 [1/K]；T_ref —— 参考温度 [K]", pal.text_muted),
             PhysicsKind::ElectroThermalStress => mono(ui, "    σ —— 电导率；k —— 导热系数；E, ν —— 弹性参数；α —— 热膨胀系数 [1/K]；Q_J = σ|∇V|²", pal.text_muted),
+            PhysicsKind::LaminarFlow => mono(ui, "    ρ —— 流体密度 [kg/m³]；μ —— 动力粘度 [Pa·s]；u —— 流速矢量 [m/s]；p —— 压力 [Pa]", pal.text_muted),
+            PhysicsKind::ConjugateHeatTransfer => mono(ui, "    ρ, μ —— 流体密度与粘度；k, Cp —— 导热系数与比热容；对流项 ρ·Cp·(u·∇T) 采用 SUPG 稳定化", pal.text_muted),
+        }
+    }
+
+    fn render_fluid_bc_equations(&self, ui: &mut egui::Ui, pal: &Palette, indent: &str) {
+        if self.project.physics.fluid.boundaries.is_empty() {
+            Self::eq_mono(ui, &format!("{indent}全部外边界默认无滑移壁面：u = 0"), pal.text_faint);
+            return;
+        }
+        for bc in &self.project.physics.fluid.boundaries {
+            let line = match bc.kind {
+                FluidBcKind::Wall => format!("{indent}边界 #{}: 无滑移壁面  u = 0", bc.boundary),
+                FluidBcKind::Inlet => format!(
+                    "{indent}边界 #{}: 速度入口  u = ({}, {}, {}) m/s",
+                    bc.boundary, bc.velocity[0], bc.velocity[1], bc.velocity[2]
+                ),
+                FluidBcKind::Outlet => format!("{indent}边界 #{}: 压力出口  p = {} Pa", bc.boundary, bc.pressure),
+                FluidBcKind::Symmetry => format!("{indent}边界 #{}: 对称面  u·n = 0", bc.boundary),
+            };
+            Self::eq_mono(ui, &line, pal.text);
         }
     }
 
@@ -1139,6 +1209,7 @@ impl WorkbenchApp {
                 changed |= expr_field(ui, pal, "杨氏模量 E", ("mat_e", i), &mut mat.youngs_modulus, &params, Some([0.0, 0.0, 0.0]), "Pa", 1.0, "");
                 changed |= expr_field(ui, pal, "泊松比 ν", ("mat_nu", i), &mut mat.poisson_ratio, &params, Some([0.0, 0.0, 0.0]), "-", 1.0, "");
                 changed |= expr_field(ui, pal, "热膨胀 α", ("mat_alpha", i), &mut mat.thermal_expansion, &params, Some([0.0, 0.0, 0.0]), "1/K", 1.0, "");
+                changed |= expr_field(ui, pal, "动力粘度 μ", ("mat_mu", i), &mut mat.mu, &params, Some([0.0, 0.0, 0.0]), "Pa·s", 1.0, "");
                 let active_label = match kind {
                     PhysicsKind::HeatTransfer => "当前接口使用：导热系数 k",
                     PhysicsKind::Electrostatics => "当前接口使用：相对介电常数 εr",
@@ -1147,6 +1218,8 @@ impl WorkbenchApp {
                     PhysicsKind::SolidMechanics => "当前接口使用：杨氏模量 E、泊松比 ν 与密度 ρ",
                     PhysicsKind::ThermalStress => "当前接口使用：k、E、ν 与热膨胀系数 α",
                     PhysicsKind::ElectroThermalStress => "当前接口使用：σ、k、E、ν 与热膨胀系数 α",
+                    PhysicsKind::LaminarFlow => "当前接口使用：密度 ρ 与动力粘度 μ",
+                    PhysicsKind::ConjugateHeatTransfer => "当前接口使用：ρ、μ、导热系数 k 与比热容 Cp",
                 };
                 ui.label(RichText::new(active_label).size(11.0).color(pal.accent));
             });
@@ -1617,6 +1690,8 @@ impl WorkbenchApp {
                     PhysicsKind::SolidMechanics => format!("E = {}, ν = {}", m.youngs_modulus, m.poisson_ratio),
                     PhysicsKind::ThermalStress => format!("k = {}, E = {}, α = {}", m.k, m.youngs_modulus, m.thermal_expansion),
                     PhysicsKind::ElectroThermalStress => format!("σ = {}, k = {}, E = {}, α = {}", m.sigma, m.k, m.youngs_modulus, m.thermal_expansion),
+                    PhysicsKind::LaminarFlow => format!("ρ = {}, μ = {}", m.rho, m.mu),
+                    PhysicsKind::ConjugateHeatTransfer => format!("ρ = {}, μ = {}, k = {}, Cp = {}", m.rho, m.mu, m.k, m.cp),
                 };
                 ui.label(RichText::new(format!("当前物理场使用: {prop}")).size(11.5).color(pal.text_muted));
             }
@@ -1684,6 +1759,24 @@ impl WorkbenchApp {
         }
         hint_card(ui, pal, self.project.mesh.preset.description());
 
+        ui.add_space(4.0);
+        section_title(ui, pal, "单元阶次（结构力学）");
+        let mut new_order: Option<crate::model::ElementOrder> = None;
+        ui.horizontal_wrapped(|ui| {
+            for ord in crate::model::ElementOrder::ALL {
+                if pill_button(ui, pal, ord.label(), self.project.mesh.element_order == ord, true).clicked() {
+                    new_order = Some(ord);
+                }
+            }
+        });
+        if let Some(o) = new_order {
+            if o != self.project.mesh.element_order {
+                self.project.mesh.element_order = o;
+                self.invalidate_results();
+            }
+        }
+        hint_card(ui, pal, "二阶 P2（10 节点四面体）可消除薄壁/细长梁弯曲剪切自锁，显著提升固体力学、热应力、特征频率与频域分析精度。");
+
         let mut gen = false;
         ui.horizontal(|ui| {
             if ui.add(egui::Button::new(RichText::new("生成网格").strong())).clicked() {
@@ -1750,7 +1843,7 @@ impl WorkbenchApp {
         let ctx = ui.ctx().clone();
         section_title(ui, pal, "研究类型");
         let mut new_kind: Option<StudyKind> = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if pill_button(ui, pal, "稳态", self.project.study.kind == StudyKind::Stationary, true).clicked() {
                 new_kind = Some(StudyKind::Stationary);
             }
@@ -1762,6 +1855,9 @@ impl WorkbenchApp {
             }
             if pill_button(ui, pal, "特征频率", self.project.study.kind == StudyKind::Eigenfrequency, true).clicked() {
                 new_kind = Some(StudyKind::Eigenfrequency);
+            }
+            if pill_button(ui, pal, "频域扫频", self.project.study.kind == StudyKind::FrequencyDomain, true).clicked() {
+                new_kind = Some(StudyKind::FrequencyDomain);
             }
         });
         if let Some(k) = new_kind {
@@ -1817,6 +1913,24 @@ impl WorkbenchApp {
                 ui.label(RichText::new("求解广义特征值问题 K·u = ω²·M·u（f = ω/2π）。f₀ = 0 时求最低阶固有频率；f₀ > 0 时搜索最接近 f₀ 的模态（可用于自由-自由模态）。").size(11.0).color(pal.text_faint));
                 if !self.project.physics.kind.is_structural() {
                     ui.label(RichText::new("⚠ 特征频率分析仅适用于结构力学类物理场（固体力学 / 热应力 / 电热力）。").size(11.5).color(pal.error));
+                }
+            });
+        } else if self.project.study.kind == StudyKind::FrequencyDomain {
+            let params_snap = self.params.clone();
+            card(ui, pal, |ui| {
+                expr_field(ui, pal, "起始频率 f₁", "study_f_start", &mut self.project.study.freq_start_hz, &params_snap, None, "Hz", 1.0, "");
+                expr_field(ui, pal, "终止频率 f₂", "study_f_end", &mut self.project.study.freq_end_hz, &params_snap, None, "Hz", 1.0, "");
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
+                    ui.painter().text(Pos2::new(r.left(), r.center().y), egui::Align2::LEFT_CENTER, "扫频点数", egui::FontId::proportional(12.5), pal.text_muted);
+                    ui.add(egui::DragValue::new(&mut self.project.study.freq_steps).range(1..=200).speed(1));
+                    ui.checkbox(&mut self.project.study.freq_log_scale, "对数分布");
+                });
+                expr_field(ui, pal, "质量阻尼 α_d", "study_damp_a", &mut self.project.study.damping_alpha, &params_snap, None, "1/s", 1.0, "");
+                expr_field(ui, pal, "刚度阻尼 β_d", "study_damp_b", &mut self.project.study.damping_beta, &params_snap, None, "s", 1.0, "");
+                ui.label(RichText::new("求解复谐响应 (K − ω²M + iω(α_d M + β_d K))û = f̂，支持 3D 复相位动画与幅频曲线。").size(11.0).color(pal.text_faint));
+                if !self.project.physics.kind.is_structural() {
+                    ui.label(RichText::new("⚠ 频域谐响应分析仅适用于结构力学类物理场。").size(11.5).color(pal.error));
                 }
             });
         } else if self.project.study.kind == StudyKind::Transient {
@@ -2125,6 +2239,36 @@ impl WorkbenchApp {
                     (parts.join(" | "), true)
                 }
             }
+            PhysicsKind::LaminarFlow | PhysicsKind::ConjugateHeatTransfer => {
+                let mut parts = Vec::new();
+                for b in self.project.physics.fluid.boundaries.iter().filter(|b| b.boundary == bid) {
+                    parts.push(match b.kind {
+                        FluidBcKind::Wall => "无滑移壁面 u=0".to_owned(),
+                        FluidBcKind::Inlet => format!("入口 u=({},{},{})", b.velocity[0], b.velocity[1], b.velocity[2]),
+                        FluidBcKind::Outlet => format!("出口 p={}", b.pressure),
+                        FluidBcKind::Symmetry => "对称面 u·n=0".to_owned(),
+                    });
+                }
+                if self.project.physics.kind == PhysicsKind::ConjugateHeatTransfer {
+                    for b in self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid) {
+                        parts.push(match b.kind {
+                            HeatBcKind::Temperature => format!("T={}", b.value),
+                            HeatBcKind::HeatFlux => format!("q={}", b.value),
+                            HeatBcKind::Convection => format!("h={}, T∞={}", b.h, b.t_inf),
+                        });
+                    }
+                }
+                if parts.is_empty() {
+                    let def = if self.project.physics.kind == PhysicsKind::ConjugateHeatTransfer {
+                        "默认（壁面 + 绝热）"
+                    } else {
+                        "默认（无滑移壁面）"
+                    };
+                    (def.to_owned(), false)
+                } else {
+                    (parts.join(" | "), true)
+                }
+            }
         }
     }
 
@@ -2157,6 +2301,12 @@ impl WorkbenchApp {
             if pill_button(ui, pal, "电热力耦合", kind == PhysicsKind::ElectroThermalStress, true).clicked() {
                 switch = Some(PhysicsKind::ElectroThermalStress);
             }
+            if pill_button(ui, pal, "层流", kind == PhysicsKind::LaminarFlow, true).clicked() {
+                switch = Some(PhysicsKind::LaminarFlow);
+            }
+            if pill_button(ui, pal, "共轭传热", kind == PhysicsKind::ConjugateHeatTransfer, true).clicked() {
+                switch = Some(PhysicsKind::ConjugateHeatTransfer);
+            }
         });
         if let Some(k) = switch {
             if k != kind {
@@ -2175,6 +2325,8 @@ impl WorkbenchApp {
                 PhysicsKind::SolidMechanics => "控制方程：−∇·σ(u) = f（3D 线弹性静力学，亦支持特征频率模态分析）。边界：固定约束、指定位移、边界载荷、辊支承；未设置时默认自由表面。",
                 PhysicsKind::ThermalStress => "热-力顺序耦合：先求解传热温度场 T，再以热应变 ε_th = α(T − T_ref)I 耦合求解 3D 位移与热应力（支持稳态、参数扫描与瞬态）。",
                 PhysicsKind::ElectroThermalStress => "电-热-力三场顺序耦合：先求静电流电势 V 与焦耳热 Q_J = σ|∇V|²，再求温度场 T，最后由热膨胀耦合求解 3D 变形与热应力。",
+                PhysicsKind::LaminarFlow => "3D 不可压缩稳态层流（PSPG/SUPG 稳定化有限元）：求解速度场 u 与压力场 p；支持速度入口、压力出口、无滑移壁面与对称面。",
+                PhysicsKind::ConjugateHeatTransfer => "流-热顺序耦合：先求层流速度场 u 与压力场 p，再通过 SUPG 稳定化对流扩散方程 ρ·Cp·(u·∇T) − ∇·(k∇T) = Q 求解温度分布。",
             },
         );
         if matches!(kind, PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress) {
@@ -2225,6 +2377,8 @@ impl WorkbenchApp {
                         PhysicsKind::SolidMechanics
                         | PhysicsKind::ThermalStress
                         | PhysicsKind::ElectroThermalStress => ("体积力 (fx,fy,fz)", "N/m³"),
+                        PhysicsKind::LaminarFlow => ("流体体积力 (fx,fy,fz)", "N/m³"),
+                        PhysicsKind::ConjugateHeatTransfer => ("体热源 Q", "W/m³"),
                     };
                     if kind.is_structural() {
                         ui.horizontal(|ui| {
@@ -2249,7 +2403,9 @@ impl WorkbenchApp {
                                 PhysicsKind::JouleHeating => "Q",
                                 PhysicsKind::SolidMechanics
                                 | PhysicsKind::ThermalStress
-                                | PhysicsKind::ElectroThermalStress => "f",
+                                | PhysicsKind::ElectroThermalStress
+                                | PhysicsKind::LaminarFlow => "f",
+                                PhysicsKind::ConjugateHeatTransfer => "Q",
                             };
                             let latex = format!("{lhs} = {body}");
                             crate::math_render::equation_box(
@@ -2375,6 +2531,14 @@ impl WorkbenchApp {
                         ui.add_space(6.0);
                         ui.label(RichText::new("结构边界条件 (solid)").size(12.0).strong().color(pal.cat_green));
                         self.solid_bc_editor(ui, pal, bid, &params, sample);
+                    }
+                    PhysicsKind::LaminarFlow => self.fluid_bc_editor(ui, pal, bid, &params, sample),
+                    PhysicsKind::ConjugateHeatTransfer => {
+                        ui.label(RichText::new("流体边界条件 (spf)").size(12.0).strong().color(pal.cat_cyan));
+                        self.fluid_bc_editor(ui, pal, bid, &params, sample);
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("热学边界条件 (ht)").size(12.0).strong().color(pal.cat_amber));
+                        self.heat_bc_editor(ui, pal, bid, &params, sample);
                     }
                 }
             }
@@ -2688,6 +2852,115 @@ impl WorkbenchApp {
     // Results
     // -----------------------------------------------------------------------
 
+
+    fn fluid_bc_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        bid: u32,
+        params: &HashMap<String, f64>,
+        sample: Option<[f64; 3]>,
+    ) {
+        let mut drafts: Vec<FluidBc> = self
+            .project
+            .physics
+            .fluid
+            .boundaries
+            .iter()
+            .filter(|b| b.boundary == bid)
+            .cloned()
+            .collect();
+        let next_id = self.project.next_bc_id();
+        if drafts.is_empty() {
+            hint_card(ui, pal, "该边界当前默认无滑移壁面（u = 0）。可显式添加速度入口、压力出口、壁面或对称面。");
+        }
+        let mut changed = false;
+        let mut remove_idx: Option<usize> = None;
+        let mut add_kind: Option<FluidBcKind> = None;
+        for (di, bc) in drafts.iter_mut().enumerate() {
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("流体边界 {}", di + 1)).size(12.5).strong().color(pal.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("移除").size(11.5).color(pal.error)).frame(false)).clicked() {
+                            remove_idx = Some(di);
+                        }
+                    });
+                });
+                let resp = egui::ComboBox::from_id_salt(("fbc_kind", bid, di))
+                    .selected_text(bc.kind.label())
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        let mut c = false;
+                        for k in [
+                            FluidBcKind::Inlet,
+                            FluidBcKind::Outlet,
+                            FluidBcKind::Wall,
+                            FluidBcKind::Symmetry,
+                        ] {
+                            if ui.selectable_value(&mut bc.kind, k, k.label()).changed() {
+                                c = true;
+                            }
+                        }
+                        c
+                    });
+                if resp.inner.unwrap_or(false) {
+                    changed = true;
+                }
+                ui.add_space(2.0);
+                match bc.kind {
+                    FluidBcKind::Wall => {
+                        ui.label(RichText::new("无滑移壁面：u_x = u_y = u_z = 0。").size(11.5).color(pal.text_muted));
+                    }
+                    FluidBcKind::Symmetry => {
+                        ui.label(RichText::new("对称面：法向速度 u·n = 0，切向零剪应力。").size(11.5).color(pal.text_muted));
+                    }
+                    FluidBcKind::Inlet => {
+                        for (lbl, ax) in [("u_x", 0usize), ("u_y", 1), ("u_z", 2)] {
+                            changed |= expr_field(ui, pal, lbl, ("fbc_vel", bid, di, ax), &mut bc.velocity[ax], params, sample, "m/s", 1.0, "");
+                        }
+                    }
+                    FluidBcKind::Outlet => {
+                        changed |= expr_field(ui, pal, "出口压力 p", ("fbc_pres", bid, di), &mut bc.pressure, params, sample, "Pa", 1.0, "");
+                    }
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("＋ 速度入口").clicked() {
+                add_kind = Some(FluidBcKind::Inlet);
+            }
+            if ui.button("＋ 压力出口").clicked() {
+                add_kind = Some(FluidBcKind::Outlet);
+            }
+            if ui.button("＋ 无滑移壁面").clicked() {
+                add_kind = Some(FluidBcKind::Wall);
+            }
+            if ui.button("＋ 对称面").clicked() {
+                add_kind = Some(FluidBcKind::Symmetry);
+            }
+        });
+        if let Some(rm) = remove_idx {
+            drafts.remove(rm);
+            changed = true;
+        }
+        if let Some(k) = add_kind {
+            drafts.push(FluidBc {
+                id: next_id,
+                boundary: bid,
+                selection: None,
+                kind: k,
+                velocity: ["0.01".to_owned(), "0".to_owned(), "0".to_owned()],
+                pressure: "0".to_owned(),
+            });
+            changed = true;
+        }
+        if changed {
+            self.project.physics.fluid.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.fluid.boundaries.extend(drafts);
+            self.invalidate_results();
+        }
+    }
 
     fn solid_bc_editor(
         &mut self,
@@ -3420,9 +3693,17 @@ impl WorkbenchApp {
                         let has_temp = self
                             .active_case()
                             .is_some_and(|c| c.result.temperature.is_some());
+                        let has_vel = self
+                            .active_case()
+                            .is_some_and(|c| c.result.velocity.is_some());
+                        let has_pres = self
+                            .active_case()
+                            .is_some_and(|c| c.result.pressure.is_some());
                         for &q in PlotQuantity::available_for(physics) {
                             let enabled = (q != PlotQuantity::ElectricPotential || has_secondary)
-                                && (q != PlotQuantity::Temperature || has_temp);
+                                && (q != PlotQuantity::Temperature || has_temp)
+                                && (q != PlotQuantity::VelocityMag || has_vel)
+                                && (q != PlotQuantity::Pressure || has_pres);
                             ui.add_enabled_ui(enabled, |ui| {
                                 if ui.selectable_value(&mut self.project.results.plot_quantity, q, q.label(physics)).changed() {
                                     qty_changed = true;

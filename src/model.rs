@@ -434,6 +434,10 @@ fn default_thermal_expansion() -> String {
     "1.2e-5".to_owned()
 }
 
+fn default_viscosity() -> String {
+    "1.0e-3".to_owned()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MaterialDef {
     pub name: String,
@@ -456,6 +460,9 @@ pub struct MaterialDef {
     /// Coefficient of thermal expansion α [1/K].
     #[serde(default = "default_thermal_expansion")]
     pub thermal_expansion: String,
+    /// Dynamic viscosity μ [Pa·s] for laminar flow / conjugate heat transfer.
+    #[serde(default = "default_viscosity")]
+    pub mu: String,
     #[serde(default)]
     pub note: String,
 }
@@ -480,6 +487,7 @@ impl MaterialDef {
             youngs_modulus: default_youngs_modulus(),
             poisson_ratio: default_poisson_ratio(),
             thermal_expansion: default_thermal_expansion(),
+            mu: default_viscosity(),
             note: note.to_owned(),
         }
     }
@@ -494,25 +502,31 @@ impl MaterialDef {
         self.thermal_expansion = alpha.to_owned();
         self
     }
+
+    pub fn with_viscosity(mut self, mu: &str) -> Self {
+        self.mu = mu.to_owned();
+        self
+    }
 }
 
 /// Built-in material library (also copied into new projects).
 pub fn builtin_materials() -> Vec<MaterialDef> {
-    const SPECS: &[(&str, &str, &str, &str, &str, &str, &str, &str, &str, &str)] = &[
-        ("铜", "400", "8960", "385", "1.0", "5.96e7", "1.1e11", "0.34", "1.65e-5", "高导热、高导电金属，常用于散热与电极"),
-        ("铝", "k_al", "2700", "900", "1.0", "3.77e7", "7.0e10", "0.33", "2.31e-5", "轻质散热结构常用材料"),
-        ("水", "0.60", "998", "4182", "80.1", "5.5e-6", "2.2e9", "0.49", "2.07e-4", "高比热、高相对介电常数液体"),
-        ("空气", "0.026", "1.204", "1005", "1.0006", "1e-12", "1.4e5", "0.0", "3.43e-3", "自然对流与绝缘环境介质"),
-        ("硅", "148", "2330", "712", "11.7", "1e-12", "1.7e11", "0.28", "2.6e-6", "半导体芯片衬底材料"),
-        ("玻璃", "1.05", "2500", "840", "4.5", "1e-14", "7.0e10", "0.22", "8.5e-6", "常见绝缘与封装材料"),
-        ("结构钢", "44.5", "7850", "475", "1.0", "4.03e6", "2.0e11", "0.30", "1.2e-5", "常用承力结构金属材料"),
+    const SPECS: &[(&str, &str, &str, &str, &str, &str, &str, &str, &str, &str, &str)] = &[
+        ("铜", "400", "8960", "385", "1.0", "5.96e7", "1.1e11", "0.34", "1.65e-5", "1.0", "高导热、高导电金属，常用于散热与电极"),
+        ("铝", "k_al", "2700", "900", "1.0", "3.77e7", "7.0e10", "0.33", "2.31e-5", "1.0", "轻质散热结构常用材料"),
+        ("水", "0.60", "998", "4182", "80.1", "5.5e-6", "2.2e9", "0.49", "2.07e-4", "1.002e-3", "高比热、高相对介电常数液体"),
+        ("空气", "0.026", "1.204", "1005", "1.0006", "1e-12", "1.4e5", "0.0", "3.43e-3", "1.81e-5", "自然对流与绝缘环境介质"),
+        ("硅", "148", "2330", "712", "11.7", "1e-12", "1.7e11", "0.28", "2.6e-6", "1.0", "半导体芯片衬底材料"),
+        ("玻璃", "1.05", "2500", "840", "4.5", "1e-14", "7.0e10", "0.22", "8.5e-6", "1.0", "常见绝缘与封装材料"),
+        ("结构钢", "44.5", "7850", "475", "1.0", "4.03e6", "2.0e11", "0.30", "1.2e-5", "1.0", "常用承力结构金属材料"),
     ];
     SPECS
         .iter()
-        .map(|&(name, k, rho, cp, eps_r, sigma, e, nu, alpha, desc)| {
+        .map(|&(name, k, rho, cp, eps_r, sigma, e, nu, alpha, mu, desc)| {
             MaterialDef::new(name, k, rho, cp, eps_r, sigma, desc)
                 .with_elasticity(e, nu)
                 .with_thermal_expansion(alpha)
+                .with_viscosity(mu)
         })
         .collect()
 }
@@ -530,6 +544,8 @@ pub enum PhysicsKind {
     SolidMechanics,
     ThermalStress,
     ElectroThermalStress,
+    LaminarFlow,
+    ConjugateHeatTransfer,
 }
 
 impl PhysicsKind {
@@ -540,6 +556,13 @@ impl PhysicsKind {
         )
     }
 
+    pub fn uses_fluid(self) -> bool {
+        matches!(
+            self,
+            PhysicsKind::LaminarFlow | PhysicsKind::ConjugateHeatTransfer
+        )
+    }
+
     pub fn uses_heat(self) -> bool {
         matches!(
             self,
@@ -547,6 +570,7 @@ impl PhysicsKind {
                 | PhysicsKind::JouleHeating
                 | PhysicsKind::ThermalStress
                 | PhysicsKind::ElectroThermalStress
+                | PhysicsKind::ConjugateHeatTransfer
         )
     }
 
@@ -566,6 +590,8 @@ impl PhysicsKind {
             PhysicsKind::SolidMechanics => "固体力学（线弹性）",
             PhysicsKind::ThermalStress => "热应力（热-力耦合）",
             PhysicsKind::ElectroThermalStress => "焦耳热应力（电-热-力耦合）",
+            PhysicsKind::LaminarFlow => "层流（Navier-Stokes）",
+            PhysicsKind::ConjugateHeatTransfer => "共轭传热（流-热耦合）",
         }
     }
 
@@ -578,39 +604,45 @@ impl PhysicsKind {
             PhysicsKind::SolidMechanics => "固体力学",
             PhysicsKind::ThermalStress => "热应力",
             PhysicsKind::ElectroThermalStress => "电热力",
+            PhysicsKind::LaminarFlow => "层流",
+            PhysicsKind::ConjugateHeatTransfer => "共轭传热",
         }
     }
 
     pub fn field_name(self) -> &'static str {
         match self {
-            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "温度",
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer => "温度",
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "电势",
             PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress => "位移模长",
+            PhysicsKind::LaminarFlow => "速度模长",
         }
     }
 
     pub fn field_symbol(self) -> &'static str {
         match self {
-            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "T",
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer => "T",
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "V",
             PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress => "|u|",
+            PhysicsKind::LaminarFlow => "|u|",
         }
     }
 
     pub fn unit(self) -> &'static str {
         match self {
-            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "K",
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer => "K",
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "V",
             PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress => "m",
+            PhysicsKind::LaminarFlow => "m/s",
         }
     }
 
     pub fn flux_unit(self) -> &'static str {
         match self {
-            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "W",
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer => "W",
             PhysicsKind::Electrostatics => "C",
             PhysicsKind::ElectricCurrents => "A",
             PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress => "N",
+            PhysicsKind::LaminarFlow => "m³/s",
         }
     }
 
@@ -619,10 +651,11 @@ impl PhysicsKind {
             PhysicsKind::HeatTransfer => "热源 Q [W/m³]",
             PhysicsKind::Electrostatics => "体电荷密度 ρ [C/m³]",
             PhysicsKind::ElectricCurrents => "体电流源 Qj [A/m³]",
-            PhysicsKind::JouleHeating => "附加体热源 Q [W/m³]",
+            PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer => "附加体热源 Q [W/m³]",
             PhysicsKind::SolidMechanics
             | PhysicsKind::ThermalStress
-            | PhysicsKind::ElectroThermalStress => "体积力 f [N/m³] (fx, fy, fz)",
+            | PhysicsKind::ElectroThermalStress
+            | PhysicsKind::LaminarFlow => "体积力 f [N/m³] (fx, fy, fz)",
         }
     }
 
@@ -635,6 +668,8 @@ impl PhysicsKind {
             PhysicsKind::SolidMechanics => "杨氏模量 E [Pa] 与泊松比 ν [-]",
             PhysicsKind::ThermalStress => "k、E、ν 与热膨胀系数 α [1/K]",
             PhysicsKind::ElectroThermalStress => "σ、k、E、ν 与热膨胀系数 α [1/K]",
+            PhysicsKind::LaminarFlow => "密度 ρ [kg/m³] 与动力粘度 μ [Pa·s]",
+            PhysicsKind::ConjugateHeatTransfer => "ρ、μ、导热系数 k 与比热容 Cp",
         }
     }
 }
@@ -835,6 +870,50 @@ impl Default for SolidPhysics {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FluidBcKind {
+    Inlet,
+    Outlet,
+    Wall,
+    Symmetry,
+}
+
+impl FluidBcKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            FluidBcKind::Inlet => "速度入口 (u = u0)",
+            FluidBcKind::Outlet => "压力出口 (p = p0)",
+            FluidBcKind::Wall => "无滑移壁面 (u = 0)",
+            FluidBcKind::Symmetry => "对称面 (u·n = 0)",
+        }
+    }
+}
+
+fn default_zero_str() -> String {
+    "0".to_owned()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FluidBc {
+    pub id: u32,
+    pub boundary: u32,
+    pub kind: FluidBcKind,
+    /// Prescribed velocity [m/s] along (x, y, z) for `Inlet`.
+    #[serde(default = "default_point_expr")]
+    pub velocity: [String; 3],
+    /// Prescribed pressure [Pa] for `Outlet`.
+    #[serde(default = "default_zero_str")]
+    pub pressure: String,
+    #[serde(default)]
+    pub selection: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FluidPhysics {
+    pub domain_sources: Vec<DomainCondition>,
+    pub boundaries: Vec<FluidBc>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PhysicsConfig {
     pub kind: PhysicsKind,
@@ -844,6 +923,8 @@ pub struct PhysicsConfig {
     pub current: CurrentPhysics,
     #[serde(default)]
     pub solid: SolidPhysics,
+    #[serde(default)]
+    pub fluid: FluidPhysics,
 }
 
 // ---------------------------------------------------------------------------
@@ -904,11 +985,31 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ElementOrder {
+    #[default]
+    LinearP1,
+    QuadraticP2,
+}
+
+impl ElementOrder {
+    pub const ALL: [ElementOrder; 2] = [ElementOrder::LinearP1, ElementOrder::QuadraticP2];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ElementOrder::LinearP1 => "一阶四面体 (P1)",
+            ElementOrder::QuadraticP2 => "二阶四面体 (P2)",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeshSettings {
     pub preset: MeshPreset,
     #[serde(default = "default_true")]
     pub show_wireframe: bool,
+    #[serde(default)]
+    pub element_order: ElementOrder,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -917,6 +1018,7 @@ pub enum StudyKind {
     Parametric,
     Transient,
     Eigenfrequency,
+    FrequencyDomain,
 }
 
 impl StudyKind {
@@ -926,6 +1028,7 @@ impl StudyKind {
             StudyKind::Parametric => "参数扫描",
             StudyKind::Transient => "瞬态",
             StudyKind::Eigenfrequency => "特征频率",
+            StudyKind::FrequencyDomain => "频域",
         }
     }
 }
@@ -950,6 +1053,26 @@ fn default_eigen_shift_hz() -> String {
     "0.0".into()
 }
 
+fn default_freq_start_hz() -> String {
+    "10.0".into()
+}
+
+fn default_freq_end_hz() -> String {
+    "200.0".into()
+}
+
+fn default_freq_steps() -> u32 {
+    20
+}
+
+fn default_damping_alpha() -> String {
+    "0.0".into()
+}
+
+fn default_damping_beta() -> String {
+    "1e-4".into()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StudyConfig {
     pub kind: StudyKind,
@@ -969,6 +1092,24 @@ pub struct StudyConfig {
     /// Shift frequency f_0 [Hz] around which eigenmodes are searched (0 = lowest modes).
     #[serde(default = "default_eigen_shift_hz")]
     pub eigen_shift_hz: String,
+    /// Frequency sweep start [Hz] for FrequencyDomain study.
+    #[serde(default = "default_freq_start_hz")]
+    pub freq_start_hz: String,
+    /// Frequency sweep end [Hz] for FrequencyDomain study.
+    #[serde(default = "default_freq_end_hz")]
+    pub freq_end_hz: String,
+    /// Number of frequency sweep samples.
+    #[serde(default = "default_freq_steps")]
+    pub freq_steps: u32,
+    /// Use logarithmic frequency spacing in FrequencyDomain study.
+    #[serde(default)]
+    pub freq_log_scale: bool,
+    /// Rayleigh mass-proportional damping α_d [1/s].
+    #[serde(default = "default_damping_alpha")]
+    pub damping_alpha: String,
+    /// Rayleigh stiffness-proportional damping β_d [s].
+    #[serde(default = "default_damping_beta")]
+    pub damping_beta: String,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1222,20 +1363,25 @@ pub enum PlotQuantity {
     DisplacementX,
     DisplacementY,
     DisplacementZ,
+    VelocityMag,
+    Pressure,
 }
 
 impl PlotQuantity {
     pub fn label(self, physics: PhysicsKind) -> &'static str {
         match (self, physics) {
-            (PlotQuantity::Primary, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) => "温度 T [K]",
+            (PlotQuantity::Primary, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer) => "温度 T [K]",
             (PlotQuantity::Primary, PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents) => "电势 V [V]",
+            (PlotQuantity::Primary, PhysicsKind::LaminarFlow) => "速度模长 |u| [m/s]",
             (PlotQuantity::Primary, p) if p.is_structural() => "位移模长 |u| [m]",
             (PlotQuantity::Temperature, _) => "温度 T [K]",
             (PlotQuantity::ElectricPotential, _) => "电势 V [V]",
-            (PlotQuantity::GradientMagnitude, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) => "温度梯度模长 |∇T| [K/m]",
+            (PlotQuantity::VelocityMag, _) => "速度模长 |u| [m/s]",
+            (PlotQuantity::Pressure, _) => "压力 p [Pa]",
+            (PlotQuantity::GradientMagnitude, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer) => "温度梯度模长 |∇T| [K/m]",
             (PlotQuantity::GradientMagnitude, PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents) => "电场强度模长 |E| [V/m]",
             (PlotQuantity::GradientMagnitude, p) if p.is_structural() => "位移梯度模长 |∇|u|| [-]",
-            (PlotQuantity::FluxMagnitude, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) => "热通量模长 |q| [W/m²]",
+            (PlotQuantity::FluxMagnitude, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer) => "热通量模长 |q| [W/m²]",
             (PlotQuantity::FluxMagnitude, PhysicsKind::Electrostatics) => "电位移模长 |D| [C/m²]",
             (PlotQuantity::FluxMagnitude, PhysicsKind::ElectricCurrents) => "电流密度模长 |J| [A/m²]",
             (PlotQuantity::FluxMagnitude, p) if p.is_structural() => "位移模长 |u| [m]",
@@ -1278,6 +1424,17 @@ impl PlotQuantity {
                 PlotQuantity::DisplacementX,
                 PlotQuantity::DisplacementY,
                 PlotQuantity::DisplacementZ,
+            ],
+            PhysicsKind::LaminarFlow => &[
+                PlotQuantity::Primary,
+                PlotQuantity::Pressure,
+            ],
+            PhysicsKind::ConjugateHeatTransfer => &[
+                PlotQuantity::Primary,
+                PlotQuantity::VelocityMag,
+                PlotQuantity::Pressure,
+                PlotQuantity::GradientMagnitude,
+                PlotQuantity::FluxMagnitude,
             ],
             _ => &[
                 PlotQuantity::Primary,
@@ -2042,8 +2199,9 @@ impl Project {
                     boundaries: vec![],
                     ref_temperature: default_ref_temperature(),
                 },
+                fluid: FluidPhysics::default(),
             },
-            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true },
+            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1 },
             study: StudyConfig {
                 kind: StudyKind::Stationary,
                 sweep_parameter: "h_conv".into(),
@@ -2055,6 +2213,12 @@ impl Project {
                 initial_temp: default_initial_temp(),
                 eigen_modes: default_eigen_modes(),
                 eigen_shift_hz: default_eigen_shift_hz(),
+                freq_start_hz: default_freq_start_hz(),
+                freq_end_hz: default_freq_end_hz(),
+                freq_steps: default_freq_steps(),
+                freq_log_scale: false,
+                damping_alpha: default_damping_alpha(),
+                damping_beta: default_damping_beta(),
             },
             results: ResultsConfig {
                 mode: DisplayMode::SurfaceContour,
@@ -2170,8 +2334,9 @@ impl Project {
                     boundaries: vec![],
                     ref_temperature: default_ref_temperature(),
                 },
+                fluid: FluidPhysics::default(),
             },
-            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true },
+            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1 },
             study: StudyConfig {
                 kind: StudyKind::Stationary,
                 sweep_parameter: "h_conv".into(),
@@ -2183,6 +2348,12 @@ impl Project {
                 initial_temp: default_initial_temp(),
                 eigen_modes: default_eigen_modes(),
                 eigen_shift_hz: default_eigen_shift_hz(),
+                freq_start_hz: default_freq_start_hz(),
+                freq_end_hz: default_freq_end_hz(),
+                freq_steps: default_freq_steps(),
+                freq_log_scale: false,
+                damping_alpha: default_damping_alpha(),
+                damping_beta: default_damping_beta(),
             },
             results: ResultsConfig {
                 mode: DisplayMode::SurfaceContour,
@@ -2237,6 +2408,9 @@ impl Project {
             max_id = max_id.max(b.id);
         }
         for b in &self.physics.solid.boundaries {
+            max_id = max_id.max(b.id);
+        }
+        for b in &self.physics.fluid.boundaries {
             max_id = max_id.max(b.id);
         }
         max_id + 1
@@ -2316,6 +2490,25 @@ impl Project {
             mask: [true, true, true],
             selection: None,
         });
+        // Laminar Flow: velocity inlet on -X, pressure outlet on +X, no-slip walls elsewhere.
+        let id_in = self.next_bc_id();
+        self.physics.fluid.boundaries.push(FluidBc {
+            id: id_in,
+            boundary: base + 1,
+            kind: FluidBcKind::Inlet,
+            velocity: ["0.05".into(), "0".into(), "0".into()],
+            pressure: "0".into(),
+            selection: None,
+        });
+        let id_out = self.next_bc_id();
+        self.physics.fluid.boundaries.push(FluidBc {
+            id: id_out,
+            boundary: base + 2,
+            kind: FluidBcKind::Outlet,
+            velocity: ["0".into(), "0".into(), "0".into()],
+            pressure: "0".into(),
+            selection: None,
+        });
         self.ensure_domain_conditions(domain + 1);
     }
 
@@ -2333,11 +2526,15 @@ impl Project {
             if !self.physics.solid.domain_sources.iter().any(|c| c.domain == d) {
                 self.physics.solid.domain_sources.push(DomainCondition { domain: d, expression: "0, 0, 0".into() });
             }
+            if !self.physics.fluid.domain_sources.iter().any(|c| c.domain == d) {
+                self.physics.fluid.domain_sources.push(DomainCondition { domain: d, expression: "0, 0, 0".into() });
+            }
         }
         self.physics.heat.domain_sources.retain(|c| c.domain < domains);
         self.physics.electro.domain_sources.retain(|c| c.domain < domains);
         self.physics.current.domain_sources.retain(|c| c.domain < domains);
         self.physics.solid.domain_sources.retain(|c| c.domain < domains);
+        self.physics.fluid.domain_sources.retain(|c| c.domain < domains);
     }
 
     /// Remove boundary conditions and domain conditions belonging to a removed
@@ -2370,6 +2567,12 @@ impl Project {
                 b.boundary -= 6;
             }
         }
+        self.physics.fluid.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        for b in &mut self.physics.fluid.boundaries {
+            if b.boundary > hi {
+                b.boundary -= 6;
+            }
+        }
         self.results.derived_values.retain(|dv| {
             let domain_removed = dv.kind.is_volume() && dv.domain == Some(removed);
             let boundary_removed =
@@ -2397,6 +2600,7 @@ impl Project {
             &mut self.physics.electro.domain_sources,
             &mut self.physics.current.domain_sources,
             &mut self.physics.solid.domain_sources,
+            &mut self.physics.fluid.domain_sources,
         ] {
             conds.retain(|c| c.domain != removed);
             for c in conds.iter_mut() {
@@ -2484,27 +2688,37 @@ impl Project {
 
     pub fn domain_condition_expr(&self, physics: PhysicsKind, domain: usize) -> &str {
         let list = match physics {
-            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => &self.physics.heat.domain_sources,
+            PhysicsKind::HeatTransfer
+            | PhysicsKind::JouleHeating
+            | PhysicsKind::ConjugateHeatTransfer => &self.physics.heat.domain_sources,
             PhysicsKind::Electrostatics => &self.physics.electro.domain_sources,
             PhysicsKind::ElectricCurrents => &self.physics.current.domain_sources,
             PhysicsKind::SolidMechanics
             | PhysicsKind::ThermalStress
             | PhysicsKind::ElectroThermalStress => &self.physics.solid.domain_sources,
+            PhysicsKind::LaminarFlow => &self.physics.fluid.domain_sources,
         };
         list.iter()
             .find(|c| c.domain == domain)
             .map(|c| c.expression.as_str())
-            .unwrap_or(if physics.is_structural() { "0, 0, 0" } else { "0" })
+            .unwrap_or(if physics.is_structural() || physics == PhysicsKind::LaminarFlow {
+                "0, 0, 0"
+            } else {
+                "0"
+            })
     }
 
     pub fn set_domain_condition(&mut self, physics: PhysicsKind, domain: usize, expr: String) {
         let list = match physics {
-            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => &mut self.physics.heat.domain_sources,
+            PhysicsKind::HeatTransfer
+            | PhysicsKind::JouleHeating
+            | PhysicsKind::ConjugateHeatTransfer => &mut self.physics.heat.domain_sources,
             PhysicsKind::Electrostatics => &mut self.physics.electro.domain_sources,
             PhysicsKind::ElectricCurrents => &mut self.physics.current.domain_sources,
             PhysicsKind::SolidMechanics
             | PhysicsKind::ThermalStress
             | PhysicsKind::ElectroThermalStress => &mut self.physics.solid.domain_sources,
+            PhysicsKind::LaminarFlow => &mut self.physics.fluid.domain_sources,
         };
         if let Some(c) = list.iter_mut().find(|c| c.domain == domain) {
             c.expression = expr;

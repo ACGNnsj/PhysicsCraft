@@ -1,0 +1,685 @@
+//! Quadratic 10-node tetrahedral (P2 / tet10) mesh upgrade and structural assembly
+//! for shear-locking-free bending, thermal stress, eigenfrequency, and frequency-domain solves.
+
+use super::*;
+use crate::model::ElementOrder;
+
+/// Canonical 6 edges of a linear tetrahedron `[v0, v1, v2, v3]`.
+pub(super) const TET_EDGES: [(usize, usize); 6] = [
+    (0, 1),
+    (1, 2),
+    (2, 0),
+    (0, 3),
+    (1, 3),
+    (2, 3),
+];
+
+/// Upgraded 10-node quadratic tetrahedral mesh built on demand from a P1 `MeshData`.
+pub(super) struct P2Mesh {
+    pub nodes: Vec<[f64; 3]>,
+    pub tets10: Vec<[u32; 10]>,
+    pub n_vertices: usize,
+    pub edge_mid: HashMap<(u32, u32), u32>,
+}
+
+impl P2Mesh {
+    pub fn from_mesh(mesh: &MeshData) -> Self {
+        let n_vertices = mesh.nodes.len();
+        let mut nodes = mesh.nodes.clone();
+        let mut edge_mid: HashMap<(u32, u32), u32> = HashMap::with_capacity(mesh.tets.len() * 2);
+        let mut tets10 = Vec::with_capacity(mesh.tets.len());
+
+        let mut get_mid = |a: u32, b: u32, nodes: &mut Vec<[f64; 3]>| -> u32 {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if let Some(&idx) = edge_mid.get(&key) {
+                return idx;
+            }
+            let pa = nodes[a as usize];
+            let pb = nodes[b as usize];
+            let idx = nodes.len() as u32;
+            nodes.push([
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ]);
+            edge_mid.insert(key, idx);
+            idx
+        };
+
+        for t in &mesh.tets {
+            let mut t10 = [0u32; 10];
+            t10[..4].copy_from_slice(t);
+            for (ei, &(ia, ib)) in TET_EDGES.iter().enumerate() {
+                t10[4 + ei] = get_mid((*t)[ia], (*t)[ib], &mut nodes);
+            }
+            tets10.push(t10);
+        }
+
+        Self { nodes, tets10, n_vertices, edge_mid }
+    }
+
+    /// Return the 6 nodes `[v0, v1, v2, e01, e12, e20]` of a boundary triangle.
+    pub fn tri6(&self, tri: [u32; 3]) -> [u32; 6] {
+        let mid = |a: u32, b: u32| -> u32 {
+            let key = if a < b { (a, b) } else { (b, a) };
+            self.edge_mid.get(&key).copied().unwrap_or(a)
+        };
+        [
+            tri[0],
+            tri[1],
+            tri[2],
+            mid(tri[0], tri[1]),
+            mid(tri[1], tri[2]),
+            mid(tri[2], tri[0]),
+        ]
+    }
+}
+
+/// Evaluate P2 tet10 shape function values at barycentric coordinates `l`.
+#[inline]
+pub(super) fn p2_tet_values(l: [f64; 4]) -> [f64; 10] {
+    [
+        l[0] * (2.0 * l[0] - 1.0),
+        l[1] * (2.0 * l[1] - 1.0),
+        l[2] * (2.0 * l[2] - 1.0),
+        l[3] * (2.0 * l[3] - 1.0),
+        4.0 * l[0] * l[1],
+        4.0 * l[1] * l[2],
+        4.0 * l[2] * l[0],
+        4.0 * l[0] * l[3],
+        4.0 * l[1] * l[3],
+        4.0 * l[2] * l[3],
+    ]
+}
+
+/// Evaluate P2 tet10 shape function physical gradients at barycentric coordinates `l`,
+/// given the constant P1 barycentric gradients `gl`.
+#[inline]
+pub(super) fn p2_tet_grads(l: [f64; 4], gl: [DVec3; 4]) -> [DVec3; 10] {
+    let mut g = [DVec3::ZERO; 10];
+    for i in 0..4 {
+        g[i] = gl[i] * (4.0 * l[i] - 1.0);
+    }
+    for (ei, &(i, j)) in TET_EDGES.iter().enumerate() {
+        g[4 + ei] = (gl[i] * l[j] + gl[j] * l[i]) * 4.0;
+    }
+    g
+}
+
+/// 4-point symmetric Gauss quadrature on a reference tetrahedron (exact for degree <= 2).
+const TET_GAUSS4_A: f64 = 0.5854101966249685;
+const TET_GAUSS4_B: f64 = 0.1381966011250105;
+const TET_GAUSS4_PTS: [[f64; 4]; 4] = [
+    [TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_B],
+    [TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B],
+    [TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B],
+    [TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_A],
+];
+
+/// Exact closed-form integral of `L0^p0 * L1^p1 * L2^p2 * L3^p3` over unit-volume tetrahedron:
+/// `6 * p0! p1! p2! p3! / (p0+p1+p2+p3+3)!`.
+fn tet_monomial_int(p: [usize; 4]) -> f64 {
+    fn fact(n: usize) -> f64 {
+        (1..=n).fold(1.0, |acc, k| acc * k as f64)
+    }
+    let sum = p[0] + p[1] + p[2] + p[3];
+    6.0 * fact(p[0]) * fact(p[1]) * fact(p[2]) * fact(p[3]) / fact(sum + 3)
+}
+
+/// Exact 10x10 reference mass matrix `M_ref[a][b] = (1/vol) * int_T N_a N_b dV` for P2 tet10.
+pub(super) fn p2_tet_ref_mass_matrix() -> [[f64; 10]; 10] {
+    // Represent each basis function as a short sum of `(coeff, [p0, p1, p2, p3])` terms.
+    let mut terms: [Vec<(f64, [usize; 4])>; 10] = std::array::from_fn(|_| Vec::new());
+    for i in 0..4 {
+        let mut p2 = [0; 4];
+        p2[i] = 2;
+        let mut p1 = [0; 4];
+        p1[i] = 1;
+        terms[i].push((2.0, p2));
+        terms[i].push((-1.0, p1));
+    }
+    for (ei, &(i, j)) in TET_EDGES.iter().enumerate() {
+        let mut p = [0; 4];
+        p[i] += 1;
+        p[j] += 1;
+        terms[4 + ei].push((4.0, p));
+    }
+    let mut m = [[0.0f64; 10]; 10];
+    for a in 0..10 {
+        for b in a..10 {
+            let mut s = 0.0;
+            for &(ca, pa) in &terms[a] {
+                for &(cb, pb) in &terms[b] {
+                    let p = [pa[0] + pb[0], pa[1] + pb[1], pa[2] + pb[2], pa[3] + pb[3]];
+                    s += ca * cb * tet_monomial_int(p);
+                }
+            }
+            m[a][b] = s;
+            m[b][a] = s;
+        }
+    }
+    m
+}
+
+/// Assemble P2 quadratic tetrahedral structural system `(triplets, rhs, is_dir, dir_val, p2_mesh)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assemble_solid_p2_system(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    mat_exprs: &[(Expr, Expr)],
+    temperature: Option<&[f64]>,
+    thermal_ctx: Option<&(&[Expr], f64)>,
+) -> Result<(P2Mesh, SolidAssembly), String> {
+    let p2 = P2Mesh::from_mesh(mesh);
+    let n_p2 = p2.nodes.len();
+    let dof = 3 * n_p2;
+
+    let n_domains = mesh.domains.len().max(1);
+    let mut body_force_exprs: Vec<[Expr; 3]> = Vec::with_capacity(n_domains);
+    for d in 0..n_domains {
+        let raw = project.domain_condition_expr(PhysicsKind::SolidMechanics, d);
+        let parts = split_vec3_expr(raw, &format!("域 {} 体积力", d + 1))?;
+        let ex = expr::parse(&parts[0]).map_err(|e| format!("域 {} 体积力 fx: {e}", d + 1))?;
+        let ey = expr::parse(&parts[1]).map_err(|e| format!("域 {} 体积力 fy: {e}", d + 1))?;
+        let ez = expr::parse(&parts[2]).map_err(|e| format!("域 {} 体积力 fz: {e}", d + 1))?;
+        body_force_exprs.push([ex, ey, ez]);
+    }
+
+    let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(mesh.tets.len() * 10 * 10 * 9);
+    let mut rhs = vec![0.0f64; dof];
+
+    for (ti, t) in mesh.tets.iter().enumerate() {
+        let vnodes = *t;
+        let pts = [
+            DVec3::from_array(mesh.nodes[vnodes[0] as usize]),
+            DVec3::from_array(mesh.nodes[vnodes[1] as usize]),
+            DVec3::from_array(mesh.nodes[vnodes[2] as usize]),
+            DVec3::from_array(mesh.nodes[vnodes[3] as usize]),
+        ];
+        let Some((vol, gl)) = tet_shape_grads(pts) else { continue };
+        let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
+        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+        let mid = mesh
+            .domains
+            .get(dom)
+            .map(|d| d.material)
+            .or_else(|| features.get(dom).map(|f| f.material))
+            .unwrap_or(0)
+            .min(mat_exprs.len().saturating_sub(1));
+        let (e_expr, nu_expr) = &mat_exprs[mid];
+        let e_val = eval_spatial(e_expr, params, centroid)?;
+        let nu_val = eval_spatial(nu_expr, params, centroid)?;
+        if !(e_val > 0.0 && e_val.is_finite()) {
+            return Err(format!("杨氏模量 E 必须为正数（当前 {e_val:.3e}）"));
+        }
+        if !(nu_val > -0.99 && nu_val < 0.4999 && nu_val.is_finite()) {
+            return Err(format!("泊松比 ν 必须在 (-0.99, 0.4999) 范围内（当前 {nu_val:.4}）"));
+        }
+        let dmat = lame_elasticity_matrix(e_val, nu_val)?;
+        let d_th = dmat[0][0] + dmat[0][1] + dmat[0][2];
+        let eps_th = match (temperature, thermal_ctx) {
+            (Some(temp), Some((cte_exprs, t_ref))) => {
+                eval_tet_thermal_strain(mesh, features, cte_exprs, params, ti, vnodes, centroid, temp, *t_ref)?
+            }
+            _ => 0.0,
+        };
+        let bf = &body_force_exprs[dom.min(body_force_exprs.len() - 1)];
+        let f_vec = [
+            eval_spatial(&bf[0], params, centroid)?,
+            eval_spatial(&bf[1], params, centroid)?,
+            eval_spatial(&bf[2], params, centroid)?,
+        ];
+        let t10 = p2.tets10[ti];
+        let w = 0.25 * vol;
+
+        // 4-point Gauss quadrature for K_e, thermal load, and body force.
+        let mut ke = [[0.0f64; 30]; 30];
+        let mut fe = [0.0f64; 30];
+        for &l in &TET_GAUSS4_PTS {
+            let nvals = p2_tet_values(l);
+            let grads = p2_tet_grads(l, gl);
+            for a in 0..10 {
+                let ga = grads[a];
+                let ba = [
+                    [ga.x, 0.0, 0.0],
+                    [0.0, ga.y, 0.0],
+                    [0.0, 0.0, ga.z],
+                    [ga.y, ga.x, 0.0],
+                    [0.0, ga.z, ga.y],
+                    [ga.z, 0.0, ga.x],
+                ];
+                // Thermal & body force
+                let na = nvals[a];
+                fe[3 * a] += w * (na * f_vec[0] + d_th * eps_th * ga.x);
+                fe[3 * a + 1] += w * (na * f_vec[1] + d_th * eps_th * ga.y);
+                fe[3 * a + 2] += w * (na * f_vec[2] + d_th * eps_th * ga.z);
+
+                // Compute D * B_a^T? Actually compute B_a^T * D (3 x 6)
+                let mut btd = [[0.0f64; 6]; 3];
+                for c in 0..3 {
+                    for r in 0..6 {
+                        let mut s = 0.0;
+                        for k in 0..6 {
+                            s += ba[k][c] * dmat[k][r];
+                        }
+                        btd[c][r] = s;
+                    }
+                }
+                for b in a..10 {
+                    let gb = grads[b];
+                    let bb = [
+                        [gb.x, 0.0, 0.0],
+                        [0.0, gb.y, 0.0],
+                        [0.0, 0.0, gb.z],
+                        [gb.y, gb.x, 0.0],
+                        [0.0, gb.z, gb.y],
+                        [gb.z, 0.0, gb.x],
+                    ];
+                    for ca in 0..3 {
+                        for cb in 0..3 {
+                            let mut s = 0.0;
+                            for k in 0..6 {
+                                s += btd[ca][k] * bb[k][cb];
+                            }
+                            let val = w * s;
+                            ke[3 * a + ca][3 * b + cb] += val;
+                            if a != b {
+                                ke[3 * b + cb][3 * a + ca] += val;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for a in 0..10 {
+            let ga_base = (t10[a] as usize) * 3;
+            rhs[ga_base] += fe[3 * a];
+            rhs[ga_base + 1] += fe[3 * a + 1];
+            rhs[ga_base + 2] += fe[3 * a + 2];
+            for b in 0..10 {
+                let gb_base = (t10[b] as usize) * 3;
+                for ca in 0..3 {
+                    for cb in 0..3 {
+                        let v = ke[3 * a + ca][3 * b + cb];
+                        if v.abs() > 1e-30 {
+                            triplets.push(((ga_base + ca) as u32, (gb_base + cb) as u32, v));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Apply solid boundary conditions on 6-node quadratic boundary triangles.
+    let mut is_dirichlet = vec![false; dof];
+    let mut dir_value = vec![0.0f64; dof];
+    let mut bnd_faces: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (fi, f) in mesh.boundary_faces.iter().enumerate() {
+        bnd_faces.entry(f.boundary_id).or_default().push(fi);
+    }
+    let face_normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
+
+    // 3-point mid-edge quadrature on triangle (exact for degree 2).
+    const TRI_Q3: [[f64; 3]; 3] = [[0.5, 0.5, 0.0], [0.0, 0.5, 0.5], [0.5, 0.0, 0.5]];
+
+    for bc in &project.physics.solid.boundaries {
+        let Some(faces) = bnd_faces.get(&bc.boundary) else { continue };
+        match bc.kind {
+            SolidBcKind::FixedConstraint => {
+                for &fi in faces {
+                    let t6 = p2.tri6(mesh.boundary_faces[fi].tri);
+                    for &nid in &t6 {
+                        for c in 0..3 {
+                            let idx = 3 * (nid as usize) + c;
+                            is_dirichlet[idx] = true;
+                            dir_value[idx] = 0.0;
+                        }
+                    }
+                }
+            }
+            SolidBcKind::PrescribedDisplacement => {
+                let ex = [
+                    expr::parse(&bc.values[0]).map_err(|e| format!("边界 {} 位移 ux: {e}", bc.boundary))?,
+                    expr::parse(&bc.values[1]).map_err(|e| format!("边界 {} 位移 uy: {e}", bc.boundary))?,
+                    expr::parse(&bc.values[2]).map_err(|e| format!("边界 {} 位移 uz: {e}", bc.boundary))?,
+                ];
+                for &fi in faces {
+                    let t6 = p2.tri6(mesh.boundary_faces[fi].tri);
+                    for &nid in &t6 {
+                        let pt = DVec3::from_array(p2.nodes[nid as usize]);
+                        for c in 0..3 {
+                            if bc.mask[c] {
+                                let val = eval_spatial(&ex[c], params, pt)?;
+                                let idx = 3 * (nid as usize) + c;
+                                is_dirichlet[idx] = true;
+                                dir_value[idx] = val;
+                            }
+                        }
+                    }
+                }
+            }
+            SolidBcKind::Roller => {
+                let mut sum_n = DVec3::ZERO;
+                for &fi in faces {
+                    if let Some(nrm) = face_normals[fi] {
+                        sum_n += nrm;
+                    }
+                }
+                let axis = dominant_axis_index(sum_n);
+                for &fi in faces {
+                    let t6 = p2.tri6(mesh.boundary_faces[fi].tri);
+                    for &nid in &t6 {
+                        let idx = 3 * (nid as usize) + axis;
+                        is_dirichlet[idx] = true;
+                        dir_value[idx] = 0.0;
+                    }
+                }
+            }
+            SolidBcKind::BoundaryLoad => {
+                let ex = [
+                    expr::parse(&bc.values[0]).map_err(|e| format!("边界 {} 载荷 tx: {e}", bc.boundary))?,
+                    expr::parse(&bc.values[1]).map_err(|e| format!("边界 {} 载荷 ty: {e}", bc.boundary))?,
+                    expr::parse(&bc.values[2]).map_err(|e| format!("边界 {} 载荷 tz: {e}", bc.boundary))?,
+                ];
+                for &fi in faces {
+                    let f = &mesh.boundary_faces[fi];
+                    let p0 = DVec3::from_array(mesh.nodes[f.tri[0] as usize]);
+                    let p1 = DVec3::from_array(mesh.nodes[f.tri[1] as usize]);
+                    let p2v = DVec3::from_array(mesh.nodes[f.tri[2] as usize]);
+                    let area = 0.5 * (p1 - p0).cross(p2v - p0).length();
+                    if area < 1e-26 || !area.is_finite() {
+                        continue;
+                    }
+                    let t6 = p2.tri6(f.tri);
+                    for &l in &TRI_Q3 {
+                        let pt = p0 * l[0] + p1 * l[1] + p2v * l[2];
+                        let tval = [
+                            eval_spatial(&ex[0], params, pt)?,
+                            eval_spatial(&ex[1], params, pt)?,
+                            eval_spatial(&ex[2], params, pt)?,
+                        ];
+                        let n6 = [
+                            l[0] * (2.0 * l[0] - 1.0),
+                            l[1] * (2.0 * l[1] - 1.0),
+                            l[2] * (2.0 * l[2] - 1.0),
+                            4.0 * l[0] * l[1],
+                            4.0 * l[1] * l[2],
+                            4.0 * l[2] * l[0],
+                        ];
+                        let w = area / 3.0;
+                        for (k, &nid) in t6.iter().enumerate() {
+                            let base = 3 * (nid as usize);
+                            rhs[base] += w * n6[k] * tval[0];
+                            rhs[base + 1] += w * n6[k] * tval[1];
+                            rhs[base + 2] += w * n6[k] * tval[2];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !is_dirichlet.iter().any(|&d| d) {
+        return Err("固体力学 (P2) 缺少位移约束（请至少添加一个固定约束、指定位移或辊支承）".to_owned());
+    }
+
+    Ok((
+        p2,
+        SolidAssembly {
+            triplets,
+            rhs,
+            is_dirichlet,
+            dir_value,
+            coupled_edges: Vec::new(),
+            oblique_rollers: Vec::new(),
+        },
+    ))
+}
+
+/// Assemble exact consistent P2 tet10 mass matrix triplets (size `3 * p2.nodes.len()`).
+pub(super) fn assemble_solid_p2_mass_triplets(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    p2: &P2Mesh,
+) -> Result<Vec<(u32, u32, f64)>, String> {
+    let mut rho_exprs = Vec::with_capacity(project.materials.len());
+    for mat in &project.materials {
+        let re = expr::parse(&mat.rho)
+            .map_err(|e| format!("材料 '{}' 密度 ρ '{}': {e}", mat.name, mat.rho))?;
+        rho_exprs.push(re);
+    }
+    let m_ref = p2_tet_ref_mass_matrix();
+    let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(mesh.tets.len() * 10 * 10 * 3);
+    for (ti, t) in mesh.tets.iter().enumerate() {
+        let vnodes = *t;
+        let pts = [
+            DVec3::from_array(mesh.nodes[vnodes[0] as usize]),
+            DVec3::from_array(mesh.nodes[vnodes[1] as usize]),
+            DVec3::from_array(mesh.nodes[vnodes[2] as usize]),
+            DVec3::from_array(mesh.nodes[vnodes[3] as usize]),
+        ];
+        let Some((vol, _)) = tet_shape_grads(pts) else { continue };
+        let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
+        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+        let mid = mesh
+            .domains
+            .get(dom)
+            .map(|d| d.material)
+            .or_else(|| features.get(dom).map(|f| f.material))
+            .unwrap_or(0)
+            .min(rho_exprs.len().saturating_sub(1));
+        let rho = eval_spatial(&rho_exprs[mid], params, centroid)?;
+        if !(rho > 0.0 && rho.is_finite()) {
+            return Err(format!("材料密度 ρ 必须为正数（当前 {rho:.3e}）"));
+        }
+        let scale = rho * vol;
+        let t10 = p2.tets10[ti];
+        for a in 0..10 {
+            let ga = (t10[a] as usize) * 3;
+            for b in 0..10 {
+                let val = scale * m_ref[a][b];
+                if val.abs() > 1e-30 {
+                    let gb = (t10[b] as usize) * 3;
+                    for c in 0..3 {
+                        triplets.push(((ga + c) as u32, (gb + c) as u32, val));
+                    }
+                }
+            }
+        }
+    }
+    Ok(triplets)
+}
+
+/// Compute volume-averaged vertex von Mises stress [Pa] from a P2 displacement vector `u_p2` (len `3 * p2.nodes.len()`).
+pub(super) fn compute_solid_p2_von_mises(
+    mesh: &MeshData,
+    p2: &P2Mesh,
+    u_p2: &[f64],
+    mat_exprs: &[(Expr, Expr)],
+    thermal: Option<(&[f64], &[Expr], f64)>,
+    features: &[ResolvedFeature],
+    params: &HashMap<String, f64>,
+) -> Result<Vec<f64>, String> {
+    let n = mesh.nodes.len();
+    let mut vm_acc = vec![0.0f64; n];
+    let mut vol_acc = vec![0.0f64; n];
+    const VERTEX_BARY: [[f64; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+
+    for (ti, t) in mesh.tets.iter().enumerate() {
+        let vnodes = *t;
+        let pts = [
+            DVec3::from_array(mesh.nodes[vnodes[0] as usize]),
+            DVec3::from_array(mesh.nodes[vnodes[1] as usize]),
+            DVec3::from_array(mesh.nodes[vnodes[2] as usize]),
+            DVec3::from_array(mesh.nodes[vnodes[3] as usize]),
+        ];
+        let Some((vol, gl)) = tet_shape_grads(pts) else { continue };
+        let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
+        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+        let mid = mesh
+            .domains
+            .get(dom)
+            .map(|d| d.material)
+            .or_else(|| features.get(dom).map(|f| f.material))
+            .unwrap_or(0)
+            .min(mat_exprs.len().saturating_sub(1));
+        let e_val = eval_spatial(&mat_exprs[mid].0, params, centroid)?;
+        let nu_val = eval_spatial(&mat_exprs[mid].1, params, centroid)?;
+        let dmat = lame_elasticity_matrix(e_val, nu_val)?;
+        let eps_th = match thermal {
+            Some((temp, cte_exprs, t_ref)) => {
+                eval_tet_thermal_strain(mesh, features, cte_exprs, params, ti, vnodes, centroid, temp, t_ref)?
+            }
+            None => 0.0,
+        };
+        let t10 = p2.tets10[ti];
+        for (vi, &l) in VERTEX_BARY.iter().enumerate() {
+            let grads = p2_tet_grads(l, gl);
+            let mut exx = 0.0;
+            let mut eyy = 0.0;
+            let mut ezz = 0.0;
+            let mut gxy = 0.0;
+            let mut gyz = 0.0;
+            let mut gzx = 0.0;
+            for a in 0..10 {
+                let base = 3 * (t10[a] as usize);
+                let ux = u_p2[base];
+                let uy = u_p2[base + 1];
+                let uz = u_p2[base + 2];
+                let g = grads[a];
+                exx += g.x * ux;
+                eyy += g.y * uy;
+                ezz += g.z * uz;
+                gxy += g.y * ux + g.x * uy;
+                gyz += g.z * uy + g.y * uz;
+                gzx += g.z * ux + g.x * uz;
+            }
+            let eps = [exx - eps_th, eyy - eps_th, ezz - eps_th, gxy, gyz, gzx];
+            let mut sig = [0.0f64; 6];
+            for r in 0..6 {
+                for c in 0..6 {
+                    sig[r] += dmat[r][c] * eps[c];
+                }
+            }
+            let sxx = sig[0];
+            let syy = sig[1];
+            let szz = sig[2];
+            let sxy = sig[3];
+            let syz = sig[4];
+            let szx = sig[5];
+            let vm = (0.5
+                * ((sxx - syy).powi(2) + (syy - szz).powi(2) + (szz - sxx).powi(2))
+                + 3.0 * (sxy * sxy + syz * syz + szx * szx))
+                .max(0.0)
+                .sqrt();
+            let nid = vnodes[vi] as usize;
+            vm_acc[nid] += vol * vm;
+            vol_acc[nid] += vol;
+        }
+    }
+    for i in 0..n {
+        if vol_acc[i] > 1e-30 {
+            vm_acc[i] /= vol_acc[i];
+        }
+    }
+    Ok(vm_acc)
+}
+
+/// Solve steady P2 structural mechanics (supports optional coupled thermal strain).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_solid_p2_steady(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    temperature: Option<&[f64]>,
+    potential: Option<Arc<Vec<f64>>>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    let start = Instant::now();
+    let mat_exprs = parse_solid_materials(project)?;
+    let cte_data = if temperature.is_some() {
+        let ctes = parse_solid_cte(project)?;
+        let t_ref = expr::eval(&project.physics.solid.ref_temperature, params)
+            .map_err(|e| format!("参考温度 T_ref '{}': {e}", project.physics.solid.ref_temperature))?;
+        Some((ctes, t_ref))
+    } else {
+        None
+    };
+    let thermal_ctx = cte_data.as_ref().map(|(c, r)| (c.as_slice(), *r));
+    let (p2, mut sys) = assemble_solid_p2_system(
+        project,
+        params,
+        mesh,
+        features,
+        &mat_exprs,
+        temperature,
+        thermal_ctx.as_ref(),
+    )?;
+    let dof = 3 * p2.nodes.len();
+    let mut k_mat = Csr::from_triplets(dof, sys.triplets)?;
+    k_mat.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut sys.rhs);
+    let inv_blocks = extract_block3_inv(&k_mat, p2.nodes.len());
+    let tol = expr::eval(&project.study.tolerance, params)
+        .unwrap_or(1e-8)
+        .clamp(1e-12, 1e-2);
+    let max_iter = project.study.max_iterations.clamp(50, 50_000);
+    let (u_p2, conv, converged) = solve_cg_with_precond(
+        &k_mat,
+        &sys.rhs,
+        &sys.is_dirichlet,
+        &sys.dir_value,
+        tol,
+        max_iter,
+        cancel,
+        on_progress,
+        |r, z| apply_block3_precond(&inv_blocks, r, z),
+        false,
+    )?;
+    let n = mesh.nodes.len();
+    let mut disp = Vec::with_capacity(n);
+    let mut mag = Vec::with_capacity(n);
+    for i in 0..n {
+        let u = [u_p2[3 * i], u_p2[3 * i + 1], u_p2[3 * i + 2]];
+        mag.push((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
+        disp.push(u);
+    }
+    let thermal_vm = match (temperature, &cte_data) {
+        (Some(t), Some((c, r))) => Some((t, c.as_slice(), *r)),
+        _ => None,
+    };
+    let vm = compute_solid_p2_von_mises(mesh, &p2, &u_p2, &mat_exprs, thermal_vm, features, params)?;
+    let mut result = FieldResult::from_values(mag, project.physics.kind)?;
+    result.displacement = Some(Arc::new(disp));
+    result.von_mises = Some(Arc::new(vm));
+    result.secondary_values = potential;
+    let dir_count = sys.is_dirichlet.iter().filter(|&&d| d).count();
+    let stats = SolveStats {
+        iterations: conv.last().map(|c| c.iter).unwrap_or(0),
+        final_rel_residual: conv.last().map(|c| c.rel_residual).unwrap_or(0.0),
+        initial_residual: conv.first().map(|c| c.residual).unwrap_or(0.0),
+        time_ms: start.elapsed().as_secs_f64() * 1000.0,
+        dof,
+        nnz: k_mat.values.len(),
+        dirichlet_nodes: dir_count,
+        converged,
+        max_iterations: max_iter,
+        external: false,
+    };
+    Ok((result, stats, conv))
+}
+
+#[inline]
+pub(super) fn uses_p2(project: &Project) -> bool {
+    project.mesh.element_order == ElementOrder::QuadraticP2
+}

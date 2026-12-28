@@ -1216,15 +1216,39 @@ impl WorkbenchApp {
                     vmin -= 0.5;
                     vmax += 0.5;
                 }
-                let disp_ref = result.displacement.as_deref();
-                let deform_active = results.deform_enabled
-                    && disp_ref.is_some_and(|d| d.len() == mesh.nodes.len());
                 let cur_case_ptr = Arc::as_ptr(&case) as usize;
                 let anim_for_case = self.deform_anim_case_ptr == cur_case_ptr
                     && (self.deform_anim_playing || self.deform_anim_active);
+                let harmonic_disp_owned: Option<Vec<[f64; 3]>> = if anim_for_case {
+                    match (result.displacement.as_deref(), result.displacement_imag.as_deref()) {
+                        (Some(re), Some(im)) if re.len() == mesh.nodes.len() && im.len() == mesh.nodes.len() => {
+                            let c = (self.deform_anim_phase as f64).cos();
+                            let s = (self.deform_anim_phase as f64).sin();
+                            Some(
+                                re.iter()
+                                    .zip(im.iter())
+                                    .map(|(r, q)| [r[0] * c - q[0] * s, r[1] * c - q[1] * s, r[2] * c - q[2] * s])
+                                    .collect(),
+                            )
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let disp_ref: Option<&[[f64; 3]]> = harmonic_disp_owned
+                    .as_deref()
+                    .or_else(|| result.displacement.as_deref().map(|v| v.as_slice()));
+                let deform_active = results.deform_enabled
+                    && disp_ref.is_some_and(|d| d.len() == mesh.nodes.len());
                 let eff_deform_scale = if deform_active {
-                    let base = resolve_deform_scale(mesh, disp_ref.unwrap(), results.deform_scale);
-                    if anim_for_case {
+                    let scale_ref: &[[f64; 3]] = result
+                        .displacement
+                        .as_deref()
+                        .map(|v| v.as_slice())
+                        .unwrap_or_else(|| disp_ref.unwrap());
+                    let base = resolve_deform_scale(mesh, scale_ref, results.deform_scale);
+                    if anim_for_case && harmonic_disp_owned.is_none() {
                         let factor = if result.eigenfrequency_hz.is_some() {
                             self.deform_anim_phase.cos()
                         } else {
@@ -1240,7 +1264,7 @@ impl WorkbenchApp {
                 if results.isosurface_enabled {
                     let levels = compute_auto_iso_levels(&active_values, results.isosurface_levels);
                     let disp_pair = if deform_active {
-                        disp_ref.map(|d| (d.as_slice(), eff_deform_scale))
+                        disp_ref.map(|d| (d, eff_deform_scale))
                     } else {
                         None
                     };
@@ -2404,7 +2428,10 @@ impl WorkbenchApp {
         };
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        if self.project.study.kind == crate::model::StudyKind::Eigenfrequency {
+        if matches!(
+            self.project.study.kind,
+            crate::model::StudyKind::Eigenfrequency | crate::model::StudyKind::FrequencyDomain
+        ) {
             self.push_log(
                 LogLevel::Warn,
                 format!(
