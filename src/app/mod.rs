@@ -8,7 +8,7 @@ mod tree;
 mod widgets;
 
 use crate::external::{spawn_external_solver, write_job_file};
-use crate::fem::{run_study, CaseSolution, ConvergencePoint, SolverMsg};
+use crate::fem::{run_study_with_mesh, CaseSolution, ConvergencePoint, SolverMsg};
 use crate::math_render::MathCache;
 use crate::fonts;
 use crate::geometry::{
@@ -386,6 +386,7 @@ pub struct WorkbenchApp {
     pub preview: Option<PreviewScene>,
     pub mesh: Option<Arc<MeshData>>,
     pub mesh_stale: bool,
+    pub amr_mesh_override: Option<Arc<MeshData>>,
     pub solution: Option<SolutionData>,
     pub solving: bool,
     pub solve_is_external: bool,
@@ -515,6 +516,7 @@ impl WorkbenchApp {
             preview: None,
             mesh: None,
             mesh_stale: false,
+            amr_mesh_override: None,
             solution: None,
             solving: false,
             solve_is_external: false,
@@ -932,6 +934,7 @@ impl WorkbenchApp {
             self.features.clear();
             self.preview = None;
             self.mesh = None;
+            self.amr_mesh_override = None;
             self.mesh_stale = false;
             self.solution = None;
             self.live_convergence.clear();
@@ -958,6 +961,7 @@ impl WorkbenchApp {
                 self.features = new_features;
                 if changed {
                     self.mesh = None;
+            self.amr_mesh_override = None;
                     self.mesh_stale = false;
                     self.solution = None;
                     self.live_convergence.clear();
@@ -978,6 +982,7 @@ impl WorkbenchApp {
             Err(e) => {
                 self.geometry_error = Some(e);
                 self.mesh = None;
+            self.amr_mesh_override = None;
                 self.mesh_stale = false;
                 self.solution = None;
                 self.live_convergence.clear();
@@ -1547,6 +1552,7 @@ impl WorkbenchApp {
         self.project = project;
         self.project_path = path;
         self.mesh = None;
+            self.amr_mesh_override = None;
         self.mesh_stale = false;
         self.solution = None;
         self.features.clear();
@@ -2273,6 +2279,7 @@ impl WorkbenchApp {
                     self.project.sync_identity_pairs(mesh.identity_pairs.clone());
                 }
                 self.mesh = Some(mesh);
+                self.amr_mesh_override = None;
                 self.mesh_stale = false;
                 self.solution = None;
                 self.live_convergence.clear();
@@ -2334,11 +2341,16 @@ impl WorkbenchApp {
         self.cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         self.solver_rx = Some(rx);
+        let initial_mesh = if !self.mesh_stale && self.project.study.kind != StudyKind::Parametric {
+            self.amr_mesh_override.clone()
+        } else {
+            None
+        };
         let project = self.project.clone();
         let cancel = self.cancel.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            run_study(project, tx, cancel);
+            run_study_with_mesh(project, initial_mesh, tx, cancel);
             ctx2.request_repaint();
         });
         self.invalidate_results();
@@ -2572,6 +2584,7 @@ impl WorkbenchApp {
         }
         self.project.mesh.imported_mesh_path.clear();
         self.mesh = None;
+            self.amr_mesh_override = None;
         self.mesh_stale = true;
         self.solution = None;
         self.invalidate_results();
@@ -2742,9 +2755,11 @@ impl WorkbenchApp {
             100_000,
         ) {
             Ok((refined, stats)) => {
-                self.mesh = Some(refined);
+                self.mesh = Some(refined.clone());
+                self.amr_mesh_override = Some(refined);
+                self.solution = None;
                 self.mesh_stale = false;
-                self.scene_rev = self.scene_rev.wrapping_add(1);
+                self.invalidate_results();
                 self.push_log(
                     LogLevel::Success,
                     format!(
@@ -2775,13 +2790,32 @@ impl WorkbenchApp {
         else {
             return;
         };
-        let phase_mode = sol.cases.len() <= 1
-            && self
-                .active_case()
-                .map(|c| c.result.displacement.is_some())
-                .unwrap_or(false);
+        let has_disp = self
+            .active_case()
+            .map(|c| c.result.displacement.is_some())
+            .unwrap_or(false);
+        let phase_mode = has_disp
+            && (sol.cases.len() <= 1
+                || self.deform_anim_active
+                || self.deform_anim_playing
+                || matches!(
+                    self.project.study.kind,
+                    StudyKind::Eigenfrequency | StudyKind::LinearBuckling
+                ));
         let total_frames = if phase_mode { 24 } else { sol.cases.len() };
         if total_frames == 0 {
+            return;
+        }
+        let mut out_dir = dir.join("anim_001");
+        for idx in 1u32..=9999 {
+            let candidate = dir.join(format!("anim_{idx:03}"));
+            if !candidate.exists() {
+                out_dir = candidate;
+                break;
+            }
+        }
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            self.push_log(LogLevel::Error, format!("无法创建动画输出目录 {}: {e}", out_dir.display()));
             return;
         }
         self.transient_playing = false;
@@ -2800,7 +2834,7 @@ impl WorkbenchApp {
             self.invalidate_results();
         }
         self.frame_export = Some(FrameExportState {
-            dir: dir.clone(),
+            dir: out_dir.clone(),
             total_frames,
             current_frame: 0,
             phase_mode,
@@ -2809,7 +2843,7 @@ impl WorkbenchApp {
         });
         self.push_log(
             LogLevel::Info,
-            format!("开始导出 {} 帧 PNG 动画序列至 {}", total_frames, dir.display()),
+            format!("开始导出 {} 帧 PNG 动画序列至 {}", total_frames, out_dir.display()),
         );
     }
 

@@ -1891,7 +1891,21 @@ impl WorkbenchApp {
         ui.add_space(6.0);
         section_title(ui, pal, "自适应网格加密 (AMR)");
         card(ui, pal, |ui| {
-            ui.checkbox(&mut self.project.mesh.amr_enabled, "求解时自动执行误差驱动 AMR");
+            let amr_auto_supported = matches!(
+                self.project.study.kind,
+                StudyKind::Stationary | StudyKind::Parametric
+            );
+            ui.add_enabled(
+                amr_auto_supported,
+                egui::Checkbox::new(&mut self.project.mesh.amr_enabled, "求解时自动执行误差驱动 AMR"),
+            );
+            if !amr_auto_supported {
+                ui.label(
+                    RichText::new("注：求解时自动 AMR 仅在稳态与参数化扫描研究中生效；其他研究可使用下方手动加密按钮。")
+                        .size(11.0)
+                        .color(pal.warning),
+                );
+            }
             ui.horizontal(|ui| {
                 ui.label(RichText::new("最大加密轮数").size(12.0).color(pal.text_muted));
                 ui.add(egui::DragValue::new(&mut self.project.mesh.amr_max_passes).range(1..=3).speed(1));
@@ -2094,26 +2108,36 @@ impl WorkbenchApp {
             });
         } else if self.project.study.kind == StudyKind::Transient {
             let params_snap = self.params.clone();
+            let is_fluid = self.project.physics.kind.uses_fluid();
+            if is_fluid {
+                self.project.study.time_stepper = crate::model::TimeStepperKind::Bdf1;
+                self.project.study.adaptive_time_step = false;
+            }
             card(ui, pal, |ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
-                    ui.painter().text(Pos2::new(r.left(), r.center().y), egui::Align2::LEFT_CENTER, "时间积分格式", egui::FontId::proportional(12.5), pal.text_muted);
-                    egui::ComboBox::from_id_salt("time_stepper_combo")
-                        .selected_text(self.project.study.time_stepper.label())
-                        .width(168.0)
-                        .show_ui(ui, |ui| {
-                            for kind in [
-                                crate::model::TimeStepperKind::Bdf1,
-                                crate::model::TimeStepperKind::Bdf2,
-                                crate::model::TimeStepperKind::CrankNicolson,
-                            ] {
-                                ui.selectable_value(&mut self.project.study.time_stepper, kind, kind.label());
-                            }
-                        });
+                ui.add_enabled_ui(!is_fluid, |ui| {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
+                        ui.painter().text(Pos2::new(r.left(), r.center().y), egui::Align2::LEFT_CENTER, "时间积分格式", egui::FontId::proportional(12.5), pal.text_muted);
+                        egui::ComboBox::from_id_salt("time_stepper_combo")
+                            .selected_text(self.project.study.time_stepper.label())
+                            .width(168.0)
+                            .show_ui(ui, |ui| {
+                                for kind in [
+                                    crate::model::TimeStepperKind::Bdf1,
+                                    crate::model::TimeStepperKind::Bdf2,
+                                    crate::model::TimeStepperKind::CrankNicolson,
+                                ] {
+                                    ui.selectable_value(&mut self.project.study.time_stepper, kind, kind.label());
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.project.study.adaptive_time_step, "误差控制自适应步长");
+                    });
                 });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.project.study.adaptive_time_step, "误差控制自适应步长");
-                });
+                if is_fluid {
+                    ui.label(RichText::new("注：流体瞬态求解目前仅支持固定步长 BDF1。").size(11.0).color(pal.text_faint));
+                }
                 if self.project.study.adaptive_time_step {
                     expr_field(ui, pal, "步长容差 tol_t", "study_time_tol", &mut self.project.study.time_tol, &params_snap, None, "-", 1e-3, "1e-3");
                 }

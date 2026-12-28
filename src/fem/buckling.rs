@@ -4,8 +4,9 @@
 
 use super::{
     assemble_solid_system, compute_solid_von_mises, eval_tet_elasticity, eval_tet_thermal_strain,
-    jacobi_symmetric_eigen, parse_solid_cte, parse_solid_materials, parse_temp_coeffs_for_kind,
-    solve_cg_block3, solve_joule_nonlinear_picard, solve_single_steady,
+    has_nonlinear_coeffs, jacobi_symmetric_eigen, parse_solid_cte, parse_solid_materials,
+    parse_temp_coeffs_for_kind, solve_cg_block3, solve_heat_nonlinear_picard,
+    solve_joule_nonlinear_picard, solve_single_steady,
     tet_shape_grads, tet_stress_voigt, validate_solid_rigid_body_constraints, CaseSolution,
     ConvergencePoint, Csr, FieldResult, SolveStats, CANCELLED_MSG,
 };
@@ -159,6 +160,9 @@ pub fn solve_linear_buckling_cases(
     if !project.physics.kind.is_structural() {
         return Err("线性屈曲分析仅支持结构力学类物理场（固体力学、热应力、焦耳热应力）。".to_owned());
     }
+    if super::p2::uses_p2(project) {
+        return Err("线性屈曲分析当前仅支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
+    }
     let start = Instant::now();
     let n = mesh.nodes.len();
     if n == 0 || mesh.tets.is_empty() {
@@ -172,33 +176,31 @@ pub fn solve_linear_buckling_cases(
     let max_iter = project.study.max_iterations.clamp(50, 50_000);
     let mat_exprs = parse_solid_materials(project)?;
 
-    // Optional coupled thermal / electro-thermal pre-stress field.
+    // Optional coupled thermal / electro-thermal pre-stress field (honoring nonlinear temp coeffs & convergence).
     let (temp_opt, pot_opt): (Option<Vec<f64>>, Option<Arc<Vec<f64>>>) = match project.physics.kind {
         PhysicsKind::ThermalStress => {
-            let (tr, _, _) = solve_single_steady(
-                project,
-                params,
-                mesh,
-                features,
-                PhysicsKind::HeatTransfer,
-                None,
-                None,
-                cancel,
-                &mut |_, _, _| {},
-            )?;
+            let nl_c = parse_temp_coeffs_for_kind(project, params, PhysicsKind::ThermalStress)?;
+            let (tr, t_stats, _) = if has_nonlinear_coeffs(&nl_c, PhysicsKind::ThermalStress) {
+                solve_heat_nonlinear_picard(project, params, mesh, features, None, &nl_c, cancel, &mut |_, _, _| {})?
+            } else {
+                solve_single_steady(
+                    project, params, mesh, features, PhysicsKind::HeatTransfer,
+                    None, None, cancel, &mut |_, _, _| {},
+                )?
+            };
+            if !t_stats.converged {
+                return Err("线性屈曲热预求解未收敛，无法计算屈曲载荷因子".to_owned());
+            }
             (Some(tr.values), None)
         }
         PhysicsKind::ElectroThermalStress => {
-            let nl_c = parse_temp_coeffs_for_kind(project, params, project.physics.kind)?;
-            let (jr, _, _) = solve_joule_nonlinear_picard(
-                project,
-                params,
-                mesh,
-                features,
-                &nl_c,
-                cancel,
-                &mut |_, _, _| {},
+            let nl_c = parse_temp_coeffs_for_kind(project, params, PhysicsKind::ElectroThermalStress)?;
+            let (jr, j_stats, _) = solve_joule_nonlinear_picard(
+                project, params, mesh, features, &nl_c, cancel, &mut |_, _, _| {},
             )?;
+            if !j_stats.converged {
+                return Err("线性屈曲电热耦合预求解未收敛，无法计算屈曲载荷因子".to_owned());
+            }
             (Some(jr.values), jr.secondary_values)
         }
         _ => (None, None),
@@ -345,9 +347,14 @@ pub fn solve_linear_buckling_cases(
             }
         }
         let (evals, evecs) = jacobi_symmetric_eigen(h);
-        // Sort by |μ| descending (largest |μ| => smallest |λ| = 1/|μ|).
+        // Prioritize positive μ > 0 (compressive buckling, smallest positive λ = 1/μ) descending first,
+        // then negative μ by |μ| descending, so convergence tracks the actual returned modes.
         let mut order: Vec<usize> = (0..sub_dim).collect();
-        order.sort_by(|&a, &b| evals[b].abs().total_cmp(&evals[a].abs()));
+        order.sort_by(|&a, &b| {
+            let pa = evals[a] > 1e-14;
+            let pb = evals[b] > 1e-14;
+            pb.cmp(&pa).then_with(|| evals[b].abs().total_cmp(&evals[a].abs()))
+        });
 
         let mut next_basis = vec![vec![0.0f64; dof]; sub_dim];
         for (dst, &src_col) in order.iter().enumerate() {
@@ -381,15 +388,15 @@ pub fn solve_linear_buckling_cases(
         }
     }
 
-    // Collect valid non-zero μ_k -> λ_k = 1 / μ_k; sort positive (compressive) factors ascending first.
+    // Collect positive compressive buckling factors λ_k = 1 / μ_k (μ_k > 0).
     let mut modes: Vec<(f64, usize)> = cur_mu
         .iter()
         .enumerate()
-        .filter(|(_, &mu)| mu.abs() > 1e-14 && mu.is_finite())
+        .filter(|(_, &mu)| mu > 1e-14 && mu.is_finite())
         .map(|(idx, &mu)| (1.0 / mu, idx))
         .collect();
     if modes.is_empty() {
-        return Err("未能提取到有效屈曲模态（预应力可能过小或纯拉应力）".to_owned());
+        return Err("未检测到正向压缩屈曲模态（当前载荷下结构可能处于纯拉状态或预应力过小）".to_owned());
     }
     modes.sort_by(|(la, _), (lb, _)| {
         let pos_a = *la > 0.0;

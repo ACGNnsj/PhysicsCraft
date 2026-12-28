@@ -1664,6 +1664,13 @@ fn build_transient_step_solution(
     build_transient_case(mesh, shared_features, temp, v_values, kind, stats, conv, t_now, case_label)
 }
 
+struct TransientMatrixCache {
+    k_scale: f64,
+    m_scale: f64,
+    mat: Csr,
+    dir_rhs_shift: Vec<f64>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_transient_thermal_step(
     dof: usize,
@@ -1682,6 +1689,7 @@ fn solve_transient_thermal_step(
     tol: f64,
     max_iter: u32,
     cancel: &AtomicBool,
+    cache: &mut Option<TransientMatrixCache>,
     progress_cb: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(Vec<f64>, Vec<ConvergencePoint>, bool, usize), String> {
     let inv_dt = 1.0 / dt;
@@ -1700,16 +1708,17 @@ fn solve_transient_thermal_step(
             if t_prev2.is_none() {
                 // Rannacher startup: two half-steps of BDF1 damp initial discontinuity oscillations.
                 let half_dt = 0.5 * dt;
-                let (t_mid, _, _, _) = solve_transient_thermal_step(
+                let (t_mid, _, ok1, _) = solve_transient_thermal_step(
                     dof, k_triplets, k_csr, mass_triplets, mass_csr, raw_rhs,
                     is_dirichlet, dir_value, crate::model::TimeStepperKind::Bdf1,
-                    half_dt, None, t_prev, None, tol, max_iter, cancel, &mut |_, _, _| {},
+                    half_dt, None, t_prev, None, tol, max_iter, cancel, cache, &mut |_, _, _| {},
                 )?;
-                return solve_transient_thermal_step(
+                let (t_end, conv2, ok2, nnz) = solve_transient_thermal_step(
                     dof, k_triplets, k_csr, mass_triplets, mass_csr, raw_rhs,
                     is_dirichlet, dir_value, crate::model::TimeStepperKind::Bdf1,
-                    half_dt, None, &t_mid, None, tol, max_iter, cancel, progress_cb,
-                );
+                    half_dt, None, &t_mid, None, tol, max_iter, cancel, cache, progress_cb,
+                )?;
+                return Ok((t_end, conv2, ok1 && ok2, nnz));
             }
             let mut k_prev = vec![0.0f64; dof];
             k_csr.matvec(t_prev, &mut k_prev);
@@ -1725,7 +1734,7 @@ fn solve_transient_thermal_step(
                 //   r = dt / dt_old
                 //   a0 = (1 + 2r)/(1 + r), a1 = -(1 + r), a2 = r^2 / (1 + r)
                 //   ((a0 / dt) M + K) T^{n+1} = f - (a1 / dt) M T^n - (a2 / dt) M T^{n-1}
-                let r = (dt / dt_old).clamp(0.1, 10.0);
+                let r = dt / dt_old;
                 let a0 = (1.0 + 2.0 * r) / (1.0 + r);
                 let a1 = -(1.0 + r);
                 let a2 = (r * r) / (1.0 + r);
@@ -1747,20 +1756,41 @@ fn solve_transient_thermal_step(
         }
     };
 
-    let mut a_trip = Vec::with_capacity(k_triplets.len() + mass_triplets.len());
-    for &(r, c, v) in k_triplets {
-        a_trip.push((r, c, v * k_scale));
+    let cache_hit = cache.as_ref().is_some_and(|c| {
+        (c.k_scale - k_scale).abs() <= 1e-14 * k_scale.abs().max(1.0)
+            && (c.m_scale - m_scale).abs() <= 1e-14 * m_scale.abs().max(1.0)
+    });
+    if !cache_hit {
+        let mut a_trip = Vec::with_capacity(k_triplets.len() + mass_triplets.len());
+        for &(r, c, v) in k_triplets {
+            a_trip.push((r, c, v * k_scale));
+        }
+        for &(r, c, v) in mass_triplets {
+            a_trip.push((r, c, v * m_scale));
+        }
+        let mut a_mat = Csr::from_triplets(dof, a_trip)?;
+        let mut dir_rhs_shift = vec![0.0f64; dof];
+        a_mat.apply_dirichlet(is_dirichlet, dir_value, &mut dir_rhs_shift);
+        *cache = Some(TransientMatrixCache {
+            k_scale,
+            m_scale,
+            mat: a_mat,
+            dir_rhs_shift,
+        });
     }
-    for &(r, c, v) in mass_triplets {
-        a_trip.push((r, c, v * m_scale));
-    }
-    let mut a_mat = Csr::from_triplets(dof, a_trip)?;
-    let nnz = a_mat.values.len();
+    let cached = cache.as_ref().unwrap();
+    let nnz = cached.mat.values.len();
     let mut step_rhs = rhs_vec;
-    a_mat.apply_dirichlet(is_dirichlet, dir_value, &mut step_rhs);
+    for i in 0..dof {
+        if is_dirichlet[i] {
+            step_rhs[i] = dir_value[i];
+        } else {
+            step_rhs[i] += cached.dir_rhs_shift[i];
+        }
+    }
 
     let (t_next, conv, ok) = solve_cg(
-        &a_mat,
+        &cached.mat,
         &step_rhs,
         is_dirichlet,
         dir_value,
@@ -1783,6 +1813,14 @@ pub fn solve_transient_cases(
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
     let cfg = parse_transient_config(project, params, mesh)?;
     if cfg.kind.uses_fluid() {
+        if project.study.time_stepper != crate::model::TimeStepperKind::Bdf1
+            || project.study.adaptive_time_step
+        {
+            return Err(
+                "流体瞬态求解目前仅支持固定步长 BDF1（一阶隐式欧拉）；请切换时间积分格式为 BDF1 并关闭自适应步长"
+                    .to_owned(),
+            );
+        }
         return fluid::solve_fluid_transient_cases(
             project,
             params,
@@ -1794,6 +1832,12 @@ pub fn solve_transient_cases(
             cancel,
             on_step,
             progress,
+        );
+    }
+    if cfg.kind.is_structural() && plasticity::has_plasticity(project, features, params)? {
+        return Err(
+            "瞬态热应力/电热力暂不支持 J2 弹塑性历史累积（请将屈服强度 σ_y 留空或设为 0，或改用稳态/参数化扫描进行弹塑性分析）"
+                .to_owned(),
         );
     }
     let stepper = project.study.time_stepper;
@@ -1870,13 +1914,14 @@ pub fn solve_transient_cases(
     out.push(case0);
 
     let t_end = cfg.steps as f64 * cfg.dt;
-    let dt_min = (cfg.dt * 0.05).max(1e-9);
+    let dt_min = (cfg.dt * 1e-3).min(cfg.dt * 0.5);
     let dt_max = cfg.dt * 4.0;
     let max_adaptive_steps = (cfg.steps.saturating_mul(4)).min(2000).max(cfg.steps);
 
     let mut t_cur = 0.0f64;
     let mut dt_cur = cfg.dt;
     let mut step_idx = 0usize;
+    let mut mat_cache: Option<TransientMatrixCache> = None;
 
     while if adaptive {
         t_cur < t_end - 1e-12 * t_end.max(1.0) && step_idx < max_adaptive_steps
@@ -1937,12 +1982,13 @@ pub fn solve_transient_cases(
             k_triplets = nl_sys.triplets;
             k_csr = Csr::from_triplets(cfg.dof, k_triplets.clone())?;
             raw_rhs = nl_sys.rhs;
+            mat_cache = None;
         }
 
         let mut step_cb = |iter: usize, residual: f64, rel: f64| {
             progress(step_idx + 1, total_cases, iter, residual, rel, t_next_time);
         };
-        let (t_next, conv, step_converged, nnz) = solve_transient_thermal_step(
+        let (t_next, conv, mut step_converged, nnz) = solve_transient_thermal_step(
             cfg.dof,
             &k_triplets,
             &k_csr,
@@ -1959,42 +2005,48 @@ pub fn solve_transient_cases(
             cfg.tol,
             cfg.max_iter,
             cancel,
+            &mut mat_cache,
             &mut step_cb,
         )?;
 
+        let mut time_tol_met = true;
         if adaptive {
-            // Embedded error estimate: compare against BDF1 (for BDF2/CN) or two half-steps (for BDF1).
-            let err_ref = match stepper {
-                crate::model::TimeStepperKind::Bdf1 => {
-                    let half = 0.5 * dt_try;
-                    let (t_mid, _, _, _) = solve_transient_thermal_step(
-                        cfg.dof, &k_triplets, &k_csr, &mass_triplets, &mass_csr, &raw_rhs,
-                        &sys.is_dirichlet, &sys.dir_value, crate::model::TimeStepperKind::Bdf1,
-                        half, None, &t_prev, None, cfg.tol, cfg.max_iter, cancel, &mut |_, _, _| {},
-                    )?;
-                    let (t_fine, _, _, _) = solve_transient_thermal_step(
-                        cfg.dof, &k_triplets, &k_csr, &mass_triplets, &mass_csr, &raw_rhs,
-                        &sys.is_dirichlet, &sys.dir_value, crate::model::TimeStepperKind::Bdf1,
-                        half, None, &t_mid, None, cfg.tol, cfg.max_iter, cancel, &mut |_, _, _| {},
-                    )?;
-                    t_fine
-                }
-                crate::model::TimeStepperKind::Bdf2 | crate::model::TimeStepperKind::CrankNicolson => {
-                    let (t_low, _, _, _) = solve_transient_thermal_step(
-                        cfg.dof, &k_triplets, &k_csr, &mass_triplets, &mass_csr, &raw_rhs,
-                        &sys.is_dirichlet, &sys.dir_value, crate::model::TimeStepperKind::Bdf1,
-                        dt_try, None, &t_prev, None, cfg.tol, cfg.max_iter, cancel, &mut |_, _, _| {},
-                    )?;
-                    t_low
-                }
+            // Embedded error estimate: use two half-steps of BDF1 for BDF1 and for BDF2's first
+            // startup step (where BDF2 itself reduces to BDF1); otherwise compare against BDF1.
+            let use_half_steps = matches!(stepper, crate::model::TimeStepperKind::Bdf1)
+                || (matches!(stepper, crate::model::TimeStepperKind::Bdf2) && prev_dt.is_none());
+            let (err_ref, ref_ok) = if use_half_steps {
+                let half = 0.5 * dt_try;
+                let (t_mid, _, ok1, _) = solve_transient_thermal_step(
+                    cfg.dof, &k_triplets, &k_csr, &mass_triplets, &mass_csr, &raw_rhs,
+                    &sys.is_dirichlet, &sys.dir_value, crate::model::TimeStepperKind::Bdf1,
+                    half, None, &t_prev, None, cfg.tol, cfg.max_iter, cancel, &mut mat_cache, &mut |_, _, _| {},
+                )?;
+                let (t_fine, _, ok2, _) = solve_transient_thermal_step(
+                    cfg.dof, &k_triplets, &k_csr, &mass_triplets, &mass_csr, &raw_rhs,
+                    &sys.is_dirichlet, &sys.dir_value, crate::model::TimeStepperKind::Bdf1,
+                    half, None, &t_mid, None, cfg.tol, cfg.max_iter, cancel, &mut mat_cache, &mut |_, _, _| {},
+                )?;
+                (t_fine, ok1 && ok2)
+            } else {
+                let (t_low, _, ok_low, _) = solve_transient_thermal_step(
+                    cfg.dof, &k_triplets, &k_csr, &mass_triplets, &mass_csr, &raw_rhs,
+                    &sys.is_dirichlet, &sys.dir_value, crate::model::TimeStepperKind::Bdf1,
+                    dt_try, None, &t_prev, None, cfg.tol, cfg.max_iter, cancel, &mut mat_cache, &mut |_, _, _| {},
+                )?;
+                (t_low, ok_low)
             };
+            step_converged = step_converged && ref_ok;
             let diff_sq: f64 = t_next.iter().zip(err_ref.iter()).map(|(a, b)| (a - b).powi(2)).sum();
             let norm_sq: f64 = t_next.iter().map(|a| a * a).sum();
             let rel_err = diff_sq.sqrt() / norm_sq.sqrt().max(1.0);
-            if rel_err > time_tol && dt_try > dt_min * 1.05 {
-                let factor = (0.85 * (time_tol / rel_err).sqrt()).clamp(0.25, 0.5);
-                dt_cur = (dt_try * factor).max(dt_min);
-                continue;
+            if rel_err > time_tol {
+                if dt_try > dt_min * 1.05 {
+                    let factor = (0.85 * (time_tol / rel_err).sqrt()).clamp(0.25, 0.5);
+                    dt_cur = (dt_try * factor).max(dt_min);
+                    continue;
+                }
+                time_tol_met = false;
             }
             let grow = if rel_err <= 1e-14 {
                 2.0
@@ -2014,7 +2066,7 @@ pub fn solve_transient_cases(
             dof: cfg.dof,
             nnz,
             dirichlet_nodes,
-            converged: ec_converged && step_converged,
+            converged: ec_converged && step_converged && time_tol_met,
             max_iterations: cfg.max_iter,
             external: false,
         };
@@ -2038,6 +2090,14 @@ pub fn solve_transient_cases(
         t_prev2 = Some(t_prev);
         prev_dt = Some(dt_try);
         t_prev = t_next;
+    }
+
+    if adaptive && t_cur < t_end - 1e-9 * t_end.max(1.0) {
+        return Err(format!(
+            "自适应时间步在达到最大步数上限 ({max_adaptive_steps}) 前仅推进至 t = {} s（目标 {} s），请增大时间步长 Δt 或放宽容差",
+            fmt_num(t_cur),
+            fmt_num(t_end)
+        ));
     }
 
     Ok(out)
@@ -2303,6 +2363,7 @@ fn prepare_mesh_for_study(
     project: &Project,
     params: &HashMap<String, f64>,
     label: &str,
+    override_mesh: Option<&Arc<MeshData>>,
     tx: &Sender<SolverMsg>,
 ) -> Option<(Vec<ResolvedFeature>, Arc<MeshData>)> {
     let has_import = !project.mesh.imported_mesh_path.trim().is_empty();
@@ -2317,11 +2378,15 @@ fn prepare_mesh_for_study(
             }
         }
     };
-    let mesh = match generate_mesh(project, params) {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = tx.send(SolverMsg::Failed { message: format!("网格生成失败: {e}") });
-            return None;
+    let (mesh, reused_amr) = if let Some(m) = override_mesh {
+        (Arc::clone(m), true)
+    } else {
+        match generate_mesh(project, params) {
+            Ok(m) => (m, false),
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: format!("网格生成失败: {e}") });
+                return None;
+            }
         }
     };
     if has_import && features.len() < mesh.domains.len() {
@@ -2339,18 +2404,37 @@ fn prepare_mesh_for_study(
             });
         }
     }
-    let _ = tx.send(SolverMsg::Log(format!(
-        "{label}：{} 节点，{} 四面体单元，{} 边界面（{:.1} ms）",
-        mesh.nodes.len(),
-        mesh.tets.len(),
-        mesh.boundary_faces.len(),
-        mesh.generation_ms
-    )));
+    if reused_amr {
+        let _ = tx.send(SolverMsg::Log(format!(
+            "{label}（复用 AMR 加密网格）：{} 节点，{} 四面体单元，{} 边界面",
+            mesh.nodes.len(),
+            mesh.tets.len(),
+            mesh.boundary_faces.len(),
+        )));
+    } else {
+        let _ = tx.send(SolverMsg::Log(format!(
+            "{label}：{} 节点，{} 四面体单元，{} 边界面（{:.1} ms）",
+            mesh.nodes.len(),
+            mesh.tets.len(),
+            mesh.boundary_faces.len(),
+            mesh.generation_ms
+        )));
+    }
     Some((features, mesh))
 }
 
 /// Run a stationary or single-parameter-sweep study on a background thread.
 pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool>) {
+    run_study_with_mesh(project, None, tx, cancel);
+}
+
+/// Run a study on a background thread, optionally reusing an existing (e.g. AMR-refined) mesh.
+pub fn run_study_with_mesh(
+    project: Project,
+    initial_mesh: Option<Arc<MeshData>>,
+    tx: Sender<SolverMsg>,
+    cancel: Arc<AtomicBool>,
+) {
     let (params, evals) = evaluate_project_parameters(&project);
     if let Some((i, e)) = evals
         .iter()
@@ -2365,7 +2449,7 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
     }
     let mut cases: Vec<(Option<f64>, HashMap<String, f64>, String)> = Vec::new();
     if project.study.kind == crate::model::StudyKind::Transient {
-        let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "瞬态求解网格", &tx) else {
+        let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "瞬态求解网格", initial_mesh.as_ref(), &tx) else {
             return;
         };
         let max_iter = project.study.max_iterations.clamp(10, 50_000);
@@ -2439,7 +2523,7 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
         return;
     }
     if project.study.kind == crate::model::StudyKind::Eigenfrequency {
-        let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "特征频率网格", &tx) else {
+        let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "特征频率网格", initial_mesh.as_ref(), &tx) else {
             return;
         };
         match solve_eigenfrequency_cases(&project, &params, &mesh, &features, &cancel, |idx, _total, sol| {
@@ -2466,7 +2550,7 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
         return;
     }
     if project.study.kind == crate::model::StudyKind::FrequencyDomain {
-        let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "频域扫频网格", &tx) else {
+        let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "频域扫频网格", initial_mesh.as_ref(), &tx) else {
             return;
         };
         match freq::solve_frequency_domain_cases(&project, &params, &mesh, &features, &cancel, |idx, total, sol| {
@@ -2495,7 +2579,7 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
         return;
     }
     if project.study.kind == crate::model::StudyKind::LinearBuckling {
-        let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "线性屈曲网格", &tx) else {
+        let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "线性屈曲网格", initial_mesh.as_ref(), &tx) else {
             return;
         };
         match buckling::solve_linear_buckling_cases(&project, &params, &mesh, &features, &cancel, |idx, total, sol| {
@@ -2568,7 +2652,7 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
             total,
             case_label
         )));
-        let Some((features, mesh)) = prepare_mesh_for_study(&project, &case_params, "网格", &tx) else {
+        let Some((features, mesh)) = prepare_mesh_for_study(&project, &case_params, "网格", if project.study.kind == crate::model::StudyKind::Stationary { initial_mesh.as_ref() } else { None }, &tx) else {
             return;
         };
         let max_iter = project.study.max_iterations.clamp(10, 50_000);
@@ -5682,6 +5766,7 @@ mod tests {
         p.study.kind = crate::model::StudyKind::LinearBuckling;
         p.study.buckling_modes = 2;
         p.mesh.preset = crate::model::MeshPreset::Coarser;
+        p.mesh.element_order = crate::model::ElementOrder::LinearP1;
         p.geometry = vec![crate::model::GeometryFeature {
             name: "压杆".into(),
             kind: crate::model::GeometryKind::Box {

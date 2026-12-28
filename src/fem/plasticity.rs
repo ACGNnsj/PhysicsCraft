@@ -292,16 +292,20 @@ pub fn solve_solid_elastoplastic(
         if dom < dom_e.len() {
             dom_e[dom] = e_val;
         }
-        let nu_val = eval_spatial(&mat_exprs[mat_idx].1, params, centroid).unwrap_or(0.3);
+        let nu_val = eval_spatial(&mat_exprs[mat_idx].1, params, centroid)
+            .map_err(|e| format!("域 #{} 泊松比 ν 求值失败: {e}", dom + 1))?;
         let eps_th = if let Some((temp, t_ref, alpha_exprs)) = thermal_ref {
             eval_tet_thermal_strain(mesh, features, alpha_exprs, params, ti, tet, centroid, temp, t_ref)?
         } else {
             0.0
         };
         if let Some(load_exprs) = dom_loads.get(dom) {
-            let fx = eval_spatial(&load_exprs[0], params, centroid).unwrap_or(0.0);
-            let fy = eval_spatial(&load_exprs[1], params, centroid).unwrap_or(0.0);
-            let fz = eval_spatial(&load_exprs[2], params, centroid).unwrap_or(0.0);
+            let fx = eval_spatial(&load_exprs[0], params, centroid)
+                .map_err(|e| format!("域 #{} 体积力 X 分量求值失败: {e}", dom + 1))?;
+            let fy = eval_spatial(&load_exprs[1], params, centroid)
+                .map_err(|e| format!("域 #{} 体积力 Y 分量求值失败: {e}", dom + 1))?;
+            let fz = eval_spatial(&load_exprs[2], params, centroid)
+                .map_err(|e| format!("域 #{} 体积力 Z 分量求值失败: {e}", dom + 1))?;
             let w = vol * 0.25;
             for &ni in &tet {
                 let b = 3 * ni as usize;
@@ -381,7 +385,6 @@ pub fn solve_solid_elastoplastic(
     let mut convergence = Vec::new();
     let mut total_newton_iters = 0usize;
     let mut last_nnz = 0usize;
-    let mut all_converged = true;
 
     let mut alpha = 0.0f64;
     let mut d_alpha = 0.125f64; // 8 nominal load steps with adaptive bisection
@@ -550,11 +553,10 @@ pub fn solve_solid_elastoplastic(
             d_alpha *= 0.5;
             substep_halvings += 1;
         } else {
-            // Accept best effort and mark non-converged.
-            committed_states = trial_states;
-            final_vm_elem = trial_vm;
-            alpha = next_alpha;
-            all_converged = false;
+            return Err(format!(
+                "J2 弹塑性载荷步 α = {:.3} 在多次步长二分后仍未收敛（已拒绝提交未平衡塑性历史），请减小载荷或增大强化模量 H",
+                next_alpha
+            ));
         }
     }
 
@@ -605,7 +607,7 @@ pub fn solve_solid_elastoplastic(
         dof,
         nnz: last_nnz,
         dirichlet_nodes: dirichlet_dofs,
-        converged: all_converged,
+        converged: true,
         max_iterations: max_iter,
         external: false,
     };

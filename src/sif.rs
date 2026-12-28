@@ -425,14 +425,22 @@ pub fn write_elmer_case_with_options(
                     mat.name
                 ));
             }
-            let has_plast = project.physics.kind.is_structural()
-                && !mat.yield_stress.trim().is_empty()
-                && crate::expr::eval(&mat.yield_stress, params).map(|v| v > 0.0).unwrap_or(true);
-            if has_plast {
-                return Err(format!(
-                    "Elmer SIF 导出暂不支持材料 '{}' 的 J2 弹塑性屈服模型（σ_y），请改用内置求解器或清空屈服应力",
-                    mat.name
-                ));
+            if resolved.uses_solid() && !mat.yield_stress.trim().is_empty() {
+                let sy = crate::expr::eval(&mat.yield_stress, params).map_err(|e| {
+                    format!("材料 '{}' 的屈服应力 σ_y '{}' 求值失败: {e}", mat.name, mat.yield_stress)
+                })?;
+                if !sy.is_finite() || sy < 0.0 {
+                    return Err(format!(
+                        "材料 '{}' 的屈服应力 σ_y 必须为非负有限数值（当前 {sy}）",
+                        mat.name
+                    ));
+                }
+                if sy > 0.0 {
+                    return Err(format!(
+                        "Elmer SIF 导出暂不支持材料 '{}' 的 J2 弹塑性屈服模型（σ_y = {sy} Pa），请改用内置求解器或清空屈服应力",
+                        mat.name
+                    ));
+                }
             }
         }
     }
@@ -4065,5 +4073,42 @@ End
         // 4. QuadraticP2 solid export rejected
         p.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
         assert!(build_sif(&p, &params, mesh.as_ref()).is_err(), "QuadraticP2 should error on Elmer export");
+    }
+
+    #[test]
+    fn elmer_export_rejects_buckling_and_validates_j2_yield_stress() {
+        let mut p = Project::demo_cantilever_frf();
+        p.mesh.element_order = crate::model::ElementOrder::LinearP1;
+        p.physics.kind = PhysicsKind::SolidMechanics;
+        p.mesh.preset = crate::model::MeshPreset::Coarser;
+        let params = crate::model::evaluate_project_parameters(&p).0;
+        let mesh = crate::mesh::generate_mesh(&p, &params).unwrap();
+        let tmp = std::env::temp_dir().join("physiccraft_sif_buckling_j2_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 1. LinearBuckling must be rejected.
+        p.study.kind = crate::model::StudyKind::LinearBuckling;
+        let err_buck = write_elmer_case_with_options(&p, &params, &mesh, &tmp, &ElmerExportOptions::default()).unwrap_err();
+        assert!(err_buck.contains("线性屈曲"), "expected buckling rejection, got: {err_buck}");
+
+        let mat_idx = mesh.domains[0].material;
+
+        // 2. Positive yield_stress must be rejected on solid export.
+        p.study.kind = crate::model::StudyKind::Stationary;
+        p.materials[mat_idx].yield_stress = "250e6".into();
+        let err_pos = write_elmer_case_with_options(&p, &params, &mesh, &tmp, &ElmerExportOptions::default()).unwrap_err();
+        assert!(err_pos.contains("J2 弹塑性"), "expected J2 rejection, got: {err_pos}");
+
+        // 3. Negative yield_stress must be rejected as invalid.
+        p.materials[mat_idx].yield_stress = "-1".into();
+        let err_neg = write_elmer_case_with_options(&p, &params, &mesh, &tmp, &ElmerExportOptions::default()).unwrap_err();
+        assert!(err_neg.contains("非负"), "expected negative yield_stress rejection, got: {err_neg}");
+
+        // 4. Zero or blank yield_stress must succeed as linear elasticity.
+        p.materials[mat_idx].yield_stress = "0".into();
+        write_elmer_case_with_options(&p, &params, &mesh, &tmp, &ElmerExportOptions::default()).unwrap();
+        p.materials[mat_idx].yield_stress.clear();
+        write_elmer_case_with_options(&p, &params, &mesh, &tmp, &ElmerExportOptions::default()).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
