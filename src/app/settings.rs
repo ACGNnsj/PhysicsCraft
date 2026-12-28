@@ -3451,7 +3451,15 @@ impl WorkbenchApp {
                         let anim_lbl = if self.deform_anim_playing { "⏸ 暂停动画" } else { "▶ 振型/变形动画" };
                         if ui.button(anim_lbl).clicked() {
                             self.deform_anim_playing = !self.deform_anim_playing;
-                            self.deform_anim_last_tick = std::time::Instant::now();
+                            if self.deform_anim_playing {
+                                self.deform_anim_active = true;
+                                self.deform_anim_last_tick = std::time::Instant::now();
+                            }
+                            vec_changed = true;
+                        }
+                        if self.deform_anim_active && !self.deform_anim_playing && ui.button("↺ 重置").clicked() {
+                            self.deform_anim_active = false;
+                            self.deform_anim_phase = 0.0;
                             vec_changed = true;
                         }
                         if self.deform_anim_playing {

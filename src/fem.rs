@@ -3262,7 +3262,11 @@ pub fn solve_eigenfrequency_cases(
         return Err("所有位移自由度均已被约束，无法求解特征频率".to_owned());
     }
     let n_modes = (project.study.eigen_modes.clamp(1, 20) as usize).min(free_dofs);
-    let sub_dim = (n_modes + 4).max(n_modes * 2).min(free_dofs).min(n_modes + 10);
+    let sub_dim = if sigma > 0.0 {
+        (n_modes + 6).max(n_modes * 2 + 2).min(free_dofs).min(n_modes + 14)
+    } else {
+        (n_modes + 4).max(n_modes * 2).min(free_dofs).min(n_modes + 10)
+    };
     let dir_zero = vec![0.0f64; dof];
 
     let mass_triplets = assemble_solid_mass_triplets(project, params, mesh, features)?;
@@ -3313,10 +3317,8 @@ pub fn solve_eigenfrequency_cases(
     let inner_tol = (tol * 0.1).clamp(1e-11, 1e-7);
     let eig_tol = tol.clamp(1e-6, 1e-3);
     let mut lambdas = vec![0.0f64; sub_dim];
-    let mut prev_lambdas = vec![f64::INFINITY; n_modes];
     let mut mode_residuals = vec![1.0f64; n_modes];
     let mut subspace_iters = 0usize;
-    let mut all_converged = false;
 
     let mut mv = vec![0.0f64; dof];
     let mut kv = vec![0.0f64; dof];
@@ -3380,7 +3382,12 @@ pub fn solve_eigenfrequency_cases(
         if sigma == 0.0 {
             order.sort_by(|&a, &b| evals[a].total_cmp(&evals[b]));
         } else {
-            order.sort_by(|&a, &b| (evals[a] - sigma).abs().total_cmp(&(evals[b] - sigma).abs()));
+            let two_pi = 2.0 * std::f64::consts::PI;
+            order.sort_by(|&a, &b| {
+                let fa = evals[a].max(0.0).sqrt() / two_pi;
+                let fb = evals[b].max(0.0).sqrt() / two_pi;
+                (fa - shift_hz).abs().total_cmp(&(fb - shift_hz).abs())
+            });
         }
 
         let mut next_basis = vec![vec![0.0f64; dof]; sub_dim];
@@ -3397,7 +3404,7 @@ pub fn solve_eigenfrequency_cases(
         }
         basis = next_basis;
 
-        let mut converged_now = true;
+        let mut residuals_ok = true;
         for m_idx in 0..n_modes {
             let lam = lambdas[m_idx];
             k_mat.matvec(&basis[m_idx], &mut kv);
@@ -3415,14 +3422,11 @@ pub fn solve_eigenfrequency_cases(
             }
             let rel_res = res2.sqrt() / (kv2.sqrt() + lam.abs() * mv2.sqrt() + 1e-30);
             mode_residuals[m_idx] = rel_res;
-            let rel_dlam = (lam - prev_lambdas[m_idx]).abs() / (lam.abs() + 1.0);
-            if rel_res > eig_tol && rel_dlam > 1e-7 {
-                converged_now = false;
+            if rel_res > eig_tol {
+                residuals_ok = false;
             }
-            prev_lambdas[m_idx] = lam;
         }
-        if converged_now && outer >= 2 {
-            all_converged = true;
+        if residuals_ok && outer >= 2 {
             break;
         }
     }
@@ -3470,7 +3474,7 @@ pub fn solve_eigenfrequency_cases(
             dof,
             nnz,
             dirichlet_nodes: dirichlet_dofs,
-            converged: all_converged || mode_residuals[m_idx] <= eig_tol,
+            converged: mode_residuals[m_idx] <= eig_tol,
             max_iterations: 45,
             external: false,
         };

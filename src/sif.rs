@@ -299,6 +299,30 @@ impl ElmerExportOptions {
         }
         Ok(resolved)
     }
+
+    /// Resolve effective Elmer physics for a given study kind.
+    /// Structural eigenfrequency studies on coupled physics (ThermalStress / ElectroThermalStress)
+    /// assemble only the elastic stiffness and mass matrices, matching the internal modal solver.
+    pub fn resolve_for_study(
+        &self,
+        project_kind: PhysicsKind,
+        study_kind: crate::model::StudyKind,
+    ) -> Result<ResolvedElmerPhysics, String> {
+        if study_kind == crate::model::StudyKind::Eigenfrequency {
+            let raw = self.mode.resolve(project_kind);
+            if !raw.uses_solid() {
+                return Err(format!(
+                    "特征频率模态分析仅支持包含固体力学的物理场（当前为{}）",
+                    raw.short_label()
+                ));
+            }
+            if matches!(self.time, ElmerTimeMode::Transient { .. }) {
+                return Err("特征频率模态分析不支持瞬态时间步，请切换为稳态模式导出".to_owned());
+            }
+            return Ok(ResolvedElmerPhysics::SolidMechanics);
+        }
+        self.validate(project_kind)
+    }
 }
 
 /// Format a mesh coordinate: enough precision to round-trip without exponent noise.
@@ -340,7 +364,7 @@ pub fn write_elmer_case_with_options(
     dir: &Path,
     options: &ElmerExportOptions,
 ) -> Result<PathBuf, String> {
-    let resolved = options.validate(project.physics.kind)?;
+    let resolved = options.resolve_for_study(project.physics.kind, project.study.kind)?;
     if mesh.nodes.is_empty() || mesh.tets.is_empty() {
         return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
     }
@@ -666,20 +690,41 @@ fn plan_elmer_mortar(
         .iter()
         .map(|bc| bc.boundary)
         .collect();
-    if resolved == ResolvedElmerPhysics::JouleHeating {
+    let solid_bnds: std::collections::HashSet<u32> = project
+        .physics
+        .solid
+        .boundaries
+        .iter()
+        .map(|bc| bc.boundary)
+        .collect();
+    let active_fields_count = usize::from(resolved.uses_heat())
+        + usize::from(resolved.uses_current())
+        + usize::from(resolved.uses_solid());
+    if active_fields_count >= 2 {
         for pair in &active {
             for &bid in pair
                 .source_boundaries
                 .iter()
                 .chain(pair.destination_boundaries.iter())
             {
-                let has_h = heat_bnds.contains(&bid);
-                let has_c = current_bnds.contains(&bid);
-                if has_h != has_c {
-                    let field_name = if has_h { "热学" } else { "电学" };
+                let mut present = Vec::new();
+                let mut absent = Vec::new();
+                if resolved.uses_heat() {
+                    if heat_bnds.contains(&bid) { present.push("热学"); } else { absent.push("热学"); }
+                }
+                if resolved.uses_current() {
+                    if current_bnds.contains(&bid) { present.push("电学"); } else { absent.push("电学"); }
+                }
+                if resolved.uses_solid() {
+                    if solid_bnds.contains(&bid) { present.push("结构"); } else { absent.push("结构"); }
+                }
+                if !present.is_empty() && !absent.is_empty() {
                     return Err(format!(
-                        "焦耳热耦合模式下，一致对 ap{} 的接触边界 {bid} 仅设置了{field_name}边界条件；Elmer 的共享 Mortar BC 无法在单一接触面上仅断开一个物理场而保持另一物理场连续，请移除该接触面上的显式边界条件或禁用此一致对。",
-                        pair.id
+                        "{}模式下，一致对 ap{} 的接触边界 {bid} 仅设置了{}边界条件（未设置{}边界条件）；Elmer 的共享 Mortar BC 无法在单一接触面上仅断开部分物理场而保持其他物理场连续，请移除该接触面上的显式边界条件或禁用此一致对。",
+                        resolved.short_label(),
+                        pair.id,
+                        present.join("/"),
+                        absent.join("/"),
                     ));
                 }
             }
@@ -696,9 +741,7 @@ fn plan_elmer_mortar(
         explicit_bnds.extend(&current_bnds);
     }
     if resolved.uses_solid() {
-        for bc in &project.physics.solid.boundaries {
-            explicit_bnds.insert(bc.boundary);
-        }
+        explicit_bnds.extend(&solid_bnds);
     }
     let normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
     let tol = mesh.contact_tol;
@@ -845,7 +888,7 @@ fn build_sif_with_options(
     mesh: &MeshData,
     options: &ElmerExportOptions,
 ) -> Result<String, String> {
-    let resolved = options.validate(project.physics.kind)?;
+    let resolved = options.resolve_for_study(project.physics.kind, project.study.kind)?;
     let plan = plan_elmer_mortar(project, mesh, resolved)?;
     build_sif_with_plan(project, params, mesh, &plan, options, resolved)
 }
@@ -1581,15 +1624,20 @@ fn emit_sif_materials(
                 mat_rho.insert(mid, rho);
                 s.push_str(&format!("  Density = Real {}\n", fmt_sif(rho)));
             } else {
-                let alpha = crate::expr::eval(&mat.thermal_expansion, params)
-                    .map_err(|e| format!("材料 '{name}' 热膨胀系数 α '{}': {e}", mat.thermal_expansion))?;
-                let t_ref = crate::expr::eval(&project.physics.solid.ref_temperature, params)
-                    .map_err(|e| format!("参考温度 T_ref '{}': {e}", project.physics.solid.ref_temperature))?;
-                s.push_str(&format!(
-                    "  Heat Expansion Coefficient = Real {}\n  Reference Temperature = Real {}\n",
-                    fmt_sif(alpha),
-                    fmt_sif(t_ref),
-                ));
+                s.push_str(&format_scalar_sif_clause(
+                    "Heat Expansion Coefficient",
+                    &mat.thermal_expansion,
+                    params,
+                    None,
+                    &format!("材料「{name}」的热膨胀系数 α"),
+                )?);
+                s.push_str(&format_scalar_sif_clause(
+                    "Reference Temperature",
+                    &project.physics.solid.ref_temperature,
+                    params,
+                    None,
+                    "无应力参考温度 T_ref",
+                )?);
             }
         }
         s.push_str("End\n\n");
@@ -1705,8 +1753,9 @@ fn emit_sif_solvers(
     project: &Project,
     params: &HashMap<String, f64>,
     resolved: ResolvedElmerPhysics,
+    time: ElmerTimeMode,
     has_mortar: bool,
-) {
+) -> Result<(), String> {
     let result_solver_id = match resolved {
         ResolvedElmerPhysics::JouleHeating | ResolvedElmerPhysics::ThermalStress => 3,
         ResolvedElmerPhysics::ElectroThermalStress => 4,
@@ -1718,17 +1767,32 @@ fn emit_sif_solvers(
     let es_extra = "  Calculate Electric Field = Logical True\n  Calculate Electric Flux = Logical True\n  Calculate Electric Energy = Logical True\n";
     let ec_extra = "  Calculate Volume Current = Logical True\n  Calculate Joule Heating = Logical True\n";
     let mut stress_extra = "  Calculate Stresses = Logical True\n".to_owned();
-    if project.study.kind == crate::model::StudyKind::Eigenfrequency && resolved.uses_solid() {
+    let is_eigen = project.study.kind == crate::model::StudyKind::Eigenfrequency;
+    if is_eigen && resolved.uses_solid() {
         let n_modes = project.study.eigen_modes.clamp(1, 20);
         stress_extra.push_str(&format!(
             "  Eigen Analysis = Logical True\n  Eigen System Values = Integer {n_modes}\n  Eigen System Select = Smallest Magnitude\n"
         ));
-        if let Ok(shift_hz) = crate::expr::eval(&project.study.eigen_shift_hz, params) {
-            if shift_hz > 0.0 && shift_hz.is_finite() {
-                let sigma = (2.0 * std::f64::consts::PI * shift_hz).powi(2);
-                stress_extra.push_str(&format!("  Eigen System Shift = Real {}\n", fmt_sif(sigma)));
-            }
+        let raw_shift = project.study.eigen_shift_hz.trim();
+        let shift_expr = if raw_shift.is_empty() { "0.0" } else { raw_shift };
+        let shift_ast = crate::expr::parse(shift_expr)
+            .map_err(|e| format!("特征频率移位基准 f0 表达式解析失败: {e}"))?;
+        if uses_spatial_coords(&shift_ast) {
+            return Err("特征频率移位基准 f0 不支持空间坐标表达式".to_owned());
         }
+        let shift_hz = crate::expr::eval(shift_expr, params)
+            .map_err(|e| format!("特征频率移位基准 f0 表达式求值失败: {e}"))?;
+        if !shift_hz.is_finite() || shift_hz < 0.0 {
+            return Err(format!(
+                "特征频率移位基准 f0 必须为非负有限数值（当前为 {shift_hz}）"
+            ));
+        }
+        if shift_hz > 0.0 {
+            let sigma = (2.0 * std::f64::consts::PI * shift_hz).powi(2);
+            stress_extra.push_str(&format!("  Eigen System Shift = Real {}\n", fmt_sif(sigma)));
+        }
+    } else if matches!(time, ElmerTimeMode::Transient { .. }) && resolved.uses_solid() {
+        stress_extra.push_str("  Quasi Stationary = Logical True\n");
     }
     let se = stress_extra.as_str();
     let specs: Vec<(u32, &str, &str, &str, &str, u8, &str)> = match resolved {
@@ -1753,6 +1817,7 @@ fn emit_sif_solvers(
     for (id, eq, module, proc_name, var, dofs, extra) in specs {
         emit_linear_solver_block(s, id, eq, module, proc_name, var, dofs, extra, has_mortar);
     }
+    Ok(())
 }
 
 fn boundary_axis_aligned_normal(
@@ -2010,7 +2075,7 @@ fn build_sif_with_plan(
         s.push_str("End\n\n");
     }
 
-    emit_sif_solvers(&mut s, project, params, resolved, !mortar_plan.pairs.is_empty());
+    emit_sif_solvers(&mut s, project, params, resolved, options.time, !mortar_plan.pairs.is_empty())?;
     emit_sif_boundaries_and_mortar(&mut s, project, params, mesh, mortar_plan, options, resolved)?;
     Ok(s)
 }
@@ -2227,18 +2292,26 @@ fn load_elmer_vtu_result(
     FieldResult::from_values(values, display_physics)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_elmer_solver(
     solver_path: &str,
     case_dir: &Path,
     mesh: Arc<MeshData>,
     features: Vec<ResolvedFeature>,
     physics: PhysicsKind,
+    study_kind: crate::model::StudyKind,
     options: ElmerExportOptions,
     tx: Sender<SolverMsg>,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
     const ELMER_MAX_ITER: u32 = 1000;
-    let resolved = options.validate(physics)?;
+    if study_kind == crate::model::StudyKind::Eigenfrequency {
+        return Err(
+            "Elmer 一键运行暂不支持多阶特征频率 VTU 模态自动回读；请使用「导出 Elmer」生成 case.sif，或使用内置求解器直接计算特征频率。"
+                .to_owned(),
+        );
+    }
+    let resolved = options.resolve_for_study(physics, study_kind)?;
     let vtu_field = resolved.vtu_field_name();
     let display_physics = resolved.display_physics();
     let time_tag = match options.time {
@@ -3608,5 +3681,56 @@ End
         assert!(deck_eig.contains("Eigen System Values = Integer 5"));
         assert!(deck_eig.contains("Eigen System Select = Smallest Magnitude"));
         assert!(deck_eig.contains("Eigen System Shift = Real "));
+        assert!(!deck_eig.contains("Quasi Stationary = Logical True"));
+
+        // Invalid / negative eigen_shift_hz must fail instead of silently dropping shift
+        p.study.eigen_shift_hz = "-10.0".into();
+        assert!(build_sif(&p, &params, mesh.as_ref()).is_err());
+        p.study.eigen_shift_hz = "undefined_f0".into();
+        assert!(build_sif(&p, &params, mesh.as_ref()).is_err());
+        p.study.eigen_shift_hz = "0.0".into();
+        let deck_eig0 = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(!deck_eig0.contains("Eigen System Shift ="));
+
+        // Coupled ThermalStress in Eigenfrequency resolves to structural-only modal export
+        // without requiring heat/current BCs.
+        p.physics.kind = PhysicsKind::ThermalStress;
+        p.physics.heat.boundaries.clear();
+        p.physics.current.boundaries.clear();
+        let deck_coupled_eig = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(deck_coupled_eig.contains("Active Solvers(1) = 1"));
+        assert!(deck_coupled_eig.contains("Eigen Analysis = Logical True"));
+        assert!(!deck_coupled_eig.contains("HeatSolve"));
+
+        // Transient ThermalStress emits Quasi Stationary = Logical True on StressSolver
+        p.study.kind = StudyKind::Stationary;
+        p.physics.heat.boundaries = vec![HeatBc {
+            id: 1,
+            boundary: bx0,
+            kind: HeatBcKind::Temperature,
+            value: "350".into(),
+            h: "10".into(),
+            t_inf: "293.15".into(),
+            selection: None,
+        }];
+        let transient_opts = ElmerExportOptions {
+            mode: ElmerPhysicsMode::Auto,
+            time: ElmerTimeMode::Transient {
+                timestep_size: 1.0,
+                timestep_intervals: 5,
+                output_interval: 1,
+                bdf_order: 2,
+            },
+        };
+        let deck_tr = build_sif_with_options(&p, &params, mesh.as_ref(), &transient_opts).unwrap();
+        assert!(deck_tr.contains("Quasi Stationary = Logical True"));
+
+        // Spatial thermal expansion must use Variable Coordinate / MATC even if a global
+        // variable shares a coordinate name like `x`.
+        let mut params_with_x = params.clone();
+        params_with_x.insert("x".into(), 2.0);
+        p.materials[mesh.domains[0].material].thermal_expansion = "1e-5*(1 + x)".into();
+        let deck_spatial_cte = build_sif(&p, &params_with_x, mesh.as_ref()).unwrap();
+        assert!(deck_spatial_cte.contains("Heat Expansion Coefficient = Variable Coordinate"));
     }
 }

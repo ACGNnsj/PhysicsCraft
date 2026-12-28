@@ -404,6 +404,7 @@ pub struct WorkbenchApp {
     pub active_solve_sweep_param: Option<String>,
     pub active_solve_is_transient: bool,
     pub deform_anim_playing: bool,
+    pub deform_anim_active: bool,
     pub deform_anim_phase: f32,
     pub deform_anim_speed: f32,
     pub deform_anim_last_tick: Instant,
@@ -522,6 +523,7 @@ impl WorkbenchApp {
             active_solve_sweep_param: None,
             active_solve_is_transient: false,
             deform_anim_playing: false,
+            deform_anim_active: false,
             deform_anim_phase: 0.0,
             deform_anim_speed: 1.0,
             deform_anim_last_tick: Instant::now(),
@@ -1205,7 +1207,7 @@ impl WorkbenchApp {
                     && disp_ref.is_some_and(|d| d.len() == mesh.nodes.len());
                 let eff_deform_scale = if deform_active {
                     let base = resolve_deform_scale(mesh, disp_ref.unwrap(), results.deform_scale);
-                    if self.deform_anim_playing {
+                    if self.deform_anim_playing || self.deform_anim_active {
                         let factor = if result.eigenfrequency_hz.is_some() {
                             self.deform_anim_phase.cos()
                         } else {
@@ -2381,12 +2383,23 @@ impl WorkbenchApp {
         };
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
+        if self.project.study.kind == crate::model::StudyKind::Eigenfrequency {
+            self.push_log(
+                LogLevel::Warn,
+                format!(
+                    "已导出 Elmer 特征频率案例: {}（Elmer 一键运行暂不支持多阶模态 VTU 回读，请使用内置求解器或手动运行 ElmerSolver）",
+                    sif_path.display()
+                ),
+            );
+            return;
+        }
         match crate::sif::spawn_elmer_solver(
             &solver,
             &abs_dir,
             mesh,
             features,
             self.project.physics.kind,
+            self.project.study.kind,
             elmer_options,
             tx,
             cancel.clone(),
@@ -2774,6 +2787,7 @@ impl eframe::App for WorkbenchApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(33));
             } else {
                 self.deform_anim_playing = false;
+                self.deform_anim_active = false;
             }
         }
         if self.auto_solve_pending {
