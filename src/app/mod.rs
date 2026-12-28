@@ -1993,7 +1993,6 @@ impl WorkbenchApp {
         self.live_max_iter = self.project.study.max_iterations;
         self.live_residual = 1.0;
         self.live_param_value = None;
-        self.solve_scene_rev = self.scene_rev;
         self.active_solve_sweep_param = if self.project.study.kind == StudyKind::Parametric {
             let trimmed = self.project.study.sweep_parameter.trim();
             if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
@@ -2013,6 +2012,7 @@ impl WorkbenchApp {
             ctx2.request_repaint();
         });
         self.invalidate_results();
+        self.solve_scene_rev = self.scene_rev;
         let kind_label = self.project.physics.kind.label();
         let study_label = self.project.study.kind.label();
         self.push_log(
