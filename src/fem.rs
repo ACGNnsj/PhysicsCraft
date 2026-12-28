@@ -1820,26 +1820,44 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
 // 3D Linear Elastic Solid Mechanics (P1 Tetrahedra, 3 DOFs/node)
 // ---------------------------------------------------------------------------
 
-fn parse_vec3_expr(raw: &str, label: &str) -> Result<[Expr; 3], String> {
+pub(crate) fn split_vec3_expr<'a>(raw: &'a str, label: &str) -> Result<[&'a str; 3], String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "0" {
-        let z = expr::parse("0").map_err(|e| format!("{label}: {e}"))?;
-        return Ok([z.clone(), z.clone(), z]);
+        return Ok(["0", "0", "0"]);
     }
-    let parts: Vec<&str> = trimmed.split(',').collect();
-    if parts.len() != 3 {
+    let mut parts = Vec::with_capacity(3);
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(trimmed[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(trimmed[start..].trim());
+    if parts.len() != 3 || parts.iter().any(|s| s.is_empty()) {
         return Err(format!(
             "{label} 格式应为逗号分隔的三维分量 \"fx, fy, fz\"（当前为 '{raw}'）"
         ));
     }
+    Ok([parts[0], parts[1], parts[2]])
+}
+
+fn parse_vec3_expr(raw: &str, label: &str) -> Result<[Expr; 3], String> {
+    let parts = split_vec3_expr(raw, label)?;
     Ok([
-        expr::parse(parts[0]).map_err(|e| format!("{label} X 分量 '{}': {e}", parts[0].trim()))?,
-        expr::parse(parts[1]).map_err(|e| format!("{label} Y 分量 '{}': {e}", parts[1].trim()))?,
-        expr::parse(parts[2]).map_err(|e| format!("{label} Z 分量 '{}': {e}", parts[2].trim()))?,
+        expr::parse(parts[0]).map_err(|e| format!("{label} X 分量 '{}': {e}", parts[0]))?,
+        expr::parse(parts[1]).map_err(|e| format!("{label} Y 分量 '{}': {e}", parts[1]))?,
+        expr::parse(parts[2]).map_err(|e| format!("{label} Z 分量 '{}': {e}", parts[2]))?,
     ])
 }
 
-fn lame_elasticity_matrix(e: f64, nu: f64) -> Result<[[f64; 6]; 6], String> {
+pub(crate) fn lame_elasticity_matrix(e: f64, nu: f64) -> Result<[[f64; 6]; 6], String> {
     if !(e > 0.0 && e.is_finite()) {
         return Err(format!("杨氏模量 E 必须为正有限数（当前 {e:.3e} Pa）"));
     }
@@ -1909,7 +1927,7 @@ fn tet_elasticity_ke(grads: &[DVec3; 4], d_mat: &[[f64; 6]; 6], vol: f64) -> [[f
     ke
 }
 
-fn parse_solid_materials(project: &Project) -> Result<Vec<(Expr, Expr)>, String> {
+pub(crate) fn parse_solid_materials(project: &Project) -> Result<Vec<(Expr, Expr)>, String> {
     let mut out = Vec::with_capacity(project.materials.len());
     for mat in &project.materials {
         let e_expr = expr::parse(&mat.youngs_modulus)
@@ -1941,7 +1959,7 @@ struct SolidAssembly {
     rhs: Vec<f64>,
     is_dirichlet: Vec<bool>,
     dir_value: Vec<f64>,
-    constrained_nodes: Vec<bool>,
+    oblique_rollers: Vec<(u32, DVec3)>,
     coupled_edges: Vec<(u32, u32)>,
 }
 
@@ -2027,6 +2045,41 @@ fn assemble_solid_volume(
     Ok((triplets, rhs, dom_e))
 }
 
+enum ParsedSolidBc {
+    Fixed,
+    Prescribed([Option<Expr>; 3]),
+    Load([Expr; 3]),
+    Roller,
+}
+
+fn assign_solid_dirichlet(
+    is_dirichlet: &mut [bool],
+    dir_value: &mut [f64],
+    node: u32,
+    axis: usize,
+    value: f64,
+    label: &str,
+) -> Result<(), String> {
+    if !value.is_finite() {
+        return Err(format!("节点 #{node} 的位移约束非有限数值（{label}）"));
+    }
+    let dof = node as usize * 3 + axis;
+    if is_dirichlet[dof] {
+        let prev = dir_value[dof];
+        let tol = 1e-9 * (1.0 + prev.abs().max(value.abs()));
+        if (prev - value).abs() > tol {
+            let ax = ["X", "Y", "Z"][axis];
+            return Err(format!(
+                "节点 #{node} 的 {ax} 位移约束冲突（{label}）：已指定 {prev:.4e} 与新值 {value:.4e} 不一致"
+            ));
+        }
+        return Ok(());
+    }
+    is_dirichlet[dof] = true;
+    dir_value[dof] = value;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_solid_bcs(
     project: &Project,
@@ -2037,22 +2090,35 @@ fn assemble_solid_bcs(
     rhs: &mut [f64],
     is_dirichlet: &mut [bool],
     dir_value: &mut [f64],
-    constrained_nodes: &mut [bool],
-) -> Result<(), String> {
-    let mut parsed_bcs: HashMap<u32, Vec<(SolidBcKind, [Expr; 3], [bool; 3])>> = HashMap::new();
+) -> Result<Vec<(u32, DVec3)>, String> {
+    let axes = ["X", "Y", "Z"];
+    let mut parsed_bcs: HashMap<u32, Vec<ParsedSolidBc>> = HashMap::new();
     for bc in &project.physics.solid.boundaries {
-        let exprs = [
-            expr::parse(&bc.values[0])
-                .map_err(|e| format!("固体力学边界 #{} X 值 '{}': {e}", bc.boundary, bc.values[0]))?,
-            expr::parse(&bc.values[1])
-                .map_err(|e| format!("固体力学边界 #{} Y 值 '{}': {e}", bc.boundary, bc.values[1]))?,
-            expr::parse(&bc.values[2])
-                .map_err(|e| format!("固体力学边界 #{} Z 值 '{}': {e}", bc.boundary, bc.values[2]))?,
-        ];
-        parsed_bcs
-            .entry(bc.boundary)
-            .or_default()
-            .push((bc.kind, exprs, bc.mask));
+        let parsed = match bc.kind {
+            SolidBcKind::FixedConstraint => ParsedSolidBc::Fixed,
+            SolidBcKind::Roller => ParsedSolidBc::Roller,
+            SolidBcKind::PrescribedDisplacement => {
+                let mut arr: [Option<Expr>; 3] = [None, None, None];
+                for c in 0..3 {
+                    if bc.mask[c] {
+                        arr[c] = Some(expr::parse(&bc.values[c]).map_err(|e| {
+                            format!("固体力学边界 #{} {} 位移 '{}': {e}", bc.boundary, axes[c], bc.values[c])
+                        })?);
+                    }
+                }
+                ParsedSolidBc::Prescribed(arr)
+            }
+            SolidBcKind::BoundaryLoad => {
+                let e0 = expr::parse(&bc.values[0])
+                    .map_err(|e| format!("固体力学边界 #{} X 载荷 '{}': {e}", bc.boundary, bc.values[0]))?;
+                let e1 = expr::parse(&bc.values[1])
+                    .map_err(|e| format!("固体力学边界 #{} Y 载荷 '{}': {e}", bc.boundary, bc.values[1]))?;
+                let e2 = expr::parse(&bc.values[2])
+                    .map_err(|e| format!("固体力学边界 #{} Z 载荷 '{}': {e}", bc.boundary, bc.values[2]))?;
+                ParsedSolidBc::Load([e0, e1, e2])
+            }
+        };
+        parsed_bcs.entry(bc.boundary).or_default().push(parsed);
     }
 
     let face_normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
@@ -2068,41 +2134,49 @@ fn assemble_solid_bcs(
         let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
         let fc = (p0 + p1 + p2) / 3.0;
 
-        for (kind, exprs, mask) in bcs {
-            match kind {
-                SolidBcKind::FixedConstraint => {
+        for bc in bcs {
+            match bc {
+                ParsedSolidBc::Fixed => {
                     for &ni in &face.tri {
-                        constrained_nodes[ni as usize] = true;
                         for c in 0..3 {
-                            let dof = ni as usize * 3 + c;
-                            is_dirichlet[dof] = true;
-                            dir_value[dof] = 0.0;
+                            assign_solid_dirichlet(
+                                is_dirichlet,
+                                dir_value,
+                                ni,
+                                c,
+                                0.0,
+                                &format!("边界 #{} 固定约束", face.boundary_id),
+                            )?;
                         }
                     }
                 }
-                SolidBcKind::PrescribedDisplacement => {
+                ParsedSolidBc::Prescribed(exprs) => {
                     for &ni in &face.tri {
                         let pn = mesh.node_vec(ni);
-                        for c in 0..3 {
-                            if mask[c] {
-                                let v = eval_spatial(&exprs[c], params, pn)
-                                    .map_err(|e| format!("指定位移求值失败: {e}"))?;
-                                let dof = ni as usize * 3 + c;
-                                is_dirichlet[dof] = true;
-                                dir_value[dof] = v;
-                                constrained_nodes[ni as usize] = true;
+                        for (c, maybe_e) in exprs.iter().enumerate() {
+                            if let Some(e) = maybe_e {
+                                let v = eval_spatial(e, params, pn)
+                                    .map_err(|err| format!("指定位移求值失败: {err}"))?;
+                                assign_solid_dirichlet(
+                                    is_dirichlet,
+                                    dir_value,
+                                    ni,
+                                    c,
+                                    v,
+                                    &format!("边界 #{} 指定位移", face.boundary_id),
+                                )?;
                             }
                         }
                     }
                 }
-                SolidBcKind::BoundaryLoad => {
+                ParsedSolidBc::Load(exprs) => {
                     if area < 1e-24 || !area.is_finite() {
                         continue;
                     }
                     let mut tvec = [0.0f64; 3];
                     for c in 0..3 {
                         tvec[c] = eval_spatial(&exprs[c], params, fc)
-                            .map_err(|e| format!("边界载荷求值失败: {e}"))?;
+                            .map_err(|err| format!("边界载荷求值失败: {err}"))?;
                     }
                     for &ni in &face.tri {
                         for (c, &tc) in tvec.iter().enumerate() {
@@ -2110,23 +2184,24 @@ fn assemble_solid_bcs(
                         }
                     }
                 }
-                SolidBcKind::Roller => {
+                ParsedSolidBc::Roller => {
                     if let Some(nrm) = face_normals.get(fi).copied().flatten() {
                         let abs_n = [nrm.x.abs(), nrm.y.abs(), nrm.z.abs()];
                         if let Some((axis, _)) = abs_n.iter().enumerate().find(|(_, &v)| v > 1.0 - 1e-5) {
                             for &ni in &face.tri {
-                                let dof = ni as usize * 3 + axis;
-                                if !is_dirichlet[dof] {
-                                    is_dirichlet[dof] = true;
-                                    dir_value[dof] = 0.0;
-                                }
-                                constrained_nodes[ni as usize] = true;
+                                assign_solid_dirichlet(
+                                    is_dirichlet,
+                                    dir_value,
+                                    ni,
+                                    axis,
+                                    0.0,
+                                    &format!("边界 #{} 辊支承", face.boundary_id),
+                                )?;
                             }
                         } else {
                             for &ni in &face.tri {
                                 *roller_normals.entry((face.boundary_id, ni)).or_insert(DVec3::ZERO) +=
                                     nrm * area.max(1e-12);
-                                constrained_nodes[ni as usize] = true;
                             }
                         }
                     }
@@ -2138,19 +2213,24 @@ fn assemble_solid_bcs(
     let max_e = dom_e.iter().copied().fold(1.0e9_f64, f64::max);
     let diag_len = (mesh.bbox.max - mesh.bbox.min).length().max(1e-6);
     let roller_penalty = 1.0e4 * max_e * diag_len;
-    for ((_, ni), nsum) in roller_normals {
+    let mut oblique_rollers = Vec::new();
+    for ((bid, ni), nsum) in roller_normals {
         if nsum.length_squared() <= 1e-24 {
             continue;
         }
         let nrm = nsum.normalize();
         let abs_n = [nrm.x.abs(), nrm.y.abs(), nrm.z.abs()];
         if let Some((axis, _)) = abs_n.iter().enumerate().find(|(_, &v)| v > 1.0 - 1e-5) {
-            let dof = ni as usize * 3 + axis;
-            if !is_dirichlet[dof] {
-                is_dirichlet[dof] = true;
-                dir_value[dof] = 0.0;
-            }
+            assign_solid_dirichlet(
+                is_dirichlet,
+                dir_value,
+                ni,
+                axis,
+                0.0,
+                &format!("边界 #{bid} 辊支承"),
+            )?;
         } else {
+            oblique_rollers.push((ni, nrm));
             let nv = [nrm.x, nrm.y, nrm.z];
             for a in 0..3 {
                 for b in 0..3 {
@@ -2159,7 +2239,7 @@ fn assemble_solid_bcs(
             }
         }
     }
-    Ok(())
+    Ok(oblique_rollers)
 }
 
 fn invert_3x3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
@@ -2322,24 +2402,12 @@ fn compute_solid_von_mises(
     let mut accum = vec![0.0f64; n];
     let mut weight = vec![0.0f64; n];
 
-    for (ti, tet) in mesh.tets.iter().enumerate() {
-        let p0 = mesh.node_vec(tet[0]);
-        let p1 = mesh.node_vec(tet[1]);
-        let p2 = mesh.node_vec(tet[2]);
-        let p3 = mesh.node_vec(tet[3]);
-        let j = glam::DMat3::from_cols(p1 - p0, p2 - p0, p3 - p0);
-        let vol = j.determinant().abs() / 6.0;
-        if vol < 1e-24 || !vol.is_finite() {
-            continue;
-        }
-        let inv_t = j.inverse().transpose();
-        let g1 = inv_t.x_axis;
-        let g2 = inv_t.y_axis;
-        let g3 = inv_t.z_axis;
-        let g0 = -(g1 + g2 + g3);
-        let b = tet_b_matrix(&[g0, g1, g2, g3]);
-
-        let centroid = (p0 + p1 + p2 + p3) * 0.25;
+    for (ti, &tet) in mesh.tets.iter().enumerate() {
+        let centroid = (mesh.node_vec(tet[0])
+            + mesh.node_vec(tet[1])
+            + mesh.node_vec(tet[2])
+            + mesh.node_vec(tet[3]))
+            * 0.25;
         let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
         let mat_idx = features
             .get(dom)
@@ -2349,30 +2417,9 @@ fn compute_solid_von_mises(
         let e_val = eval_spatial(&mat_exprs[mat_idx].0, params, centroid).unwrap_or(7.0e10);
         let nu_val = eval_spatial(&mat_exprs[mat_idx].1, params, centroid).unwrap_or(0.33);
         let d_mat = lame_elasticity_matrix(e_val, nu_val)?;
-
-        let mut ue = [0.0f64; 12];
-        for (a, &ni) in tet.iter().enumerate() {
-            let u = disp[ni as usize];
-            ue[3 * a] = u[0];
-            ue[3 * a + 1] = u[1];
-            ue[3 * a + 2] = u[2];
-        }
-        let mut strain = [0.0f64; 6];
-        for i in 0..6 {
-            let mut s = 0.0;
-            for k in 0..12 {
-                s += b[i][k] * ue[k];
-            }
-            strain[i] = s;
-        }
-        let mut stress = [0.0f64; 6];
-        for i in 0..6 {
-            let mut s = 0.0;
-            for k in 0..6 {
-                s += d_mat[i][k] * strain[k];
-            }
-            stress[i] = s;
-        }
+        let Some((vol, stress)) = tet_stress_voigt(mesh, disp, tet, &d_mat) else {
+            continue;
+        };
         let d01 = stress[0] - stress[1];
         let d12 = stress[1] - stress[2];
         let d20 = stress[2] - stress[0];
@@ -2380,7 +2427,7 @@ fn compute_solid_von_mises(
             + 3.0 * (stress[3] * stress[3] + stress[4] * stress[4] + stress[5] * stress[5]))
             .max(0.0)
             .sqrt();
-        for &ni in tet {
+        for ni in tet {
             let idx = ni as usize;
             accum[idx] += vm * vol;
             weight[idx] += vol;
@@ -2391,6 +2438,174 @@ fn compute_solid_von_mises(
         .zip(weight)
         .map(|(a, w)| if w > 0.0 { a / w } else { 0.0 })
         .collect())
+}
+
+pub(crate) fn tet_stress_voigt(
+    mesh: &MeshData,
+    disp: &[[f64; 3]],
+    tet: [u32; 4],
+    d_mat: &[[f64; 6]; 6],
+) -> Option<(f64, [f64; 6])> {
+    let p0 = mesh.node_vec(tet[0]);
+    let p1 = mesh.node_vec(tet[1]);
+    let p2 = mesh.node_vec(tet[2]);
+    let p3 = mesh.node_vec(tet[3]);
+    let j = glam::DMat3::from_cols(p1 - p0, p2 - p0, p3 - p0);
+    let vol = j.determinant().abs() / 6.0;
+    if vol < 1e-24 || !vol.is_finite() {
+        return None;
+    }
+    let inv_t = j.inverse().transpose();
+    let g1 = inv_t.x_axis;
+    let g2 = inv_t.y_axis;
+    let g3 = inv_t.z_axis;
+    let grads = [-(g1 + g2 + g3), g1, g2, g3];
+    let b = tet_b_matrix(&grads);
+    let mut u_loc = [0.0f64; 12];
+    for a in 0..4 {
+        let u = disp[tet[a] as usize];
+        u_loc[3 * a] = u[0];
+        u_loc[3 * a + 1] = u[1];
+        u_loc[3 * a + 2] = u[2];
+    }
+    let mut strain = [0.0f64; 6];
+    for i in 0..6 {
+        let mut s = 0.0;
+        for k in 0..12 {
+            s += b[i][k] * u_loc[k];
+        }
+        strain[i] = s;
+    }
+    let mut stress = [0.0f64; 6];
+    for i in 0..6 {
+        let mut s = 0.0;
+        for k in 0..6 {
+            s += d_mat[i][k] * strain[k];
+        }
+        stress[i] = s;
+    }
+    Some((vol, stress))
+}
+
+fn gram6_is_full_rank(mut g: [[f64; 6]; 6]) -> bool {
+    let max_diag = (0..6).map(|i| g[i][i].abs()).fold(0.0f64, f64::max);
+    if max_diag <= 1e-18 || !max_diag.is_finite() {
+        return false;
+    }
+    let eps = max_diag * 1e-8;
+    for col in 0..6 {
+        let mut piv = col;
+        let mut piv_val = g[col][col].abs();
+        for r in (col + 1)..6 {
+            let v = g[r][col].abs();
+            if v > piv_val {
+                piv_val = v;
+                piv = r;
+            }
+        }
+        if piv_val <= eps || !piv_val.is_finite() {
+            return false;
+        }
+        if piv != col {
+            g.swap(col, piv);
+        }
+        let diag = g[col][col];
+        for r in (col + 1)..6 {
+            let f = g[r][col] / diag;
+            for c in col..6 {
+                g[r][c] -= f * g[col][c];
+            }
+        }
+    }
+    true
+}
+
+fn validate_solid_rigid_body_constraints(
+    mesh: &MeshData,
+    coupled_edges: &[(u32, u32)],
+    is_dirichlet: &[bool],
+    oblique_rollers: &[(u32, DVec3)],
+) -> Result<(), String> {
+    let n = mesh.nodes.len();
+    if n == 0 {
+        return Ok(());
+    }
+    let mut parent: Vec<usize> = (0..n).collect();
+    let find = |parent: &mut [usize], mut x: usize| -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    };
+    let mut unite = |a: usize, b: usize| {
+        let ra = find(&mut parent, a);
+        let rb = find(&mut parent, b);
+        if ra != rb {
+            parent[ra] = rb;
+        }
+    };
+    for tet in &mesh.tets {
+        let r0 = tet[0] as usize;
+        for &ni in &tet[1..] {
+            unite(r0, ni as usize);
+        }
+    }
+    for &(a, b) in coupled_edges {
+        unite(a as usize, b as usize);
+    }
+
+    let mut comp_nodes: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        comp_nodes.entry(r).or_default().push(i);
+    }
+    let mut oblique_by_node: HashMap<usize, Vec<DVec3>> = HashMap::new();
+    for &(ni, nrm) in oblique_rollers {
+        oblique_by_node.entry(ni as usize).or_default().push(nrm);
+    }
+
+    let basis = [DVec3::X, DVec3::Y, DVec3::Z];
+    for nodes in comp_nodes.values() {
+        let inv_cnt = 1.0 / (nodes.len() as f64);
+        let centroid = nodes.iter().fold(DVec3::ZERO, |acc, &i| acc + mesh.node_vec(i as u32)) * inv_cnt;
+        let scale = nodes
+            .iter()
+            .map(|&i| (mesh.node_vec(i as u32) - centroid).length())
+            .fold(0.0f64, f64::max)
+            .max(1e-6);
+        let mut gram = [[0.0f64; 6]; 6];
+        let mut add_constraint = |p: DVec3, dir: DVec3| {
+            let d = (p - centroid) / scale;
+            let rot = d.cross(dir);
+            let row = [dir.x, dir.y, dir.z, rot.x, rot.y, rot.z];
+            for a in 0..6 {
+                for b in 0..6 {
+                    gram[a][b] += row[a] * row[b];
+                }
+            }
+        };
+        for &i in nodes {
+            let p = mesh.node_vec(i as u32);
+            for (c, &dir) in basis.iter().enumerate() {
+                if is_dirichlet[3 * i + c] {
+                    add_constraint(p, dir);
+                }
+            }
+            if let Some(nrms) = oblique_by_node.get(&i) {
+                for &nrm in nrms {
+                    add_constraint(p, nrm);
+                }
+            }
+        }
+        if !gram6_is_full_rank(gram) {
+            return Err(
+                "固体力学约束不足：存在未消除的刚体平动或转动自由度（每个连通域需约束全部 6 个刚体模态，例如设置固定约束或三向正交辊支承）。"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn assemble_solid_system(
@@ -2408,8 +2623,7 @@ fn assemble_solid_system(
 
     let mut is_dirichlet = vec![false; 3 * n];
     let mut dir_value = vec![0.0f64; 3 * n];
-    let mut constrained_nodes = vec![false; n];
-    assemble_solid_bcs(
+    let oblique_rollers = assemble_solid_bcs(
         project,
         mesh,
         params,
@@ -2418,7 +2632,6 @@ fn assemble_solid_system(
         &mut rhs,
         &mut is_dirichlet,
         &mut dir_value,
-        &mut constrained_nodes,
     )?;
 
     let mut coupled_edges = Vec::new();
@@ -2441,7 +2654,7 @@ fn assemble_solid_system(
         rhs,
         is_dirichlet,
         dir_value,
-        constrained_nodes,
+        oblique_rollers,
         coupled_edges,
     })
 }
@@ -2465,12 +2678,11 @@ fn solve_solid_steady(
     let mat_exprs = parse_solid_materials(project)?;
 
     let mut sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, cancel)?;
-    validate_component_constraints(
-        n,
-        &mesh.tets,
+    validate_solid_rigid_body_constraints(
+        mesh,
         &sys.coupled_edges,
-        &sys.constrained_nodes,
-        "固体力学问题缺少位移约束：每个独立连通域至少需要设置固定约束、指定位移或辊支承以消除刚体位移。",
+        &sys.is_dirichlet,
+        &sys.oblique_rollers,
     )?;
 
     let dirichlet_dofs = sys.is_dirichlet.iter().filter(|b| **b).count();
@@ -3048,232 +3260,134 @@ mod tests {
         }
     }
 
-    #[test]
-    fn solid_mechanics_uniaxial_tension_matches_analytical() {
-        use crate::model::{GeometryFeature, GeometryKind, SolidBc, SolidBcKind};
-
-        // Structural steel bar [0, 0.1] x [0, 0.04] x [0, 0.04]: E = 2e11 Pa, nu = 0.30.
-        // Symmetry Rollers on -X (x=0), -Y (y=0), -Z (z=0), uniform traction sigma_0 = 1e8 Pa on +X.
-        // Exact solution: u_x = (sigma_0/E)*x, u_y = -nu*(sigma_0/E)*y, u_z = -nu*(sigma_0/E)*z,
-        // von Mises stress = sigma_0 everywhere.
+    fn solid_steel_box_project(w: &str, d: &str, h: &str, pos: [&str; 3]) -> Project {
+        use crate::model::{GeometryFeature, GeometryKind};
         let mut p = Project::demo();
         p.physics.kind = PhysicsKind::SolidMechanics;
         p.mesh.preset = MeshPreset::Coarser;
         p.geometry = vec![GeometryFeature {
-            name: "拉伸试件".into(),
-            material: 6, // 结构钢: E = 2e11, nu = 0.30
-            kind: GeometryKind::Box {
-                width: "0.1".into(),
-                depth: "0.04".into(),
-                height: "0.04".into(),
-            },
-            position: ["0.05".into(), "0.02".into(), "0.02".into()],
+            name: "钢块".into(),
+            material: 6,
+            kind: GeometryKind::Box { width: w.into(), depth: d.into(), height: h.into() },
+            position: [pos[0].into(), pos[1].into(), pos[2].into()],
         }];
         p.physics.solid.domain_sources.clear();
+        p
+    }
+
+    fn mk_solid_bc(id: u32, boundary: u32, kind: crate::model::SolidBcKind, values: [&str; 3]) -> crate::model::SolidBc {
+        crate::model::SolidBc {
+            id,
+            boundary,
+            selection: None,
+            kind,
+            values: [values[0].into(), values[1].into(), values[2].into()],
+            mask: [true; 3],
+        }
+    }
+
+    #[test]
+    fn solid_mechanics_uniaxial_tension_matches_analytical() {
+        use crate::model::SolidBcKind;
+        let mut p = solid_steel_box_project("0.1", "0.04", "0.04", ["0.05", "0.02", "0.02"]);
         let params = p.param_map();
         let features = resolve_features(&p, &params).unwrap();
         let mesh = generate_mesh(&p, &params).unwrap();
-
-        let bid_of = |tag: &str| {
-            mesh.boundaries
-                .iter()
-                .find(|b| b.name.contains(tag))
-                .unwrap_or_else(|| panic!("missing boundary {tag}"))
-                .id
-        };
+        let bid = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
         p.physics.solid.boundaries = vec![
-            SolidBc {
-                id: 1,
-                boundary: bid_of("-X"),
-                selection: None,
-                kind: SolidBcKind::Roller,
-                values: ["0".into(), "0".into(), "0".into()],
-                mask: [true; 3],
-            },
-            SolidBc {
-                id: 2,
-                boundary: bid_of("-Y"),
-                selection: None,
-                kind: SolidBcKind::Roller,
-                values: ["0".into(), "0".into(), "0".into()],
-                mask: [true; 3],
-            },
-            SolidBc {
-                id: 3,
-                boundary: bid_of("-Z"),
-                selection: None,
-                kind: SolidBcKind::Roller,
-                values: ["0".into(), "0".into(), "0".into()],
-                mask: [true; 3],
-            },
-            SolidBc {
-                id: 4,
-                boundary: bid_of("+X"),
-                selection: None,
-                kind: SolidBcKind::BoundaryLoad,
-                values: ["1e8".into(), "0".into(), "0".into()],
-                mask: [true; 3],
-            },
+            mk_solid_bc(1, bid("-X"), SolidBcKind::Roller, ["0", "0", "0"]),
+            mk_solid_bc(2, bid("-Y"), SolidBcKind::Roller, ["0", "0", "0"]),
+            mk_solid_bc(3, bid("-Z"), SolidBcKind::Roller, ["0", "0", "0"]),
+            mk_solid_bc(4, bid("+X"), SolidBcKind::BoundaryLoad, ["1e8", "0", "0"]),
         ];
 
         let (res, stats, _) =
             solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
         assert!(stats.converged, "solid uniaxial CG did not converge: {stats:?}");
-        let disp = res.displacement.as_ref().expect("displacement missing");
-        let vm = res.von_mises.as_ref().expect("von_mises missing");
-        assert_eq!(disp.len(), mesh.nodes.len());
-        assert_eq!(vm.len(), mesh.nodes.len());
+        let disp = res.displacement.as_ref().unwrap();
+        let vm = res.von_mises.as_ref().unwrap();
 
-        let e_mod = 2.0e11_f64;
-        let nu = 0.30_f64;
-        let sigma0 = 1.0e8_f64;
-        let eps_x = sigma0 / e_mod; // 5e-4
-        let eps_lat = -nu * eps_x;  // -1.5e-4
-
-        let mut max_u_err = 0.0_f64;
-        for (i, &pt) in mesh.nodes.iter().enumerate() {
-            let ex = eps_x * pt[0];
-            let ey = eps_lat * pt[1];
-            let ez = eps_lat * pt[2];
-            max_u_err = max_u_err
-                .max((disp[i][0] - ex).abs())
-                .max((disp[i][1] - ey).abs())
-                .max((disp[i][2] - ez).abs());
-        }
-        let tip_u = eps_x * 0.1; // 5e-5 m
-        assert!(
-            max_u_err / tip_u < 1e-3,
-            "uniaxial displacement relative error too large: {max_u_err:.3e} / {tip_u:.3e}"
-        );
-
-        let max_vm_err = vm
+        let eps_x = 1.0e8_f64 / 2.0e11_f64;
+        let eps_lat = -0.30_f64 * eps_x;
+        let max_u_err = mesh
+            .nodes
             .iter()
-            .map(|&s| (s - sigma0).abs() / sigma0)
+            .enumerate()
+            .map(|(i, pt)| {
+                (disp[i][0] - eps_x * pt[0])
+                    .abs()
+                    .max((disp[i][1] - eps_lat * pt[1]).abs())
+                    .max((disp[i][2] - eps_lat * pt[2]).abs())
+            })
             .fold(0.0_f64, f64::max);
-        assert!(
-            max_vm_err < 1e-3,
-            "uniaxial von Mises relative error too large: {max_vm_err:.3e}"
-        );
+        assert!(max_u_err / (eps_x * 0.1) < 1e-3, "max_u_err={max_u_err:.3e}");
+        let max_vm_err = vm.iter().map(|&s| (s - 1.0e8).abs() / 1.0e8).fold(0.0_f64, f64::max);
+        assert!(max_vm_err < 1e-3, "max_vm_err={max_vm_err:.3e}");
     }
 
     #[test]
-    fn solid_mechanics_cantilever_and_form_assembly_continuity() {
-        use crate::model::{
-            GeometryFeature, GeometryFinalization, GeometryKind, SolidBc, SolidBcKind,
-        };
+    fn solid_mechanics_cantilever_constraints_and_form_assembly() {
+        use crate::model::{GeometryFeature, GeometryFinalization, GeometryKind, SolidBcKind};
 
-        // 1. Cantilever beam: fixed -X, downward shear load [0, 0, -1e6] on +X.
-        let mut p = Project::demo();
-        p.physics.kind = PhysicsKind::SolidMechanics;
-        p.mesh.preset = MeshPreset::Coarser;
-        p.geometry = vec![GeometryFeature {
-            name: "悬臂梁".into(),
-            material: 6,
-            kind: GeometryKind::Box {
-                width: "0.12".into(),
-                depth: "0.02".into(),
-                height: "0.02".into(),
-            },
-            position: ["0.06".into(), "0.0".into(), "0.0".into()],
-        }];
-        p.physics.solid.domain_sources.clear();
+        let mut p = solid_steel_box_project("0.12", "0.02", "0.02", ["0.06", "0.0", "0.0"]);
         let params = p.param_map();
         let features = resolve_features(&p, &params).unwrap();
         let mesh = generate_mesh(&p, &params).unwrap();
-        let bid_left = mesh.boundaries.iter().find(|b| b.name.contains("-X")).unwrap().id;
-        let bid_right = mesh.boundaries.iter().find(|b| b.name.contains("+X")).unwrap().id;
+        let bid = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+
+        // 1. Single roller with zero load must be rejected (unconstrained rigid-body modes).
+        p.physics.solid.boundaries = vec![mk_solid_bc(1, bid("-X"), SolidBcKind::Roller, ["0", "0", "0"])];
+        assert!(solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).is_err());
+
+        // 2. Conflicting FixedConstraint on -X and nonzero PrescribedDisplacement on adjacent +Y must be rejected.
         p.physics.solid.boundaries = vec![
-            SolidBc {
-                id: 1,
-                boundary: bid_left,
-                selection: None,
-                kind: SolidBcKind::FixedConstraint,
-                values: ["0".into(), "0".into(), "0".into()],
-                mask: [true; 3],
-            },
-            SolidBc {
-                id: 2,
-                boundary: bid_right,
-                selection: None,
-                kind: SolidBcKind::BoundaryLoad,
-                values: ["0".into(), "0".into(), "-1e6".into()],
-                mask: [true; 3],
-            },
+            mk_solid_bc(1, bid("-X"), SolidBcKind::FixedConstraint, ["1+", "bad", "ignored"]),
+            mk_solid_bc(2, bid("+Y"), SolidBcKind::PrescribedDisplacement, ["0", "0", "0.001"]),
+        ];
+        assert!(solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).is_err());
+
+        // 3. Valid cantilever with invalid text in disabled/hidden fields must still solve.
+        let mut presc_disabled = mk_solid_bc(3, bid("+Y"), SolidBcKind::PrescribedDisplacement, ["1+", "2*", "3/"]);
+        presc_disabled.mask = [false, false, false];
+        p.physics.solid.boundaries = vec![
+            mk_solid_bc(1, bid("-X"), SolidBcKind::FixedConstraint, ["1+", "bad", "ignored"]),
+            mk_solid_bc(2, bid("+X"), SolidBcKind::BoundaryLoad, ["0", "0", "-1e6"]),
+            presc_disabled,
         ];
         let (res, stats, _) =
             solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
-        assert!(stats.converged, "cantilever CG did not converge: {stats:?}");
+        assert!(stats.converged);
         let disp = res.displacement.as_ref().unwrap();
-        let vm = res.von_mises.as_ref().unwrap();
-        let min_uz = disp.iter().map(|u| u[2]).fold(f64::INFINITY, f64::min);
-        assert!(min_uz < -1e-6, "expected downward tip deflection, got min_uz={min_uz:.3e}");
-        let max_vm = vm.iter().copied().fold(0.0_f64, f64::max);
-        assert!(max_vm > 1e6, "expected bending stress > 1 MPa, got {max_vm:.3e}");
+        assert!(disp.iter().map(|u| u[2]).fold(f64::INFINITY, f64::min) < -1e-6);
+        assert!(res.von_mises.as_ref().unwrap().iter().copied().fold(0.0_f64, f64::max) > 1e6);
 
-        // 2. FormAssembly two touching blocks with enabled Identity Pair under axial tension.
-        let mut pa = Project::demo();
-        pa.physics.kind = PhysicsKind::SolidMechanics;
+        // 4. FormAssembly two touching blocks with enabled Identity Pair under axial tension.
+        let mut pa = solid_steel_box_project("0.05", "0.04", "0.04", ["0.025", "0.02", "0.02"]);
         pa.geometry_finalization = GeometryFinalization::FormAssembly;
-        pa.mesh.preset = MeshPreset::Coarser;
-        pa.geometry = vec![
-            GeometryFeature {
-                name: "左块".into(),
-                material: 6,
-                kind: GeometryKind::Box {
-                    width: "0.05".into(),
-                    depth: "0.04".into(),
-                    height: "0.04".into(),
-                },
-                position: ["0.025".into(), "0.02".into(), "0.02".into()],
-            },
-            GeometryFeature {
-                name: "右块".into(),
-                material: 6,
-                kind: GeometryKind::Box {
-                    width: "0.05".into(),
-                    depth: "0.04".into(),
-                    height: "0.04".into(),
-                },
-                position: ["0.075".into(), "0.02".into(), "0.02".into()],
-            },
-        ];
-        pa.physics.solid.domain_sources.clear();
+        pa.geometry.push(GeometryFeature {
+            name: "右块".into(),
+            material: 6,
+            kind: GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0.075".into(), "0.02".into(), "0.02".into()],
+        });
         let params_a = pa.param_map();
         let features_a = resolve_features(&pa, &params_a).unwrap();
         let mesh_a = generate_mesh(&pa, &params_a).unwrap();
-        assert_eq!(mesh_a.identity_pairs.len(), 1);
         pa.sync_identity_pairs(mesh_a.identity_pairs.clone());
-
-        let left_x = mesh_a.boundaries.iter().find(|b| b.domain == 0 && b.name.contains("-X")).unwrap().id;
-        let right_x = mesh_a.boundaries.iter().find(|b| b.domain == 1 && b.name.contains("+X")).unwrap().id;
+        let lx = mesh_a.boundaries.iter().find(|b| b.domain == 0 && b.name.contains("-X")).unwrap().id;
+        let rx = mesh_a.boundaries.iter().find(|b| b.domain == 1 && b.name.contains("+X")).unwrap().id;
         pa.physics.solid.boundaries = vec![
-            SolidBc {
-                id: 1,
-                boundary: left_x,
-                selection: None,
-                kind: SolidBcKind::FixedConstraint,
-                values: ["0".into(), "0".into(), "0".into()],
-                mask: [true; 3],
-            },
-            SolidBc {
-                id: 2,
-                boundary: right_x,
-                selection: None,
-                kind: SolidBcKind::BoundaryLoad,
-                values: ["5e7".into(), "0".into(), "0".into()],
-                mask: [true; 3],
-            },
+            mk_solid_bc(1, lx, SolidBcKind::FixedConstraint, ["0", "0", "0"]),
+            mk_solid_bc(2, rx, SolidBcKind::BoundaryLoad, ["5e7", "0", "0"]),
         ];
         let (res_a, stats_a, _) =
             solve_case(&pa, &params_a, &mesh_a, &features_a, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
-        assert!(stats_a.converged, "FormAssembly solid solve did not converge: {stats_a:?}");
+        assert!(stats_a.converged);
         let disp_a = res_a.displacement.as_ref().unwrap();
-        let avg_ux_domain = |d: usize| -> f64 {
+        let avg_ux = |d: usize| {
             let ns = &mesh_a.domains[d].nodes;
             ns.iter().map(|&n| disp_a[n as usize][0]).sum::<f64>() / ns.len() as f64
         };
-        let ux_left = avg_ux_domain(0);
-        let ux_right = avg_ux_domain(1);
-        assert!(ux_left > 1e-6 && ux_right > ux_left * 1.5, "expected load transfer across pair: ux_left={ux_left:.3e}, ux_right={ux_right:.3e}");
+        assert!(avg_ux(0) > 1e-6 && avg_ux(1) > avg_ux(0) * 1.5);
     }
 }

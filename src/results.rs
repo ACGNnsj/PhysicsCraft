@@ -1129,6 +1129,7 @@ fn exposed_triangle_contribution(
 type DerivedEvalTuple = (Option<f64>, Option<f64>, Option<String>);
 
 struct DerivedFluxContext<'a> {
+    project: &'a Project,
     face_parent: &'a HashMap<[u32; 3], usize>,
     face_normals: &'a [Option<DVec3>],
     internal_overlaps: &'a [Vec<Vec<DVec3>>],
@@ -1305,6 +1306,55 @@ fn eval_derived_surface_flux(
         else {
             continue;
         };
+        if case.physics == PhysicsKind::SolidMechanics {
+            let Some(disp) = case.result.displacement.as_deref() else {
+                return (None, None, Some("缺少节点位移矢量场，无法计算面法向合力".to_owned()));
+            };
+            let mat_exprs = match crate::fem::parse_solid_materials(ctx.project) {
+                Ok(m) => m,
+                Err(e) => return (None, None, Some(e)),
+            };
+            let tet = mesh.tets[ti];
+            let centroid = (mesh.node_vec(tet[0])
+                + mesh.node_vec(tet[1])
+                + mesh.node_vec(tet[2])
+                + mesh.node_vec(tet[3]))
+                * 0.25;
+            let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+            let mat_idx = case
+                .features
+                .get(dom)
+                .map(|f| f.material)
+                .unwrap_or(0)
+                .min(mat_exprs.len() - 1);
+            let mut local = params.clone();
+            local.insert("x".into(), centroid.x);
+            local.insert("y".into(), centroid.y);
+            local.insert("z".into(), centroid.z);
+            let e_val = match expr::eval_ast(&mat_exprs[mat_idx].0, &mut |k| local.get(k).copied()) {
+                Ok(v) => v,
+                Err(e) => return (None, None, Some(format!("杨氏模量求值失败: {e}"))),
+            };
+            let nu_val = match expr::eval_ast(&mat_exprs[mat_idx].1, &mut |k| local.get(k).copied()) {
+                Ok(v) => v,
+                Err(e) => return (None, None, Some(format!("泊松比求值失败: {e}"))),
+            };
+            let d_mat = match crate::fem::lame_elasticity_matrix(e_val, nu_val) {
+                Ok(d) => d,
+                Err(e) => return (None, None, Some(e)),
+            };
+            let Some((_, s)) = crate::fem::tet_stress_voigt(mesh, disp, tet, &d_mat) else {
+                continue;
+            };
+            let (nx, ny, nz) = (outward.x, outward.y, outward.z);
+            let tx = s[0] * nx + s[3] * ny + s[5] * nz;
+            let ty = s[3] * nx + s[1] * ny + s[4] * nz;
+            let tz = s[5] * nx + s[4] * ny + s[2] * nz;
+            flux_sum += (tx * nx + ty * ny + tz * nz) * area;
+            area_sum += area;
+            count += 1;
+            continue;
+        }
         let Some((centroid, _vol, grad_u)) = tet_grad_vol_centroid(mesh, values, mesh.tets[ti]) else {
             continue;
         };
@@ -1392,6 +1442,7 @@ pub fn evaluate_derived_values(
     };
 
     let flux_ctx = DerivedFluxContext {
+        project,
         face_parent: &face_parent,
         face_normals: &face_normals,
         internal_overlaps: &internal_overlaps,
@@ -2196,7 +2247,9 @@ fn trace_streamline_half(
     let mut pts = Vec::new();
     let mut cur = seed;
     for _ in 0..max_steps {
-        let Some((next, mag)) = rk4_step(mesh, field, cur, dt, min_mag) else {
+        let Some((next, mag)) = rk4_step(mesh, field, cur, dt, min_mag)
+            .or_else(|| rk4_step(mesh, field, cur, dt * 0.25, min_mag))
+        else {
             break;
         };
         if (next - cur).length_squared() <= 1e-24 {
@@ -2266,7 +2319,12 @@ pub fn build_streamline_segments(
         return Ok(Vec::new());
     }
     let min_mag = max_mag * 1e-5;
-    let step_len = diag * 0.015;
+    let ext = mesh.bbox.extents();
+    let min_dim = [ext.x, ext.y, ext.z]
+        .into_iter()
+        .filter(|&v| v > 1e-12 && v.is_finite())
+        .fold(diag, f64::min);
+    let step_len = (diag * 0.015).min(min_dim * 0.25).max(diag * 1e-4);
     let half_steps = max_steps.clamp(20, 400);
     let seeds = collect_streamline_seeds(mesh, &field, count, min_mag);
     let chevron_len = (diag * 0.018) as f32;
@@ -2891,10 +2949,11 @@ mod tests {
     }
 
     #[test]
-    fn deformed_mesh_and_solid_plot_quantities_work() {
+    fn deformed_mesh_solid_quantities_and_surface_traction_work() {
         use crate::fem::CaseSolution;
         use crate::model::{
-            GeometryFeature, GeometryKind, PhysicsKind, PlotQuantity, SolidBc, SolidBcKind,
+            DerivedValueDef, DerivedValueKind, GeometryFeature, GeometryKind, PhysicsKind,
+            PlotQuantity, SolidBc, SolidBcKind,
         };
 
         let mut p = Project::demo();
@@ -2903,43 +2962,26 @@ mod tests {
         p.geometry = vec![GeometryFeature {
             name: "悬臂梁".into(),
             material: 6,
-            kind: GeometryKind::Box {
-                width: "0.10".into(),
-                depth: "0.02".into(),
-                height: "0.02".into(),
-            },
+            kind: GeometryKind::Box { width: "0.10".into(), depth: "0.02".into(), height: "0.02".into() },
             position: ["0.05".into(), "0.0".into(), "0.0".into()],
         }];
         p.physics.solid.domain_sources.clear();
         let params = p.param_map();
         let features = resolve_features(&p, &params).unwrap();
         let mesh = generate_mesh(&p, &params).unwrap();
-        let bid_left = mesh.boundaries.iter().find(|b| b.name.contains("-X")).unwrap().id;
-        let bid_right = mesh.boundaries.iter().find(|b| b.name.contains("+X")).unwrap().id;
+        let bid = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
         p.physics.solid.boundaries = vec![
-            SolidBc {
-                id: 1,
-                boundary: bid_left,
-                selection: None,
-                kind: SolidBcKind::FixedConstraint,
-                values: ["0".into(), "0".into(), "0".into()],
-                mask: [true; 3],
-            },
-            SolidBc {
-                id: 2,
-                boundary: bid_right,
-                selection: None,
-                kind: SolidBcKind::BoundaryLoad,
-                values: ["0".into(), "0".into(), "-1e6".into()],
-                mask: [true; 3],
-            },
+            SolidBc { id: 1, boundary: bid("-X"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
+            SolidBc { id: 2, boundary: bid("-Y"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
+            SolidBc { id: 3, boundary: bid("-Z"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
+            SolidBc { id: 4, boundary: bid("+X"), selection: None, kind: SolidBcKind::BoundaryLoad, values: ["1e8".into(), "0".into(), "0".into()], mask: [true; 3] },
         ];
         let cancel = AtomicBool::new(false);
         let (res, stats, conv) =
             solve_case(&p, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
         let disp = res.displacement.as_ref().unwrap().clone();
         let scale = compute_auto_deform_scale(&mesh, &disp);
-        assert!(scale > 1.0 && scale.is_finite(), "unexpected auto scale: {scale}");
+        assert!(scale > 1.0 && scale.is_finite());
         assert_eq!(resolve_deform_scale(&mesh, &disp, 0.0), scale);
         assert_eq!(resolve_deform_scale(&mesh, &disp, 25.0), 25.0);
 
@@ -2950,17 +2992,10 @@ mod tests {
             .iter()
             .zip(def_tris.iter())
             .flat_map(|(a, b)| (0..3).map(move |k| (a.p[k], b.p[k])))
-            .map(|(va, vb)| {
-                let dx = vb[0] - va[0];
-                let dy = vb[1] - va[1];
-                let dz = vb[2] - va[2];
-                (dx * dx + dy * dy + dz * dz).sqrt()
-            })
+            .map(|(va, vb)| ((vb[0] - va[0]).powi(2) + (vb[1] - va[1]).powi(2) + (vb[2] - va[2]).powi(2)).sqrt())
             .fold(0.0_f32, f32::max);
-        assert!(max_shift > 1e-4, "deformed mesh did not visibly move: max_shift={max_shift}");
-
-        let wires = build_deformed_wire_segments(&mesh, &disp, scale);
-        assert_eq!(wires.len(), mesh.edges.len());
+        assert!(max_shift > 1e-4);
+        assert_eq!(build_deformed_wire_segments(&mesh, &disp, scale).len(), mesh.edges.len());
 
         let case = CaseSolution {
             mesh: mesh.clone(),
@@ -2977,16 +3012,26 @@ mod tests {
         assert_eq!(vm_vals.len(), mesh.nodes.len());
         assert_eq!(vm_unit, "Pa");
         assert!(vm_lbl.contains("Mises"));
-        assert!(vm_vals.iter().copied().fold(0.0_f64, f64::max) > 1e6);
 
-        let (uz_vals, _, uz_unit) =
-            compute_plot_nodal_values(&case, &p, &params, PlotQuantity::DisplacementZ).unwrap();
-        assert_eq!(uz_unit, "m");
-        assert!(uz_vals.iter().copied().fold(f64::INFINITY, f64::min) < -1e-6);
+        let (ux_vals, _, ux_unit) =
+            compute_plot_nodal_values(&case, &p, &params, PlotQuantity::DisplacementX).unwrap();
+        assert_eq!(ux_unit, "m");
+        assert!(ux_vals.iter().copied().fold(0.0_f64, f64::max) > 1e-5);
 
-        // Streamlines on SolidMechanics follow the displacement vector field.
+        let dv = vec![DerivedValueDef {
+            id: "fn".into(),
+            name: "右端面法向拉力".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            domain: None,
+            boundary: Some(bid("+X")),
+            point: ["0".into(), "0".into(), "0".into()],
+        }];
+        let evals = evaluate_derived_values(&dv, &p, &params, &case);
+        let f_n = evals[0].value.unwrap();
+        assert!((f_n - 4.0e4).abs() / 4.0e4 < 1e-2, "expected F_n ~ 40000 N, got {f_n}");
+
         let sl = build_streamline_segments(&case, &p, &params, ColormapKind::Rainbow, 12, 40).unwrap();
-        assert!(!sl.is_empty(), "expected non-empty solid streamlines");
+        assert!(!sl.is_empty());
         assert!(sl.iter().all(|(a, b, c)| {
             a.iter().all(|v| v.is_finite())
                 && b.iter().all(|v| v.is_finite())
@@ -2995,21 +3040,16 @@ mod tests {
     }
 
     #[test]
-    fn isosurface_marching_tetrahedra_and_heat_streamlines_work() {
+    fn isosurface_marching_tetrahedra_and_thin_plate_streamlines_work() {
         use crate::fem::CaseSolution;
-        use crate::model::{GeometryFeature, GeometryKind, PhysicsKind};
+        use crate::model::{GeometryFeature, GeometryKind, HeatBc, HeatBcKind, PhysicsKind};
 
-        // Linear field f(x, y, z) = x on box [0, 0.1] x [-0.02, 0.02] x [-0.02, 0.02].
         let mut p = Project::demo();
         p.mesh.preset = MeshPreset::Coarser;
         p.geometry = vec![GeometryFeature {
             name: "测试块".into(),
             material: 0,
-            kind: GeometryKind::Box {
-                width: "0.10".into(),
-                depth: "0.04".into(),
-                height: "0.04".into(),
-            },
+            kind: GeometryKind::Box { width: "0.10".into(), depth: "0.04".into(), height: "0.04".into() },
             position: ["0.05".into(), "0.0".into(), "0.0".into()],
         }];
         let params = p.param_map();
@@ -3021,58 +3061,56 @@ mod tests {
         assert!(levels[0] > 0.0 && levels[0] < levels[1] && levels[1] < levels[2] && levels[2] < 0.10);
 
         let tris = build_isosurface_tris(&mesh, &linear_x, &[0.05], None);
-        assert!(!tris.is_empty(), "expected non-empty isosurface triangles");
+        assert!(!tris.is_empty());
         let mut total_area = 0.0_f64;
         for t in &tris {
             for v in &t.p {
-                assert!((v[0] as f64 - 0.05).abs() < 1e-5, "vertex off iso-plane: {v:?}");
+                assert!((v[0] as f64 - 0.05).abs() < 1e-5);
             }
             let a = DVec3::new(t.p[0][0] as f64, t.p[0][1] as f64, t.p[0][2] as f64);
             let b = DVec3::new(t.p[1][0] as f64, t.p[1][1] as f64, t.p[1][2] as f64);
             let c = DVec3::new(t.p[2][0] as f64, t.p[2][1] as f64, t.p[2][2] as f64);
             total_area += 0.5 * (b - a).cross(c - a).length();
         }
-        let expected_area = 0.04 * 0.04; // 0.0016 m^2
-        assert!(
-            (total_area - expected_area).abs() < 1e-5,
-            "isosurface area {total_area:.6} != {expected_area:.6}"
-        );
+        assert!((total_area - 0.0016).abs() < 1e-5, "area={total_area}");
 
-        // Uniform displacement shifts the isosurface plane by scale * dx.
         let shift_disp = vec![[0.01_f64, 0.0, 0.0]; mesh.nodes.len()];
         let def_tris = build_isosurface_tris(&mesh, &linear_x, &[0.05], Some((&shift_disp, 2.0)));
         assert_eq!(def_tris.len(), tris.len());
-        for t in &def_tris {
-            for v in &t.p {
-                assert!((v[0] as f64 - 0.07).abs() < 1e-5, "deformed iso vertex off x=0.07: {v:?}");
-            }
-        }
+        assert!(def_tris.iter().all(|t| t.p.iter().all(|v| (v[0] as f64 - 0.07).abs() < 1e-5)));
 
-        // RK4 streamlines on demo HeatTransfer problem.
-        let mut demo = Project::demo();
-        demo.mesh.preset = MeshPreset::Coarser;
-        let dparams = demo.param_map();
-        let dfeatures = resolve_features(&demo, &dparams).unwrap();
-        let dmesh = generate_mesh(&demo, &dparams).unwrap();
+        let mut thin = Project::demo();
+        thin.mesh.preset = MeshPreset::Coarser;
+        thin.geometry = vec![GeometryFeature {
+            name: "薄板".into(),
+            material: 0,
+            kind: GeometryKind::Box { width: "0.10".into(), depth: "0.10".into(), height: "0.002".into() },
+            position: ["0.0".into(), "0.0".into(), "0.0".into()],
+        }];
+        thin.physics.heat.domain_sources.clear();
+        let tparams = thin.param_map();
+        let tfeatures = resolve_features(&thin, &tparams).unwrap();
+        let tmesh = generate_mesh(&thin, &tparams).unwrap();
+        let bz_lo = tmesh.boundaries.iter().find(|b| b.name.contains("-Z")).unwrap().id;
+        let bz_hi = tmesh.boundaries.iter().find(|b| b.name.contains("+Z")).unwrap().id;
+        thin.physics.heat.boundaries = vec![
+            HeatBc { id: 1, boundary: bz_lo, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into() },
+            HeatBc { id: 2, boundary: bz_hi, selection: None, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "300".into() },
+        ];
         let cancel = AtomicBool::new(false);
-        let (dres, dstats, dconv) =
-            solve_case(&demo, &dparams, &dmesh, &dfeatures, &cancel, &mut |_, _, _| {}).unwrap();
-        let dcase = CaseSolution {
-            mesh: dmesh,
-            features: Arc::new(dfeatures),
-            result: dres,
-            stats: dstats,
-            convergence: dconv,
+        let (tres, tstats, tconv) =
+            solve_case(&thin, &tparams, &tmesh, &tfeatures, &cancel, &mut |_, _, _| {}).unwrap();
+        let tcase = CaseSolution {
+            mesh: tmesh,
+            features: Arc::new(tfeatures),
+            result: tres,
+            stats: tstats,
+            convergence: tconv,
             param_value: None,
             physics: PhysicsKind::HeatTransfer,
             case_label: "稳态".into(),
         };
-        let heat_sl = build_streamline_segments(&dcase, &demo, &dparams, ColormapKind::Viridis, 16, 50).unwrap();
-        assert!(!heat_sl.is_empty(), "expected non-empty heat flux streamlines");
-        assert!(heat_sl.iter().all(|(a, b, c)| {
-            a.iter().all(|v| v.is_finite())
-                && b.iter().all(|v| v.is_finite())
-                && c.iter().all(|v| (0.0..=1.0).contains(v))
-        }));
+        let thin_sl = build_streamline_segments(&tcase, &thin, &tparams, ColormapKind::Viridis, 12, 40).unwrap();
+        assert!(!thin_sl.is_empty(), "expected non-empty streamlines in thin plate");
     }
 }

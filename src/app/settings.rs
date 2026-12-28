@@ -837,8 +837,9 @@ impl WorkbenchApp {
                     let txt = match b.kind {
                         SolidBcKind::FixedConstraint => format!("边界 {}: u = (0, 0, 0)（固定约束）", b.boundary),
                         SolidBcKind::PrescribedDisplacement => format!(
-                            "边界 {}: u = ({}, {}, {})",
-                            b.boundary, b.values[0], b.values[1], b.values[2]
+                            "边界 {}: {}",
+                            b.boundary,
+                            format_prescribed_disp_summary(&b.values, &b.mask)
                         ),
                         SolidBcKind::BoundaryLoad => format!(
                             "边界 {}: t = ({}, {}, {}) N/m²",
@@ -2017,7 +2018,7 @@ impl WorkbenchApp {
                 for b in self.project.physics.solid.boundaries.iter().filter(|b| b.boundary == bid) {
                     parts.push(match b.kind {
                         SolidBcKind::FixedConstraint => "固定约束 u=0".to_owned(),
-                        SolidBcKind::PrescribedDisplacement => format!("u=({},{},{})", b.values[0], b.values[1], b.values[2]),
+                        SolidBcKind::PrescribedDisplacement => format_prescribed_disp_summary(&b.values, &b.mask),
                         SolidBcKind::BoundaryLoad => format!("t=({},{},{})", b.values[0], b.values[1], b.values[2]),
                         SolidBcKind::Roller => "辊支承 u·n=0".to_owned(),
                     });
@@ -3924,5 +3925,20 @@ fn v_title(v: ResultView) -> &'static str {
         ResultView::DerivedValues => "衍生值",
         ResultView::Dataset(_) => "数据集",
         ResultView::PlotGroup(_) => "绘图组",
+    }
+}
+
+fn format_prescribed_disp_summary(values: &[String; 3], mask: &[bool; 3]) -> String {
+    let names = ["u_x", "u_y", "u_z"];
+    let mut parts = Vec::new();
+    for i in 0..3 {
+        if mask[i] {
+            parts.push(format!("{}={}", names[i], values[i]));
+        }
+    }
+    if parts.is_empty() {
+        "指定位移（未勾选约束分量）".to_owned()
+    } else {
+        parts.join(", ")
     }
 }

@@ -1213,34 +1213,43 @@ impl WorkbenchApp {
                     } else {
                         mesh.wire_segments()
                     };
-                } else if deform_active {
-                    let disp = disp_ref.unwrap();
-                    tris = build_deformed_surface_tris(
-                        mesh,
-                        features,
-                        &active_values,
-                        disp,
-                        eff_deform_scale,
-                    );
-                    if self.project.mesh.show_wireframe {
-                        wire = build_deformed_wire_segments(mesh, disp, eff_deform_scale);
-                    }
-                    if results.deform_show_undeformed {
-                        let ghost = if pal.dark {
-                            [0.72, 0.78, 0.88, 0.28]
-                        } else {
-                            [0.32, 0.36, 0.44, 0.28]
-                        };
-                        for (a, b) in mesh.wire_segments() {
-                            colored_lines.push((a, b, ghost));
-                        }
+                    clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
+                    if clip_active {
+                        clip_plane = Some((results.clip_axis, results.clip_offset, mesh.bbox));
                     }
                 } else {
-                    tris = mesh.surface_tris(features, Some(&active_values));
+                    if deform_active {
+                        let disp = disp_ref.unwrap();
+                        tris = build_deformed_surface_tris(
+                            mesh,
+                            features,
+                            &active_values,
+                            disp,
+                            eff_deform_scale,
+                        );
+                        if self.project.mesh.show_wireframe {
+                            wire = build_deformed_wire_segments(mesh, disp, eff_deform_scale);
+                        }
+                        if results.deform_show_undeformed {
+                            let ghost = if pal.dark {
+                                [0.72, 0.78, 0.88, 0.28]
+                            } else {
+                                [0.32, 0.36, 0.44, 0.28]
+                            };
+                            for (a, b) in mesh.wire_segments() {
+                                colored_lines.push((a, b, ghost));
+                            }
+                        }
+                    } else {
+                        tris = mesh.surface_tris(features, Some(&active_values));
+                        if self.project.mesh.show_wireframe {
+                            wire = mesh.wire_segments();
+                        }
+                    }
                     if let Some((s_axis, s_offset, slice_tris)) = precomputed_slice {
                         clip_active = true;
                         clip_plane = Some((s_axis, s_offset, mesh.bbox));
-                        if custom_qty_applied {
+                        if custom_qty_applied || deform_active {
                             tris.extend(build_slice_tris(mesh, &active_values, s_axis, s_offset));
                         } else {
                             tris.extend(slice_tris);
@@ -1258,9 +1267,6 @@ impl WorkbenchApp {
                                 results.clip_offset,
                             ));
                         }
-                    }
-                    if self.project.mesh.show_wireframe {
-                        wire = mesh.wire_segments();
                     }
                 }
                 if results.vector_overlay {
