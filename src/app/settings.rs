@@ -1045,7 +1045,7 @@ impl WorkbenchApp {
                 "当前几何完成方式为“形成联合体”，相邻域已在网格层共形焊接，无需一致对。切换为“形成装配”并重新生成网格后，系统会为接触面自动创建一致对。",
             );
             ui.add_space(4.0);
-            if ui.button("切换为“形成装配”并生成网格").clicked() {
+            if ui.add_enabled(!self.solving, egui::Button::new("切换为“形成装配”并生成网格")).clicked() {
                 self.action_set_finalization(crate::model::GeometryFinalization::FormAssembly);
                 self.do_generate_mesh();
             }
@@ -1065,19 +1065,20 @@ impl WorkbenchApp {
                         .color(pal.text_muted),
                 );
                 ui.add_space(4.0);
-                if ui.button("重新生成网格并检测一致对").clicked() {
+                if ui.add_enabled(!self.solving, egui::Button::new("重新生成网格并检测一致对")).clicked() {
                     self.do_generate_mesh();
                 }
             });
             return;
         }
         let geom_names: Vec<String> = self.project.geometry.iter().map(|g| g.name.clone()).collect();
+        let solving = self.solving;
         let mut toggled: Option<(usize, bool)> = None;
         for (idx, pair) in self.project.identity_pairs.iter_mut().enumerate() {
             card(ui, pal, |ui| {
                 ui.horizontal(|ui| {
                     let mut en = pair.enabled;
-                    if ui.checkbox(&mut en, "").changed() {
+                    if ui.add_enabled(!solving, egui::Checkbox::new(&mut en, "")).changed() {
                         pair.enabled = en;
                         toggled = Some((idx, en));
                     }
@@ -1126,6 +1127,9 @@ impl WorkbenchApp {
         }
         if let Some((idx, en)) = toggled {
             let name = self.project.identity_pairs[idx].name.clone();
+            self.project.identity_pairs_initialized = true;
+            self.solution = None;
+            self.live_convergence.clear();
             self.invalidate_results();
             self.push_log(
                 LogLevel::Info,

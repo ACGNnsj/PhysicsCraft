@@ -201,7 +201,7 @@ impl WorkbenchApp {
                 });
                 ui.add_space(4.0);
                 if expand_all {
-                    for k in ["global", "component", "geometry", "materials", "physics", "study", "results"] {
+                    for k in ["global", "component", "geometry", "materials", "physics", "study", "results", "pairs"] {
                         self.expanded.insert(k.to_owned());
                     }
                 }

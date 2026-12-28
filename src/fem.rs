@@ -4,7 +4,7 @@
 
 use crate::expr::{self, Expr};
 use crate::geometry::{resolve_features, ResolvedFeature};
-use crate::mesh::{generate_mesh, point_to_triangle_barycentric, MeshData};
+use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, generate_mesh, triangle_barycentric, MeshData, UniformGrid3D};
 use crate::model::{
     evaluate_project_parameters, parse_sweep_values, ElectroBcKind, HeatBcKind, PhysicsKind, Project, EPS0,
 };
@@ -492,10 +492,9 @@ pub fn solve_case(
         let centroid = (p[0] + p[1] + p[2] + p[3]) * 0.25;
         let raw = eval_spatial(mat_ast, params, centroid)
             .map_err(|e| format!("域 {} 材料属性求值失败: {e}", domain + 1))?;
-        let coeff = match kind {
-            PhysicsKind::HeatTransfer => raw,
-            PhysicsKind::Electrostatics => raw * EPS0,
-        };
+        // Normalize electrostatics by EPS0 (solving div(eps_r * grad V) = -rho/EPS0) so stiffness
+        // entries are O(1) like Dirichlet rows and CG relative residual is scale-consistent.
+        let coeff = raw;
         if !(coeff > 0.0) || !coeff.is_finite() {
             return Err(format!(
                 "域 {} 的材料属性必须为正数（当前计算值 {raw:.4e}）",
@@ -524,7 +523,11 @@ pub fn solve_case(
             let q = eval_spatial(src, params, x)
                 .map_err(|e| format!("域 {} 的{}求值失败: {e}", domain + 1, kind.source_label()))?;
             if q != 0.0 {
-                let w = vol * 0.25 * q;
+                let q_scaled = match kind {
+                    PhysicsKind::HeatTransfer => q,
+                    PhysicsKind::Electrostatics => q / EPS0,
+                };
+                let w = vol * 0.25 * q_scaled;
                 for a in 0..4 {
                     rhs[tet[a] as usize] += w * bary[a];
                 }
@@ -607,8 +610,9 @@ pub fn solve_case(
                         ParsedElectroBc::SurfaceCharge { boundary, value } if *boundary == bid => {
                             let sigma = eval_spatial(value, params, centroid)
                                 .map_err(|e| format!("表面电荷边界 {bid} 求值失败: {e}"))?;
+                            let sigma_scaled = sigma / EPS0;
                             for node in [ia, ib, ic] {
-                                rhs[node as usize] += sigma * area / 3.0;
+                                rhs[node as usize] += sigma_scaled * area / 3.0;
                             }
                         }
                         _ => {}
@@ -690,9 +694,9 @@ fn fmt_num(v: f64) -> String {
     }
 }
 
-/// Run a stationary or single-parameter-sweep study on a background thread.
 /// Enforce field continuity across enabled FormAssembly Identity Pairs using symmetric
-/// consistent penalty quadrature on the touching interface triangles.
+/// 3-point Gauss penalty quadrature integrated over the exact 2D clipped overlap polygon of
+/// opposing contact triangles (exact on narrow partial-face strips and non-conforming meshes).
 fn assemble_identity_pairs(
     mesh: &MeshData,
     pairs: &[crate::model::IdentityPair],
@@ -700,18 +704,24 @@ fn assemble_identity_pairs(
     dom_k: &[f64],
     triplets: &mut Vec<(u32, u32, f64)>,
 ) {
+    let normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
+    let tol = mesh.contact_tol;
+    let pad = DVec3::splat(tol);
+
     struct TriRec {
         nodes: [u32; 3],
         pts: [DVec3; 3],
-        normal: DVec3,
-        area: f64,
+        outward: DVec3,
         mn: DVec3,
         mx: DVec3,
     }
 
     let build_tris = |dom: usize, bnds: &[u32]| -> Vec<TriRec> {
         let mut out = Vec::new();
-        for f in &mesh.boundary_faces {
+        for (f, opt_n) in mesh.boundary_faces.iter().zip(&normals) {
+            let Some(outward) = *opt_n else {
+                continue;
+            };
             if f.domain as usize != dom
                 || !bnds.contains(&f.boundary_id)
                 || explicit_bcs.contains(&f.boundary_id)
@@ -721,20 +731,10 @@ fn assemble_identity_pairs(
             let p0 = mesh.node_vec(f.tri[0]);
             let p1 = mesh.node_vec(f.tri[1]);
             let p2 = mesh.node_vec(f.tri[2]);
-            let e1 = p1 - p0;
-            let e2 = p2 - p0;
-            let cross = e1.cross(e2);
-            let len2 = cross.length_squared();
-            let scale2 = e1.length_squared() * e2.length_squared();
-            if scale2 == 0.0 || len2 <= 1e-18 * scale2 {
-                continue;
-            }
-            let len = len2.sqrt();
             out.push(TriRec {
                 nodes: f.tri,
                 pts: [p0, p1, p2],
-                normal: cross / len,
-                area: len * 0.5,
+                outward,
                 mn: p0.min(p1).min(p2),
                 mx: p0.max(p1).max(p2),
             });
@@ -742,7 +742,7 @@ fn assemble_identity_pairs(
         out
     };
 
-    // 3-point Gauss rule on triangle (edge midpoints, exact for degree 2).
+    // 3-point Gauss rule on each overlap sub-triangle (edge midpoints, exact for degree 2).
     const TRI_Q: [[f64; 3]; 3] = [
         [0.5, 0.5, 0.0],
         [0.0, 0.5, 0.5],
@@ -768,85 +768,49 @@ fn assemble_identity_pairs(
             c_max = c_max.max(t.mx);
         }
         let h_avg = (h_sum / h_cnt.max(1) as f64).max(1e-9);
-        let tol = (h_avg * 1e-2).max(1e-6);
         let ka = dom_k.get(pair.domain_a).copied().unwrap_or(1.0);
         let kb = dom_k.get(pair.domain_b).copied().unwrap_or(1.0);
         let k_pair = (0.5 * (ka + kb)).max(1e-30);
         let gamma = 2.0e3 * k_pair / h_avg;
 
-        let couple_one_way = |queries: &[TriRec], targets: &[TriRec], triplets: &mut Vec<(u32, u32, f64)>| {
-            let pad = DVec3::splat(tol);
-            let gmin = c_min - pad;
-            let gmax = c_max + pad;
-            let extent = (gmax - gmin).max(DVec3::splat(tol));
-            let max_ext = extent.max_element();
-            let base_n = (targets.len() as f64 / 4.0).cbrt().ceil().clamp(2.0, 24.0);
-            let nx = ((extent.x / max_ext) * base_n).ceil().clamp(1.0, 24.0) as usize;
-            let ny = ((extent.y / max_ext) * base_n).ceil().clamp(1.0, 24.0) as usize;
-            let nz = ((extent.z / max_ext) * base_n).ceil().clamp(1.0, 24.0) as usize;
-            let cell_range = |mn: DVec3, mx: DVec3| -> ((usize, usize), (usize, usize), (usize, usize)) {
-                let axis_rng = |lo: f64, hi: f64, origin: f64, span: f64, n: usize| -> (usize, usize) {
-                    let c0 = (((lo - origin) / span) * n as f64).floor() as isize;
-                    let c1 = (((hi - origin) / span) * n as f64).floor() as isize;
-                    (
-                        c0.clamp(0, n as isize - 1) as usize,
-                        c1.clamp(0, n as isize - 1) as usize,
-                    )
-                };
-                (
-                    axis_rng(mn.x, mx.x, gmin.x, extent.x, nx),
-                    axis_rng(mn.y, mx.y, gmin.y, extent.y, ny),
-                    axis_rng(mn.z, mx.z, gmin.z, extent.z, nz),
-                )
-            };
-            let mut grid: Vec<Vec<usize>> = vec![Vec::new(); nx * ny * nz];
-            for (ti, t) in targets.iter().enumerate() {
-                let ((x0, x1), (y0, y1), (z0, z1)) = cell_range(t.mn - pad, t.mx + pad);
-                for iz in z0..=z1 {
-                    for iy in y0..=y1 {
-                        for ix in x0..=x1 {
-                            grid[(iz * ny + iy) * nx + ix].push(ti);
-                        }
-                    }
+        let mut grid = UniformGrid3D::new(c_min - pad, c_max + pad, dst_tris.len(), 24);
+        for (ti, t) in dst_tris.iter().enumerate() {
+            grid.insert(t.mn - pad, t.mx + pad, ti);
+        }
+        let mut visited = vec![0u32; dst_tris.len()];
+        let mut stamp = 0u32;
+
+        for st in &src_tris {
+            grid.query_unique(st.mn - pad, st.mx + pad, &mut visited, &mut stamp, |ti| {
+                let dt = &dst_tris[ti];
+                if st.outward.dot(dt.outward) > -0.7 {
+                    return false;
                 }
-            }
-            for qt in queries {
-                // Half-weight per direction so the two-way pass integrates once over the contact area.
-                let w_q = 0.5 * qt.area / 3.0;
-                for &bary_q in &TRI_Q {
-                    let qp = qt.pts[0] * bary_q[0] + qt.pts[1] * bary_q[1] + qt.pts[2] * bary_q[2];
-                    let ((x0, x1), (y0, y1), (z0, z1)) = cell_range(qp - pad, qp + pad);
-                    let mut best: Option<(f64, usize, [f64; 3])> = None;
-                    for iz in z0..=z1 {
-                        for iy in y0..=y1 {
-                            for ix in x0..=x1 {
-                                for &ti in &grid[(iz * ny + iy) * nx + ix] {
-                                    let tt = &targets[ti];
-                                    if qt.normal.dot(tt.normal).abs() < 0.7 {
-                                        continue;
-                                    }
-                                    if let Some((dist, bary_t)) = point_to_triangle_barycentric(
-                                        qp, tt.pts[0], tt.pts[1], tt.pts[2], tol,
-                                    ) {
-                                        if best.map(|(bd, _, _)| dist < bd).unwrap_or(true) {
-                                            best = Some((dist, ti, bary_t));
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                let Some(poly) = coplanar_triangle_overlap(st.pts, dt.pts, tol) else {
+                    return false;
+                };
+                let idx6 = [
+                    st.nodes[0], st.nodes[1], st.nodes[2],
+                    dt.nodes[0], dt.nodes[1], dt.nodes[2],
+                ];
+                for k in 1..(poly.len() - 1) {
+                    let v0 = poly[0];
+                    let v1 = poly[k];
+                    let v2 = poly[k + 1];
+                    let sub_area = (v1 - v0).cross(v2 - v0).length() * 0.5;
+                    if sub_area <= 0.0 {
+                        continue;
                     }
-                    if let Some((_, ti, bary_t)) = best {
-                        let tt = &targets[ti];
-                        let idx6 = [
-                            qt.nodes[0], qt.nodes[1], qt.nodes[2],
-                            tt.nodes[0], tt.nodes[1], tt.nodes[2],
-                        ];
-                        let c6 = [
-                            bary_q[0], bary_q[1], bary_q[2],
-                            -bary_t[0], -bary_t[1], -bary_t[2],
-                        ];
-                        let scale = w_q * gamma;
+                    let scale = (sub_area / 3.0) * gamma;
+                    for &q in &TRI_Q {
+                        let qp = v0 * q[0] + v1 * q[1] + v2 * q[2];
+                        let Some(bs) = triangle_barycentric(qp, st.pts[0], st.pts[1], st.pts[2]) else {
+                            continue;
+                        };
+                        let Some(bd) = triangle_barycentric(qp, dt.pts[0], dt.pts[1], dt.pts[2]) else {
+                            continue;
+                        };
+                        let c6 = [bs[0], bs[1], bs[2], -bd[0], -bd[1], -bd[2]];
                         for a in 0..6 {
                             let ca = c6[a];
                             if ca == 0.0 {
@@ -862,14 +826,13 @@ fn assemble_identity_pairs(
                         }
                     }
                 }
-            }
-        };
-
-        couple_one_way(&src_tris, &dst_tris, triplets);
-        couple_one_way(&dst_tris, &src_tris, triplets);
+                false
+            });
+        }
     }
 }
 
+/// Run a stationary or single-parameter-sweep study on a background thread.
 pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool>) {
     let (params, evals) = evaluate_project_parameters(&project);
     if let Some((i, e)) = evals
@@ -1195,5 +1158,73 @@ mod tests {
                 res_off.values[ni as usize]
             );
         }
+    }
+
+    #[test]
+    fn form_assembly_electrostatics_identity_pair_continuity() {
+        use crate::model::{
+            ElectroBc, ElectroBcKind, GeometryFeature, GeometryFinalization, GeometryKind, MeshPreset,
+        };
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::Electrostatics;
+        p.geometry_finalization = GeometryFinalization::FormAssembly;
+        p.materials[0].eps_r = "1".into();
+        p.geometry = vec![
+            GeometryFeature {
+                name: "左介质".into(),
+                material: 0,
+                kind: GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+                position: ["0.025".into(), "0.0".into(), "0.0".into()],
+            },
+            GeometryFeature {
+                name: "右介质".into(),
+                material: 0,
+                kind: GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+                position: ["0.075".into(), "0.0".into(), "0.0".into()],
+            },
+        ];
+        p.physics.electro.domain_sources.clear();
+        p.physics.electro.boundaries = vec![
+            ElectroBc {
+                id: 1,
+                boundary: 1,
+                selection: None,
+                kind: ElectroBcKind::Ground,
+                value: "0".into(),
+            },
+            ElectroBc {
+                id: 2,
+                boundary: 8,
+                selection: None,
+                kind: ElectroBcKind::Potential,
+                value: "10".into(),
+            },
+        ];
+        p.mesh.preset = MeshPreset::Coarser;
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        assert_eq!(mesh.identity_pairs.len(), 1);
+        p.sync_identity_pairs(mesh.identity_pairs.clone());
+
+        let (res, stats, _) = solve_case(
+            &p,
+            &params,
+            mesh.as_ref(),
+            &features,
+            &AtomicBool::new(false),
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert!(stats.converged, "electrostatic identity-pair solve must converge");
+        let mut max_err = 0.0f64;
+        for (i, &pt) in mesh.nodes.iter().enumerate() {
+            let exact = 10.0 * (pt[0] / 0.10);
+            max_err = max_err.max((res.values[i] - exact).abs());
+        }
+        assert!(
+            max_err < 0.05,
+            "expected continuous linear electrostatic potential V(x) = 100*x, max error = {max_err:.5} V"
+        );
     }
 }

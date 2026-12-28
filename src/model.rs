@@ -1405,6 +1405,10 @@ pub struct Project {
     pub geometry_finalization: GeometryFinalization,
     #[serde(default)]
     pub identity_pairs: Vec<IdentityPair>,
+    /// Distinguishes projects created/edited with Identity Pair support from legacy FormAssembly
+    /// JSON files so legacy files keep disconnected domains until the user opts into continuity.
+    #[serde(default)]
+    pub identity_pairs_initialized: bool,
     pub materials: Vec<MaterialDef>,
     pub physics: PhysicsConfig,
     pub mesh: MeshSettings,
@@ -1496,6 +1500,7 @@ impl Project {
             geometry: vec![GeometryFeature::box_feature("金属块", "L", "W", "H", 1)],
             geometry_finalization: GeometryFinalization::FormUnion,
             identity_pairs: Vec::new(),
+            identity_pairs_initialized: true,
             materials,
             physics: PhysicsConfig {
                 kind: PhysicsKind::HeatTransfer,
@@ -1592,6 +1597,7 @@ impl Project {
             geometry: vec![GeometryFeature::box_feature("散热块 (铝)", "L", "W", "H", 1)],
             geometry_finalization: GeometryFinalization::FormUnion,
             identity_pairs: Vec::new(),
+            identity_pairs_initialized: true,
             materials,
             physics: PhysicsConfig {
                 kind: PhysicsKind::HeatTransfer,
@@ -1792,6 +1798,7 @@ impl Project {
         if self.geometry_finalization != GeometryFinalization::FormAssembly {
             return Vec::new();
         }
+        let default_en = self.identity_pairs_initialized;
         mesh_pairs
             .iter()
             .filter_map(|mp| {
@@ -1803,7 +1810,7 @@ impl Project {
                             || (pp.domain_a == mp.domain_a && pp.domain_b == mp.domain_b)
                     })
                     .map(|pp| pp.enabled)
-                    .unwrap_or(mp.enabled);
+                    .unwrap_or(default_en && mp.enabled);
                 if enabled && !mp.source_boundaries.is_empty() && !mp.destination_boundaries.is_empty() {
                     let mut p = mp.clone();
                     p.enabled = true;

@@ -2258,6 +2258,9 @@ impl WorkbenchApp {
                 let case_count = sol.cases.len();
                 self.solution = Some(sol);
                 if external || case_count <= 1 {
+                    if !external {
+                        self.project.sync_identity_pairs(solution.mesh.identity_pairs.clone());
+                    }
                     self.mesh = Some(solution.mesh.clone());
                     self.mesh_stale = false;
                 }
@@ -2534,6 +2537,8 @@ impl WorkbenchApp {
             self.project.geometry_finalization = mode;
             if mode == crate::model::GeometryFinalization::FormUnion {
                 self.project.identity_pairs.clear();
+            } else {
+                self.project.identity_pairs_initialized = true;
             }
             if self.mesh.is_some() {
                 self.mesh_stale = true;
