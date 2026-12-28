@@ -868,7 +868,10 @@ fn format_nonneg_scalar_sif_clause(
                 "x" => Some(cx),
                 "y" => Some(cy),
                 "z" => Some(cz),
-                other => params.get(other).copied(),
+                other => params
+                    .get(other)
+                    .copied()
+                    .or_else(|| crate::expr::builtin_constant(other)),
             })
             .map_err(|e| format!("{label}空间表达式求值失败: {e}"))?;
             if !val.is_finite() || val < 0.0 {
@@ -2327,16 +2330,20 @@ mod tests {
         ];
         assert!(build_sif(&project, &params, &mesh).is_err());
 
-        // 9. Spatial convection coefficient that evaluates negative on the boundary must be rejected.
+        // 9. Spatial convection coefficient with built-in constant (pi) must succeed,
+        //    while one evaluating negative on the boundary must be rejected.
         project.physics.heat.boundaries = vec![HeatBc {
             id: 1,
             boundary: 1,
             kind: HeatBcKind::Convection,
             value: "0".into(),
-            h: "-10 + 0*x".into(),
+            h: "10 + sin(pi*x)".into(),
             t_inf: "300".into(),
             selection: None,
         }];
+        assert!(build_sif(&project, &params, &mesh).is_ok());
+
+        project.physics.heat.boundaries[0].h = "-10 + 0*x".into();
         assert!(build_sif(&project, &params, &mesh).is_err());
 
         // 10. Overflowing sum of finite boundary loads must be rejected.
