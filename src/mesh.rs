@@ -2,7 +2,7 @@
 
 use crate::geometry::{
     bin_normal, bin_of_boundary, boundary_id, boundary_name, classify_normal, features_bbox,
-    point_in_closed_mesh, resolve_features, shape_contains_point, Bounds, BoundaryInfo,
+    point_in_closed_mesh, resolve_features, shape_contains_point, shapes_provably_disjoint, Bounds, BoundaryInfo,
     ResolvedFeature, Shape, SurfaceTri,
 };
 use crate::model::{GeometryFinalization, MeshPreset, Project};
@@ -1193,21 +1193,36 @@ fn weld_shared_nodes_and_interfaces(
             if ov_x <= tol || ov_y <= tol || ov_z <= tol {
                 continue;
             }
-            let has_vol_overlap = b.tets.iter().zip(&b.tet_domain).any(|(tet, &dom)| {
-                let other = if dom as usize == i {
-                    j
-                } else if dom as usize == j {
-                    i
-                } else {
-                    return false;
-                };
-                let c = (DVec3::from_array(b.nodes[tet[0] as usize])
-                    + DVec3::from_array(b.nodes[tet[1] as usize])
-                    + DVec3::from_array(b.nodes[tet[2] as usize])
-                    + DVec3::from_array(b.nodes[tet[3] as usize]))
-                    * 0.25;
-                shape_contains_point(&features[other], c)
-            });
+            if shapes_provably_disjoint(&features[i], &features[j]) {
+                continue;
+            }
+            let both_primitives = matches!(
+                features[i].shape,
+                Shape::Box { .. } | Shape::Cylinder { .. } | Shape::Sphere { .. }
+            ) && matches!(
+                features[j].shape,
+                Shape::Box { .. } | Shape::Cylinder { .. } | Shape::Sphere { .. }
+            );
+            // For any two analytic primitives, !shapes_provably_disjoint is exact 3D overlap
+            // (independent of mesh resolution, catching arbitrarily shallow overlaps).
+            let has_vol_overlap = both_primitives
+                || b.tets.iter().zip(&b.tet_domain).any(|(tet, &dom)| {
+                    let other = if dom as usize == i {
+                        j
+                    } else if dom as usize == j {
+                        i
+                    } else {
+                        return false;
+                    };
+                    let p0 = DVec3::from_array(b.nodes[tet[0] as usize]);
+                    let p1 = DVec3::from_array(b.nodes[tet[1] as usize]);
+                    let p2 = DVec3::from_array(b.nodes[tet[2] as usize]);
+                    let p3 = DVec3::from_array(b.nodes[tet[3] as usize]);
+                    let c = (p0 + p1 + p2 + p3) * 0.25;
+                    [c, p0.lerp(c, 0.02), p1.lerp(c, 0.02), p2.lerp(c, 0.02), p3.lerp(c, 0.02)]
+                        .iter()
+                        .any(|&pt| shape_contains_point(&features[other], pt))
+                });
             if has_vol_overlap {
                 return Err(format!(
                     "形成联合体失败：域 {} ({}) 与域 {} ({}) 存在三维体积重叠。请先使用布尔并集/差集，或将几何完成方式切换为“形成装配”。",

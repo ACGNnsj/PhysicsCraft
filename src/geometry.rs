@@ -446,10 +446,18 @@ fn shape_provably_contains(outer: &ResolvedFeature, inner: &ResolvedFeature) -> 
     }
     match &outer.shape {
         Shape::Box { .. } => true,
-        Shape::Sphere { radius } => {
-            if let Shape::Sphere { radius: ri } = inner.shape {
+        Shape::Sphere { radius } => match inner.shape {
+            Shape::Sphere { radius: ri } => {
                 (outer.center - inner.center).length() + ri <= *radius + EPS
-            } else {
+            }
+            Shape::Cylinder { radius: rc, half_height: hh } => {
+                let dxy = ((inner.center.x - outer.center.x).powi(2)
+                    + (inner.center.y - outer.center.y).powi(2))
+                .sqrt();
+                let dz = (inner.center.z - outer.center.z).abs();
+                ((dxy + rc).powi(2) + (dz + hh).powi(2)).sqrt() <= *radius + EPS
+            }
+            _ => {
                 let b = inner.bbox;
                 let mut max_d2 = 0.0f64;
                 for &x in &[b.min.x, b.max.x] {
@@ -494,7 +502,7 @@ fn shape_provably_contains(outer: &ResolvedFeature, inner: &ResolvedFeature) -> 
 
 /// Conservative analytic disjointness check: returns `true` only when `a` and `b`
 /// are mathematically guaranteed to have zero intersection volume (never false-positives on thin regions).
-fn shapes_provably_disjoint(a: &ResolvedFeature, b: &ResolvedFeature) -> bool {
+pub fn shapes_provably_disjoint(a: &ResolvedFeature, b: &ResolvedFeature) -> bool {
     const EPS: f64 = 1e-12;
     if a.bbox.max.x <= b.bbox.min.x + EPS
         || b.bbox.max.x <= a.bbox.min.x + EPS
