@@ -7,8 +7,8 @@ use crate::geometry::{Bounds, ResolvedFeature, SurfaceTri};
 use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, triangle_barycentric, MeshData, UniformGrid3D};
 use crate::model::{
     ClipAxis, ColormapKind, CutLineDef, DatasetDef, DatasetKind, DerivedValueDef,
-    DerivedValueKind, DisplayMode, PhysicsKind, PlotGroupKind, ProbeDef, Project, ResultsConfig,
-    EPS0,
+    DerivedValueKind, DisplayMode, PhysicsKind, PlotGroupKind, PlotQuantity, ProbeDef, Project,
+    ResultsConfig, EPS0,
 };
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
@@ -433,14 +433,18 @@ pub struct DatasetSource<'a> {
 #[derive(Clone, Debug)]
 pub enum ResolvedDataset {
     Volume {
+        case: Arc<CaseSolution>,
         mesh: Arc<MeshData>,
-        features: Vec<ResolvedFeature>,
+        features: Arc<Vec<ResolvedFeature>>,
         result: FieldResult,
+        case_params: Option<HashMap<String, f64>>,
     },
     Slice {
+        case: Arc<CaseSolution>,
         mesh: Arc<MeshData>,
-        features: Vec<ResolvedFeature>,
+        features: Arc<Vec<ResolvedFeature>>,
         result: FieldResult,
+        case_params: Option<HashMap<String, f64>>,
         axis: ClipAxis,
         offset: f32,
         tris: Vec<SurfaceTri>,
@@ -545,18 +549,22 @@ fn evaluate_dataset_body<'a>(
             };
             Ok(EvalOutput {
                 resolved: ResolvedDataset::Volume {
+                    case: case.clone(),
                     mesh: case.mesh.clone(),
                     features: case.features.clone(),
                     result: case.result.clone(),
+                    case_params: case_params.clone(),
                 },
                 case_params,
             })
         }
         DatasetKind::CutPlane { source: src_id, axis, offset } => {
             let upstream = evaluate_dataset_inner(src_id, datasets, source, params, visiting)?;
-            let (mesh, features, result) = match upstream.resolved {
-                ResolvedDataset::Volume { mesh, features, result }
-                | ResolvedDataset::Slice { mesh, features, result, .. } => (mesh, features, result),
+            let (case, mesh, features, result, case_params) = match upstream.resolved {
+                ResolvedDataset::Volume { case, mesh, features, result, case_params }
+                | ResolvedDataset::Slice { case, mesh, features, result, case_params, .. } => {
+                    (case, mesh, features, result, case_params)
+                }
                 _ => {
                     return Err(EvalError::Other(format!(
                         "截平面数据集 '{}' 必须绑定体数据集",
@@ -567,9 +575,11 @@ fn evaluate_dataset_body<'a>(
             let tris = build_slice_tris(&mesh, &result.values, *axis, *offset);
             Ok(EvalOutput {
                 resolved: ResolvedDataset::Slice {
+                    case,
                     mesh,
                     features,
                     result,
+                    case_params,
                     axis: *axis,
                     offset: *offset,
                     tris,
@@ -819,7 +829,7 @@ fn parse_material_diffusivities(
         .iter()
         .map(|mat| {
             let expr_str = match physics {
-                PhysicsKind::HeatTransfer => &mat.k,
+                PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => &mat.k,
                 PhysicsKind::Electrostatics => &mat.eps_r,
                 PhysicsKind::ElectricCurrents => &mat.sigma,
             };
@@ -855,7 +865,7 @@ fn eval_material_diffusivity_at(
         return Err(format!("材料 '{mat_name}' 物性必须为正有限数值（当前 {val}）"));
     }
     Ok(match physics {
-        PhysicsKind::HeatTransfer | PhysicsKind::ElectricCurrents => val,
+        PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ElectricCurrents => val,
         PhysicsKind::Electrostatics => EPS0 * val,
     })
 }
@@ -1354,36 +1364,12 @@ pub fn evaluate_derived_values(
                     ) else {
                         continue;
                     };
-                    let tet = mesh.tets[ti];
-                    let tp = [
-                        mesh.node_vec(tet[0]),
-                        mesh.node_vec(tet[1]),
-                        mesh.node_vec(tet[2]),
-                        mesh.node_vec(tet[3]),
-                    ];
-                    let j = glam::DMat3::from_cols(tp[1] - tp[0], tp[2] - tp[0], tp[3] - tp[0]);
-                    let det = j.determinant();
-                    if det.abs() < 1e-26 || !det.is_finite() {
+                    let Some((centroid, _vol, grad_u)) =
+                        tet_grad_vol_centroid(mesh, values, mesh.tets[ti])
+                    else {
                         continue;
-                    }
-                    let inv_t = j.inverse().transpose();
-                    let g1 = inv_t.x_axis;
-                    let g2 = inv_t.y_axis;
-                    let g3 = inv_t.z_axis;
-                    let g0 = -(g1 + g2 + g3);
-                    let grad_u = g0 * values[tet[0] as usize]
-                        + g1 * values[tet[1] as usize]
-                        + g2 * values[tet[2] as usize]
-                        + g3 * values[tet[3] as usize];
-                    let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
-                    let mat_idx = case
-                        .features
-                        .get(dom)
-                        .map(|f| f.material)
-                        .or_else(|| mesh.domains.get(dom).map(|d| d.material))
-                        .unwrap_or(0);
-                    let centroid = (tp[0] + tp[1] + tp[2] + tp[3]) * 0.25;
-                    match eval_material_diffusivity_at(&parsed_materials, physics, mat_idx, params, centroid) {
+                    };
+                    match tet_diffusivity(case, &parsed_materials, params, ti, centroid) {
                         Ok(coeff) => {
                             let outward_flux = -coeff * grad_u.dot(outward);
                             flux_sum += outward_flux * area;
@@ -1527,6 +1513,235 @@ pub fn export_derived_values_csv(
     write_derived_values_csv(&mut file, rows)
 }
 
+// ---------------------------------------------------------------------------
+// Derived Nodal Fields & 3D Flux Vector Arrows
+// ---------------------------------------------------------------------------
+
+fn tet_grad_vol_centroid(
+    mesh: &MeshData,
+    values: &[f64],
+    tet: [u32; 4],
+) -> Option<(DVec3, f64, DVec3)> {
+    let tp = [
+        mesh.node_vec(tet[0]),
+        mesh.node_vec(tet[1]),
+        mesh.node_vec(tet[2]),
+        mesh.node_vec(tet[3]),
+    ];
+    let j = glam::DMat3::from_cols(tp[1] - tp[0], tp[2] - tp[0], tp[3] - tp[0]);
+    let det = j.determinant();
+    let vol = det.abs() / 6.0;
+    if vol < 1e-26 || !vol.is_finite() {
+        return None;
+    }
+    let inv_t = j.inverse().transpose();
+    let g1 = inv_t.x_axis;
+    let g2 = inv_t.y_axis;
+    let g3 = inv_t.z_axis;
+    let g0 = -(g1 + g2 + g3);
+    let grad_u = g0 * values[tet[0] as usize]
+        + g1 * values[tet[1] as usize]
+        + g2 * values[tet[2] as usize]
+        + g3 * values[tet[3] as usize];
+    let centroid = (tp[0] + tp[1] + tp[2] + tp[3]) * 0.25;
+    Some((centroid, vol, grad_u))
+}
+
+fn tet_diffusivity(
+    case: &CaseSolution,
+    parsed_materials: &[Result<(String, expr::Expr), String>],
+    params: &HashMap<String, f64>,
+    ti: usize,
+    centroid: DVec3,
+) -> Result<f64, String> {
+    let mesh = case.mesh.as_ref();
+    let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+    let mat_idx = case
+        .features
+        .get(dom)
+        .map(|f| f.material)
+        .or_else(|| mesh.domains.get(dom).map(|d| d.material))
+        .unwrap_or(0);
+    eval_material_diffusivity_at(parsed_materials, case.physics, mat_idx, params, centroid)
+}
+
+fn derived_quantity_meta(physics: PhysicsKind, needs_flux: bool) -> (&'static str, &'static str) {
+    if needs_flux {
+        match physics {
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => ("热通量模 |q|", "W/m²"),
+            PhysicsKind::Electrostatics => ("电位移模 |D|", "C/m²"),
+            PhysicsKind::ElectricCurrents => ("电流密度模 |J|", "A/m²"),
+        }
+    } else {
+        match physics {
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => ("温度梯度模 |∇T|", "K/m"),
+            PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => ("电场强度模 |E|", "V/m"),
+        }
+    }
+}
+
+fn check_external_multi_domain_flux(case: &CaseSolution, msg: &str) -> Result<(), String> {
+    let mesh = case.mesh.as_ref();
+    if case.stats.external && case.features.len() > 1 && mesh.domains.len() != case.features.len() {
+        return Err(msg.to_owned());
+    }
+    Ok(())
+}
+
+fn compute_gradient_or_flux_nodal(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    needs_flux: bool,
+) -> Result<(Vec<f64>, String, String), String> {
+    if needs_flux {
+        check_external_multi_domain_flux(
+            case,
+            "外部求解器返回的替换网格未保留多域材料映射，无法计算多域通量模",
+        )?;
+    }
+    let mesh = case.mesh.as_ref();
+    let values = &case.result.values;
+    let parsed_materials = if needs_flux {
+        parse_material_diffusivities(project, case.physics)
+    } else {
+        Vec::new()
+    };
+    let n = mesh.nodes.len();
+    let mut accum = vec![0.0f64; n];
+    let mut weight = vec![0.0f64; n];
+    for (ti, &tet) in mesh.tets.iter().enumerate() {
+        let Some((centroid, vol, grad_u)) = tet_grad_vol_centroid(mesh, values, tet) else {
+            continue;
+        };
+        let mag = if needs_flux {
+            let coeff = tet_diffusivity(case, &parsed_materials, params, ti, centroid)?;
+            (coeff * grad_u).length()
+        } else {
+            grad_u.length()
+        };
+        if !mag.is_finite() {
+            continue;
+        }
+        for ni in tet {
+            let idx = ni as usize;
+            accum[idx] += mag * vol;
+            weight[idx] += vol;
+        }
+    }
+    let nodal: Vec<f64> = accum
+        .into_iter()
+        .zip(weight)
+        .map(|(a, w)| if w > 0.0 { a / w } else { 0.0 })
+        .collect();
+    let (label, unit) = derived_quantity_meta(case.physics, needs_flux);
+    Ok((nodal, label.to_owned(), unit.to_owned()))
+}
+
+/// Compute nodal scalar values, display label, and unit for the requested [`PlotQuantity`].
+pub fn compute_plot_nodal_values(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    qty: PlotQuantity,
+) -> Result<(Vec<f64>, String, String), String> {
+    let mesh = case.mesh.as_ref();
+    let values = &case.result.values;
+    if values.len() != mesh.nodes.len() {
+        return Err("结果数组长度与网格节点数不匹配".to_owned());
+    }
+    match qty {
+        PlotQuantity::Primary => Ok((
+            values.clone(),
+            format!("{} {}", case.result.field_name, case.result.field),
+            case.result.unit.clone(),
+        )),
+        PlotQuantity::ElectricPotential => {
+            if let Some(sec) = &case.result.secondary_values {
+                if sec.len() == mesh.nodes.len() {
+                    return Ok((sec.as_ref().clone(), "电势 V".to_owned(), "V".to_owned()));
+                }
+            }
+            Err("当前工况无电势副场（仅焦耳热耦合求解包含）".to_owned())
+        }
+        PlotQuantity::GradientMagnitude => compute_gradient_or_flux_nodal(case, project, params, false),
+        PlotQuantity::FluxMagnitude => compute_gradient_or_flux_nodal(case, project, params, true),
+    }
+}
+
+fn append_arrow_segments(
+    segs: &mut Vec<([f32; 3], [f32; 3])>,
+    centroid: DVec3,
+    flux: DVec3,
+    max_mag: f64,
+    base_len: f32,
+) {
+    let mag = flux.length();
+    let dir = (flux / mag).as_vec3();
+    let len = base_len * ((mag / max_mag) as f32).clamp(0.18, 1.0);
+    let start = centroid.as_vec3() - dir * (0.4 * len);
+    let tip = start + dir * len;
+    let helper = if dir.x.abs() < 0.8 { glam::Vec3::X } else { glam::Vec3::Y };
+    let side = dir.cross(helper).normalize_or_zero();
+    let head_base = tip - dir * (0.30 * len);
+    let head_offset = side * (0.14 * len);
+    segs.push((start.to_array(), tip.to_array()));
+    segs.push((tip.to_array(), (head_base + head_offset).to_array()));
+    segs.push((tip.to_array(), (head_base - head_offset).to_array()));
+}
+
+/// Build 3D flux vector arrow line segments (`-c ∇u`) sampled uniformly across tetrahedra.
+pub fn build_vector_arrows(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    scale: f32,
+    max_arrows: usize,
+) -> Result<Vec<([f32; 3], [f32; 3])>, String> {
+    let mesh = case.mesh.as_ref();
+    let values = &case.result.values;
+    if values.len() != mesh.nodes.len() || mesh.tets.is_empty() {
+        return Ok(Vec::new());
+    }
+    check_external_multi_domain_flux(
+        case,
+        "外部求解器返回的替换网格未保留多域材料映射，无法生成多域通量矢量箭头",
+    )?;
+    let parsed_materials = parse_material_diffusivities(project, case.physics);
+    let max_count = max_arrows.clamp(16, 4000);
+    let stride = mesh.tets.len().div_ceil(max_count).max(1);
+
+    let mut samples: Vec<(DVec3, DVec3)> = Vec::with_capacity(max_count.min(mesh.tets.len()));
+    let mut max_mag = 0.0f64;
+    for (ti, &tet) in mesh.tets.iter().enumerate().step_by(stride) {
+        if samples.len() >= max_count {
+            break;
+        }
+        let Some((centroid, _vol, grad_u)) = tet_grad_vol_centroid(mesh, values, tet) else {
+            continue;
+        };
+        let coeff = tet_diffusivity(case, &parsed_materials, params, ti, centroid)?;
+        let flux = -coeff * grad_u;
+        let mag = flux.length();
+        if !mag.is_finite() || mag <= 1e-30 {
+            continue;
+        }
+        max_mag = max_mag.max(mag);
+        samples.push((centroid, flux));
+    }
+
+    let diag = mesh.bbox.extents().length() as f32;
+    if max_mag <= 1e-30 || samples.is_empty() || !diag.is_finite() || diag <= 0.0 {
+        return Ok(Vec::new());
+    }
+    let base_len = diag * 0.055 * scale.clamp(0.1, 5.0);
+    let mut segs = Vec::with_capacity(samples.len() * 3);
+    for (centroid, flux) in samples {
+        append_arrow_segments(&mut segs, centroid, flux, max_mag, base_len);
+    }
+    Ok(segs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1612,7 +1827,7 @@ mod tests {
             solve_case(&project, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
         let case = Arc::new(CaseSolution {
             mesh: mesh.clone(),
-            features,
+            features: Arc::new(features),
             result: res,
             stats,
             convergence: conv,
@@ -1762,7 +1977,7 @@ mod tests {
             solve_case(&p, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
         let case = Arc::new(CaseSolution {
             mesh: mesh.clone(),
-            features,
+            features: Arc::new(features),
             result: res,
             stats,
             convergence: conv,
@@ -1915,7 +2130,7 @@ mod tests {
             solve_case(&p, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
         let case = Arc::new(CaseSolution {
             mesh: mesh.clone(),
-            features,
+            features: Arc::new(features),
             result: res,
             stats,
             convergence: conv,
@@ -1995,7 +2210,7 @@ mod tests {
             solve_case(&p2, &params2, &mesh2, &features2, &cancel, &mut |_, _, _| {}).unwrap();
         let case2 = Arc::new(CaseSolution {
             mesh: mesh2.clone(),
-            features: features2,
+            features: Arc::new(features2),
             result: res2,
             stats: stats2,
             convergence: conv2,
@@ -2027,5 +2242,84 @@ mod tests {
         assert!((exp_a - 0.375).abs() < 1e-9, "exp_a={exp_a}");
         assert!((exp_min - 0.0).abs() < 1e-9, "exp_min={exp_min}");
         assert!((exp_max - 5.0).abs() < 1e-9, "exp_max={exp_max}");
+    }
+
+    #[test]
+    fn derived_nodal_flux_and_vector_arrows_match_analytical() {
+        use crate::fem::CaseSolution;
+        use crate::model::{
+            CurrentBc, CurrentBcKind, GeometryFeature, GeometryKind, HeatBc, HeatBcKind,
+            PhysicsKind, PlotQuantity,
+        };
+
+        // 0.1 x 0.04 x 0.04 m copper block, JouleHeating:
+        // V(0) = 0, V(0.1) = 1.0 V -> |∇V| = 10 V/m.
+        // T(0) = 300 K, T(0.1) = 400 K -> linear T gradient + small Joule heating.
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::JouleHeating;
+        p.mesh.preset = MeshPreset::Coarser;
+        p.geometry = vec![GeometryFeature {
+            name: "铜块".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.1".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.05".into(), "0.0".into(), "0.0".into()],
+        }];
+        p.physics.heat.domain_sources.clear();
+        p.physics.current.domain_sources.clear();
+        p.physics.current.boundaries = vec![
+            CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+            CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "0.001".into() },
+        ];
+        p.physics.heat.boundaries = vec![
+            HeatBc { id: 1, boundary: 1, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "10".into(), t_inf: "293.15".into() },
+            HeatBc { id: 2, boundary: 2, selection: None, kind: HeatBcKind::Temperature, value: "400".into(), h: "10".into(), t_inf: "293.15".into() },
+        ];
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (res, stats, conv) =
+            solve_case(&p, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+        let case = CaseSolution {
+            mesh: mesh.clone(),
+            features: Arc::new(features),
+            result: res,
+            stats,
+            convergence: conv,
+            param_value: None,
+            physics: PhysicsKind::JouleHeating,
+            case_label: "稳态".into(),
+        };
+
+        let (v_vals, v_lbl, v_unit) =
+            compute_plot_nodal_values(&case, &p, &params, PlotQuantity::ElectricPotential).unwrap();
+        assert_eq!(v_vals.len(), mesh.nodes.len());
+        assert_eq!(v_unit, "V");
+        assert!(v_lbl.contains("电势"));
+        assert!((v_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max) - 0.001).abs() < 1e-5);
+
+        let (g_vals, _, g_unit) =
+            compute_plot_nodal_values(&case, &p, &params, PlotQuantity::GradientMagnitude).unwrap();
+        assert_eq!(g_unit, "K/m");
+        let avg_g = g_vals.iter().sum::<f64>() / g_vals.len() as f64;
+        assert!((avg_g - 1000.0).abs() / 1000.0 < 0.05, "avg |∇T| = {avg_g}");
+
+        let (f_vals, _, f_unit) =
+            compute_plot_nodal_values(&case, &p, &params, PlotQuantity::FluxMagnitude).unwrap();
+        assert_eq!(f_unit, "W/m²");
+        let avg_f = f_vals.iter().sum::<f64>() / f_vals.len() as f64;
+        // Copper k = 400 W/(m*K), |q| ~ 400 * 1000 = 4.0e5 W/m^2.
+        assert!((avg_f - 4.0e5).abs() / 4.0e5 < 0.05, "avg |q| = {avg_f}");
+
+        let arrows = build_vector_arrows(&case, &p, &params, 1.0, 200).unwrap();
+        assert!(!arrows.is_empty());
+        assert_eq!(arrows.len() % 3, 0);
+        // Heat flows from x=0.1 (400K) to x=0 (300K), so shaft dx < 0.
+        let shaft = arrows[0];
+        assert!(shaft.1[0] < shaft.0[0], "expected -X heat flux arrow, got {shaft:?}");
     }
 }

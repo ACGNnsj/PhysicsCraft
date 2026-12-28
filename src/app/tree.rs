@@ -632,13 +632,14 @@ impl WorkbenchApp {
         let phys_open = is_expanded(&self.expanded, "physics");
         let kind = self.project.physics.kind;
         let phys_icon = match kind {
-            PhysicsKind::HeatTransfer => Icon::Heat,
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => Icon::Heat,
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => Icon::Bolt,
         };
         let phys_color = match kind {
             PhysicsKind::HeatTransfer => pal.cat_amber,
             PhysicsKind::Electrostatics => pal.cat_blue,
             PhysicsKind::ElectricCurrents => pal.cat_cyan,
+            PhysicsKind::JouleHeating => pal.cat_orange,
         };
         let phys_badge = if self.solution_active() { Some(("已求解", pal.success)) } else { None };
         let phys_label = format!(
@@ -648,6 +649,7 @@ impl WorkbenchApp {
                 PhysicsKind::HeatTransfer => "ht",
                 PhysicsKind::Electrostatics => "es",
                 PhysicsKind::ElectricCurrents => "ec",
+                PhysicsKind::JouleHeating => "jh",
             }
         );
         let out = tree_row(
@@ -689,6 +691,10 @@ impl WorkbenchApp {
                 PhysicsKind::HeatTransfer => self.project.physics.heat.boundaries.len(),
                 PhysicsKind::Electrostatics => self.project.physics.electro.boundaries.len(),
                 PhysicsKind::ElectricCurrents => self.project.physics.current.boundaries.len(),
+                PhysicsKind::JouleHeating => {
+                    self.project.physics.heat.boundaries.len()
+                        + self.project.physics.current.boundaries.len()
+                }
             };
             let out = tree_row(
                 ui,
@@ -784,10 +790,15 @@ impl WorkbenchApp {
             let label = match kind {
                 StudyKind::Stationary => "步骤 1：稳态".to_owned(),
                 StudyKind::Parametric => format!("步骤 1：参数扫描 ({})", self.project.study.sweep_parameter),
+                StudyKind::Transient => format!(
+                    "步骤 1：瞬态 (Δt={} s, {} 步)",
+                    self.project.study.time_step, self.project.study.time_steps
+                ),
             };
             let icon = match kind {
                 StudyKind::Stationary => Icon::Solve,
                 StudyKind::Parametric => Icon::Sweep,
+                StudyKind::Transient => Icon::Study,
             };
             let out = tree_row(ui, pal, 1, icon, pal.cat_cyan, &label, false, None, None, None);
             if out.clicked {
@@ -975,6 +986,7 @@ impl WorkbenchApp {
             ),
             PhysicsKind::Electrostatics => ("静电场 (es)".to_owned(), Icon::Bolt, pal.cat_blue),
             PhysicsKind::ElectricCurrents => ("静电流场 (ec)".to_owned(), Icon::Bolt, pal.cat_cyan),
+            PhysicsKind::JouleHeating => ("焦耳热耦合 (jh)".to_owned(), Icon::Heat, pal.cat_orange),
         };
         let mut entries: Vec<Entry> = vec![
             ("参数 1".into(), Icon::Sigma, pal.cat_blue, Selection::Parameters, RibbonTab::Definitions, Some("global"), None),

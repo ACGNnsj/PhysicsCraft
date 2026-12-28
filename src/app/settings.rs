@@ -12,7 +12,7 @@ use crate::model::{
     builtin_materials, parse_sweep_values, ClipAxis, ColormapKind, CurrentBc, CurrentBcKind,
     CutLineDef, DatasetDef, DatasetKind, DerivedValueKind, DisplayMode, ElectroBc, ElectroBcKind,
     GeometryKind, HeatBc, HeatBcKind, MaterialDef, MeshPreset, PlotGroupDef, PlotGroupKind,
-    ProbeDef, StudyKind,
+    PlotQuantity, ProbeDef, StudyKind,
 };
 use crate::results::{
     evaluate_dataset, evaluate_derived_values_sweep, export_cutline_csv,
@@ -218,6 +218,7 @@ impl WorkbenchApp {
                             PhysicsKind::HeatTransfer => "ht",
                             PhysicsKind::Electrostatics => "es",
                             PhysicsKind::ElectricCurrents => "ec",
+                            PhysicsKind::JouleHeating => "jh",
                         }
                     ),
                     format!("组件 1 · {}", kind.label()),
@@ -653,24 +654,43 @@ impl WorkbenchApp {
             }
         };
         let kind = self.project.physics.kind;
-        let (title, pde, pde_latex, weak_latex) = match kind {
-            PhysicsKind::HeatTransfer => (
+        let is_transient = self.project.study.kind == StudyKind::Transient;
+        let (title, pde, pde_latex, weak_latex) = match (kind, is_transient) {
+            (PhysicsKind::HeatTransfer, false) => (
                 "固体传热 (ht · 稳态)",
                 "−∇·( k ∇T ) = Q(x, y, z)    in Ω",
                 r"-\nabla \cdot (k \nabla T) = Q(x, y, z) \quad (\Omega)",
                 r"\int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} Q v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
             ),
-            PhysicsKind::Electrostatics => (
+            (PhysicsKind::HeatTransfer, true) => (
+                "固体传热 (ht · 瞬态 BDF1)",
+                "ρ Cp ∂T/∂t − ∇·( k ∇T ) = Q(x, y, z)    in Ω",
+                r"\rho C_p \frac{\partial T}{\partial t} - \nabla \cdot (k \nabla T) = Q(x, y, z) \quad (\Omega)",
+                r"\int_{\Omega} \rho C_p \frac{\partial T}{\partial t} v \,\mathrm{d}\Omega + \int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} Q v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
+            ),
+            (PhysicsKind::Electrostatics, _) => (
                 "静电场 (es · 稳态)",
                 "−∇·( ε0 εr ∇V ) = ρ(x, y, z)    in Ω",
                 r"-\nabla \cdot (\varepsilon_0 \varepsilon_r \nabla V) = \rho(x, y, z) \quad (\Omega)",
                 r"\int_{\Omega} \varepsilon_0 \varepsilon_r \nabla V \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} \rho v \,\mathrm{d}\Omega + \int_{\partial\Omega} D_n v \,\mathrm{d}S",
             ),
-            PhysicsKind::ElectricCurrents => (
+            (PhysicsKind::ElectricCurrents, _) => (
                 "静电流场 (ec · 稳态)",
                 "−∇·( σ ∇V ) = Qj(x, y, z)    in Ω",
                 r"-\nabla \cdot (\sigma \nabla V) = Q_j(x, y, z) \quad (\Omega)",
                 r"\int_{\Omega} \sigma \nabla V \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} Q_j v \,\mathrm{d}\Omega + \int_{\partial\Omega} J_n v \,\mathrm{d}S",
+            ),
+            (PhysicsKind::JouleHeating, false) => (
+                "焦耳热耦合 (jh · 稳态 ec + ht)",
+                "−∇·( σ ∇V ) = Qj,  −∇·( k ∇T ) = Q + σ|∇V|²    in Ω",
+                r"-\nabla \cdot (\sigma \nabla V) = Q_j,\; -\nabla \cdot (k \nabla T) = Q + \sigma |\nabla V|^2",
+                r"\int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} (Q + \sigma |\nabla V|^2) v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
+            ),
+            (PhysicsKind::JouleHeating, true) => (
+                "焦耳热耦合 (jh · 瞬态 ec + ht)",
+                "−∇·( σ ∇V ) = Qj,  ρ Cp ∂T/∂t − ∇·( k ∇T ) = Q + σ|∇V|²    in Ω",
+                r"-\nabla \cdot (\sigma \nabla V) = Q_j,\; \rho C_p \frac{\partial T}{\partial t} - \nabla \cdot (k \nabla T) = Q + \sigma |\nabla V|^2",
+                r"\int_{\Omega} \rho C_p \frac{\partial T}{\partial t} v \,\mathrm{d}\Omega + \int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} (Q + \sigma |\nabla V|^2) v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
             ),
         };
         ui.label(RichText::new(title).size(13.5).strong().color(pal.accent));
@@ -715,6 +735,11 @@ impl WorkbenchApp {
                         PhysicsKind::HeatTransfer => format!("k = {}", val(&m.k, &self.params)),
                         PhysicsKind::Electrostatics => format!("εr = {}", val(&m.eps_r, &self.params)),
                         PhysicsKind::ElectricCurrents => format!("σ = {}", val(&m.sigma, &self.params)),
+                        PhysicsKind::JouleHeating => format!(
+                            "σ = {}, k = {}",
+                            val(&m.sigma, &self.params),
+                            val(&m.k, &self.params)
+                        ),
                     };
                     (m.name.clone(), prop)
                 }
@@ -745,6 +770,14 @@ impl WorkbenchApp {
                     .iter()
                     .find(|c| c.domain == i)
                     .map(|c| format!("Qj = {}", val(&c.expression, &self.params))),
+                PhysicsKind::JouleHeating => self
+                    .project
+                    .physics
+                    .heat
+                    .domain_sources
+                    .iter()
+                    .find(|c| c.domain == i)
+                    .map(|c| format!("Q = {} (+ σ|∇V|²)", val(&c.expression, &self.params))),
             }
             .unwrap_or_else(|| "源项 = 0".to_owned());
             mono(
@@ -758,24 +791,7 @@ impl WorkbenchApp {
         ui.add_space(8.0);
         mono(ui, "边界条件", pal.text_muted);
         match kind {
-            PhysicsKind::HeatTransfer => {
-                for b in &self.project.physics.heat.boundaries {
-                    let txt = match b.kind {
-                        HeatBcKind::Temperature => format!("边界 {}: T = {}", b.boundary, val(&b.value, &self.params)),
-                        HeatBcKind::HeatFlux => format!("边界 {}: q_n = {}", b.boundary, val(&b.value, &self.params)),
-                        HeatBcKind::Convection => format!(
-                            "边界 {}: q_n = h (T∞ − T), h = {}, T∞ = {}",
-                            b.boundary,
-                            val(&b.h, &self.params),
-                            val(&b.t_inf, &self.params)
-                        ),
-                    };
-                    mono(ui, &format!("    {txt}"), pal.text);
-                }
-                if self.project.physics.heat.boundaries.is_empty() {
-                    mono(ui, "    （未显式设置，其余边界默认绝热）", pal.text_muted);
-                }
-            }
+            PhysicsKind::HeatTransfer => self.render_heat_bc_equations(ui, pal, "    "),
             PhysicsKind::Electrostatics => {
                 for b in &self.project.physics.electro.boundaries {
                     let txt = match b.kind {
@@ -789,18 +805,12 @@ impl WorkbenchApp {
                     mono(ui, "    （未显式设置，其余边界默认零电荷）", pal.text_muted);
                 }
             }
-            PhysicsKind::ElectricCurrents => {
-                for b in &self.project.physics.current.boundaries {
-                    let txt = match b.kind {
-                        CurrentBcKind::Ground => format!("边界 {}: V = 0（接地）", b.boundary),
-                        CurrentBcKind::Potential => format!("边界 {}: V = {}", b.boundary, val(&b.value, &self.params)),
-                        CurrentBcKind::NormalCurrentDensity => format!("边界 {}: J_n = {}", b.boundary, val(&b.value, &self.params)),
-                    };
-                    mono(ui, &format!("    {txt}"), pal.text);
-                }
-                if self.project.physics.current.boundaries.is_empty() {
-                    mono(ui, "    （未显式设置，其余边界默认电绝缘）", pal.text_muted);
-                }
+            PhysicsKind::ElectricCurrents => self.render_current_bc_equations(ui, pal, "    "),
+            PhysicsKind::JouleHeating => {
+                mono(ui, "    [静电流场 ec]", pal.text_muted);
+                self.render_current_bc_equations(ui, pal, "      ");
+                mono(ui, "    [固体传热 ht]", pal.text_muted);
+                self.render_heat_bc_equations(ui, pal, "      ");
             }
         }
         ui.add_space(8.0);
@@ -809,6 +819,56 @@ impl WorkbenchApp {
             PhysicsKind::HeatTransfer => mono(ui, "    k —— 材料导热系数 [W/(m·K)]；Q —— 体热源 [W/m³]", pal.text_muted),
             PhysicsKind::Electrostatics => mono(ui, "    ε0 = 8.8541878e-12 F/m；εr —— 相对介电常数；ρ —— 体电荷密度 [C/m³]", pal.text_muted),
             PhysicsKind::ElectricCurrents => mono(ui, "    σ —— 材料电导率 [S/m]；Qj —— 体电流源 [A/m³]；J_n —— 向内法向电流密度 [A/m²]", pal.text_muted),
+            PhysicsKind::JouleHeating => mono(ui, "    σ —— 电导率 [S/m]；k —— 导热系数 [W/(m·K)]；ρ·Cp —— 体积热容 [J/(m³·K)]；焦耳热源 Q_J = σ|∇V|²", pal.text_muted),
+        }
+    }
+
+    fn eq_mono(ui: &mut egui::Ui, text: &str, color: Color32) {
+        ui.add(
+            egui::Label::new(
+                RichText::new(text).font(egui::FontId::monospace(12.5)).color(color),
+            )
+            .wrap(),
+        );
+    }
+
+    fn eq_val(&self, expr: &str) -> String {
+        match crate::expr::eval(expr, &self.params) {
+            Ok(v) => format!("{expr}  (= {})", fmt_smart(v)),
+            Err(err) => format!("{expr}  (错误: {err})"),
+        }
+    }
+
+    fn render_heat_bc_equations(&self, ui: &mut egui::Ui, pal: &Palette, indent: &str) {
+        for b in &self.project.physics.heat.boundaries {
+            let txt = match b.kind {
+                HeatBcKind::Temperature => format!("边界 {}: T = {}", b.boundary, self.eq_val(&b.value)),
+                HeatBcKind::HeatFlux => format!("边界 {}: q_n = {}", b.boundary, self.eq_val(&b.value)),
+                HeatBcKind::Convection => format!(
+                    "边界 {}: q_n = h (T∞ − T), h = {}, T∞ = {}",
+                    b.boundary,
+                    self.eq_val(&b.h),
+                    self.eq_val(&b.t_inf)
+                ),
+            };
+            Self::eq_mono(ui, &format!("{indent}{txt}"), pal.text);
+        }
+        if self.project.physics.heat.boundaries.is_empty() {
+            Self::eq_mono(ui, &format!("{indent}（未显式设置，其余边界默认绝热）"), pal.text_muted);
+        }
+    }
+
+    fn render_current_bc_equations(&self, ui: &mut egui::Ui, pal: &Palette, indent: &str) {
+        for b in &self.project.physics.current.boundaries {
+            let txt = match b.kind {
+                CurrentBcKind::Ground => format!("边界 {}: V = 0（接地）", b.boundary),
+                CurrentBcKind::Potential => format!("边界 {}: V = {}", b.boundary, self.eq_val(&b.value)),
+                CurrentBcKind::NormalCurrentDensity => format!("边界 {}: J_n = {}", b.boundary, self.eq_val(&b.value)),
+            };
+            Self::eq_mono(ui, &format!("{indent}{txt}"), pal.text);
+        }
+        if self.project.physics.current.boundaries.is_empty() {
+            Self::eq_mono(ui, &format!("{indent}（未显式设置，其余边界默认电绝缘）"), pal.text_muted);
         }
     }
 
@@ -990,6 +1050,7 @@ impl WorkbenchApp {
                     PhysicsKind::HeatTransfer => "当前接口使用：导热系数 k",
                     PhysicsKind::Electrostatics => "当前接口使用：相对介电常数 εr",
                     PhysicsKind::ElectricCurrents => "当前接口使用：电导率 σ",
+                    PhysicsKind::JouleHeating => "当前接口使用：电导率 σ 与导热系数 k",
                 };
                 ui.label(RichText::new(active_label).size(11.0).color(pal.accent));
             });
@@ -1456,6 +1517,7 @@ impl WorkbenchApp {
                     PhysicsKind::HeatTransfer => format!("k = {}", m.k),
                     PhysicsKind::Electrostatics => format!("εr = {}", m.eps_r),
                     PhysicsKind::ElectricCurrents => format!("σ = {}", m.sigma),
+                    PhysicsKind::JouleHeating => format!("σ = {}, k = {}", m.sigma, m.k),
                 };
                 ui.label(RichText::new(format!("当前物理场使用: {prop}")).size(11.5).color(pal.text_muted));
             }
@@ -1596,6 +1658,9 @@ impl WorkbenchApp {
             if pill_button(ui, pal, "参数扫描", self.project.study.kind == StudyKind::Parametric, true).clicked() {
                 new_kind = Some(StudyKind::Parametric);
             }
+            if pill_button(ui, pal, "瞬态", self.project.study.kind == StudyKind::Transient, true).clicked() {
+                new_kind = Some(StudyKind::Transient);
+            }
         });
         if let Some(k) = new_kind {
             if self.project.study.kind != k {
@@ -1637,6 +1702,38 @@ impl WorkbenchApp {
                     }
                 }
                 ui.label(RichText::new("支持逗号/空格分隔的表达式（如 10, 25, 50）或 range(起点, 步长, 终点)。每个工况都会按覆盖后的参数重新生成几何、网格并求解。").size(11.0).color(pal.text_faint));
+            });
+        } else if self.project.study.kind == StudyKind::Transient {
+            let params_snap = self.params.clone();
+            card(ui, pal, |ui| {
+                expr_field(ui, pal, "时间步长 Δt", "study_dt", &mut self.project.study.time_step, &params_snap, None, "s", 1.0, "");
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
+                    ui.painter().text(Pos2::new(r.left(), r.center().y), egui::Align2::LEFT_CENTER, "时间步数 N", egui::FontId::proportional(12.5), pal.text_muted);
+                    ui.add(egui::DragValue::new(&mut self.project.study.time_steps).range(1..=500).speed(1));
+                });
+                expr_field(ui, pal, "初始温度 T₀", "study_t0", &mut self.project.study.initial_temp, &params_snap, None, "K", 1.0, "");
+                match expr::eval(&self.project.study.time_step, &params_snap) {
+                    Ok(dt) if dt.is_finite() && dt > 0.0 => {
+                        let n = self.project.study.time_steps.clamp(1, 500);
+                        let t_end = dt * n as f64;
+                        ui.label(
+                            RichText::new(format!(
+                                "= 0 … {} s（共 {} 个时间点，向后欧拉 BDF1）",
+                                fmt_smart(t_end),
+                                n + 1
+                            ))
+                            .size(11.5)
+                            .color(pal.success),
+                        );
+                    }
+                    _ => {
+                        ui.label(RichText::new("× 时间步长 Δt 必须为正数").size(11.5).color(pal.error));
+                    }
+                }
+                if !matches!(self.project.physics.kind, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) {
+                    ui.label(RichText::new("提示：内置瞬态步进目前支持“固体传热”与“焦耳热耦合”接口。").size(11.0).color(pal.warning));
+                }
             });
         } else {
             hint_card(ui, pal, "稳态求解：在当前参数下执行一次有限元求解。若修改了参数、材料或边界条件，请重新点击“计算”。");
@@ -1848,6 +1945,28 @@ impl WorkbenchApp {
                     (parts.join(" + "), true)
                 }
             }
+            PhysicsKind::JouleHeating => {
+                let mut parts = Vec::new();
+                for b in self.project.physics.current.boundaries.iter().filter(|b| b.boundary == bid) {
+                    parts.push(match b.kind {
+                        CurrentBcKind::Ground => "接地 V=0".to_owned(),
+                        CurrentBcKind::Potential => format!("V={}", b.value),
+                        CurrentBcKind::NormalCurrentDensity => format!("Jn={}", b.value),
+                    });
+                }
+                for b in self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid) {
+                    parts.push(match b.kind {
+                        HeatBcKind::Temperature => format!("T={}", b.value),
+                        HeatBcKind::HeatFlux => format!("q={}", b.value),
+                        HeatBcKind::Convection => format!("h={}, T∞={}", b.h, b.t_inf),
+                    });
+                }
+                if parts.is_empty() {
+                    ("默认（电绝缘 + 绝热）".to_owned(), false)
+                } else {
+                    (parts.join(" | "), true)
+                }
+            }
         }
     }
 
@@ -1868,6 +1987,9 @@ impl WorkbenchApp {
             if pill_button(ui, pal, "静电流场", kind == PhysicsKind::ElectricCurrents, true).clicked() {
                 switch = Some(PhysicsKind::ElectricCurrents);
             }
+            if pill_button(ui, pal, "焦耳热耦合", kind == PhysicsKind::JouleHeating, true).clicked() {
+                switch = Some(PhysicsKind::JouleHeating);
+            }
         });
         if let Some(k) = switch {
             if k != kind {
@@ -1882,6 +2004,7 @@ impl WorkbenchApp {
                 PhysicsKind::HeatTransfer => "控制方程：−∇·(k∇T) = Q（稳态）。边界：固定温度、向内热通量、对流换热；未设置时默认绝热。",
                 PhysicsKind::Electrostatics => "控制方程：−∇·(ε0·εr∇V) = ρ。边界：接地、固定电势、表面电荷密度；未设置时默认零电荷（绝缘）。",
                 PhysicsKind::ElectricCurrents => "控制方程：−∇·(σ∇V) = Qj（稳态传导电流）。边界：接地、固定电势、向内法向电流密度；未设置时默认电绝缘。",
+                PhysicsKind::JouleHeating => "多物理场耦合：先求解静电流场 −∇·(σ∇V) = Qj，自动计算单元焦耳热 Q_J = σ|∇V|²，再耦合求解传热方程 −∇·(k∇T) = Q + Q_J（支持稳态与瞬态）。",
             },
         );
 
@@ -1903,6 +2026,7 @@ impl WorkbenchApp {
                         PhysicsKind::HeatTransfer => ("热源 Q", "W/m³"),
                         PhysicsKind::Electrostatics => ("体电荷 ρ", "C/m³"),
                         PhysicsKind::ElectricCurrents => ("体电流源 Qj", "A/m³"),
+                        PhysicsKind::JouleHeating => ("附加体热源 Q", "W/m³"),
                     };
                     changed |= expr_field(ui, pal, label, ("domain_src", d), &mut exprs[d], &params, sample, unit, 1.0, "");
                     ui.label(RichText::new("可使用 x、y、z 与全局参数，例如 Q0*exp(-(x^2+y^2)/(2*Rq^2))。").size(11.0).color(pal.text_faint));
@@ -1912,6 +2036,7 @@ impl WorkbenchApp {
                             PhysicsKind::HeatTransfer => "Q",
                             PhysicsKind::Electrostatics => r"\rho",
                             PhysicsKind::ElectricCurrents => "Q_j",
+                            PhysicsKind::JouleHeating => "Q",
                         };
                         let latex = format!("{lhs} = {body}");
                         crate::math_render::equation_box(
@@ -2012,6 +2137,13 @@ impl WorkbenchApp {
                     PhysicsKind::HeatTransfer => self.heat_bc_editor(ui, pal, bid, &params, sample),
                     PhysicsKind::Electrostatics => self.electro_bc_editor(ui, pal, bid, &params, sample),
                     PhysicsKind::ElectricCurrents => self.current_bc_editor(ui, pal, bid, &params, sample),
+                    PhysicsKind::JouleHeating => {
+                        ui.label(RichText::new("电学边界条件 (ec)").size(12.0).strong().color(pal.cat_cyan));
+                        self.current_bc_editor(ui, pal, bid, &params, sample);
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("热学边界条件 (ht)").size(12.0).strong().color(pal.cat_amber));
+                        self.heat_bc_editor(ui, pal, bid, &params, sample);
+                    }
                 }
             }
         } else {
@@ -2352,11 +2484,12 @@ impl WorkbenchApp {
             if sol.cases.len() > 1 {
                 let labels: Vec<String> = sol.cases.iter().map(|c| c.case_label.clone()).collect();
                 let cur = sol.active_case.min(labels.len() - 1);
+                let is_trans = sol.is_transient;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("工况").size(12.5).color(pal.text_muted));
+                    ui.label(RichText::new(if is_trans { "时间步" } else { "工况" }).size(12.5).color(pal.text_muted));
                     egui::ComboBox::from_id_salt("result_case_combo")
                         .selected_text(labels.get(cur).cloned().unwrap_or_default())
-                        .width(170.0)
+                        .width(145.0)
                         .show_ui(ui, |ui| {
                             for (i, label) in labels.iter().enumerate() {
                                 if ui.selectable_label(i == cur, label).clicked() {
@@ -2364,6 +2497,11 @@ impl WorkbenchApp {
                                 }
                             }
                         });
+                    let play_label = if self.transient_playing { "⏸ 暂停" } else { "▶ 播放" };
+                    if ui.button(play_label).clicked() {
+                        self.transient_playing = !self.transient_playing;
+                        self.transient_last_tick = Instant::now();
+                    }
                 });
             }
         }
@@ -2892,6 +3030,60 @@ impl WorkbenchApp {
                 });
             });
         }
+        ui.add_space(4.0);
+        card(ui, pal, |ui| {
+            ui.label(RichText::new("绘图物理量与 3D 矢量").size(12.5).strong().color(pal.text));
+            let physics = self
+                .active_case()
+                .map(|c| c.physics)
+                .unwrap_or(self.project.physics.kind);
+            let has_secondary = self
+                .active_case()
+                .and_then(|c| c.result.secondary_values.as_ref())
+                .is_some();
+            let mut qty_changed = false;
+            if self.project.results.plot_quantity == PlotQuantity::ElectricPotential && !has_secondary {
+                self.project.results.plot_quantity = PlotQuantity::Primary;
+                qty_changed = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("标量场").size(12.0).color(pal.text_muted));
+                egui::ComboBox::from_id_salt("plot_quantity_combo")
+                    .selected_text(self.project.results.plot_quantity.label(physics))
+                    .width(155.0)
+                    .show_ui(ui, |ui| {
+                        for &q in PlotQuantity::available_for(physics) {
+                            let enabled = q != PlotQuantity::ElectricPotential || has_secondary;
+                            ui.add_enabled_ui(enabled, |ui| {
+                                if ui.selectable_value(&mut self.project.results.plot_quantity, q, q.label(physics)).changed() {
+                                    qty_changed = true;
+                                }
+                            });
+                        }
+                    });
+            });
+            let mut vec_changed = false;
+            vec_changed |= ui
+                .checkbox(&mut self.project.results.vector_overlay, "叠加 3D 通量矢量箭头 (−c∇u)")
+                .changed();
+            if self.project.results.vector_overlay {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("箭头缩放").size(11.5).color(pal.text_muted));
+                    vec_changed |= ui
+                        .add(egui::Slider::new(&mut self.project.results.arrow_scale, 0.2..=3.0).fixed_decimals(2))
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("最大数量").size(11.5).color(pal.text_muted));
+                    vec_changed |= ui
+                        .add(egui::DragValue::new(&mut self.project.results.arrow_max_count).range(50..=3000).speed(25))
+                        .changed();
+                });
+            }
+            if qty_changed || vec_changed {
+                self.invalidate_results();
+            }
+        });
         ui.add_space(3.0);
         ui.label(RichText::new("色带 (Colormap)").size(12.0).color(pal.text_muted));
         let mut new_cm: Option<ColormapKind> = None;
@@ -3126,6 +3318,33 @@ impl WorkbenchApp {
         hint_card(ui, pal, "CSV 包含节点坐标与场值；VTK 为 legacy ASCII UNSTRUCTURED_GRID（4 节点四面体，单元类型 10），可在 ParaView 中直接打开。");
     }
 
+    pub(super) fn ensure_derived_eval_cache(&mut self) -> Vec<DerivedSweepRow> {
+        let cache_sig = self.derived_values_cache_sig();
+        let cache_hit = matches!(
+            (&self.derived_eval_cache, cache_sig, &self.solution),
+            (Some((gen, s, _)), Some(sig), Some(sol))
+                if *gen == sol.generation && *s == sig
+        );
+        if !cache_hit {
+            if let (Some(sig), Some(sol)) = (cache_sig, &self.solution) {
+                let rows = evaluate_derived_values_sweep(
+                    &self.project.results.derived_values,
+                    &self.project,
+                    &self.params,
+                    &sol.cases,
+                    sol.sweep_parameter.as_deref(),
+                );
+                self.derived_eval_cache = Some((sol.generation, sig, rows));
+            } else {
+                self.derived_eval_cache = None;
+            }
+        }
+        self.derived_eval_cache
+            .as_ref()
+            .map(|(_, _, rows)| rows.clone())
+            .unwrap_or_default()
+    }
+
     fn derived_values_cache_sig(&self) -> Option<u64> {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -3176,31 +3395,7 @@ impl WorkbenchApp {
             "计算选定域/边界的体积或面积平均、积分、最值、法向通量积分（总热功率 W / 总电荷 C / 总电流 A）及点探针，支持参数扫描结果表与 CSV 导出。",
         );
 
-        let cache_sig = self.derived_values_cache_sig();
-        let cache_hit = matches!(
-            (&self.derived_eval_cache, cache_sig, &self.solution),
-            (Some((gen, s, _)), Some(sig), Some(sol))
-                if *gen == sol.generation && *s == sig
-        );
-        if !cache_hit {
-            if let (Some(sig), Some(sol)) = (cache_sig, &self.solution) {
-                let rows = evaluate_derived_values_sweep(
-                    &self.project.results.derived_values,
-                    &self.project,
-                    &self.params,
-                    &sol.cases,
-                    sol.sweep_parameter.as_deref(),
-                );
-                self.derived_eval_cache = Some((sol.generation, sig, rows));
-            } else {
-                self.derived_eval_cache = None;
-            }
-        }
-        let sweep_rows = self
-            .derived_eval_cache
-            .as_ref()
-            .map(|(_, _, rows)| rows.clone())
-            .unwrap_or_default();
+        let sweep_rows = self.ensure_derived_eval_cache();
         let active_idx = self
             .solution
             .as_ref()
