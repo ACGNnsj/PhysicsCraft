@@ -404,6 +404,12 @@ pub struct WorkbenchApp {
     pub show_export: bool,
     pub export_dir: String,
     pub export_log: Vec<String>,
+    pub elmer_mode: crate::sif::ElmerPhysicsMode,
+    pub elmer_transient: bool,
+    pub elmer_dt: String,
+    pub elmer_steps: String,
+    pub elmer_out_interval: String,
+    pub elmer_bdf_order: u32,
 }
 
 impl WorkbenchApp {
@@ -513,6 +519,12 @@ impl WorkbenchApp {
             show_export: false,
             export_dir: "physiccraft_elmer".into(),
             export_log: Vec::new(),
+            elmer_mode: crate::sif::ElmerPhysicsMode::Auto,
+            elmer_transient: false,
+            elmer_dt: "0.1".into(),
+            elmer_steps: "20".into(),
+            elmer_out_interval: "1".into(),
+            elmer_bdf_order: 2,
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -2125,7 +2137,20 @@ impl WorkbenchApp {
         } else {
             std::env::current_dir().unwrap_or_default().join(raw_dir)
         };
-        let sif_path = match crate::sif::write_elmer_case(&self.project, &self.params, &mesh, &abs_dir) {
+        let elmer_options = match self.build_elmer_options() {
+            Ok(opt) => opt,
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("Elmer 配置无效: {e}"));
+                return;
+            }
+        };
+        let sif_path = match crate::sif::write_elmer_case_with_options(
+            &self.project,
+            &self.params,
+            &mesh,
+            &abs_dir,
+            &elmer_options,
+        ) {
             Ok(p) => p,
             Err(e) => {
                 self.push_log(LogLevel::Error, format!("导出 Elmer 案例失败: {e}"));
@@ -2140,6 +2165,7 @@ impl WorkbenchApp {
             mesh,
             features,
             self.project.physics.kind,
+            elmer_options,
             tx,
             cancel.clone(),
         ) {
@@ -2962,6 +2988,38 @@ impl WorkbenchApp {
         self.show_scale = open;
     }
 
+    fn build_elmer_options(&self) -> Result<crate::sif::ElmerExportOptions, String> {
+        let resolved = self.elmer_mode.resolve(self.project.physics.kind);
+        let time = if self.elmer_transient && resolved.supports_transient() {
+            let dt = crate::expr::eval(self.elmer_dt.trim(), &self.params)
+                .map_err(|e| format!("时间步长 Δt 解析失败: {e}"))?;
+            let steps: u32 = self
+                .elmer_steps
+                .trim()
+                .parse()
+                .map_err(|_| "瞬态总步数必须为正整数".to_owned())?;
+            let out_iv: u32 = self
+                .elmer_out_interval
+                .trim()
+                .parse()
+                .map_err(|_| "瞬态输出间隔必须为正整数".to_owned())?;
+            crate::sif::ElmerTimeMode::Transient {
+                timestep_size: dt,
+                timestep_intervals: steps,
+                output_interval: out_iv,
+                bdf_order: self.elmer_bdf_order,
+            }
+        } else {
+            crate::sif::ElmerTimeMode::SteadyState
+        };
+        let opts = crate::sif::ElmerExportOptions {
+            mode: self.elmer_mode,
+            time,
+        };
+        opts.validate(self.project.physics.kind)?;
+        Ok(opts)
+    }
+
     fn ui_export_window(&mut self, ctx: &egui::Context) {
         if !self.show_export {
             return;
@@ -2990,8 +3048,8 @@ impl WorkbenchApp {
                     .inner_margin(egui::Margin::same(14)),
             )
             .show(ctx, |ui| {
-                ui.label(RichText::new("Elmer 固体传热求解器").size(15.0).strong().color(pal.text));
-                ui.label(RichText::new("定义 › 外部求解器 · 写出 case.sif、ELMERSOLVER_STARTINFO 与 mesh/ 原生网格，支持直接后台运行 ElmerSolver、实时残差曲线并回读 ASCII VTU 到 3D 视口").size(11.5).color(pal.text_muted));
+                ui.label(RichText::new("Elmer 多物理场求解器").size(15.0).strong().color(pal.text));
+                ui.label(RichText::new("定义 › 外部求解器 · 写出 case.sif、ELMERSOLVER_STARTINFO 与 mesh/ 原生网格，支持传热、静电场、静电流场与焦耳热多物理场耦合（含稳态/瞬态 BDF 与 Mortar BC）").size(11.5).color(pal.text_muted));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("工作目录").size(12.5).color(pal.text_muted));
@@ -2999,11 +3057,74 @@ impl WorkbenchApp {
                         egui::TextEdit::singleline(&mut self.export_dir)
                             .id_salt("export_dir")
                             .font(egui::FontId::monospace(12.5))
-                            .desired_width(220.0)
+                            .desired_width(240.0)
                             .text_color(pal.text)
                             .background_color(pal.input_bg),
                     );
                 });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("物理场模式").size(12.5).color(pal.text_muted));
+                    egui::ComboBox::from_id_salt("elmer_physics_mode")
+                        .selected_text(self.elmer_mode.label())
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            for m in crate::sif::ElmerPhysicsMode::ALL {
+                                ui.selectable_value(&mut self.elmer_mode, m, m.label());
+                            }
+                        });
+                });
+                let resolved_mode = self.elmer_mode.resolve(self.project.physics.kind);
+                if resolved_mode == crate::sif::ResolvedElmerPhysics::JouleHeating {
+                    ui.label(
+                        RichText::new("焦耳热耦合：同时导出电学边界（接地/固定电势）与热学边界（温度/热通量/对流），使用材料电导率 σ 与热物性。")
+                            .size(11.0)
+                            .color(pal.text_muted),
+                    );
+                }
+                if resolved_mode.supports_transient() {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("时间模式").size(12.5).color(pal.text_muted));
+                        ui.selectable_value(&mut self.elmer_transient, false, "稳态 (Steady state)");
+                        ui.selectable_value(&mut self.elmer_transient, true, "瞬态 (Transient BDF)");
+                    });
+                    if self.elmer_transient {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Δt [s]").size(11.5).color(pal.text_muted));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.elmer_dt)
+                                    .id_salt("elmer_dt")
+                                    .font(egui::FontId::monospace(11.5))
+                                    .desired_width(64.0)
+                                    .text_color(pal.text)
+                                    .background_color(pal.input_bg),
+                            );
+                            ui.label(RichText::new("步数").size(11.5).color(pal.text_muted));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.elmer_steps)
+                                    .id_salt("elmer_steps")
+                                    .font(egui::FontId::monospace(11.5))
+                                    .desired_width(48.0)
+                                    .text_color(pal.text)
+                                    .background_color(pal.input_bg),
+                            );
+                            ui.label(RichText::new("输出间隔").size(11.5).color(pal.text_muted));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.elmer_out_interval)
+                                    .id_salt("elmer_out_iv")
+                                    .font(egui::FontId::monospace(11.5))
+                                    .desired_width(40.0)
+                                    .text_color(pal.text)
+                                    .background_color(pal.input_bg),
+                            );
+                            ui.label(RichText::new("BDF").size(11.5).color(pal.text_muted));
+                            for order in 1..=5 {
+                                ui.selectable_value(&mut self.elmer_bdf_order, order, order.to_string());
+                            }
+                        });
+                    }
+                }
                 if !has_mesh {
                     ui.add_space(4.0);
                     ui.label(RichText::new("当前没有网格：请先生成网格再导出或求解。").size(11.5).color(pal.error));
@@ -3059,7 +3180,15 @@ impl WorkbenchApp {
             match &self.mesh {
                 Some(mesh) => {
                     let out = std::path::Path::new(&dir);
-                    match crate::sif::write_elmer_case(&self.project, &self.params, mesh, out) {
+                    match self.build_elmer_options().and_then(|opts| {
+                        crate::sif::write_elmer_case_with_options(
+                            &self.project,
+                            &self.params,
+                            mesh,
+                            out,
+                            &opts,
+                        )
+                    }) {
                         Ok(sif) => {
                             let mut lines = vec![format!("已写出 {}", sif.display())];
                             for f in [
