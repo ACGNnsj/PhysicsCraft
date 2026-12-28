@@ -268,7 +268,8 @@ fn norm(a: &[f64]) -> f64 {
     scale * sum_sq.sqrt()
 }
 
-fn solve_cg(
+#[allow(clippy::too_many_arguments)]
+fn solve_cg_with_precond(
     a: &Csr,
     rhs: &[f64],
     is_dir: &[bool],
@@ -277,6 +278,8 @@ fn solve_cg(
     max_iter: u32,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
+    mut apply_precond: impl FnMut(&[f64], &mut [f64]),
+    strict_converge: bool,
 ) -> Result<(Vec<f64>, Vec<ConvergencePoint>, bool), String> {
     let n = a.n;
     let mut x = vec![0.0f64; n];
@@ -295,11 +298,8 @@ fn solve_cg(
         progress(0, 0.0, 0.0);
         return Ok((x, conv, true));
     }
-    let inv_diag: Vec<f64> = a.diag_values().into_iter().map(|d| 1.0 / d).collect();
     let mut z = vec![0.0f64; n];
-    for i in 0..n {
-        z[i] = inv_diag[i] * r[i];
-    }
+    apply_precond(&r, &mut z);
     let mut p = z.clone();
     let mut rz = dot(&r, &z);
     let mut ap = vec![0.0f64; n];
@@ -333,9 +333,7 @@ fn solve_cg(
             converged = true;
             break;
         }
-        for i in 0..n {
-            z[i] = inv_diag[i] * r[i];
-        }
+        apply_precond(&r, &mut z);
         let rz_new = dot(&r, &z);
         if !rz_new.is_finite() || rz_new.abs() < 1e-300 {
             if rel <= tol * 10.0 {
@@ -349,8 +347,42 @@ fn solve_cg(
         }
         rz = rz_new;
     }
-    let _ = last_rel;
+    if strict_converge && !converged && last_rel > tol * 1e4 {
+        return Err(format!(
+            "固体力学求解未收敛（最终相对残差 {last_rel:.3e}，最大迭代 {max_iter} 步），请检查刚体约束或提高最大迭代次数"
+        ));
+    }
     Ok((x, conv, converged))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_cg(
+    a: &Csr,
+    rhs: &[f64],
+    is_dir: &[bool],
+    dir_value: &[f64],
+    tol: f64,
+    max_iter: u32,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(Vec<f64>, Vec<ConvergencePoint>, bool), String> {
+    let inv_diag: Vec<f64> = a.diag_values().into_iter().map(|d| 1.0 / d).collect();
+    solve_cg_with_precond(
+        a,
+        rhs,
+        is_dir,
+        dir_value,
+        tol,
+        max_iter,
+        cancel,
+        progress,
+        |r, z| {
+            for i in 0..r.len() {
+                z[i] = inv_diag[i] * r[i];
+            }
+        },
+        false,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2327,81 +2359,19 @@ fn solve_cg_block3(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(Vec<f64>, Vec<ConvergencePoint>, bool), String> {
-    let n = a.n;
-    let num_nodes = n / 3;
-    let mut x = vec![0.0f64; n];
-    let mut r = vec![0.0f64; n];
-    for i in 0..n {
-        if is_dir[i] {
-            x[i] = dir_value[i];
-            r[i] = 0.0;
-        } else {
-            r[i] = rhs[i];
-        }
-    }
-    let b_norm = norm(&r);
-    if b_norm < 1e-300 {
-        let conv = vec![ConvergencePoint { iter: 0, residual: 0.0, rel_residual: 0.0 }];
-        progress(0, 0.0, 0.0);
-        return Ok((x, conv, true));
-    }
-    let inv_blocks = extract_block3_inv(a, num_nodes);
-    let mut z = vec![0.0f64; n];
-    apply_block3_precond(&inv_blocks, &r, &mut z);
-    let mut p = z.clone();
-    let mut rz = dot(&r, &z);
-    let mut ap = vec![0.0f64; n];
-    let mut conv = Vec::with_capacity(max_iter as usize + 1);
-    conv.push(ConvergencePoint { iter: 0, residual: b_norm, rel_residual: 1.0 });
-    progress(0, b_norm, 1.0);
-    let mut converged = false;
-    let mut last_rel = 1.0f64;
-
-    for iter in 1..=max_iter as usize {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(CANCELLED_MSG.to_owned());
-        }
-        a.matvec(&p, &mut ap);
-        let pap = dot(&p, &ap);
-        if !(pap > 0.0) || !pap.is_finite() {
-            return Err(format!(
-                "固体力学共轭梯度法在第 {iter} 步遇到非正定方向（p·Ap = {pap:.3e}），请检查约束是否消除刚体位移"
-            ));
-        }
-        let alpha = rz / pap;
-        for i in 0..n {
-            x[i] += alpha * p[i];
-            r[i] -= alpha * ap[i];
-        }
-        let r_norm = norm(&r);
-        let rel = r_norm / b_norm;
-        last_rel = rel;
-        conv.push(ConvergencePoint { iter, residual: r_norm, rel_residual: rel });
-        progress(iter, r_norm, rel);
-        if rel <= tol {
-            converged = true;
-            break;
-        }
-        apply_block3_precond(&inv_blocks, &r, &mut z);
-        let rz_new = dot(&r, &z);
-        if !rz_new.is_finite() || rz_new.abs() < 1e-300 {
-            if rel <= tol * 10.0 {
-                converged = true;
-            }
-            break;
-        }
-        let beta = rz_new / rz;
-        for i in 0..n {
-            p[i] = z[i] + beta * p[i];
-        }
-        rz = rz_new;
-    }
-    if !converged && last_rel > tol * 1e4 {
-        return Err(format!(
-            "固体力学求解未收敛（最终相对残差 {last_rel:.3e}，最大迭代 {max_iter} 步），请检查刚体约束或提高最大迭代次数"
-        ));
-    }
-    Ok((x, conv, converged))
+    let inv_blocks = extract_block3_inv(a, a.n / 3);
+    solve_cg_with_precond(
+        a,
+        rhs,
+        is_dir,
+        dir_value,
+        tol,
+        max_iter,
+        cancel,
+        progress,
+        |r, z| apply_block3_precond(&inv_blocks, r, z),
+        true,
+    )
 }
 
 fn compute_solid_von_mises(

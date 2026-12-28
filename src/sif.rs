@@ -1670,63 +1670,20 @@ fn emit_sif_solvers(s: &mut String, resolved: ResolvedElmerPhysics, has_mortar: 
     s.push_str(&format!(
         "Solver {result_solver_id}\n  Exec Solver = After Saving\n  Equation = ResultOutput\n  Procedure = \"ResultOutputSolve\" \"ResultOutputSolver\"\n  Output File Name = case\n  Output Format = Vtu\n  Ascii Output = Logical True\n  Binary Output = Logical False\n  Single Precision = Logical False\nEnd\n\n"
     ));
-    match resolved {
-        ResolvedElmerPhysics::HeatTransfer => {
-            emit_linear_solver_block(s, 1, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, "", has_mortar);
-        }
-        ResolvedElmerPhysics::Electrostatics => {
-            emit_linear_solver_block(
-                s,
-                1,
-                "Electrostatics",
-                "StatElecSolve",
-                "StatElecSolver",
-                "Potential",
-                1,
-                "  Calculate Electric Field = Logical True\n  Calculate Electric Flux = Logical True\n  Calculate Electric Energy = Logical True\n",
-                has_mortar,
-            );
-        }
-        ResolvedElmerPhysics::ElectricCurrents => {
-            emit_linear_solver_block(
-                s,
-                1,
-                "Static Current",
-                "StatCurrentSolve",
-                "StatCurrentSolver",
-                "Potential",
-                1,
-                "  Calculate Volume Current = Logical True\n  Calculate Joule Heating = Logical True\n",
-                has_mortar,
-            );
-        }
-        ResolvedElmerPhysics::JouleHeating => {
-            emit_linear_solver_block(
-                s,
-                1,
-                "Static Current",
-                "StatCurrentSolve",
-                "StatCurrentSolver",
-                "Potential",
-                1,
-                "  Calculate Volume Current = Logical True\n  Calculate Joule Heating = Logical True\n",
-                has_mortar,
-            );
-            emit_linear_solver_block(s, 2, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, "", has_mortar);
-        }
-        ResolvedElmerPhysics::SolidMechanics => {
-            emit_linear_solver_block(
-                s,
-                1,
-                "Linear elasticity",
-                "StressSolve",
-                "StressSolver",
-                "-dofs 3 Displacement",
-                3,
-                "  Calculate Stresses = Logical True\n",
-                has_mortar,
-            );
-        }
+    let es_extra = "  Calculate Electric Field = Logical True\n  Calculate Electric Flux = Logical True\n  Calculate Electric Energy = Logical True\n";
+    let ec_extra = "  Calculate Volume Current = Logical True\n  Calculate Joule Heating = Logical True\n";
+    let specs: &[(u32, &str, &str, &str, &str, u8, &str)] = match resolved {
+        ResolvedElmerPhysics::HeatTransfer => &[(1, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, "")],
+        ResolvedElmerPhysics::Electrostatics => &[(1, "Electrostatics", "StatElecSolve", "StatElecSolver", "Potential", 1, es_extra)],
+        ResolvedElmerPhysics::ElectricCurrents => &[(1, "Static Current", "StatCurrentSolve", "StatCurrentSolver", "Potential", 1, ec_extra)],
+        ResolvedElmerPhysics::JouleHeating => &[
+            (1, "Static Current", "StatCurrentSolve", "StatCurrentSolver", "Potential", 1, ec_extra),
+            (2, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, ""),
+        ],
+        ResolvedElmerPhysics::SolidMechanics => &[(1, "Linear elasticity", "StressSolve", "StressSolver", "-dofs 3 Displacement", 3, "  Calculate Stresses = Logical True\n")],
+    };
+    for &(id, eq, module, proc_name, var, dofs, extra) in specs {
+        emit_linear_solver_block(s, id, eq, module, proc_name, var, dofs, extra, has_mortar);
     }
 }
 
