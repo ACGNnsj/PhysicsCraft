@@ -422,6 +422,14 @@ impl GeometryFeature {
 // Materials
 // ---------------------------------------------------------------------------
 
+fn default_youngs_modulus() -> String {
+    "7.0e10".to_owned()
+}
+
+fn default_poisson_ratio() -> String {
+    "0.33".to_owned()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MaterialDef {
     pub name: String,
@@ -435,6 +443,12 @@ pub struct MaterialDef {
     pub eps_r: String,
     /// Electrical conductivity [S/m].
     pub sigma: String,
+    /// Young's modulus E [Pa].
+    #[serde(default = "default_youngs_modulus")]
+    pub youngs_modulus: String,
+    /// Poisson's ratio ν [-].
+    #[serde(default = "default_poisson_ratio")]
+    pub poisson_ratio: String,
     #[serde(default)]
     pub note: String,
 }
@@ -456,69 +470,36 @@ impl MaterialDef {
             cp: cp.to_owned(),
             eps_r: eps_r.to_owned(),
             sigma: sigma.to_owned(),
+            youngs_modulus: default_youngs_modulus(),
+            poisson_ratio: default_poisson_ratio(),
             note: note.to_owned(),
         }
+    }
+
+    pub fn with_elasticity(mut self, youngs_modulus: &str, poisson_ratio: &str) -> Self {
+        self.youngs_modulus = youngs_modulus.to_owned();
+        self.poisson_ratio = poisson_ratio.to_owned();
+        self
     }
 }
 
 /// Built-in material library (also copied into new projects).
 pub fn builtin_materials() -> Vec<MaterialDef> {
-    vec![
-        MaterialDef::new(
-            "铜",
-            "400",
-            "8960",
-            "385",
-            "1.0",
-            "5.96e7",
-            "高导热、高导电金属，常用于散热与电极",
-        ),
-        MaterialDef::new(
-            "铝",
-            "k_al",
-            "2700",
-            "900",
-            "1.0",
-            "3.77e7",
-            "轻质散热结构常用材料",
-        ),
-        MaterialDef::new(
-            "水",
-            "0.60",
-            "998",
-            "4182",
-            "80.1",
-            "5.5e-6",
-            "高比热、高相对介电常数液体",
-        ),
-        MaterialDef::new(
-            "空气",
-            "0.026",
-            "1.204",
-            "1005",
-            "1.0006",
-            "1e-12",
-            "自然对流与绝缘环境介质",
-        ),
-        MaterialDef::new(
-            "硅",
-            "148",
-            "2330",
-            "712",
-            "11.7",
-            "1e-12",
-            "半导体芯片衬底材料",
-        ),
-        MaterialDef::new(
-            "玻璃",
-            "1.05",
-            "2500",
-            "840",
-            "4.5",
-            "1e-14",
-            "常见绝缘与封装材料",
-        ),
-    ]
+    const SPECS: &[(&str, &str, &str, &str, &str, &str, &str, &str, &str)] = &[
+        ("铜", "400", "8960", "385", "1.0", "5.96e7", "1.1e11", "0.34", "高导热、高导电金属，常用于散热与电极"),
+        ("铝", "k_al", "2700", "900", "1.0", "3.77e7", "7.0e10", "0.33", "轻质散热结构常用材料"),
+        ("水", "0.60", "998", "4182", "80.1", "5.5e-6", "2.2e9", "0.49", "高比热、高相对介电常数液体"),
+        ("空气", "0.026", "1.204", "1005", "1.0006", "1e-12", "1.4e5", "0.0", "自然对流与绝缘环境介质"),
+        ("硅", "148", "2330", "712", "11.7", "1e-12", "1.7e11", "0.28", "半导体芯片衬底材料"),
+        ("玻璃", "1.05", "2500", "840", "4.5", "1e-14", "7.0e10", "0.22", "常见绝缘与封装材料"),
+        ("结构钢", "44.5", "7850", "475", "1.0", "4.03e6", "2.0e11", "0.30", "常用承力结构金属材料"),
+    ];
+    SPECS
+        .iter()
+        .map(|&(name, k, rho, cp, eps_r, sigma, e, nu, desc)| {
+            MaterialDef::new(name, k, rho, cp, eps_r, sigma, desc).with_elasticity(e, nu)
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -531,6 +512,7 @@ pub enum PhysicsKind {
     Electrostatics,
     ElectricCurrents,
     JouleHeating,
+    SolidMechanics,
 }
 
 impl PhysicsKind {
@@ -540,6 +522,7 @@ impl PhysicsKind {
             PhysicsKind::Electrostatics => "静电场",
             PhysicsKind::ElectricCurrents => "静电流场",
             PhysicsKind::JouleHeating => "焦耳热（电热耦合）",
+            PhysicsKind::SolidMechanics => "固体力学（线弹性）",
         }
     }
 
@@ -549,6 +532,7 @@ impl PhysicsKind {
             PhysicsKind::Electrostatics => "静电场",
             PhysicsKind::ElectricCurrents => "静电流场",
             PhysicsKind::JouleHeating => "焦耳热",
+            PhysicsKind::SolidMechanics => "固体力学",
         }
     }
 
@@ -556,6 +540,7 @@ impl PhysicsKind {
         match self {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "温度",
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "电势",
+            PhysicsKind::SolidMechanics => "位移模长",
         }
     }
 
@@ -563,6 +548,7 @@ impl PhysicsKind {
         match self {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "T",
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "V",
+            PhysicsKind::SolidMechanics => "|u|",
         }
     }
 
@@ -570,6 +556,7 @@ impl PhysicsKind {
         match self {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "K",
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "V",
+            PhysicsKind::SolidMechanics => "m",
         }
     }
 
@@ -578,6 +565,7 @@ impl PhysicsKind {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "W",
             PhysicsKind::Electrostatics => "C",
             PhysicsKind::ElectricCurrents => "A",
+            PhysicsKind::SolidMechanics => "N",
         }
     }
 
@@ -587,6 +575,7 @@ impl PhysicsKind {
             PhysicsKind::Electrostatics => "体电荷密度 ρ [C/m³]",
             PhysicsKind::ElectricCurrents => "体电流源 Qj [A/m³]",
             PhysicsKind::JouleHeating => "附加体热源 Q [W/m³]",
+            PhysicsKind::SolidMechanics => "体积力 f [N/m³] (fx, fy, fz)",
         }
     }
 
@@ -596,6 +585,7 @@ impl PhysicsKind {
             PhysicsKind::Electrostatics => "相对介电常数 εr [-]",
             PhysicsKind::ElectricCurrents => "电导率 σ [S/m]",
             PhysicsKind::JouleHeating => "导热系数 k 与电导率 σ",
+            PhysicsKind::SolidMechanics => "杨氏模量 E [Pa] 与泊松比 ν [-]",
         }
     }
 }
@@ -735,6 +725,50 @@ pub struct CurrentPhysics {
     pub boundaries: Vec<CurrentBc>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SolidBcKind {
+    FixedConstraint,
+    PrescribedDisplacement,
+    BoundaryLoad,
+    Roller,
+}
+
+impl SolidBcKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SolidBcKind::FixedConstraint => "固定约束 (u = 0)",
+            SolidBcKind::PrescribedDisplacement => "指定位移 (u = u0)",
+            SolidBcKind::BoundaryLoad => "边界载荷 (t [N/m²])",
+            SolidBcKind::Roller => "辊支承 (u·n = 0)",
+        }
+    }
+}
+
+fn default_dof_mask() -> [bool; 3] {
+    [true, true, true]
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SolidBc {
+    pub id: u32,
+    pub boundary: u32,
+    pub kind: SolidBcKind,
+    /// Prescribed displacement [m] or surface traction [N/m²] along (x, y, z).
+    #[serde(default = "default_point_expr")]
+    pub values: [String; 3],
+    /// Component mask for `PrescribedDisplacement` (true = constrained).
+    #[serde(default = "default_dof_mask")]
+    pub mask: [bool; 3],
+    #[serde(default)]
+    pub selection: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SolidPhysics {
+    pub domain_sources: Vec<DomainCondition>,
+    pub boundaries: Vec<SolidBc>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PhysicsConfig {
     pub kind: PhysicsKind,
@@ -742,6 +776,8 @@ pub struct PhysicsConfig {
     pub electro: ElectroPhysics,
     #[serde(default)]
     pub current: CurrentPhysics,
+    #[serde(default)]
+    pub solid: SolidPhysics,
 }
 
 // ---------------------------------------------------------------------------
@@ -1099,6 +1135,10 @@ pub enum PlotQuantity {
     ElectricPotential,
     GradientMagnitude,
     FluxMagnitude,
+    VonMisesStress,
+    DisplacementX,
+    DisplacementY,
+    DisplacementZ,
 }
 
 impl PlotQuantity {
@@ -1106,12 +1146,19 @@ impl PlotQuantity {
         match (self, physics) {
             (PlotQuantity::Primary, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) => "温度 T [K]",
             (PlotQuantity::Primary, PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents) => "电势 V [V]",
+            (PlotQuantity::Primary, PhysicsKind::SolidMechanics) => "位移模长 |u| [m]",
             (PlotQuantity::ElectricPotential, _) => "电势 V [V]",
             (PlotQuantity::GradientMagnitude, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) => "温度梯度模长 |∇T| [K/m]",
             (PlotQuantity::GradientMagnitude, PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents) => "电场强度模长 |E| [V/m]",
+            (PlotQuantity::GradientMagnitude, PhysicsKind::SolidMechanics) => "位移梯度模长 |∇|u|| [-]",
             (PlotQuantity::FluxMagnitude, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) => "热通量模长 |q| [W/m²]",
             (PlotQuantity::FluxMagnitude, PhysicsKind::Electrostatics) => "电位移模长 |D| [C/m²]",
             (PlotQuantity::FluxMagnitude, PhysicsKind::ElectricCurrents) => "电流密度模长 |J| [A/m²]",
+            (PlotQuantity::FluxMagnitude, PhysicsKind::SolidMechanics) => "位移模长 |u| [m]",
+            (PlotQuantity::VonMisesStress, _) => "von Mises 应力 σ_vM [Pa]",
+            (PlotQuantity::DisplacementX, _) => "X 向位移 u_x [m]",
+            (PlotQuantity::DisplacementY, _) => "Y 向位移 u_y [m]",
+            (PlotQuantity::DisplacementZ, _) => "Z 向位移 u_z [m]",
         }
     }
 
@@ -1122,6 +1169,13 @@ impl PlotQuantity {
                 PlotQuantity::ElectricPotential,
                 PlotQuantity::GradientMagnitude,
                 PlotQuantity::FluxMagnitude,
+            ],
+            PhysicsKind::SolidMechanics => &[
+                PlotQuantity::Primary,
+                PlotQuantity::VonMisesStress,
+                PlotQuantity::DisplacementX,
+                PlotQuantity::DisplacementY,
+                PlotQuantity::DisplacementZ,
             ],
             _ => &[
                 PlotQuantity::Primary,
@@ -1138,6 +1192,18 @@ fn default_arrow_scale() -> f32 {
 
 fn default_arrow_max_count() -> usize {
     900
+}
+
+fn default_iso_levels() -> usize {
+    6
+}
+
+fn default_streamline_count() -> usize {
+    24
+}
+
+fn default_streamline_steps() -> usize {
+    120
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1176,6 +1242,30 @@ pub struct ResultsConfig {
     pub arrow_scale: f32,
     #[serde(default = "default_arrow_max_count")]
     pub arrow_max_count: usize,
+    /// Enable 3D deformed mesh display for SolidMechanics results.
+    #[serde(default = "default_true")]
+    pub deform_enabled: bool,
+    /// Deformation scale factor (<= 0.0 means automatic scaling to ~12% of bbox diagonal).
+    #[serde(default)]
+    pub deform_scale: f32,
+    /// Show undeformed wireframe outline alongside deformed mesh.
+    #[serde(default = "default_true")]
+    pub deform_show_undeformed: bool,
+    /// Enable 3D isosurface rendering (Marching Tetrahedra).
+    #[serde(default)]
+    pub isosurface_enabled: bool,
+    /// Number of auto-spaced isosurface levels.
+    #[serde(default = "default_iso_levels")]
+    pub isosurface_levels: usize,
+    /// Enable 3D RK4 streamline overlay.
+    #[serde(default)]
+    pub streamline_enabled: bool,
+    /// Maximum number of 3D streamlines seeded in the volume.
+    #[serde(default = "default_streamline_count")]
+    pub streamline_count: usize,
+    /// Maximum RK4 integration steps per direction.
+    #[serde(default = "default_streamline_steps")]
+    pub streamline_max_steps: usize,
 }
 
 impl ResultsConfig {
@@ -1845,6 +1935,10 @@ impl Project {
                     domain_sources: vec![DomainCondition { domain: 0, expression: "0".into() }],
                     boundaries: vec![],
                 },
+                solid: SolidPhysics {
+                    domain_sources: vec![DomainCondition { domain: 0, expression: "0, 0, 0".into() }],
+                    boundaries: vec![],
+                },
             },
             mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true },
             study: StudyConfig {
@@ -1879,6 +1973,14 @@ impl Project {
                 vector_overlay: false,
                 arrow_scale: default_arrow_scale(),
                 arrow_max_count: default_arrow_max_count(),
+                deform_enabled: true,
+                deform_scale: 0.0,
+                deform_show_undeformed: true,
+                isosurface_enabled: false,
+                isosurface_levels: default_iso_levels(),
+                streamline_enabled: false,
+                streamline_count: default_streamline_count(),
+                streamline_max_steps: default_streamline_steps(),
             },
             external: ExternalConfig {
                 command: String::new(),
@@ -1958,6 +2060,10 @@ impl Project {
                     domain_sources: vec![DomainCondition { domain: 0, expression: "0".into() }],
                     boundaries: vec![],
                 },
+                solid: SolidPhysics {
+                    domain_sources: vec![DomainCondition { domain: 0, expression: "0, 0, 0".into() }],
+                    boundaries: vec![],
+                },
             },
             mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true },
             study: StudyConfig {
@@ -1992,6 +2098,14 @@ impl Project {
                 vector_overlay: false,
                 arrow_scale: default_arrow_scale(),
                 arrow_max_count: default_arrow_max_count(),
+                deform_enabled: true,
+                deform_scale: 0.0,
+                deform_show_undeformed: true,
+                isosurface_enabled: false,
+                isosurface_levels: default_iso_levels(),
+                streamline_enabled: false,
+                streamline_count: default_streamline_count(),
+                streamline_max_steps: default_streamline_steps(),
             },
             external: ExternalConfig {
                 command: String::new(),
@@ -2012,6 +2126,9 @@ impl Project {
             max_id = max_id.max(b.id);
         }
         for b in &self.physics.current.boundaries {
+            max_id = max_id.max(b.id);
+        }
+        for b in &self.physics.solid.boundaries {
             max_id = max_id.max(b.id);
         }
         max_id + 1
@@ -2072,6 +2189,25 @@ impl Project {
                 selection: None,
             });
         }
+        // Solid Mechanics: fixed constraint on -X, downward traction on +X (cantilever default).
+        let id_fix = self.next_bc_id();
+        self.physics.solid.boundaries.push(SolidBc {
+            id: id_fix,
+            boundary: base + 1,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        });
+        let id_load = self.next_bc_id();
+        self.physics.solid.boundaries.push(SolidBc {
+            id: id_load,
+            boundary: base + 2,
+            kind: SolidBcKind::BoundaryLoad,
+            values: ["0".into(), "0".into(), "-1e6".into()],
+            mask: [true, true, true],
+            selection: None,
+        });
         self.ensure_domain_conditions(domain + 1);
     }
 
@@ -2086,10 +2222,14 @@ impl Project {
             if !self.physics.current.domain_sources.iter().any(|c| c.domain == d) {
                 self.physics.current.domain_sources.push(DomainCondition { domain: d, expression: "0".into() });
             }
+            if !self.physics.solid.domain_sources.iter().any(|c| c.domain == d) {
+                self.physics.solid.domain_sources.push(DomainCondition { domain: d, expression: "0, 0, 0".into() });
+            }
         }
         self.physics.heat.domain_sources.retain(|c| c.domain < domains);
         self.physics.electro.domain_sources.retain(|c| c.domain < domains);
         self.physics.current.domain_sources.retain(|c| c.domain < domains);
+        self.physics.solid.domain_sources.retain(|c| c.domain < domains);
     }
 
     /// Remove boundary conditions and domain conditions belonging to a removed
@@ -2112,6 +2252,12 @@ impl Project {
         }
         self.physics.current.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
         for b in &mut self.physics.current.boundaries {
+            if b.boundary > hi {
+                b.boundary -= 6;
+            }
+        }
+        self.physics.solid.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        for b in &mut self.physics.solid.boundaries {
             if b.boundary > hi {
                 b.boundary -= 6;
             }
@@ -2142,6 +2288,7 @@ impl Project {
             &mut self.physics.heat.domain_sources,
             &mut self.physics.electro.domain_sources,
             &mut self.physics.current.domain_sources,
+            &mut self.physics.solid.domain_sources,
         ] {
             conds.retain(|c| c.domain != removed);
             for c in conds.iter_mut() {
@@ -2232,11 +2379,12 @@ impl Project {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => &self.physics.heat.domain_sources,
             PhysicsKind::Electrostatics => &self.physics.electro.domain_sources,
             PhysicsKind::ElectricCurrents => &self.physics.current.domain_sources,
+            PhysicsKind::SolidMechanics => &self.physics.solid.domain_sources,
         };
         list.iter()
             .find(|c| c.domain == domain)
             .map(|c| c.expression.as_str())
-            .unwrap_or("0")
+            .unwrap_or(if physics == PhysicsKind::SolidMechanics { "0, 0, 0" } else { "0" })
     }
 
     pub fn set_domain_condition(&mut self, physics: PhysicsKind, domain: usize, expr: String) {
@@ -2244,6 +2392,7 @@ impl Project {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => &mut self.physics.heat.domain_sources,
             PhysicsKind::Electrostatics => &mut self.physics.electro.domain_sources,
             PhysicsKind::ElectricCurrents => &mut self.physics.current.domain_sources,
+            PhysicsKind::SolidMechanics => &mut self.physics.solid.domain_sources,
         };
         if let Some(c) = list.iter_mut().find(|c| c.domain == domain) {
             c.expression = expr;

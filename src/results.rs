@@ -832,6 +832,7 @@ fn parse_material_diffusivities(
                 PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => &mat.k,
                 PhysicsKind::Electrostatics => &mat.eps_r,
                 PhysicsKind::ElectricCurrents => &mat.sigma,
+                PhysicsKind::SolidMechanics => &mat.youngs_modulus,
             };
             expr::parse(expr_str.trim())
                 .map(|ast| (mat.name.clone(), ast))
@@ -865,7 +866,10 @@ fn eval_material_diffusivity_at(
         return Err(format!("材料 '{mat_name}' 物性必须为正有限数值（当前 {val}）"));
     }
     Ok(match physics {
-        PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ElectricCurrents => val,
+        PhysicsKind::HeatTransfer
+        | PhysicsKind::JouleHeating
+        | PhysicsKind::ElectricCurrents
+        | PhysicsKind::SolidMechanics => val,
         PhysicsKind::Electrostatics => EPS0 * val,
     })
 }
@@ -1125,6 +1129,7 @@ fn exposed_triangle_contribution(
 type DerivedEvalTuple = (Option<f64>, Option<f64>, Option<String>);
 
 struct DerivedFluxContext<'a> {
+    project: &'a Project,
     face_parent: &'a HashMap<[u32; 3], usize>,
     face_normals: &'a [Option<DVec3>],
     internal_overlaps: &'a [Vec<Vec<DVec3>>],
@@ -1269,6 +1274,14 @@ fn eval_derived_surface_flux(
     }
     let mesh = case.mesh.as_ref();
     let values = &case.result.values;
+    let solid_mats = if case.physics == PhysicsKind::SolidMechanics {
+        match crate::fem::parse_solid_materials(ctx.project) {
+            Ok(m) => Some(m),
+            Err(e) => return (None, None, Some(e)),
+        }
+    } else {
+        None
+    };
     let mut area_sum = 0.0f64;
     let mut flux_sum = 0.0f64;
     let mut count = 0usize;
@@ -1301,6 +1314,39 @@ fn eval_derived_surface_flux(
         else {
             continue;
         };
+        if let Some(mat_exprs) = solid_mats.as_deref() {
+            let Some(disp) = case.result.displacement.as_deref() else {
+                return (None, None, Some("缺少节点位移矢量场，无法计算面法向合力".to_owned()));
+            };
+            let tet = mesh.tets[ti];
+            let centroid = (mesh.node_vec(tet[0])
+                + mesh.node_vec(tet[1])
+                + mesh.node_vec(tet[2])
+                + mesh.node_vec(tet[3]))
+                * 0.25;
+            let d_mat = match crate::fem::eval_tet_elasticity(
+                mesh,
+                &case.features,
+                mat_exprs,
+                params,
+                ti,
+                centroid,
+            ) {
+                Ok((_, d)) => d,
+                Err(e) => return (None, None, Some(e)),
+            };
+            let Some((_, s)) = crate::fem::tet_stress_voigt(mesh, disp, tet, &d_mat) else {
+                continue;
+            };
+            let (nx, ny, nz) = (outward.x, outward.y, outward.z);
+            let tx = s[0] * nx + s[3] * ny + s[5] * nz;
+            let ty = s[3] * nx + s[1] * ny + s[4] * nz;
+            let tz = s[5] * nx + s[4] * ny + s[2] * nz;
+            flux_sum += (tx * nx + ty * ny + tz * nz) * area;
+            area_sum += area;
+            count += 1;
+            continue;
+        }
         let Some((centroid, _vol, grad_u)) = tet_grad_vol_centroid(mesh, values, mesh.tets[ti]) else {
             continue;
         };
@@ -1388,6 +1434,7 @@ pub fn evaluate_derived_values(
     };
 
     let flux_ctx = DerivedFluxContext {
+        project,
         face_parent: &face_parent,
         face_normals: &face_normals,
         internal_overlaps: &internal_overlaps,
@@ -1581,11 +1628,13 @@ fn derived_quantity_meta(physics: PhysicsKind, needs_flux: bool) -> (&'static st
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => ("热通量模 |q|", "W/m²"),
             PhysicsKind::Electrostatics => ("电位移模 |D|", "C/m²"),
             PhysicsKind::ElectricCurrents => ("电流密度模 |J|", "A/m²"),
+            PhysicsKind::SolidMechanics => ("位移模长 |u|", "m"),
         }
     } else {
         match physics {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => ("温度梯度模 |∇T|", "K/m"),
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => ("电场强度模 |E|", "V/m"),
+            PhysicsKind::SolidMechanics => ("位移梯度模 |∇|u||", "-"),
         }
     }
 }
@@ -1676,6 +1725,28 @@ pub fn compute_plot_nodal_values(
         }
         PlotQuantity::GradientMagnitude => compute_gradient_or_flux_nodal(case, project, params, false),
         PlotQuantity::FluxMagnitude => compute_gradient_or_flux_nodal(case, project, params, true),
+        PlotQuantity::VonMisesStress => {
+            if let Some(vm) = &case.result.von_mises {
+                if vm.len() == mesh.nodes.len() {
+                    return Ok((vm.as_ref().clone(), "von Mises 应力 σ_vM".to_owned(), "Pa".to_owned()));
+                }
+            }
+            Err("当前工况无 von Mises 应力场（仅固体力学求解包含）".to_owned())
+        }
+        PlotQuantity::DisplacementX | PlotQuantity::DisplacementY | PlotQuantity::DisplacementZ => {
+            let (axis, lbl) = match qty {
+                PlotQuantity::DisplacementX => (0usize, "位移 u_x"),
+                PlotQuantity::DisplacementY => (1usize, "位移 u_y"),
+                _ => (2usize, "位移 u_z"),
+            };
+            if let Some(disp) = &case.result.displacement {
+                if disp.len() == mesh.nodes.len() {
+                    let vals = disp.iter().map(|u| u[axis]).collect();
+                    return Ok((vals, lbl.to_owned(), "m".to_owned()));
+                }
+            }
+            Err("当前工况无 3D 位移矢量场（仅固体力学求解包含）".to_owned())
+        }
     }
 }
 
@@ -1713,6 +1784,11 @@ pub fn build_vector_arrows(
     if values.len() != mesh.nodes.len() || mesh.tets.is_empty() {
         return Ok(Vec::new());
     }
+    if case.physics == PhysicsKind::SolidMechanics {
+        if let Some(disp) = &case.result.displacement {
+            return Ok(build_displacement_arrows(mesh, disp, scale, max_arrows));
+        }
+    }
     check_external_multi_domain_flux(
         case,
         "外部求解器返回的替换网格未保留多域材料映射，无法生成多域通量矢量箭头",
@@ -1748,6 +1824,631 @@ pub fn build_vector_arrows(
     let mut segs = Vec::with_capacity(samples.len() * 3);
     for (centroid, flux) in samples {
         append_arrow_segments(&mut segs, centroid, flux, max_mag, base_len);
+    }
+    Ok(segs)
+}
+
+
+fn build_displacement_arrows(
+    mesh: &MeshData,
+    disp: &[[f64; 3]],
+    scale: f32,
+    max_arrows: usize,
+) -> Vec<([f32; 3], [f32; 3])> {
+    if disp.len() != mesh.nodes.len() {
+        return Vec::new();
+    }
+    let max_count = max_arrows.clamp(16, 4000);
+    let stride = mesh.nodes.len().div_ceil(max_count).max(1);
+    let mut samples: Vec<(DVec3, DVec3)> = Vec::with_capacity(max_count.min(mesh.nodes.len()));
+    let mut max_mag = 0.0f64;
+    for (i, &u) in disp.iter().enumerate().step_by(stride) {
+        if samples.len() >= max_count {
+            break;
+        }
+        let v = DVec3::new(u[0], u[1], u[2]);
+        let mag = v.length();
+        if !mag.is_finite() || mag <= 1e-30 {
+            continue;
+        }
+        max_mag = max_mag.max(mag);
+        samples.push((mesh.node_vec(i as u32), v));
+    }
+    let diag = mesh.bbox.extents().length() as f32;
+    if max_mag <= 1e-30 || samples.is_empty() || !diag.is_finite() || diag <= 0.0 {
+        return Vec::new();
+    }
+    let base_len = diag * 0.055 * scale.clamp(0.1, 5.0);
+    let mut segs = Vec::with_capacity(samples.len() * 3);
+    for (pt, v) in samples {
+        append_arrow_segments(&mut segs, pt, v, max_mag, base_len);
+    }
+    segs
+}
+
+// ---------------------------------------------------------------------------
+// 3D Deformed Shape / Contour Plot
+// ---------------------------------------------------------------------------
+
+/// Compute automatic deformation magnification so max displacement is ~12% of bbox diagonal.
+pub fn compute_auto_deform_scale(mesh: &MeshData, disp: &[[f64; 3]]) -> f32 {
+    let diag = mesh.bbox.extents().length();
+    if !diag.is_finite() || diag <= 1e-12 {
+        return 1.0;
+    }
+    let max_u = disp
+        .iter()
+        .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+        .filter(|v| v.is_finite())
+        .fold(0.0f64, f64::max);
+    if max_u <= 1e-18 {
+        1.0
+    } else {
+        ((0.12 * diag) / max_u) as f32
+    }
+}
+
+/// Effective deformation scale (uses auto-scale when `requested <= 0.0`).
+pub fn resolve_deform_scale(mesh: &MeshData, disp: &[[f64; 3]], requested: f32) -> f32 {
+    if requested > 0.0 && requested.is_finite() {
+        requested
+    } else {
+        compute_auto_deform_scale(mesh, disp)
+    }
+}
+
+fn displaced_node_pos(mesh: &MeshData, disp: &[[f64; 3]], ni: u32, scale: f64) -> DVec3 {
+    let p = mesh.node_vec(ni);
+    let u = disp[ni as usize];
+    DVec3::new(p.x + scale * u[0], p.y + scale * u[1], p.z + scale * u[2])
+}
+
+/// Build deformed 3D boundary surface triangles (`p' = p + scale * u`) colored by `scalars`.
+pub fn build_deformed_surface_tris(
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    scalars: &[f64],
+    disp: &[[f64; 3]],
+    scale: f32,
+) -> Vec<SurfaceTri> {
+    if disp.len() != mesh.nodes.len() || scalars.len() != mesh.nodes.len() {
+        return mesh.surface_tris(features, Some(scalars));
+    }
+    let s = scale as f64;
+    let mut out = Vec::with_capacity(mesh.boundary_faces.len());
+    for face in &mesh.boundary_faces {
+        let [ia, ib, ic] = face.tri;
+        let pa = displaced_node_pos(mesh, disp, ia, s);
+        let pb = displaced_node_pos(mesh, disp, ib, s);
+        let pc = displaced_node_pos(mesh, disp, ic, s);
+        let cross = (pb - pa).cross(pc - pa);
+        let nrm = if cross.length_squared() > 1e-30 {
+            cross.normalize()
+        } else {
+            DVec3::Z
+        };
+        let nf = [nrm.x as f32, nrm.y as f32, nrm.z as f32];
+        let color = features
+            .get(face.domain as usize)
+            .map(|f| f.color)
+            .unwrap_or([0.55, 0.65, 0.78]);
+        out.push(SurfaceTri {
+            p: [
+                [pa.x as f32, pa.y as f32, pa.z as f32],
+                [pb.x as f32, pb.y as f32, pb.z as f32],
+                [pc.x as f32, pc.y as f32, pc.z as f32],
+            ],
+            n: [nf; 3],
+            boundary_id: face.boundary_id,
+            domain: face.domain,
+            color,
+            scalar: [
+                scalars[ia as usize] as f32,
+                scalars[ib as usize] as f32,
+                scalars[ic as usize] as f32,
+            ],
+        });
+    }
+    out
+}
+
+/// Build deformed wireframe edge segments (`p' = p + scale * u`).
+pub fn build_deformed_wire_segments(
+    mesh: &MeshData,
+    disp: &[[f64; 3]],
+    scale: f32,
+) -> Vec<([f32; 3], [f32; 3])> {
+    if disp.len() != mesh.nodes.len() {
+        return mesh.wire_segments();
+    }
+    let s = scale as f64;
+    let mut out = Vec::with_capacity(mesh.edges.len());
+    for e in &mesh.edges {
+        let a = displaced_node_pos(mesh, disp, e[0], s);
+        let b = displaced_node_pos(mesh, disp, e[1], s);
+        out.push((
+            [a.x as f32, a.y as f32, a.z as f32],
+            [b.x as f32, b.y as f32, b.z as f32],
+        ));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 3D Isosurface Extraction (Marching Tetrahedra)
+// ---------------------------------------------------------------------------
+
+/// Compute `count` evenly spaced interior iso-levels between min and max of `values`.
+
+pub fn deformed_bbox(mesh: &MeshData, disp: &[[f64; 3]], scale: f32) -> crate::geometry::Bounds {
+    if disp.len() != mesh.nodes.len() || mesh.nodes.is_empty() {
+        return mesh.bbox;
+    }
+    let s = scale as f64;
+    let mut bmin = DVec3::splat(f64::INFINITY);
+    let mut bmax = DVec3::splat(f64::NEG_INFINITY);
+    for (i, n) in mesh.nodes.iter().enumerate() {
+        let p = DVec3::new(n[0] + disp[i][0] * s, n[1] + disp[i][1] * s, n[2] + disp[i][2] * s);
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+    }
+    crate::geometry::Bounds { min: bmin, max: bmax }
+}
+
+pub fn build_deformed_slice_tris(
+    mesh: &MeshData,
+    values: &[f64],
+    axis: ClipAxis,
+    offset: f32,
+    disp: &[[f64; 3]],
+    scale: f32,
+) -> Vec<SurfaceTri> {
+    if values.len() != mesh.nodes.len() || disp.len() != mesh.nodes.len() {
+        return build_slice_tris(mesh, values, axis, offset);
+    }
+    let bbox = deformed_bbox(mesh, disp, scale);
+    let plane = slice_plane_coord(bbox, axis, offset);
+    let ai = axis.index();
+    let s = scale as f64;
+    let mut nrm = [0.0f32; 3];
+    nrm[ai] = 1.0;
+    let mut out = Vec::new();
+    for tet in &mesh.tets {
+        let pts = [
+            displaced_node_pos(mesh, disp, tet[0], s),
+            displaced_node_pos(mesh, disp, tet[1], s),
+            displaced_node_pos(mesh, disp, tet[2], s),
+            displaced_node_pos(mesh, disp, tet[3], s),
+        ];
+        let coords = [pts[0][ai], pts[1][ai], pts[2][ai], pts[3][ai]];
+        let cmin = coords[0].min(coords[1]).min(coords[2]).min(coords[3]);
+        let cmax = coords[0].max(coords[1]).max(coords[2]).max(coords[3]);
+        if !(plane > cmin && plane <= cmax) {
+            continue;
+        }
+        let vals = [
+            values[tet[0] as usize],
+            values[tet[1] as usize],
+            values[tet[2] as usize],
+            values[tet[3] as usize],
+        ];
+        let (mut above, mut below, mut na, mut nb) = ([0usize; 4], [0usize; 4], 0, 0);
+        for i in 0..4 {
+            if coords[i] >= plane {
+                above[na] = i;
+                na += 1;
+            } else {
+                below[nb] = i;
+                nb += 1;
+            }
+        }
+        let interp = |a: usize, b: usize| -> ([f32; 3], f32) {
+            let denom = coords[b] - coords[a];
+            let t = if denom.abs() > 1e-18 { ((plane - coords[a]) / denom).clamp(0.0, 1.0) } else { 0.5 };
+            let p = pts[a] + (pts[b] - pts[a]) * t;
+            let v = vals[a] + (vals[b] - vals[a]) * t;
+            ([p.x as f32, p.y as f32, p.z as f32], v as f32)
+        };
+        let push = |out: &mut Vec<SurfaceTri>, a: ([f32; 3], f32), b: ([f32; 3], f32), c: ([f32; 3], f32)| {
+            out.push(SurfaceTri {
+                p: [a.0, b.0, c.0],
+                n: [nrm; 3],
+                boundary_id: 0,
+                domain: 0,
+                color: [0.78, 0.80, 0.84],
+                scalar: [a.1, b.1, c.1],
+            });
+        };
+        if na == 1 {
+            push(&mut out, interp(above[0], below[0]), interp(above[0], below[1]), interp(above[0], below[2]));
+        } else if nb == 1 {
+            push(&mut out, interp(below[0], above[0]), interp(below[0], above[1]), interp(below[0], above[2]));
+        } else if na == 2 {
+            let (q00, q01) = (interp(above[0], below[0]), interp(above[0], below[1]));
+            let (q11, q10) = (interp(above[1], below[1]), interp(above[1], below[0]));
+            push(&mut out, q00, q01, q11);
+            push(&mut out, q00, q11, q10);
+        }
+    }
+    out
+}
+
+pub fn compute_auto_iso_levels(values: &[f64], count: usize) -> Vec<f64> {
+    let n = count.clamp(1, 24);
+    let mut vmin = f64::INFINITY;
+    let mut vmax = f64::NEG_INFINITY;
+    for &v in values {
+        if v.is_finite() {
+            vmin = vmin.min(v);
+            vmax = vmax.max(v);
+        }
+    }
+    if !vmin.is_finite() || !vmax.is_finite() || (vmax - vmin).abs() < 1e-18 {
+        return Vec::new();
+    }
+    (1..=n)
+        .map(|k| vmin + (vmax - vmin) * (k as f64) / ((n + 1) as f64))
+        .collect()
+}
+
+fn lerp_iso_edge(pa: DVec3, pb: DVec3, va: f64, vb: f64, iso: f64) -> DVec3 {
+    let denom = vb - va;
+    let t = if denom.abs() > 1e-30 {
+        ((iso - va) / denom).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    pa + (pb - pa) * t
+}
+
+fn push_oriented_iso_tri(
+    out: &mut Vec<SurfaceTri>,
+    a: DVec3,
+    b: DVec3,
+    c: DVec3,
+    ref_dir: DVec3,
+    iso: f32,
+) {
+    let cross = (b - a).cross(c - a);
+    if cross.length_squared() <= 1e-30 {
+        return;
+    }
+    let mut n = cross.normalize();
+    let (p0, p1, p2) = if n.dot(ref_dir) < 0.0 {
+        n = -n;
+        (a, c, b)
+    } else {
+        (a, b, c)
+    };
+    let nf = [n.x as f32, n.y as f32, n.z as f32];
+    out.push(SurfaceTri {
+        p: [
+            [p0.x as f32, p0.y as f32, p0.z as f32],
+            [p1.x as f32, p1.y as f32, p1.z as f32],
+            [p2.x as f32, p2.y as f32, p2.z as f32],
+        ],
+        n: [nf; 3],
+        boundary_id: 0,
+        domain: 0,
+        color: [0.78, 0.80, 0.84],
+        scalar: [iso; 3],
+    });
+}
+
+fn march_tet_level(
+    pts: [DVec3; 4],
+    vals: [f64; 4],
+    iso: f64,
+    out: &mut Vec<SurfaceTri>,
+) {
+    let mut above = [0usize; 4];
+    let mut below = [0usize; 4];
+    let mut na = 0usize;
+    let mut nb = 0usize;
+    for i in 0..4 {
+        if vals[i] >= iso {
+            above[na] = i;
+            na += 1;
+        } else {
+            below[nb] = i;
+            nb += 1;
+        }
+    }
+    if na == 0 || nb == 0 {
+        return;
+    }
+    let iso_f = iso as f32;
+    if na == 1 {
+        let a = above[0];
+        let p0 = lerp_iso_edge(pts[a], pts[below[0]], vals[a], vals[below[0]], iso);
+        let p1 = lerp_iso_edge(pts[a], pts[below[1]], vals[a], vals[below[1]], iso);
+        let p2 = lerp_iso_edge(pts[a], pts[below[2]], vals[a], vals[below[2]], iso);
+        let ref_dir = pts[a] - (pts[below[0]] + pts[below[1]] + pts[below[2]]) / 3.0;
+        push_oriented_iso_tri(out, p0, p1, p2, ref_dir, iso_f);
+    } else if nb == 1 {
+        let b = below[0];
+        let p0 = lerp_iso_edge(pts[b], pts[above[0]], vals[b], vals[above[0]], iso);
+        let p1 = lerp_iso_edge(pts[b], pts[above[1]], vals[b], vals[above[1]], iso);
+        let p2 = lerp_iso_edge(pts[b], pts[above[2]], vals[b], vals[above[2]], iso);
+        let ref_dir = (pts[above[0]] + pts[above[1]] + pts[above[2]]) / 3.0 - pts[b];
+        push_oriented_iso_tri(out, p0, p1, p2, ref_dir, iso_f);
+    } else {
+        let a0 = above[0];
+        let a1 = above[1];
+        let b0 = below[0];
+        let b1 = below[1];
+        let q00 = lerp_iso_edge(pts[a0], pts[b0], vals[a0], vals[b0], iso);
+        let q01 = lerp_iso_edge(pts[a0], pts[b1], vals[a0], vals[b1], iso);
+        let q11 = lerp_iso_edge(pts[a1], pts[b1], vals[a1], vals[b1], iso);
+        let q10 = lerp_iso_edge(pts[a1], pts[b0], vals[a1], vals[b0], iso);
+        let ref_dir = (pts[a0] + pts[a1]) * 0.5 - (pts[b0] + pts[b1]) * 0.5;
+        push_oriented_iso_tri(out, q00, q01, q11, ref_dir, iso_f);
+        push_oriented_iso_tri(out, q00, q11, q10, ref_dir, iso_f);
+    }
+}
+
+/// Extract 3D isosurface triangles across all tetrahedra using Marching Tetrahedra.
+pub fn build_isosurface_tris(
+    mesh: &MeshData,
+    values: &[f64],
+    levels: &[f64],
+    disp_scale: Option<(&[[f64; 3]], f32)>,
+) -> Vec<SurfaceTri> {
+    if values.len() != mesh.nodes.len() || levels.is_empty() || mesh.tets.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for tet in &mesh.tets {
+        let vals = [
+            values[tet[0] as usize],
+            values[tet[1] as usize],
+            values[tet[2] as usize],
+            values[tet[3] as usize],
+        ];
+        let tmin = vals[0].min(vals[1]).min(vals[2]).min(vals[3]);
+        let tmax = vals[0].max(vals[1]).max(vals[2]).max(vals[3]);
+        let mut has_any = false;
+        for &iso in levels {
+            if iso > tmin && iso <= tmax {
+                has_any = true;
+                break;
+            }
+        }
+        if !has_any {
+            continue;
+        }
+        let pts = match disp_scale {
+            Some((disp, sc)) if disp.len() == mesh.nodes.len() => {
+                let s = sc as f64;
+                [
+                    displaced_node_pos(mesh, disp, tet[0], s),
+                    displaced_node_pos(mesh, disp, tet[1], s),
+                    displaced_node_pos(mesh, disp, tet[2], s),
+                    displaced_node_pos(mesh, disp, tet[3], s),
+                ]
+            }
+            _ => [
+                mesh.node_vec(tet[0]),
+                mesh.node_vec(tet[1]),
+                mesh.node_vec(tet[2]),
+                mesh.node_vec(tet[3]),
+            ],
+        };
+        for &iso in levels {
+            if iso > tmin && iso <= tmax {
+                march_tet_level(pts, vals, iso, &mut out);
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 3D Streamlines (Bidirectional RK4 Integration in Tet Mesh)
+// ---------------------------------------------------------------------------
+
+/// Compute a continuous nodal 3D vector field (flux `-c ∇u` for scalar physics,
+/// or displacement `u` for SolidMechanics) suitable for smooth RK4 streamline tracing.
+pub fn compute_nodal_vector_field(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+) -> Result<Vec<[f64; 3]>, String> {
+    let mesh = case.mesh.as_ref();
+    if case.physics == PhysicsKind::SolidMechanics {
+        if let Some(disp) = &case.result.displacement {
+            if disp.len() == mesh.nodes.len() {
+                return Ok(disp.as_ref().clone());
+            }
+        }
+        return Err("固体力学工况缺少 3D 位移矢量场".to_owned());
+    }
+    let values = &case.result.values;
+    if values.len() != mesh.nodes.len() {
+        return Err("结果数组长度与网格节点数不匹配".to_owned());
+    }
+    check_external_multi_domain_flux(
+        case,
+        "外部求解器返回的替换网格未保留多域材料映射，无法计算多域流线矢量场",
+    )?;
+    let parsed_materials = parse_material_diffusivities(project, case.physics);
+    let n = mesh.nodes.len();
+    let mut accum = vec![DVec3::ZERO; n];
+    let mut weight = vec![0.0f64; n];
+    for (ti, &tet) in mesh.tets.iter().enumerate() {
+        let Some((centroid, vol, grad_u)) = tet_grad_vol_centroid(mesh, values, tet) else {
+            continue;
+        };
+        let coeff = tet_diffusivity(case, &parsed_materials, params, ti, centroid)?;
+        let flux = -coeff * grad_u;
+        if !flux.is_finite() {
+            continue;
+        }
+        for ni in tet {
+            let idx = ni as usize;
+            accum[idx] += flux * vol;
+            weight[idx] += vol;
+        }
+    }
+    Ok(accum
+        .into_iter()
+        .zip(weight)
+        .map(|(v, w)| if w > 0.0 { (v / w).to_array() } else { [0.0; 3] })
+        .collect())
+}
+
+fn sample_unit_dir(mesh: &MeshData, field: &[[f64; 3]], p: DVec3, min_mag: f64) -> Option<(DVec3, f64)> {
+    let v = mesh.interpolate_vec3(field, p)?;
+    let mag = v.length();
+    if !mag.is_finite() || mag <= min_mag {
+        return None;
+    }
+    Some((v / mag, mag))
+}
+
+fn rk4_step(
+    mesh: &MeshData,
+    field: &[[f64; 3]],
+    p: DVec3,
+    dt: f64,
+    min_mag: f64,
+) -> Option<(DVec3, f64)> {
+    let (k1, m1) = sample_unit_dir(mesh, field, p, min_mag)?;
+    let (k2, _) = sample_unit_dir(mesh, field, p + k1 * (0.5 * dt), min_mag)?;
+    let (k3, _) = sample_unit_dir(mesh, field, p + k2 * (0.5 * dt), min_mag)?;
+    let (k4, _) = sample_unit_dir(mesh, field, p + k3 * dt, min_mag)?;
+    let next = p + (k1 + 2.0 * k2 + 2.0 * k3 + k4) * (dt / 6.0);
+    let (_, m_next) = sample_unit_dir(mesh, field, next, min_mag)?;
+    Some((next, 0.5 * (m1 + m_next)))
+}
+
+fn trace_streamline_half(
+    mesh: &MeshData,
+    field: &[[f64; 3]],
+    seed: DVec3,
+    dt: f64,
+    max_steps: usize,
+    min_mag: f64,
+) -> Vec<(DVec3, f64)> {
+    let mut pts = Vec::new();
+    let mut cur = seed;
+    for _ in 0..max_steps {
+        let Some((next, mag)) = rk4_step(mesh, field, cur, dt, min_mag)
+            .or_else(|| rk4_step(mesh, field, cur, dt * 0.25, min_mag))
+        else {
+            break;
+        };
+        if (next - cur).length_squared() <= 1e-24 {
+            break;
+        }
+        pts.push((next, mag));
+        cur = next;
+    }
+    pts
+}
+
+fn collect_streamline_seeds(
+    mesh: &MeshData,
+    field: &[[f64; 3]],
+    count: usize,
+    min_mag: f64,
+) -> Vec<(DVec3, f64)> {
+    let target = count.clamp(4, 150);
+    let dims = (target as f64).cbrt().ceil() as usize;
+    let nx = dims.max(2);
+    let ny = dims.max(2);
+    let nz = dims.max(2);
+    let bmin = mesh.bbox.min;
+    let ext = mesh.bbox.extents();
+    let mut seeds = Vec::with_capacity(target);
+    for ix in 0..nx {
+        let fx = (ix as f64 + 0.5) / nx as f64;
+        for iy in 0..ny {
+            let fy = (iy as f64 + 0.5) / ny as f64;
+            for iz in 0..nz {
+                if seeds.len() >= target {
+                    return seeds;
+                }
+                let fz = (iz as f64 + 0.5) / nz as f64;
+                let p = DVec3::new(bmin.x + ext.x * fx, bmin.y + ext.y * fy, bmin.z + ext.z * fz);
+                if let Some((_, mag)) = sample_unit_dir(mesh, field, p, min_mag) {
+                    seeds.push((p, mag));
+                }
+            }
+        }
+    }
+    seeds
+}
+
+/// Build colormap-colored 3D streamline line segments (with directional chevrons)
+/// using bidirectional RK4 integration through the continuous nodal vector field.
+pub fn build_streamline_segments(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    colormap: ColormapKind,
+    count: usize,
+    max_steps: usize,
+) -> Result<Vec<([f32; 3], [f32; 3], [f32; 4])>, String> {
+    let mesh = case.mesh.as_ref();
+    if mesh.tets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let field = compute_nodal_vector_field(case, project, params)?;
+    let max_mag = field
+        .iter()
+        .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+        .filter(|m| m.is_finite())
+        .fold(0.0f64, f64::max);
+    let diag = mesh.bbox.extents().length();
+    if max_mag <= 1e-30 || !diag.is_finite() || diag <= 1e-12 {
+        return Ok(Vec::new());
+    }
+    let min_mag = max_mag * 1e-5;
+    let ext = mesh.bbox.extents();
+    let min_dim = [ext.x, ext.y, ext.z]
+        .into_iter()
+        .filter(|&v| v > 1e-12 && v.is_finite())
+        .fold(diag, f64::min);
+    let step_len = (diag * 0.015).min(min_dim * 0.25).max(diag * 1e-4);
+    let half_steps = max_steps.clamp(20, 400);
+    let seeds = collect_streamline_seeds(mesh, &field, count, min_mag);
+    let chevron_len = (diag * 0.018) as f32;
+
+    let mut segs = Vec::new();
+    for (seed, seed_mag) in seeds {
+        let mut back = trace_streamline_half(mesh, &field, seed, -step_len, half_steps, min_mag);
+        back.reverse();
+        let fwd = trace_streamline_half(mesh, &field, seed, step_len, half_steps, min_mag);
+        let mut poly: Vec<(DVec3, f64)> = Vec::with_capacity(back.len() + 1 + fwd.len());
+        poly.extend(back);
+        poly.push((seed, seed_mag));
+        poly.extend(fwd);
+        if poly.len() < 2 {
+            continue;
+        }
+        for i in 0..(poly.len() - 1) {
+            let (p0, m0) = poly[i];
+            let (p1, m1) = poly[i + 1];
+            let t = ((0.5 * (m0 + m1)) / max_mag).clamp(0.0, 1.0) as f32;
+            let rgb = colormap_rgb(colormap, t);
+            let col = [rgb[0], rgb[1], rgb[2], 0.95];
+            let a = [p0.x as f32, p0.y as f32, p0.z as f32];
+            let b = [p1.x as f32, p1.y as f32, p1.z as f32];
+            segs.push((a, b, col));
+            if i > 0 && i % 12 == 0 {
+                let dir = (p1 - p0).as_vec3().normalize_or_zero();
+                if dir.length_squared() > 0.5 {
+                    let helper = if dir.x.abs() < 0.8 { glam::Vec3::X } else { glam::Vec3::Y };
+                    let side = dir.cross(helper).normalize_or_zero();
+                    let tip = p1.as_vec3();
+                    let base = tip - dir * chevron_len;
+                    let wing = side * (chevron_len * 0.45);
+                    segs.push((tip.to_array(), (base + wing).to_array(), col));
+                    segs.push((tip.to_array(), (base - wing).to_array(), col));
+                }
+            }
+        }
     }
     Ok(segs)
 }
@@ -2331,5 +3032,171 @@ mod tests {
         // Heat flows from x=0.1 (400K) to x=0 (300K), so shaft dx < 0.
         let shaft = arrows[0];
         assert!(shaft.1[0] < shaft.0[0], "expected -X heat flux arrow, got {shaft:?}");
+    }
+
+    #[test]
+    fn deformed_mesh_solid_quantities_and_surface_traction_work() {
+        use crate::fem::CaseSolution;
+        use crate::model::{
+            DerivedValueDef, DerivedValueKind, GeometryFeature, GeometryKind, PhysicsKind,
+            PlotQuantity, SolidBc, SolidBcKind,
+        };
+
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::SolidMechanics;
+        p.mesh.preset = MeshPreset::Coarser;
+        p.geometry = vec![GeometryFeature {
+            name: "悬臂梁".into(),
+            material: 6,
+            kind: GeometryKind::Box { width: "0.10".into(), depth: "0.02".into(), height: "0.02".into() },
+            position: ["0.05".into(), "0.0".into(), "0.0".into()],
+        }];
+        p.physics.solid.domain_sources.clear();
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let bid = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+        p.physics.solid.boundaries = vec![
+            SolidBc { id: 1, boundary: bid("-X"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
+            SolidBc { id: 2, boundary: bid("-Y"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
+            SolidBc { id: 3, boundary: bid("-Z"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
+            SolidBc { id: 4, boundary: bid("+X"), selection: None, kind: SolidBcKind::BoundaryLoad, values: ["1e8".into(), "0".into(), "0".into()], mask: [true; 3] },
+        ];
+        let cancel = AtomicBool::new(false);
+        let (res, stats, conv) =
+            solve_case(&p, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+        let disp = res.displacement.as_ref().unwrap().clone();
+        let scale = compute_auto_deform_scale(&mesh, &disp);
+        assert!(scale > 1.0 && scale.is_finite());
+        assert_eq!(resolve_deform_scale(&mesh, &disp, 0.0), scale);
+        assert_eq!(resolve_deform_scale(&mesh, &disp, 25.0), 25.0);
+
+        let orig_tris = mesh.surface_tris(&features, Some(&res.values));
+        let def_tris = build_deformed_surface_tris(&mesh, &features, &res.values, &disp, scale);
+        assert_eq!(orig_tris.len(), def_tris.len());
+        let max_shift = orig_tris
+            .iter()
+            .zip(def_tris.iter())
+            .flat_map(|(a, b)| (0..3).map(move |k| (a.p[k], b.p[k])))
+            .map(|(va, vb)| ((vb[0] - va[0]).powi(2) + (vb[1] - va[1]).powi(2) + (vb[2] - va[2]).powi(2)).sqrt())
+            .fold(0.0_f32, f32::max);
+        assert!(max_shift > 1e-4);
+        assert_eq!(build_deformed_wire_segments(&mesh, &disp, scale).len(), mesh.edges.len());
+
+        let case = CaseSolution {
+            mesh: mesh.clone(),
+            features: Arc::new(features),
+            result: res,
+            stats,
+            convergence: conv,
+            param_value: None,
+            physics: PhysicsKind::SolidMechanics,
+            case_label: "稳态".into(),
+        };
+        let (vm_vals, vm_lbl, vm_unit) =
+            compute_plot_nodal_values(&case, &p, &params, PlotQuantity::VonMisesStress).unwrap();
+        assert_eq!(vm_vals.len(), mesh.nodes.len());
+        assert_eq!(vm_unit, "Pa");
+        assert!(vm_lbl.contains("Mises"));
+
+        let (ux_vals, _, ux_unit) =
+            compute_plot_nodal_values(&case, &p, &params, PlotQuantity::DisplacementX).unwrap();
+        assert_eq!(ux_unit, "m");
+        assert!(ux_vals.iter().copied().fold(0.0_f64, f64::max) > 1e-5);
+
+        let dv = vec![DerivedValueDef {
+            id: "fn".into(),
+            name: "右端面法向拉力".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            domain: None,
+            boundary: Some(bid("+X")),
+            point: ["0".into(), "0".into(), "0".into()],
+        }];
+        let evals = evaluate_derived_values(&dv, &p, &params, &case);
+        let f_n = evals[0].value.unwrap();
+        assert!((f_n - 4.0e4).abs() / 4.0e4 < 1e-2, "expected F_n ~ 40000 N, got {f_n}");
+
+        let sl = build_streamline_segments(&case, &p, &params, ColormapKind::Rainbow, 12, 40).unwrap();
+        assert!(!sl.is_empty());
+        assert!(sl.iter().all(|(a, b, c)| {
+            a.iter().all(|v| v.is_finite())
+                && b.iter().all(|v| v.is_finite())
+                && c.iter().all(|v| (0.0..=1.0).contains(v))
+        }));
+    }
+
+    #[test]
+    fn isosurface_marching_tetrahedra_and_thin_plate_streamlines_work() {
+        use crate::fem::CaseSolution;
+        use crate::model::{GeometryFeature, GeometryKind, HeatBc, HeatBcKind, PhysicsKind};
+
+        let mut p = Project::demo();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.geometry = vec![GeometryFeature {
+            name: "测试块".into(),
+            material: 0,
+            kind: GeometryKind::Box { width: "0.10".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0.05".into(), "0.0".into(), "0.0".into()],
+        }];
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let linear_x: Vec<f64> = mesh.nodes.iter().map(|pt| pt[0]).collect();
+
+        let levels = compute_auto_iso_levels(&linear_x, 3);
+        assert_eq!(levels.len(), 3);
+        assert!(levels[0] > 0.0 && levels[0] < levels[1] && levels[1] < levels[2] && levels[2] < 0.10);
+
+        let tris = build_isosurface_tris(&mesh, &linear_x, &[0.05], None);
+        assert!(!tris.is_empty());
+        let mut total_area = 0.0_f64;
+        for t in &tris {
+            for v in &t.p {
+                assert!((v[0] as f64 - 0.05).abs() < 1e-5);
+            }
+            let a = DVec3::new(t.p[0][0] as f64, t.p[0][1] as f64, t.p[0][2] as f64);
+            let b = DVec3::new(t.p[1][0] as f64, t.p[1][1] as f64, t.p[1][2] as f64);
+            let c = DVec3::new(t.p[2][0] as f64, t.p[2][1] as f64, t.p[2][2] as f64);
+            total_area += 0.5 * (b - a).cross(c - a).length();
+        }
+        assert!((total_area - 0.0016).abs() < 1e-5, "area={total_area}");
+
+        let shift_disp = vec![[0.01_f64, 0.0, 0.0]; mesh.nodes.len()];
+        let def_tris = build_isosurface_tris(&mesh, &linear_x, &[0.05], Some((&shift_disp, 2.0)));
+        assert_eq!(def_tris.len(), tris.len());
+        assert!(def_tris.iter().all(|t| t.p.iter().all(|v| (v[0] as f64 - 0.07).abs() < 1e-5)));
+
+        let mut thin = Project::demo();
+        thin.mesh.preset = MeshPreset::Coarser;
+        thin.geometry = vec![GeometryFeature {
+            name: "薄板".into(),
+            material: 0,
+            kind: GeometryKind::Box { width: "0.10".into(), depth: "0.10".into(), height: "0.002".into() },
+            position: ["0.0".into(), "0.0".into(), "0.0".into()],
+        }];
+        thin.physics.heat.domain_sources.clear();
+        let tparams = thin.param_map();
+        let tfeatures = resolve_features(&thin, &tparams).unwrap();
+        let tmesh = generate_mesh(&thin, &tparams).unwrap();
+        let bz_lo = tmesh.boundaries.iter().find(|b| b.name.contains("-Z")).unwrap().id;
+        let bz_hi = tmesh.boundaries.iter().find(|b| b.name.contains("+Z")).unwrap().id;
+        thin.physics.heat.boundaries = vec![
+            HeatBc { id: 1, boundary: bz_lo, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into() },
+            HeatBc { id: 2, boundary: bz_hi, selection: None, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "300".into() },
+        ];
+        let cancel = AtomicBool::new(false);
+        let (tres, tstats, tconv) =
+            solve_case(&thin, &tparams, &tmesh, &tfeatures, &cancel, &mut |_, _, _| {}).unwrap();
+        let tcase = CaseSolution {
+            mesh: tmesh,
+            features: Arc::new(tfeatures),
+            result: tres,
+            stats: tstats,
+            convergence: tconv,
+            param_value: None,
+            physics: PhysicsKind::HeatTransfer,
+            case_label: "稳态".into(),
+        };
+        let thin_sl = build_streamline_segments(&tcase, &thin, &tparams, ColormapKind::Viridis, 12, 40).unwrap();
+        assert!(!thin_sl.is_empty(), "expected non-empty streamlines in thin plate");
     }
 }

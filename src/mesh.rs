@@ -161,6 +161,21 @@ impl MeshData {
         )
     }
 
+    /// Interpolate a nodal 3D vector field at a world point. Returns None outside the mesh.
+    pub fn interpolate_vec3(&self, values: &[[f64; 3]], p: DVec3) -> Option<DVec3> {
+        if values.len() != self.nodes.len() {
+            return None;
+        }
+        let (ti, b) = self.locate(p)?;
+        let tet = self.tets[ti];
+        let mut out = DVec3::ZERO;
+        for (k, &ni) in tet.iter().enumerate() {
+            let v = values[ni as usize];
+            out += DVec3::new(v[0], v[1], v[2]) * b[k];
+        }
+        Some(out)
+    }
+
     /// Build the renderable boundary surface, optionally with nodal scalar values.
     pub fn surface_tris(
         &self,

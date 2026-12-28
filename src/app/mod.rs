@@ -23,9 +23,11 @@ use crate::model::{
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
-    build_slice_tris, build_vector_arrows, compute_cut_line, compute_plot_nodal_values,
-    evaluate_plot_group, evaluate_probes, slice_plane_coord, CutLineResult, DatasetSource,
-    DerivedSweepRow, ProbeEval, ResolvedDataset,
+    build_deformed_slice_tris, build_deformed_surface_tris, build_deformed_wire_segments, deformed_bbox, build_isosurface_tris,
+    build_slice_tris, build_streamline_segments, build_vector_arrows, compute_auto_iso_levels,
+    compute_cut_line, compute_plot_nodal_values, evaluate_plot_group, evaluate_probes,
+    resolve_deform_scale, slice_plane_coord, CutLineResult, DatasetSource, DerivedSweepRow,
+    ProbeEval, ResolvedDataset,
 };
 use crate::theme::{apply_theme, Palette, ThemeMode};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Vec2};
@@ -306,6 +308,7 @@ pub struct SceneCache {
     pub wire: Vec<([f32; 3], [f32; 3])>,
     pub arrows: Vec<([f32; 3], [f32; 3])>,
     pub arrow_color: [f32; 4],
+    pub colored_lines: Vec<([f32; 3], [f32; 3], [f32; 4])>,
     pub field_symbol: String,
     pub field_unit: String,
     pub contour: bool,
@@ -326,6 +329,7 @@ impl Default for SceneCache {
             wire: Vec::new(),
             arrows: Vec::new(),
             arrow_color: [0.88, 0.22, 0.12, 0.92],
+            colored_lines: Vec::new(),
             field_symbol: String::new(),
             field_unit: String::new(),
             contour: false,
@@ -1143,6 +1147,7 @@ impl WorkbenchApp {
         let mut tris: Vec<SurfaceTri> = Vec::new();
         let mut wire: Vec<([f32; 3], [f32; 3])> = Vec::new();
         let mut arrows: Vec<([f32; 3], [f32; 3])> = Vec::new();
+        let mut colored_lines: Vec<([f32; 3], [f32; 3], [f32; 4])> = Vec::new();
         let mut field_symbol = String::new();
         let mut field_unit = String::new();
         let mut contour = false;
@@ -1187,22 +1192,93 @@ impl WorkbenchApp {
                     vmin -= 0.5;
                     vmax += 0.5;
                 }
-                tris = mesh.surface_tris(features, Some(&active_values));
-                if let Some((s_axis, s_offset, slice_tris)) = precomputed_slice {
-                    clip_active = true;
-                    clip_plane = Some((s_axis, s_offset, mesh.bbox));
-                    if custom_qty_applied {
-                        tris.extend(build_slice_tris(mesh, &active_values, s_axis, s_offset));
-                    } else {
-                        tris.extend(slice_tris);
-                    }
+                let disp_ref = result.displacement.as_deref();
+                let deform_active = results.deform_enabled
+                    && disp_ref.is_some_and(|d| d.len() == mesh.nodes.len());
+                let eff_deform_scale = if deform_active {
+                    resolve_deform_scale(mesh, disp_ref.unwrap(), results.deform_scale)
                 } else {
+                    0.0
+                };
+                if results.isosurface_enabled {
+                    let levels = compute_auto_iso_levels(&active_values, results.isosurface_levels);
+                    let disp_pair = if deform_active {
+                        disp_ref.map(|d| (d.as_slice(), eff_deform_scale))
+                    } else {
+                        None
+                    };
+                    tris = build_isosurface_tris(mesh, &active_values, &levels, disp_pair);
+                    wire = if deform_active {
+                        build_deformed_wire_segments(mesh, disp_ref.unwrap(), eff_deform_scale)
+                    } else {
+                        mesh.wire_segments()
+                    };
+                    let active_bbox = if deform_active {
+                        deformed_bbox(mesh, disp_ref.unwrap(), eff_deform_scale)
+                    } else {
+                        mesh.bbox
+                    };
                     clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
                     if clip_active {
-                        clip_plane = Some((results.clip_axis, results.clip_offset, mesh.bbox));
+                        clip_plane = Some((results.clip_axis, results.clip_offset, active_bbox));
                     }
-                    if clip_active && (results.clip_show_slice || mode == DisplayMode::SliceContour) {
-                        tris.extend(build_slice_tris(mesh, &active_values, results.clip_axis, results.clip_offset));
+                } else {
+                    if deform_active {
+                        let disp = disp_ref.unwrap();
+                        tris = build_deformed_surface_tris(
+                            mesh,
+                            features,
+                            &active_values,
+                            disp,
+                            eff_deform_scale,
+                        );
+                        if self.project.mesh.show_wireframe {
+                            wire = build_deformed_wire_segments(mesh, disp, eff_deform_scale);
+                        }
+                        if results.deform_show_undeformed {
+                            let ghost = if pal.dark {
+                                [0.72, 0.78, 0.88, 0.28]
+                            } else {
+                                [0.32, 0.36, 0.44, 0.28]
+                            };
+                            for (a, b) in mesh.wire_segments() {
+                                colored_lines.push((a, b, ghost));
+                            }
+                        }
+                    } else {
+                        tris = mesh.surface_tris(features, Some(&active_values));
+                        if self.project.mesh.show_wireframe {
+                            wire = mesh.wire_segments();
+                        }
+                    }
+                    let active_bbox = if deform_active {
+                        deformed_bbox(mesh, disp_ref.unwrap(), eff_deform_scale)
+                    } else {
+                        mesh.bbox
+                    };
+                    let make_slice = |axis: ClipAxis, offset: f32| {
+                        if deform_active {
+                            build_deformed_slice_tris(mesh, &active_values, axis, offset, disp_ref.unwrap(), eff_deform_scale)
+                        } else {
+                            build_slice_tris(mesh, &active_values, axis, offset)
+                        }
+                    };
+                    if let Some((s_axis, s_offset, slice_tris)) = precomputed_slice {
+                        clip_active = true;
+                        clip_plane = Some((s_axis, s_offset, active_bbox));
+                        if custom_qty_applied || deform_active {
+                            tris.extend(make_slice(s_axis, s_offset));
+                        } else {
+                            tris.extend(slice_tris);
+                        }
+                    } else {
+                        clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
+                        if clip_active {
+                            clip_plane = Some((results.clip_axis, results.clip_offset, active_bbox));
+                        }
+                        if clip_active && (results.clip_show_slice || mode == DisplayMode::SliceContour) {
+                            tris.extend(make_slice(results.clip_axis, results.clip_offset));
+                        }
                     }
                 }
                 if results.vector_overlay {
@@ -1217,8 +1293,18 @@ impl WorkbenchApp {
                         Err(e) => self.plot_eval_error = Some(e),
                     }
                 }
-                if self.project.mesh.show_wireframe {
-                    wire = mesh.wire_segments();
+                if results.streamline_enabled {
+                    match build_streamline_segments(
+                        &case,
+                        &self.project,
+                        &eff_params,
+                        results.colormap,
+                        results.streamline_count,
+                        results.streamline_max_steps,
+                    ) {
+                        Ok(segs) => colored_lines.extend(segs),
+                        Err(e) => self.plot_eval_error = Some(e),
+                    }
                 }
                 if self.selected_boundary.is_some() {
                     highlight = 0.62;
@@ -1260,6 +1346,7 @@ impl WorkbenchApp {
             wire,
             arrows,
             arrow_color,
+            colored_lines,
             field_symbol,
             field_unit,
             contour,
@@ -2024,9 +2111,7 @@ impl WorkbenchApp {
     pub fn action_set_physics(&mut self, kind: PhysicsKind) {
         if self.project.physics.kind != kind {
             self.project.physics.kind = kind;
-            if kind != PhysicsKind::JouleHeating
-                && self.project.results.plot_quantity == PlotQuantity::ElectricPotential
-            {
+            if !PlotQuantity::available_for(kind).contains(&self.project.results.plot_quantity) {
                 self.project.results.plot_quantity = PlotQuantity::Primary;
             }
             self.solution = None;
