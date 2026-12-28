@@ -1064,25 +1064,44 @@ fn tets_strictly_overlap(a: [DVec3; 4], b: [DVec3; 4], eps: f64) -> bool {
     true
 }
 
-type TetEntry = ([DVec3; 4], DVec3, DVec3);
-
 fn domains_have_overlapping_tets(
-    ta: &[TetEntry],
-    tb: &[TetEntry],
+    nodes: &[[f64; 3]],
+    tets: &[[u32; 4]],
+    dom_a_tets: &[usize],
+    dom_b_tets: &[usize],
     ov_min: DVec3,
     ov_max: DVec3,
     eps: f64,
 ) -> bool {
-    let in_overlap = |mn: DVec3, mx: DVec3| -> bool {
-        mx.x > ov_min.x + eps
-            && mn.x < ov_max.x - eps
-            && mx.y > ov_min.y + eps
-            && mn.y < ov_max.y - eps
-            && mx.z > ov_min.z + eps
-            && mn.z < ov_max.z - eps
+    let collect_in_overlap = |indices: &[usize]| -> Vec<([DVec3; 4], DVec3, DVec3)> {
+        indices
+            .iter()
+            .filter_map(|&ti| {
+                let tet = tets[ti];
+                let pts = [
+                    DVec3::from_array(nodes[tet[0] as usize]),
+                    DVec3::from_array(nodes[tet[1] as usize]),
+                    DVec3::from_array(nodes[tet[2] as usize]),
+                    DVec3::from_array(nodes[tet[3] as usize]),
+                ];
+                let mn = pts[0].min(pts[1]).min(pts[2]).min(pts[3]);
+                let mx = pts[0].max(pts[1]).max(pts[2]).max(pts[3]);
+                if mx.x > ov_min.x + eps
+                    && mn.x < ov_max.x - eps
+                    && mx.y > ov_min.y + eps
+                    && mn.y < ov_max.y - eps
+                    && mx.z > ov_min.z + eps
+                    && mn.z < ov_max.z - eps
+                {
+                    Some((pts, mn, mx))
+                } else {
+                    None
+                }
+            })
+            .collect()
     };
-    let fa: Vec<&TetEntry> = ta.iter().filter(|&&(_, mn, mx)| in_overlap(mn, mx)).collect();
-    let fb: Vec<&TetEntry> = tb.iter().filter(|&&(_, mn, mx)| in_overlap(mn, mx)).collect();
+    let fa = collect_in_overlap(dom_a_tets);
+    let fb = collect_in_overlap(dom_b_tets);
     if fa.is_empty() || fb.is_empty() {
         return false;
     }
@@ -1111,7 +1130,7 @@ fn domains_have_overlapping_tets(
     };
 
     let mut grid: Vec<Vec<usize>> = vec![Vec::new(); nx * ny * nz];
-    for (idx, &&(_, mnb, mxb)) in fb.iter().enumerate() {
+    for (idx, &(_, mnb, mxb)) in fb.iter().enumerate() {
         let ((x0, x1), (y0, y1), (z0, z1)) = cell_range(mnb, mxb);
         for iz in z0..=z1 {
             for iy in y0..=y1 {
@@ -1124,7 +1143,7 @@ fn domains_have_overlapping_tets(
 
     let mut visited = vec![0u32; fb.len()];
     let mut stamp = 0u32;
-    for &&(pa, mna, mxa) in &fa {
+    for &(pa, mna, mxa) in &fa {
         stamp = stamp.wrapping_add(1);
         if stamp == 0 {
             visited.fill(0);
@@ -1139,7 +1158,7 @@ fn domains_have_overlapping_tets(
                             continue;
                         }
                         visited[idx] = stamp;
-                        let &(pb, mnb, mxb) = fb[idx];
+                        let (pb, mnb, mxb) = fb[idx];
                         if mxa.x <= mnb.x + eps
                             || mxb.x <= mna.x + eps
                             || mxa.y <= mnb.y + eps
@@ -1323,7 +1342,7 @@ fn weld_shared_nodes_and_interfaces(
             *slot = true;
         }
     }
-    let mut cached_domain_tets: Option<Vec<Vec<TetEntry>>> = None;
+    let mut cached_domain_tets: Option<Vec<Vec<usize>>> = None;
     for i in 0..features.len() {
         if !dom_has_tets[i] {
             continue;
@@ -1356,22 +1375,14 @@ fn weld_shared_nodes_and_interfaces(
             } else {
                 let per_dom = cached_domain_tets.get_or_insert_with(|| {
                     let mut grouped = vec![Vec::new(); features.len()];
-                    for (tet, &dom) in b.tets.iter().zip(&b.tet_domain) {
+                    for (ti, &dom) in b.tet_domain.iter().enumerate() {
                         if let Some(bucket) = grouped.get_mut(dom as usize) {
-                            let pts = [
-                                DVec3::from_array(b.nodes[tet[0] as usize]),
-                                DVec3::from_array(b.nodes[tet[1] as usize]),
-                                DVec3::from_array(b.nodes[tet[2] as usize]),
-                                DVec3::from_array(b.nodes[tet[3] as usize]),
-                            ];
-                            let mn = pts[0].min(pts[1]).min(pts[2]).min(pts[3]);
-                            let mx = pts[0].max(pts[1]).max(pts[2]).max(pts[3]);
-                            bucket.push((pts, mn, mx));
+                            bucket.push(ti);
                         }
                     }
                     grouped
                 });
-                domains_have_overlapping_tets(&per_dom[i], &per_dom[j], ov_min, ov_max, tol)
+                domains_have_overlapping_tets(&b.nodes, &b.tets, &per_dom[i], &per_dom[j], ov_min, ov_max, tol)
             };
             if has_vol_overlap {
                 return Err(format!(
