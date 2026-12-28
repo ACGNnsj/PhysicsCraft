@@ -1063,6 +1063,8 @@ pub(super) fn solve_fluid_transient_cases(
     let total_cases = steps + 1;
     let mut out = Vec::with_capacity(total_cases);
 
+    let nl_coeffs = super::parse_temp_coeffs_for_kind(project, params, kind)?;
+    let has_nl_cht = kind == PhysicsKind::ConjugateHeatTransfer && !nl_coeffs.is_empty();
     let mut prev_state = vec![0.0f64; 4 * n];
     let mut prev_temp = vec![t0; n];
 
@@ -1104,6 +1106,7 @@ pub(super) fn solve_fluid_transient_cases(
             return Err(CANCELLED_MSG.to_owned());
         }
         let time_s = step as f64 * dt;
+        let step_nl = if has_nl_cht { Some((&nl_coeffs, prev_temp.as_slice())) } else { None };
         let (flow_res, flow_stats, mut conv, next_state) = solve_laminar_flow_impl(
             project,
             params,
@@ -1111,7 +1114,7 @@ pub(super) fn solve_fluid_transient_cases(
             features,
             Some(&prev_state),
             inv_dt,
-            None,
+            step_nl,
             cancel,
             &mut |it, r, rel| progress(step, total_cases, it, r, rel, time_s),
         )?;
@@ -1129,7 +1132,7 @@ pub(super) fn solve_fluid_transient_cases(
                 pres,
                 Some(&prev_temp),
                 inv_dt,
-                None,
+                step_nl,
                 cancel,
             )?;
             if let Some(t_arc) = cht_res.temperature.as_ref() {

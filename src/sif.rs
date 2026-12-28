@@ -413,9 +413,12 @@ pub fn write_elmer_case_with_options(
                 PhysicsKind::JouleHeating | PhysicsKind::ElectroThermalStress
             ) && !mat.sigma_temp_coeff.trim().is_empty()
                 && crate::expr::eval(&mat.sigma_temp_coeff, params).map(|v| v.abs() > 0.0).unwrap_or(true);
-            if has_ak || has_as {
+            let has_bmu = project.physics.kind == PhysicsKind::ConjugateHeatTransfer
+                && !mat.mu_temp_coeff.trim().is_empty()
+                && crate::expr::eval(&mat.mu_temp_coeff, params).map(|v| v.abs() > 0.0).unwrap_or(true);
+            if has_ak || has_as || has_bmu {
                 return Err(format!(
-                    "Elmer SIF 导出暂不支持材料 '{}' 的温度相关非线性物性（α_k/α_σ），请改用内置求解器或清空温度系数",
+                    "Elmer SIF 导出暂不支持材料 '{}' 的温度相关非线性物性（α_k/α_σ/β_μ），请改用内置求解器或清空温度系数",
                     mat.name
                 ));
             }

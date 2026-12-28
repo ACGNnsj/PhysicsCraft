@@ -539,6 +539,20 @@ fn voxelize_closed_surface(
         })
         .collect();
 
+    // Bin each triangle into only the (iy, iz) scanline cells overlapping its YZ bounding box.
+    let mut bins: Vec<Vec<usize>> = vec![Vec::new(); ny * nz];
+    for (ti, tr) in tri_yz.iter().enumerate() {
+        let iy0 = (((tr.ymin - bbox.min.y) / dy).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let iy1 = (((tr.ymax - bbox.min.y) / dy).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
+        let iz0 = (((tr.zmin - bbox.min.z) / dz).floor() as isize).clamp(0, (nz - 1) as isize) as usize;
+        let iz1 = (((tr.zmax - bbox.min.z) / dz).floor() as isize).clamp(0, (nz - 1) as isize) as usize;
+        for iz in iz0..=iz1 {
+            for iy in iy0..=iy1 {
+                bins[iy + ny * iz].push(ti);
+            }
+        }
+    }
+
     let mut active_voxels = Vec::new();
     let mut hits: Vec<f64> = Vec::new();
     for iz in 0..nz {
@@ -547,10 +561,8 @@ fn voxelize_closed_surface(
         for iy in 0..ny {
             let yc = bbox.min.y + (iy as f64 + 0.500_017) * dy;
             hits.clear();
-            for tr in &tri_yz {
-                if yc < tr.ymin || yc > tr.ymax || zc < tr.zmin || zc > tr.zmax {
-                    continue;
-                }
+            for &ti in &bins[iy + ny * iz] {
+                let tr = &tri_yz[ti];
                 // Ray along +X: origin = (0, yc, zc), dir = (1, 0, 0).
                 // h = dir x e2 = (0, -e2.z, e2.y); det = e1 . h
                 let det = -tr.e1.y * tr.e2.z + tr.e1.z * tr.e2.y;
