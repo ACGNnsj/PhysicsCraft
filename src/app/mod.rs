@@ -161,8 +161,15 @@ pub struct LogEntry {
     pub text: String,
 }
 
+fn next_solution_gen() -> u64 {
+    use std::sync::atomic::AtomicU64;
+    static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+    NEXT_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug)]
 pub struct SolutionData {
+    pub generation: u64,
     pub cases: Vec<Arc<CaseSolution>>,
     pub physics: PhysicsKind,
     pub active_case: usize,
@@ -363,7 +370,7 @@ pub struct WorkbenchApp {
     pub cut_line: CutLineResult,
     pub sweep_plot: Vec<(f64, f64)>,
     pub dataset_eval_cache: Option<(u64, String, Result<Arc<ResolvedDataset>, String>)>,
-    pub derived_eval_cache: Option<(u64, Vec<Arc<CaseSolution>>, Vec<DerivedSweepRow>)>,
+    pub derived_eval_cache: Option<(u64, u64, Vec<DerivedSweepRow>)>,
     pub plot_eval_error: Option<String>,
     pub active_solve_sweep_param: Option<String>,
     solve_scene_rev: u64,
@@ -2265,6 +2272,7 @@ impl WorkbenchApp {
                 let external = solution.stats.external;
                 let sweep_param = if external { None } else { self.active_solve_sweep_param.clone() };
                 let mut sol = self.solution.take().unwrap_or(SolutionData {
+                    generation: 0,
                     cases: Vec::new(),
                     physics: solution.physics,
                     active_case: 0,
@@ -2273,6 +2281,7 @@ impl WorkbenchApp {
                 });
                 if external || sol.external {
                     sol = SolutionData {
+                        generation: next_solution_gen(),
                         cases: vec![solution.clone()],
                         physics: solution.physics,
                         active_case: 0,
@@ -2280,6 +2289,7 @@ impl WorkbenchApp {
                         sweep_parameter: None,
                     };
                 } else {
+                    sol.generation = next_solution_gen();
                     sol.sweep_parameter = sweep_param;
                     if sol.cases.len() <= index {
                         sol.cases.resize(index + 1, solution.clone());

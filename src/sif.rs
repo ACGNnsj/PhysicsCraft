@@ -580,6 +580,8 @@ struct ElmerMortarPlan {
     extra_names: Vec<(u32, String)>,
     /// `(pair_id, src_patch_bid, dst_patch_bid)` for every active mortar pair.
     pairs: Vec<(u32, u32, u32)>,
+    /// Node pairs from actual coplanar overlapping mortar face pairs for connectivity checks.
+    coupled_edges: Vec<(u32, u32)>,
 }
 
 fn plan_elmer_mortar(
@@ -594,6 +596,7 @@ fn plan_elmer_mortar(
             face_boundary_ids,
             extra_names: Vec::new(),
             pairs: Vec::new(),
+            coupled_edges: Vec::new(),
         });
     }
 
@@ -662,6 +665,7 @@ fn plan_elmer_mortar(
     let mut claimed_face: Vec<Option<u32>> = vec![None; mesh.boundary_faces.len()];
     let mut extra_names = Vec::new();
     let mut pairs = Vec::new();
+    let mut coupled_edges = Vec::new();
 
     struct FaceItem {
         face_idx: usize,
@@ -717,6 +721,7 @@ fn plan_elmer_mortar(
         let mut stamp = 0u32;
         let mut src_hits: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut dst_hits: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut pair_edges: Vec<(u32, u32)> = Vec::new();
         for s in &src_items {
             grid.query_unique(s.mn - pad, s.mx + pad, &mut visited, &mut stamp, |ti| {
                 let d = &dst_items[ti];
@@ -726,6 +731,10 @@ fn plan_elmer_mortar(
                 if coplanar_triangle_overlap(s.pts, d.pts, tol).is_some() {
                     src_hits.insert(s.face_idx);
                     dst_hits.insert(d.face_idx);
+                    pair_edges.push((
+                        mesh.boundary_faces[s.face_idx].tri[0],
+                        mesh.boundary_faces[d.face_idx].tri[0],
+                    ));
                 }
                 false
             });
@@ -757,12 +766,14 @@ fn plan_elmer_mortar(
         extra_names.push((dst_bid, format!("ap{}_destination", pair.id)));
         extra_names.push((src_bid, format!("ap{}_source", pair.id)));
         pairs.push((pair.id, src_bid, dst_bid));
+        coupled_edges.extend(pair_edges);
     }
 
     Ok(ElmerMortarPlan {
         face_boundary_ids,
         extra_names,
         pairs,
+        coupled_edges,
     })
 }
 
@@ -1063,14 +1074,7 @@ fn validate_elmer_export_constraints(
         nodes.dedup();
     }
 
-    let mut coupled_edges: Vec<(u32, u32)> = Vec::new();
-    for &(_, src_bid, dst_bid) in &mortar_plan.pairs {
-        if let (Some(src_n), Some(dst_n)) = (bnd_nodes.get(&src_bid), bnd_nodes.get(&dst_bid)) {
-            if let (Some(&u), Some(&v)) = (src_n.first(), dst_n.first()) {
-                coupled_edges.push((u, v));
-            }
-        }
-    }
+    let coupled_edges = &mortar_plan.coupled_edges;
 
     if resolved.uses_electro() {
         let mut is_dir = vec![false; n];
@@ -1155,7 +1159,7 @@ fn validate_elmer_export_constraints(
         crate::fem::validate_component_constraints(
             n,
             &mesh.tets,
-            &coupled_edges,
+            coupled_edges,
             &is_dir,
             "静电场/静电流场/焦耳热模式下每个连通域至少需要在一个有效边界上设置接地或固定电势条件，否则电势无唯一解",
         )?;
@@ -1193,10 +1197,28 @@ fn validate_elmer_export_constraints(
                     let ast = crate::expr::parse(bc.h.trim())
                         .map_err(|e| format!("边界 {} 对流系数表达式解析失败: {e}", bc.boundary))?;
                     let label = format!("边界 {} 对流系数", bc.boundary);
-                    for &node in nodes {
-                        let h = eval_expr_on_node(&ast, params, mesh.nodes[node as usize], &label)?;
+                    for (fi, face) in mesh.boundary_faces.iter().enumerate() {
+                        let eff_bid = mortar_plan
+                            .face_boundary_ids
+                            .get(fi)
+                            .copied()
+                            .unwrap_or(face.boundary_id);
+                        if eff_bid != bc.boundary {
+                            continue;
+                        }
+                        let p0 = glam::DVec3::from_array(mesh.nodes[face.tri[0] as usize]);
+                        let p1 = glam::DVec3::from_array(mesh.nodes[face.tri[1] as usize]);
+                        let p2 = glam::DVec3::from_array(mesh.nodes[face.tri[2] as usize]);
+                        let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+                        if area < 1e-24 || !area.is_finite() {
+                            continue;
+                        }
+                        let centroid = ((p0 + p1 + p2) / 3.0).to_array();
+                        let h = eval_expr_on_node(&ast, params, centroid, &label)?;
                         if h > 0.0 {
-                            constrained[node as usize] = true;
+                            for &node in &face.tri {
+                                constrained[node as usize] = true;
+                            }
                         }
                     }
                 }
@@ -1207,7 +1229,7 @@ fn validate_elmer_export_constraints(
             crate::fem::validate_component_constraints(
                 n,
                 &mesh.tets,
-                &coupled_edges,
+                coupled_edges,
                 &constrained,
                 "稳态传热模式下每个连通域至少需要一个定温或正对流边界条件，否则温度场无唯一解",
             )?;

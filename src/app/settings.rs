@@ -3179,13 +3179,8 @@ impl WorkbenchApp {
         let cache_sig = self.derived_values_cache_sig();
         let cache_hit = matches!(
             (&self.derived_eval_cache, cache_sig, &self.solution),
-            (Some((s, cached_cases, _)), Some(sig), Some(sol))
-                if *s == sig
-                    && cached_cases.len() == sol.cases.len()
-                    && cached_cases
-                        .iter()
-                        .zip(&sol.cases)
-                        .all(|(a, b)| Arc::ptr_eq(a, b))
+            (Some((gen, s, _)), Some(sig), Some(sol))
+                if *gen == sol.generation && *s == sig
         );
         if !cache_hit {
             if let (Some(sig), Some(sol)) = (cache_sig, &self.solution) {
@@ -3196,7 +3191,7 @@ impl WorkbenchApp {
                     &sol.cases,
                     sol.sweep_parameter.as_deref(),
                 );
-                self.derived_eval_cache = Some((sig, sol.cases.clone(), rows));
+                self.derived_eval_cache = Some((sol.generation, sig, rows));
             } else {
                 self.derived_eval_cache = None;
             }

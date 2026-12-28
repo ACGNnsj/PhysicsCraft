@@ -938,36 +938,71 @@ fn internal_interface_overlaps(
     overlaps
 }
 
-fn point_in_convex_poly_3d(p: DVec3, poly: &[DVec3], normal: DVec3, tol: f64) -> bool {
+fn poly_signed_area_2d(poly: &[[f64; 2]]) -> f64 {
     if poly.len() < 3 {
-        return false;
+        return 0.0;
     }
-    let mut pos = 0usize;
-    let mut neg = 0usize;
+    let mut sum = 0.0;
     for i in 0..poly.len() {
         let a = poly[i];
         let b = poly[(i + 1) % poly.len()];
-        let s = (b - a).cross(p - a).dot(normal);
-        if s > tol {
-            pos += 1;
-        } else if s < -tol {
-            neg += 1;
-        }
-        if pos > 0 && neg > 0 {
-            return false;
-        }
+        sum += a[0] * b[1] - b[0] * a[1];
     }
-    true
+    0.5 * sum
 }
 
-/// Subtract contact overlap polygons from a boundary triangle, returning
-/// `(exposed_area, exposed_u_integral, exposed_u_min, exposed_u_max)`.
+fn clip_poly_halfplane_2d(
+    poly: &[[f64; 2]],
+    a: [f64; 2],
+    b: [f64; 2],
+    keep_left: bool,
+    eps: f64,
+) -> Vec<[f64; 2]> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let side = |p: [f64; 2]| -> f64 {
+        let c = dx * (p[1] - a[1]) - dy * (p[0] - a[0]);
+        if keep_left { c } else { -c }
+    };
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    let mut prev = *poly.last().unwrap();
+    let mut prev_s = side(prev);
+    for &curr in poly {
+        let curr_s = side(curr);
+        let prev_in = prev_s >= -eps;
+        let curr_in = curr_s >= -eps;
+        if curr_in != prev_in {
+            let denom = prev_s - curr_s;
+            if denom.abs() > 1e-30 {
+                let t = (prev_s / denom).clamp(0.0, 1.0);
+                out.push([
+                    prev[0] + t * (curr[0] - prev[0]),
+                    prev[1] + t * (curr[1] - prev[1]),
+                ]);
+            }
+        }
+        if curr_in {
+            out.push(curr);
+        }
+        prev = curr;
+        prev_s = curr_s;
+    }
+    out
+}
+
+/// Partition `tri \ (⋃ polys)` into exact exposed convex 2D polygons so that
+/// area, linear-field integral, and extrema exclude all covered regions
+/// (including original vertices strictly inside the contact union and internal
+/// seams between adjacent overlap polygons) without double-subtracting.
 fn exposed_triangle_contribution(
     tri: [DVec3; 3],
     u: [f64; 3],
     area: f64,
     polys: &[Vec<DVec3>],
-    tol: f64,
+    _tol: f64,
 ) -> Option<(f64, f64, f64, f64)> {
     let full_int = ((u[0] + u[1] + u[2]) / 3.0) * area;
     if polys.is_empty() {
@@ -975,62 +1010,104 @@ fn exposed_triangle_contribution(
         let mx = u[0].max(u[1]).max(u[2]);
         return Some((area, full_int, mn, mx));
     }
-    let eval_u = |p: DVec3| -> f64 {
+    let e0 = tri[1] - tri[0];
+    let e0_len = e0.length();
+    if e0_len < 1e-26 {
+        return None;
+    }
+    let normal = e0.cross(tri[2] - tri[0]);
+    let n_len = normal.length();
+    if n_len < 1e-26 {
+        return None;
+    }
+    let bx = e0 / e0_len;
+    let by = (normal / n_len).cross(bx);
+    let to_2d = |p: DVec3| -> [f64; 2] {
+        let d = p - tri[0];
+        [d.dot(bx), d.dot(by)]
+    };
+    let from_2d = |q: [f64; 2]| -> DVec3 { tri[0] + bx * q[0] + by * q[1] };
+    let eval_u_2d = |q: [f64; 2]| -> f64 {
+        let p = from_2d(q);
         triangle_barycentric(p, tri[0], tri[1], tri[2])
             .map(|w| w[0] * u[0] + w[1] * u[1] + w[2] * u[2])
             .unwrap_or((u[0] + u[1] + u[2]) / 3.0)
     };
-    let mut ov_area = 0.0f64;
-    let mut ov_int = 0.0f64;
+
+    let eps = 1e-12 * area;
+    let min_piece_area = 1e-12 * area;
+    let mut tri_2d = vec![to_2d(tri[0]), to_2d(tri[1]), to_2d(tri[2])];
+    if poly_signed_area_2d(&tri_2d) < 0.0 {
+        tri_2d.reverse();
+    }
+    let mut exposed_pieces: Vec<Vec<[f64; 2]>> = vec![tri_2d];
+
     for poly in polys {
-        if poly.len() < 3 {
+        if poly.len() < 3 || exposed_pieces.is_empty() {
             continue;
         }
-        let q0 = poly[0];
-        let u0 = eval_u(q0);
-        for k in 1..poly.len() - 1 {
-            let q1 = poly[k];
-            let q2 = poly[k + 1];
-            let da = 0.5 * (q1 - q0).cross(q2 - q0).length();
+        let mut clip: Vec<[f64; 2]> = poly.iter().map(|&pt| to_2d(pt)).collect();
+        let ca = poly_signed_area_2d(&clip);
+        if ca.abs() <= min_piece_area {
+            continue;
+        }
+        if ca < 0.0 {
+            clip.reverse();
+        }
+        let mut next_pieces = Vec::new();
+        for piece in exposed_pieces {
+            let mut rem = piece;
+            for i in 0..clip.len() {
+                let a = clip[i];
+                let b = clip[(i + 1) % clip.len()];
+                if (b[0] - a[0]).hypot(b[1] - a[1]) <= 1e-12 * area.sqrt() {
+                    continue;
+                }
+                let outside = clip_poly_halfplane_2d(&rem, a, b, false, eps);
+                if poly_signed_area_2d(&outside).abs() > min_piece_area {
+                    next_pieces.push(outside);
+                }
+                rem = clip_poly_halfplane_2d(&rem, a, b, true, eps);
+                if poly_signed_area_2d(&rem).abs() <= min_piece_area {
+                    break;
+                }
+            }
+        }
+        exposed_pieces = next_pieces;
+    }
+
+    let mut exposed_area = 0.0f64;
+    let mut exposed_int = 0.0f64;
+    let mut smin = f64::INFINITY;
+    let mut smax = f64::NEG_INFINITY;
+    for piece in &exposed_pieces {
+        if piece.len() < 3 {
+            continue;
+        }
+        let u0 = eval_u_2d(piece[0]);
+        smin = smin.min(u0);
+        smax = smax.max(u0);
+        for k in 1..piece.len() {
+            let uk = eval_u_2d(piece[k]);
+            smin = smin.min(uk);
+            smax = smax.max(uk);
+        }
+        let q0 = piece[0];
+        for k in 1..piece.len() - 1 {
+            let q1 = piece[k];
+            let q2 = piece[k + 1];
+            let da = 0.5 * ((q1[0] - q0[0]) * (q2[1] - q0[1]) - (q2[0] - q0[0]) * (q1[1] - q0[1])).abs();
             if da < 1e-26 || !da.is_finite() {
                 continue;
             }
-            let u1 = eval_u(q1);
-            let u2 = eval_u(q2);
-            ov_area += da;
-            ov_int += ((u0 + u1 + u2) / 3.0) * da;
+            let u1 = eval_u_2d(q1);
+            let u2 = eval_u_2d(q2);
+            exposed_area += da;
+            exposed_int += ((u0 + u1 + u2) / 3.0) * da;
         }
     }
-    let exposed_area = (area - ov_area).max(0.0);
-    if exposed_area <= 1e-10 * area {
+    if exposed_area <= 1e-10 * area || !smin.is_finite() || !smax.is_finite() {
         return None;
-    }
-    let exposed_int = full_int - ov_int;
-    let normal = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
-    let n_len = normal.length();
-    let unit_n = if n_len > 1e-26 { normal / n_len } else { DVec3::Z };
-    let edge_tol = tol * area.sqrt().max(1e-12);
-    let mut smin = f64::INFINITY;
-    let mut smax = f64::NEG_INFINITY;
-    for (vi, &vp) in tri.iter().enumerate() {
-        let covered = polys
-            .iter()
-            .any(|poly| point_in_convex_poly_3d(vp, poly, unit_n, edge_tol));
-        if !covered {
-            smin = smin.min(u[vi]);
-            smax = smax.max(u[vi]);
-        }
-    }
-    for poly in polys {
-        for &qp in poly {
-            let uq = eval_u(qp);
-            smin = smin.min(uq);
-            smax = smax.max(uq);
-        }
-    }
-    if !smin.is_finite() || !smax.is_finite() {
-        smin = u[0].min(u[1]).min(u[2]);
-        smax = u[0].max(u[1]).max(u[2]);
     }
     Some((exposed_area, exposed_int, smin, smax))
 }
@@ -1932,5 +2009,23 @@ mod tests {
             (area2 - 0.0128).abs() < 1e-4,
             "expected partial-contact exterior area ~0.0128 m^2, got {area2}"
         );
+
+        // Verify covered triangle vertex is excluded from exposed SurfaceMax/SurfaceMin.
+        let tri = [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+        ];
+        // Contact covers the corner around (0,0) with u=10 up to x+y <= 0.5; max on exposed part is 5.0.
+        let contact = vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.5, 0.0, 0.0),
+            DVec3::new(0.0, 0.5, 0.0),
+        ];
+        let (exp_a, _exp_i, exp_min, exp_max) =
+            exposed_triangle_contribution(tri, [10.0, 0.0, 0.0], 0.5, &[contact], 1e-9).unwrap();
+        assert!((exp_a - 0.375).abs() < 1e-9, "exp_a={exp_a}");
+        assert!((exp_min - 0.0).abs() < 1e-9, "exp_min={exp_min}");
+        assert!((exp_max - 5.0).abs() < 1e-9, "exp_max={exp_max}");
     }
 }
