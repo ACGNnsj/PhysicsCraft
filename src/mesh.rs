@@ -1013,43 +1013,50 @@ fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
     Ok(())
 }
 
-/// Exact Separating Axis Theorem (SAT) test for strict 3D interior overlap between two tetrahedra.
-/// Returns `false` if the two tetrahedra are disjoint or only touch on a vertex, edge, or face (within `eps`).
+/// Exact Separating Axis Theorem (SAT) test for 3D interior overlap between two tetrahedra.
+/// Returns `false` if the two tetrahedra are disjoint or penetrate by at most `eps` (weld tolerance).
 fn tets_strictly_overlap(a: [DVec3; 4], b: [DVec3; 4], eps: f64) -> bool {
-    let separated_on = |axis: DVec3| -> bool {
+    let separated_on_cross = |u: DVec3, v: DVec3| -> bool {
+        let u2 = u.length_squared();
+        let v2 = v.length_squared();
+        if u2 == 0.0 || v2 == 0.0 {
+            return false;
+        }
+        let axis = u.cross(v);
         let len2 = axis.length_squared();
-        if len2 <= 1e-24 {
+        // Scale-relative degeneracy check: skip near-parallel vectors (sin(theta) <= 1e-9).
+        if len2 <= 1e-18 * u2 * v2 {
             return false;
         }
         let n = axis / len2.sqrt();
         let (mut min_a, mut max_a) = (f64::INFINITY, f64::NEG_INFINITY);
         let (mut min_b, mut max_b) = (f64::INFINITY, f64::NEG_INFINITY);
         for &p in &a {
-            let v = p.dot(n);
-            min_a = min_a.min(v);
-            max_a = max_a.max(v);
+            let proj = p.dot(n);
+            min_a = min_a.min(proj);
+            max_a = max_a.max(proj);
         }
         for &p in &b {
-            let v = p.dot(n);
-            min_b = min_b.min(v);
-            max_b = max_b.max(v);
+            let proj = p.dot(n);
+            min_b = min_b.min(proj);
+            max_b = max_b.max(proj);
         }
         max_a <= min_b + eps || max_b <= min_a + eps
     };
     const FACES: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
     const EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
     for f in FACES {
-        if separated_on((a[f[1]] - a[f[0]]).cross(a[f[2]] - a[f[0]])) {
+        if separated_on_cross(a[f[1]] - a[f[0]], a[f[2]] - a[f[0]]) {
             return false;
         }
-        if separated_on((b[f[1]] - b[f[0]]).cross(b[f[2]] - b[f[0]])) {
+        if separated_on_cross(b[f[1]] - b[f[0]], b[f[2]] - b[f[0]]) {
             return false;
         }
     }
     for (ai, aj) in EDGES {
         let ea = a[aj] - a[ai];
         for (bi, bj) in EDGES {
-            if separated_on(ea.cross(b[bj] - b[bi])) {
+            if separated_on_cross(ea, b[bj] - b[bi]) {
                 return false;
             }
         }
@@ -1057,48 +1064,96 @@ fn tets_strictly_overlap(a: [DVec3; 4], b: [DVec3; 4], eps: f64) -> bool {
     true
 }
 
+type TetEntry = ([DVec3; 4], DVec3, DVec3);
+
 fn domains_have_overlapping_tets(
-    nodes: &[[f64; 3]],
-    tets: &[[u32; 4]],
-    tet_domain: &[u32],
-    dom_a: u32,
-    dom_b: u32,
+    ta: &[TetEntry],
+    tb: &[TetEntry],
+    ov_min: DVec3,
+    ov_max: DVec3,
     eps: f64,
 ) -> bool {
-    let collect_tets = |dom: u32| -> Vec<([DVec3; 4], DVec3, DVec3)> {
-        tets.iter()
-            .zip(tet_domain)
-            .filter_map(|(tet, &d)| {
-                if d != dom {
-                    return None;
-                }
-                let pts = [
-                    DVec3::from_array(nodes[tet[0] as usize]),
-                    DVec3::from_array(nodes[tet[1] as usize]),
-                    DVec3::from_array(nodes[tet[2] as usize]),
-                    DVec3::from_array(nodes[tet[3] as usize]),
-                ];
-                let mn = pts[0].min(pts[1]).min(pts[2]).min(pts[3]);
-                let mx = pts[0].max(pts[1]).max(pts[2]).max(pts[3]);
-                Some((pts, mn, mx))
-            })
-            .collect()
+    let in_overlap = |mn: DVec3, mx: DVec3| -> bool {
+        mx.x > ov_min.x + eps
+            && mn.x < ov_max.x - eps
+            && mx.y > ov_min.y + eps
+            && mn.y < ov_max.y - eps
+            && mx.z > ov_min.z + eps
+            && mn.z < ov_max.z - eps
     };
-    let ta = collect_tets(dom_a);
-    let tb = collect_tets(dom_b);
-    for &(pa, mna, mxa) in &ta {
-        for &(pb, mnb, mxb) in &tb {
-            if mxa.x <= mnb.x + eps
-                || mxb.x <= mna.x + eps
-                || mxa.y <= mnb.y + eps
-                || mxb.y <= mna.y + eps
-                || mxa.z <= mnb.z + eps
-                || mxb.z <= mna.z + eps
-            {
-                continue;
+    let fa: Vec<&TetEntry> = ta.iter().filter(|&&(_, mn, mx)| in_overlap(mn, mx)).collect();
+    let fb: Vec<&TetEntry> = tb.iter().filter(|&&(_, mn, mx)| in_overlap(mn, mx)).collect();
+    if fa.is_empty() || fb.is_empty() {
+        return false;
+    }
+
+    // Build a 3D uniform spatial grid over the shared AABB overlap region to avoid O(Na * Nb) scans.
+    let extent = (ov_max - ov_min).max(DVec3::splat(eps.max(1e-12)));
+    let max_ext = extent.max_element();
+    let base_n = (fb.len() as f64 / 4.0).cbrt().ceil().clamp(2.0, 32.0);
+    let nx = ((extent.x / max_ext) * base_n).ceil().clamp(1.0, 32.0) as usize;
+    let ny = ((extent.y / max_ext) * base_n).ceil().clamp(1.0, 32.0) as usize;
+    let nz = ((extent.z / max_ext) * base_n).ceil().clamp(1.0, 32.0) as usize;
+    let cell_range = |mn: DVec3, mx: DVec3| -> ((usize, usize), (usize, usize), (usize, usize)) {
+        let axis_rng = |lo: f64, hi: f64, origin: f64, span: f64, n: usize| -> (usize, usize) {
+            let c0 = (((lo - origin) / span) * n as f64).floor() as isize;
+            let c1 = (((hi - origin) / span) * n as f64).floor() as isize;
+            (
+                c0.clamp(0, n as isize - 1) as usize,
+                c1.clamp(0, n as isize - 1) as usize,
+            )
+        };
+        (
+            axis_rng(mn.x, mx.x, ov_min.x, extent.x, nx),
+            axis_rng(mn.y, mx.y, ov_min.y, extent.y, ny),
+            axis_rng(mn.z, mx.z, ov_min.z, extent.z, nz),
+        )
+    };
+
+    let mut grid: Vec<Vec<usize>> = vec![Vec::new(); nx * ny * nz];
+    for (idx, &&(_, mnb, mxb)) in fb.iter().enumerate() {
+        let ((x0, x1), (y0, y1), (z0, z1)) = cell_range(mnb, mxb);
+        for iz in z0..=z1 {
+            for iy in y0..=y1 {
+                for ix in x0..=x1 {
+                    grid[(iz * ny + iy) * nx + ix].push(idx);
+                }
             }
-            if tets_strictly_overlap(pa, pb, eps) {
-                return true;
+        }
+    }
+
+    let mut visited = vec![0u32; fb.len()];
+    let mut stamp = 0u32;
+    for &&(pa, mna, mxa) in &fa {
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            visited.fill(0);
+            stamp = 1;
+        }
+        let ((x0, x1), (y0, y1), (z0, z1)) = cell_range(mna, mxa);
+        for iz in z0..=z1 {
+            for iy in y0..=y1 {
+                for ix in x0..=x1 {
+                    for &idx in &grid[(iz * ny + iy) * nx + ix] {
+                        if visited[idx] == stamp {
+                            continue;
+                        }
+                        visited[idx] = stamp;
+                        let &(pb, mnb, mxb) = fb[idx];
+                        if mxa.x <= mnb.x + eps
+                            || mxb.x <= mna.x + eps
+                            || mxa.y <= mnb.y + eps
+                            || mxb.y <= mna.y + eps
+                            || mxa.z <= mnb.z + eps
+                            || mxb.z <= mna.z + eps
+                        {
+                            continue;
+                        }
+                        if tets_strictly_overlap(pa, pb, eps) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1268,6 +1323,7 @@ fn weld_shared_nodes_and_interfaces(
             *slot = true;
         }
     }
+    let mut cached_domain_tets: Option<Vec<Vec<TetEntry>>> = None;
     for i in 0..features.len() {
         if !dom_has_tets[i] {
             continue;
@@ -1276,13 +1332,9 @@ fn weld_shared_nodes_and_interfaces(
             if !dom_has_tets[j] {
                 continue;
             }
-            let ov_x = features[i].bbox.max.x.min(features[j].bbox.max.x)
-                - features[i].bbox.min.x.max(features[j].bbox.min.x);
-            let ov_y = features[i].bbox.max.y.min(features[j].bbox.max.y)
-                - features[i].bbox.min.y.max(features[j].bbox.min.y);
-            let ov_z = features[i].bbox.max.z.min(features[j].bbox.max.z)
-                - features[i].bbox.min.z.max(features[j].bbox.min.z);
-            if ov_x <= tol || ov_y <= tol || ov_z <= tol {
+            let ov_min = features[i].bbox.min.max(features[j].bbox.min);
+            let ov_max = features[i].bbox.max.min(features[j].bbox.max);
+            if ov_max.x - ov_min.x <= tol || ov_max.y - ov_min.y <= tol || ov_max.z - ov_min.z <= tol {
                 continue;
             }
             if shapes_provably_disjoint(&features[i], &features[j]) {
@@ -1296,10 +1348,31 @@ fn weld_shared_nodes_and_interfaces(
                 Shape::Box { .. } | Shape::Cylinder { .. } | Shape::Sphere { .. }
             );
             // For analytic primitives, !shapes_provably_disjoint is exact 3D overlap.
-            // For Boolean/Imported domains, use exact SAT tetrahedron-tetrahedron interior intersection
-            // so complementary voxelized Booleans never false-positive and arbitrarily shallow overlaps are caught.
-            let has_vol_overlap = both_primitives
-                || domains_have_overlapping_tets(&b.nodes, &b.tets, &b.tet_domain, i as u32, j as u32, tol);
+            // For Boolean/Imported domains, use a spatial-grid-accelerated SAT tet-tet overlap test
+            // so complementary voxelized Booleans never false-positive and overlaps deeper than the
+            // weld tolerance `tol` are rejected (contacts within `tol` are treated as touching).
+            let has_vol_overlap = if both_primitives {
+                true
+            } else {
+                let per_dom = cached_domain_tets.get_or_insert_with(|| {
+                    let mut grouped = vec![Vec::new(); features.len()];
+                    for (tet, &dom) in b.tets.iter().zip(&b.tet_domain) {
+                        if let Some(bucket) = grouped.get_mut(dom as usize) {
+                            let pts = [
+                                DVec3::from_array(b.nodes[tet[0] as usize]),
+                                DVec3::from_array(b.nodes[tet[1] as usize]),
+                                DVec3::from_array(b.nodes[tet[2] as usize]),
+                                DVec3::from_array(b.nodes[tet[3] as usize]),
+                            ];
+                            let mn = pts[0].min(pts[1]).min(pts[2]).min(pts[3]);
+                            let mx = pts[0].max(pts[1]).max(pts[2]).max(pts[3]);
+                            bucket.push((pts, mn, mx));
+                        }
+                    }
+                    grouped
+                });
+                domains_have_overlapping_tets(&per_dom[i], &per_dom[j], ov_min, ov_max, tol)
+            };
             if has_vol_overlap {
                 return Err(format!(
                     "形成联合体失败：域 {} ({}) 与域 {} ({}) 存在三维体积重叠。请先使用布尔并集/差集，或将几何完成方式切换为“形成装配”。",
