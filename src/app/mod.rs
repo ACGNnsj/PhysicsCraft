@@ -917,6 +917,15 @@ impl WorkbenchApp {
 
     pub fn refresh_result_cache(&mut self) {
         let params = self.params.clone();
+        let mut legacy_params = params.clone();
+        if self.solution_active() {
+            if let (Some(name), Some(val)) = (
+                self.solution.as_ref().and_then(|s| s.sweep_parameter.as_deref()),
+                self.active_case().and_then(|c| c.param_value),
+            ) {
+                legacy_params.insert(name.to_owned(), val);
+            }
+        }
         let probes_def = self.project.results.probes.clone();
         let cut_def = self.project.results.cut_line.clone();
         let (mut probes, mut cut) = {
@@ -930,8 +939,8 @@ impl WorkbenchApp {
             } else {
                 None
             };
-            let probes = evaluate_probes(&probes_def, &params, mesh, values);
-            let cut = compute_cut_line(&cut_def, &params, mesh, values);
+            let probes = evaluate_probes(&probes_def, &legacy_params, mesh, values);
+            let cut = compute_cut_line(&cut_def, &legacy_params, mesh, values);
             (probes, cut)
         };
         let in_legacy_sampling = matches!(

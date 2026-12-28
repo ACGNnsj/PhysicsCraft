@@ -658,8 +658,7 @@ impl WorkbenchApp {
                 self.select_node(Selection::Results(view), RibbonTab::Results);
             }
             RibbonAction::OpenPlotsTab => {
-                self.selection = Selection::Results(ResultView::CutLine);
-                self.active_ribbon = RibbonTab::Results;
+                self.select_node(Selection::Results(ResultView::CutLine), RibbonTab::Results);
                 let target = self
                     .dock
                     .iter_all_tabs()
