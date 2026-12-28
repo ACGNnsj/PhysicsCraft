@@ -460,9 +460,7 @@ pub fn expr_to_matc(ast: &Expr, params: &HashMap<String, f64>) -> Result<String,
                 BinOp::Mul => format!("({ma} * {mb})"),
                 BinOp::Div => format!("({ma} / {mb})"),
                 BinOp::Pow => format!("({ma} ^ {mb})"),
-                BinOp::Rem => format!(
-                    "({ma} - (if (({ma} / {mb}) >= 0) floor({ma} / {mb}); else ceil({ma} / {mb});) * {mb})"
-                ),
+                BinOp::Rem => return Err("MATC 空间表达式暂不支持取余运算 (%)".to_owned()),
             };
             Ok(out)
         }
@@ -795,16 +793,77 @@ fn emit_linear_solver_block(
     ));
 }
 
-fn combine_sum_exprs(exprs: &[&str]) -> String {
-    if exprs.len() == 1 {
-        exprs[0].trim().to_owned()
-    } else {
-        exprs
-            .iter()
-            .map(|e| format!("({})", e.trim()))
-            .collect::<Vec<_>>()
-            .join(" + ")
+/// Validate and sum one or more scalar/spatial load expressions into a single
+/// Elmer SIF keyword clause. Every non-spatial expression is evaluated and
+/// checked for finiteness independently before combining with translated
+/// spatial MATC terms.
+fn format_summed_scalar_sif_clause(
+    keyword: &str,
+    exprs: &[&str],
+    params: &HashMap<String, f64>,
+    label: &str,
+) -> Result<String, String> {
+    let mut scalar_sum = 0.0f64;
+    let mut spatial_terms: Vec<String> = Vec::new();
+    for raw in exprs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{label}表达式为空"));
+        }
+        let ast = crate::expr::parse(trimmed).map_err(|e| format!("{label}表达式解析失败: {e}"))?;
+        if uses_spatial_coords(&ast) {
+            let matc = expr_to_matc(&ast, params)
+                .map_err(|e| format!("{label} MATC 转换失败: {e}"))?;
+            spatial_terms.push(matc);
+        } else {
+            let val = crate::expr::eval(trimmed, params)
+                .map_err(|e| format!("{label}表达式求值失败: {e}"))?;
+            if !val.is_finite() {
+                return Err(format!("{label}表达式结果非有限数值"));
+            }
+            scalar_sum += val;
+        }
     }
+    if spatial_terms.is_empty() {
+        return Ok(format!("  {keyword} = Real {}\n", fmt_sif(scalar_sum)));
+    }
+    if scalar_sum != 0.0 {
+        spatial_terms.push(fmt_matc_num(scalar_sum));
+    }
+    let combined = if spatial_terms.len() == 1 {
+        spatial_terms.remove(0)
+    } else {
+        format!("({})", spatial_terms.join(" + "))
+    };
+    Ok(format!(
+        "  {keyword} = Variable Coordinate\n    Real MATC \"{combined}\"\n"
+    ))
+}
+
+fn format_nonneg_scalar_sif_clause(
+    keyword: &str,
+    expr_str: &str,
+    params: &HashMap<String, f64>,
+    label: &str,
+) -> Result<String, String> {
+    let trimmed = expr_str.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label}表达式为空"));
+    }
+    let ast = crate::expr::parse(trimmed).map_err(|e| format!("{label}表达式解析失败: {e}"))?;
+    if uses_spatial_coords(&ast) {
+        let matc = expr_to_matc(&ast, params)
+            .map_err(|e| format!("{label} MATC 转换失败: {e}"))?;
+        return Ok(format!(
+            "  {keyword} = Variable Coordinate\n    Real MATC \"{matc}\"\n"
+        ));
+    }
+    let val = crate::expr::eval(trimmed, params)
+        .map_err(|e| format!("{label}表达式求值失败: {e}"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("{label}不能为负数或非有限数值（当前为 {val}）"));
+    }
+    Ok(format!("  {keyword} = Real {}\n", fmt_sif(val)))
 }
 
 fn format_heat_bc_clauses(
@@ -836,6 +895,11 @@ fn format_heat_bc_clauses(
         ));
     }
     if let Some(bc) = temps.first() {
+        if applied.len() > 1 {
+            return Err(format!(
+                "边界 {bid} 同时设置了固定温度与热通量/对流条件，Elmer 无法在同一边界合并这些条件，请只保留一种"
+            ));
+        }
         return format_scalar_sif_clause(
             "Temperature",
             &bc.value,
@@ -861,30 +925,20 @@ fn format_heat_bc_clauses(
     }
     let mut out = String::new();
     if !fluxes.is_empty() {
-        let mut parts: Vec<&str> = Vec::with_capacity(fluxes.len());
-        for bc in &fluxes {
-            let trimmed = bc.value.trim();
-            if trimmed.is_empty() {
-                return Err(format!("边界 {bid} 热通量表达式为空"));
-            }
-            parts.push(trimmed);
-        }
-        let combined = combine_sum_exprs(&parts);
-        let flux = format_scalar_sif_clause(
+        let parts: Vec<&str> = fluxes.iter().map(|bc| bc.value.as_str()).collect();
+        let flux = format_summed_scalar_sif_clause(
             "Heat Flux",
-            &combined,
+            &parts,
             params,
-            None,
             &format!("边界 {bid} 热通量"),
         )?;
         out.push_str(&format!("  Heat Flux BC = Logical True\n{flux}"));
     }
     if let Some(bc) = convs.first() {
-        let h = format_scalar_sif_clause(
+        let h = format_nonneg_scalar_sif_clause(
             "Heat Transfer Coefficient",
             &bc.h,
             params,
-            None,
             &format!("边界 {bid} 对流系数"),
         )?;
         let ti = format_scalar_sif_clause(
@@ -942,6 +996,11 @@ fn format_electro_bc_clauses(
         ));
     }
     if let Some(bc) = dirichlets.first() {
+        if !charges.is_empty() {
+            return Err(format!(
+                "边界 {bid} 同时设置了接地/固定电势与表面电荷密度条件，Elmer 无法在同一边界合并这些条件，请只保留一种"
+            ));
+        }
         let clause = match bc.kind {
             ElectroBcKind::Ground => "  Potential = Real 0.0\n".to_owned(),
             ElectroBcKind::Potential => format_scalar_sif_clause(
@@ -955,20 +1014,11 @@ fn format_electro_bc_clauses(
         };
         return Ok((clause, true));
     }
-    let mut parts: Vec<&str> = Vec::with_capacity(charges.len());
-    for bc in &charges {
-        let trimmed = bc.value.trim();
-        if trimmed.is_empty() {
-            return Err(format!("边界 {bid} 表面电荷密度表达式为空"));
-        }
-        parts.push(trimmed);
-    }
-    let combined = combine_sum_exprs(&parts);
-    let clause = format_scalar_sif_clause(
+    let parts: Vec<&str> = charges.iter().map(|bc| bc.value.as_str()).collect();
+    let clause = format_summed_scalar_sif_clause(
         "Surface Charge Density",
-        &combined,
+        &parts,
         params,
-        None,
         &format!("边界 {bid} 表面电荷密度"),
     )?;
     Ok((clause, false))
@@ -1213,16 +1263,18 @@ fn build_sif_with_plan(
                         .iter()
                         .find(|c| c.domain == d - 1)
                     {
-                        let rho = mat_rho.get(&material_of(d - 1)).copied().unwrap_or(1.0);
-                        let clause = format_scalar_sif_clause(
-                            "Heat Source",
-                            &cond.expression,
-                            params,
-                            Some(rho),
-                            &format!("域 {d} 附加体热源"),
-                        )?;
-                        if clause != "  Heat Source = Real 0.0\n" {
-                            bf.push_str(&clause);
+                        if !cond.expression.trim().is_empty() {
+                            let rho = mat_rho.get(&material_of(d - 1)).copied().unwrap_or(1.0);
+                            let clause = format_scalar_sif_clause(
+                                "Heat Source",
+                                &cond.expression,
+                                params,
+                                Some(rho),
+                                &format!("域 {d} 附加体热源"),
+                            )?;
+                            if clause != "  Heat Source = Real 0.0\n" {
+                                bf.push_str(&clause);
+                            }
                         }
                     }
                 }
@@ -2184,10 +2236,68 @@ mod tests {
         project.physics.electro.boundaries[1].value = "missing_param".into();
         assert!(build_sif(&project, &params, &mesh).is_err());
 
-        // 5. Remainder in MATC must use truncation-toward-zero (floor/ceil branch).
+        // 5. Spatial remainder (%) must be rejected because MATC lacks a valid inline signed-rem expression.
         let rem_ast = crate::expr::parse("(x - 1) % 2").unwrap();
-        let rem_matc = expr_to_matc(&rem_ast, &params).unwrap();
-        assert!(rem_matc.contains("floor(") && rem_matc.contains("ceil("));
+        assert!(expr_to_matc(&rem_ast, &params).is_err());
+
+        // 6. Negative convection coefficient must be rejected.
+        project.physics.kind = PhysicsKind::HeatTransfer;
+        project.physics.heat.boundaries = vec![HeatBc {
+            id: 1,
+            boundary: 1,
+            kind: HeatBcKind::Convection,
+            value: "0".into(),
+            h: "-10".into(),
+            t_inf: "300".into(),
+            selection: None,
+        }];
+        assert!(build_sif(&project, &params, &mesh).is_err());
+
+        // 7. Combining a spatial flux with an unevaluable scalar flux (1 / 0) must be rejected.
+        project.physics.heat.boundaries = vec![
+            HeatBc {
+                id: 1,
+                boundary: 1,
+                kind: HeatBcKind::HeatFlux,
+                value: "10*x".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+                selection: None,
+            },
+            HeatBc {
+                id: 2,
+                boundary: 1,
+                kind: HeatBcKind::HeatFlux,
+                value: "1 / 0".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+                selection: None,
+            },
+        ];
+        assert!(build_sif(&project, &params, &mesh).is_err());
+
+        // 8. Mixing Dirichlet Temperature + HeatFlux on the same boundary must be rejected.
+        project.physics.heat.boundaries = vec![
+            HeatBc {
+                id: 1,
+                boundary: 1,
+                kind: HeatBcKind::Temperature,
+                value: "300".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+                selection: None,
+            },
+            HeatBc {
+                id: 2,
+                boundary: 1,
+                kind: HeatBcKind::HeatFlux,
+                value: "50".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+                selection: None,
+            },
+        ];
+        assert!(build_sif(&project, &params, &mesh).is_err());
     }
 
     #[test]
