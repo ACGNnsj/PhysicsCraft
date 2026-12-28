@@ -332,6 +332,112 @@ pub(crate) fn wait_child_cancellable(
 /// Spawn the external CLI solver in a worker thread. Progress and results are
 /// reported through the same `SolverMsg` channel as the internal solver.
 #[allow(clippy::too_many_arguments)]
+fn handle_external_json_line(
+    line: &str,
+    tx_out: &Sender<SolverMsg>,
+    override_out: &Arc<Mutex<Option<String>>>,
+) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    match ty {
+        "progress" => {
+            let iter = v.get("iter").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+            let residual = v
+                .get("residual")
+                .or_else(|| v.get("rel_residual"))
+                .and_then(|x| x.as_f64())
+                .unwrap_or(1.0);
+            let max_iter = v.get("max_iter").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let _ = tx_out.send(SolverMsg::Progress {
+                case: 0,
+                case_count: 1,
+                iter,
+                max_iter,
+                residual,
+                rel_residual: residual,
+                param_value: None,
+            });
+            true
+        }
+        "result" => {
+            if let Some(p) = v.get("path").and_then(|x| x.as_str()) {
+                if let Ok(mut guard) = override_out.lock() {
+                    *guard = Some(p.to_owned());
+                }
+                let _ = tx_out.send(SolverMsg::Log(format!("[外部] 结果文件: {p}")));
+            }
+            true
+        }
+        "log" => {
+            if let Some(m) = v.get("message").and_then(|x| x.as_str()) {
+                let _ = tx_out.send(SolverMsg::Log(format!("[外部] {m}")));
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn handle_external_stdout_line(
+    line: &str,
+    tx_out: &Sender<SolverMsg>,
+    override_out: &Arc<Mutex<Option<String>>>,
+) {
+    if let Some((iter, residual, max_iter)) = parse_progress_line(line) {
+        let _ = tx_out.send(SolverMsg::Progress {
+            case: 0,
+            case_count: 1,
+            iter,
+            max_iter,
+            residual,
+            rel_residual: residual,
+            param_value: None,
+        });
+        return;
+    }
+    if let Some(rest) = line.strip_prefix("RESULT ") {
+        if let Ok(mut guard) = override_out.lock() {
+            *guard = Some(rest.trim().to_owned());
+        }
+        let _ = tx_out.send(SolverMsg::Log(format!("[外部] 结果文件: {}", rest.trim())));
+        return;
+    }
+    if let Some(rest) = line.strip_prefix("LOG ") {
+        let _ = tx_out.send(SolverMsg::Log(format!("[外部] {}", rest.trim())));
+        return;
+    }
+    if let Some(rest) = line.strip_prefix("ERROR ") {
+        let _ = tx_out.send(SolverMsg::Log(format!("[外部错误] {}", rest.trim())));
+        return;
+    }
+    if line.starts_with('{') && handle_external_json_line(line, tx_out, override_out) {
+        return;
+    }
+    let _ = tx_out.send(SolverMsg::Log(format!("[外部] {line}")));
+}
+
+fn resolve_external_result_path(
+    result_override: &Arc<Mutex<Option<String>>>,
+    job_path: &Path,
+    default_result: &Path,
+) -> PathBuf {
+    let guard = result_override.lock().ok().and_then(|g| g.clone());
+    match guard {
+        Some(p) => {
+            let p = PathBuf::from(p);
+            if p.is_absolute() {
+                p
+            } else {
+                job_path.parent().unwrap_or_else(|| Path::new(".")).join(p)
+            }
+        }
+        None => default_result.to_path_buf(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_external_solver(
     command: &str,
     job_path: &Path,
@@ -353,79 +459,9 @@ pub fn spawn_external_solver(
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
             let line = line.trim();
-            if line.is_empty() {
-                continue;
+            if !line.is_empty() {
+                handle_external_stdout_line(line, &tx_out, &override_out);
             }
-            if let Some((iter, residual, max_iter)) = parse_progress_line(line) {
-                let _ = tx_out.send(SolverMsg::Progress {
-                    case: 0,
-                    case_count: 1,
-                    iter,
-                    max_iter,
-                    residual,
-                    rel_residual: residual,
-                    param_value: None,
-                });
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("RESULT ") {
-                if let Ok(mut guard) = override_out.lock() {
-                    *guard = Some(rest.trim().to_owned());
-                }
-                let _ = tx_out.send(SolverMsg::Log(format!("[外部] 结果文件: {}", rest.trim())));
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("LOG ") {
-                let _ = tx_out.send(SolverMsg::Log(format!("[外部] {}", rest.trim())));
-                continue;
-            }
-            if let Some(rest) = line.strip_prefix("ERROR ") {
-                let _ = tx_out.send(SolverMsg::Log(format!("[外部错误] {}", rest.trim())));
-                continue;
-            }
-            if line.starts_with('{') {
-                if let Ok(v) = serde_json::from_str::<Value>(line) {
-                    let ty = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
-                    match ty {
-                        "progress" => {
-                            let iter = v.get("iter").and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-                            let residual = v
-                                .get("residual")
-                                .or_else(|| v.get("rel_residual"))
-                                .and_then(|x| x.as_f64())
-                                .unwrap_or(1.0);
-                            let max_iter = v.get("max_iter").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
-                            let _ = tx_out.send(SolverMsg::Progress {
-                                case: 0,
-                                case_count: 1,
-                                iter,
-                                max_iter,
-                                residual,
-                                rel_residual: residual,
-                                param_value: None,
-                            });
-                            continue;
-                        }
-                        "result" => {
-                            if let Some(p) = v.get("path").and_then(|x| x.as_str()) {
-                                if let Ok(mut guard) = override_out.lock() {
-                                    *guard = Some(p.to_owned());
-                                }
-                                let _ = tx_out.send(SolverMsg::Log(format!("[外部] 结果文件: {p}")));
-                            }
-                            continue;
-                        }
-                        "log" => {
-                            if let Some(m) = v.get("message").and_then(|x| x.as_str()) {
-                                let _ = tx_out.send(SolverMsg::Log(format!("[外部] {m}")));
-                            }
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let _ = tx_out.send(SolverMsg::Log(format!("[外部] {line}")));
         }
     });
     let stderr_handle = spawn_stderr_forwarder(stderr, tx.clone(), "[外部 stderr]");
@@ -451,24 +487,8 @@ pub fn spawn_external_solver(
             });
             return;
         }
-        let chosen: PathBuf = {
-            let guard = result_override.lock().ok().and_then(|g| g.clone());
-            match guard {
-                Some(p) => {
-                    let p = PathBuf::from(p);
-                    if p.is_absolute() {
-                        p
-                    } else {
-                        job_path.parent().unwrap_or_else(|| Path::new(".")).join(p)
-                    }
-                }
-                None => default_result.to_path_buf(),
-            }
-        };
-        let _ = tx.send(SolverMsg::Log(format!(
-            "[外部] 读取结果文件: {}",
-            chosen.to_string_lossy()
-        )));
+        let chosen = resolve_external_result_path(&result_override, &job_path, &default_result);
+        let _ = tx.send(SolverMsg::Log(format!("[外部] 读取结果文件: {}", chosen.to_string_lossy())));
         match parse_external_result_file(&chosen, base_mesh, features, physics) {
             Ok(sol) => {
                 let _ = tx.send(SolverMsg::CaseDone { index: 0, solution: Arc::new(sol) });
@@ -479,7 +499,6 @@ pub fn spawn_external_solver(
             }
         }
     });
-    // Detach: the worker reports everything through the channel.
     drop(worker);
     Ok(())
 }

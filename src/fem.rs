@@ -535,28 +535,31 @@ fn compute_joule_heating_per_tet(
     Ok(q_joule)
 }
 
-fn assemble_scalar_system(
+enum ParsedPhysicsBcs {
+    Heat(Vec<ParsedHeatBc>),
+    Electro(Vec<ParsedElectroBc>),
+    Current(Vec<ParsedCurrentBc>),
+}
+
+struct BoundaryAssemblyState<'a> {
+    triplets: &'a mut Vec<(u32, u32, f64)>,
+    rhs: &'a mut [f64],
+    is_dirichlet: &'a mut [bool],
+    dir_value: &'a mut [f64],
+    is_robin: &'a mut [bool],
+}
+
+fn parse_domain_sources_and_materials(
     project: &Project,
-    params: &HashMap<String, f64>,
-    mesh: &MeshData,
     features: &[ResolvedFeature],
     kind: PhysicsKind,
-    extra_tet_source: Option<&[f64]>,
-    cancel: &AtomicBool,
-) -> Result<AssembledSystem, String> {
-    let n = mesh.nodes.len();
-    if n == 0 || mesh.tets.is_empty() {
-        return Err("网格为空，无法求解".to_owned());
-    }
-
-    // Parse source expressions per domain.
+) -> Result<(Vec<Expr>, HashMap<usize, Expr>), String> {
     let mut source_asts: Vec<Expr> = Vec::with_capacity(features.len());
     for d in 0..features.len() {
         let src = project.domain_condition_expr(kind, d);
         source_asts.push(parse_ctx(src, &format!("域 {} 的{}", d + 1, kind.source_label()))?);
     }
 
-    // Parse the active material property for each used material.
     let mut mat_asts: HashMap<usize, Expr> = HashMap::new();
     for feat in features {
         let mi = feat.material;
@@ -575,75 +578,85 @@ fn assemble_scalar_system(
         let ast = parse_ctx(text, &format!("材料 '{}' 的{what}", mat.name))?;
         mat_asts.insert(mi, ast);
     }
+    Ok((source_asts, mat_asts))
+}
 
-    // Parse boundary conditions.
-    let mut heat_bcs: Vec<ParsedHeatBc> = Vec::new();
-    let mut electro_bcs: Vec<ParsedElectroBc> = Vec::new();
-    let mut current_bcs: Vec<ParsedCurrentBc> = Vec::new();
+fn parse_physics_bcs(project: &Project, kind: PhysicsKind) -> Result<ParsedPhysicsBcs, String> {
     match kind {
         PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => {
+            let mut bcs = Vec::new();
             for bc in &project.physics.heat.boundaries {
                 let ctx = format!("热边界条件 #{} (边界 {})", bc.id, bc.boundary);
                 match bc.kind {
-                    HeatBcKind::Temperature => heat_bcs.push(ParsedHeatBc::Temperature {
+                    HeatBcKind::Temperature => bcs.push(ParsedHeatBc::Temperature {
                         boundary: bc.boundary,
                         value: parse_ctx(&bc.value, &format!("{ctx} 温度"))?,
                     }),
-                    HeatBcKind::HeatFlux => heat_bcs.push(ParsedHeatBc::HeatFlux {
+                    HeatBcKind::HeatFlux => bcs.push(ParsedHeatBc::HeatFlux {
                         boundary: bc.boundary,
                         value: parse_ctx(&bc.value, &format!("{ctx} 热通量"))?,
                     }),
-                    HeatBcKind::Convection => heat_bcs.push(ParsedHeatBc::Convection {
+                    HeatBcKind::Convection => bcs.push(ParsedHeatBc::Convection {
                         boundary: bc.boundary,
                         h: parse_ctx(&bc.h, &format!("{ctx} 换热系数 h"))?,
                         t_inf: parse_ctx(&bc.t_inf, &format!("{ctx} 环境温度 T_inf"))?,
                     }),
                 }
             }
+            Ok(ParsedPhysicsBcs::Heat(bcs))
         }
         PhysicsKind::Electrostatics => {
+            let mut bcs = Vec::new();
             for bc in &project.physics.electro.boundaries {
                 let ctx = format!("静电边界条件 #{} (边界 {})", bc.id, bc.boundary);
                 match bc.kind {
-                    ElectroBcKind::Ground => electro_bcs.push(ParsedElectroBc::Ground { boundary: bc.boundary }),
-                    ElectroBcKind::Potential => electro_bcs.push(ParsedElectroBc::Potential {
+                    ElectroBcKind::Ground => bcs.push(ParsedElectroBc::Ground { boundary: bc.boundary }),
+                    ElectroBcKind::Potential => bcs.push(ParsedElectroBc::Potential {
                         boundary: bc.boundary,
                         value: parse_ctx(&bc.value, &format!("{ctx} 电势"))?,
                     }),
-                    ElectroBcKind::SurfaceCharge => electro_bcs.push(ParsedElectroBc::SurfaceCharge {
+                    ElectroBcKind::SurfaceCharge => bcs.push(ParsedElectroBc::SurfaceCharge {
                         boundary: bc.boundary,
                         value: parse_ctx(&bc.value, &format!("{ctx} 表面电荷密度"))?,
                     }),
                 }
             }
+            Ok(ParsedPhysicsBcs::Electro(bcs))
         }
         PhysicsKind::ElectricCurrents => {
+            let mut bcs = Vec::new();
             for bc in &project.physics.current.boundaries {
                 let ctx = format!("静电流边界条件 #{} (边界 {})", bc.id, bc.boundary);
                 match bc.kind {
-                    CurrentBcKind::Ground => current_bcs.push(ParsedCurrentBc::Ground { boundary: bc.boundary }),
-                    CurrentBcKind::Potential => current_bcs.push(ParsedCurrentBc::Potential {
+                    CurrentBcKind::Ground => bcs.push(ParsedCurrentBc::Ground { boundary: bc.boundary }),
+                    CurrentBcKind::Potential => bcs.push(ParsedCurrentBc::Potential {
                         boundary: bc.boundary,
                         value: parse_ctx(&bc.value, &format!("{ctx} 电势"))?,
                     }),
-                    CurrentBcKind::NormalCurrentDensity => {
-                        current_bcs.push(ParsedCurrentBc::NormalCurrentDensity {
-                            boundary: bc.boundary,
-                            value: parse_ctx(&bc.value, &format!("{ctx} 法向电流密度"))?,
-                        })
-                    }
+                    CurrentBcKind::NormalCurrentDensity => bcs.push(ParsedCurrentBc::NormalCurrentDensity {
+                        boundary: bc.boundary,
+                        value: parse_ctx(&bc.value, &format!("{ctx} 法向电流密度"))?,
+                    }),
                 }
             }
+            Ok(ParsedPhysicsBcs::Current(bcs))
         }
     }
+}
 
-    let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(mesh.tets.len() * 16 + mesh.boundary_faces.len() * 9);
-    let mut rhs = vec![0.0f64; n];
-    let mut is_dirichlet = vec![false; n];
-    let mut dir_value = vec![0.0f64; n];
-    let mut is_robin = vec![false; n];
-
-    // Quadrature data for linear tetrahedra (4-point rule, exact for degree 2).
+#[allow(clippy::too_many_arguments)]
+fn assemble_volume_terms(
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    params: &HashMap<String, f64>,
+    kind: PhysicsKind,
+    source_asts: &[Expr],
+    mat_asts: &HashMap<usize, Expr>,
+    extra_tet_source: Option<&[f64]>,
+    cancel: &AtomicBool,
+    triplets: &mut Vec<(u32, u32, f64)>,
+    rhs: &mut [f64],
+) -> Result<Vec<f64>, String> {
     const QA: f64 = 0.585_410_196_624_968_5;
     const QB: f64 = 0.138_196_601_125_010_5;
     let qpts = [
@@ -653,11 +666,9 @@ fn assemble_scalar_system(
         [QB, QB, QB, QA],
     ];
 
-    // Track characteristic diffusivity per domain for identity-pair penalty scaling.
     let mut dom_diff_sum = vec![0.0f64; features.len().max(1)];
     let mut dom_diff_cnt = vec![0usize; features.len().max(1)];
 
-    // Volume assembly.
     for (ti, tet) in mesh.tets.iter().enumerate() {
         if ti % 512 == 0 && cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED_MSG.to_owned());
@@ -669,8 +680,7 @@ fn assemble_scalar_system(
             mesh.node_vec(tet[3]),
         ];
         let j = glam::DMat3::from_cols(p[1] - p[0], p[2] - p[0], p[3] - p[0]);
-        let det = j.determinant();
-        let vol = det.abs() / 6.0;
+        let vol = j.determinant().abs() / 6.0;
         if vol < 1e-26 || !vol.is_finite() {
             continue;
         }
@@ -678,8 +688,7 @@ fn assemble_scalar_system(
         let g1 = inv_t.x_axis;
         let g2 = inv_t.y_axis;
         let g3 = inv_t.z_axis;
-        let g0 = -(g1 + g2 + g3);
-        let grads = [g0, g1, g2, g3];
+        let grads = [-(g1 + g2 + g3), g1, g2, g3];
 
         let domain = mesh.tet_domain[ti] as usize;
         let feat = features
@@ -689,14 +698,11 @@ fn assemble_scalar_system(
             .get(&feat.material)
             .ok_or_else(|| format!("域 {} 缺少材料属性", domain + 1))?;
         let centroid = (p[0] + p[1] + p[2] + p[3]) * 0.25;
-        let raw = eval_spatial(mat_ast, params, centroid)
+        let coeff = eval_spatial(mat_ast, params, centroid)
             .map_err(|e| format!("域 {} 材料属性求值失败: {e}", domain + 1))?;
-        // Normalize electrostatics by EPS0 (solving div(eps_r * grad V) = -rho/EPS0) so stiffness
-        // entries are O(1) like Dirichlet rows and CG relative residual is scale-consistent.
-        let coeff = raw;
         if !(coeff > 0.0) || !coeff.is_finite() {
             return Err(format!(
-                "域 {} 的材料属性必须为正数（当前计算值 {raw:.4e}）",
+                "域 {} 的材料属性必须为正数（当前计算值 {coeff:.4e}）",
                 domain + 1
             ));
         }
@@ -713,7 +719,6 @@ fn assemble_scalar_system(
                 }
             }
         }
-        // Source term via 4-point quadrature.
         let src = source_asts
             .get(domain)
             .ok_or_else(|| format!("域 {} 缺少源项表达式", domain + 1))?;
@@ -722,167 +727,246 @@ fn assemble_scalar_system(
             let q = eval_spatial(src, params, x)
                 .map_err(|e| format!("域 {} 的{}求值失败: {e}", domain + 1, kind.source_label()))?;
             if q != 0.0 {
-                let q_scaled = match kind {
-                    PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ElectricCurrents => q,
-                    PhysicsKind::Electrostatics => q / EPS0,
-                };
+                let q_scaled = if kind == PhysicsKind::Electrostatics { q / EPS0 } else { q };
                 let w = vol * 0.25 * q_scaled;
                 for a in 0..4 {
                     rhs[tet[a] as usize] += w * bary[a];
                 }
             }
         }
-        if let Some(extra) = extra_tet_source {
-            let qe = extra.get(ti).copied().unwrap_or(0.0);
+        if let Some(qe) = extra_tet_source.and_then(|extra| extra.get(ti).copied()) {
             if qe != 0.0 {
                 let w = vol * 0.25 * qe;
-                for a in 0..4 {
-                    rhs[tet[a] as usize] += w;
+                for &node in tet {
+                    rhs[node as usize] += w;
                 }
             }
         }
     }
 
-    // Boundary assembly.
+    Ok(dom_diff_sum
+        .iter()
+        .zip(&dom_diff_cnt)
+        .map(|(&s, &c)| if c > 0 { s / c as f64 } else { 1.0 })
+        .collect())
+}
+
+fn apply_heat_bc_face(
+    heat_bcs: &[ParsedHeatBc],
+    bid: u32,
+    nodes: [u32; 3],
+    pos: [glam::DVec3; 3],
+    centroid: glam::DVec3,
+    area: f64,
+    params: &HashMap<String, f64>,
+    state: &mut BoundaryAssemblyState<'_>,
+) -> Result<(), String> {
+    for bc in heat_bcs {
+        match bc {
+            ParsedHeatBc::Temperature { boundary, value } if *boundary == bid => {
+                for (node, p) in nodes.into_iter().zip(pos) {
+                    let v = eval_spatial(value, params, p)
+                        .map_err(|e| format!("固定温度边界 {bid} 求值失败: {e}"))?;
+                    assign_dirichlet(state.is_dirichlet, state.dir_value, node, v, &format!("固定温度边界 {bid}"))?;
+                }
+            }
+            ParsedHeatBc::HeatFlux { boundary, value } if *boundary == bid => {
+                let q = eval_spatial(value, params, centroid)
+                    .map_err(|e| format!("热通量边界 {bid} 求值失败: {e}"))?;
+                for node in nodes {
+                    state.rhs[node as usize] += q * area / 3.0;
+                }
+            }
+            ParsedHeatBc::Convection { boundary, h, t_inf } if *boundary == bid => {
+                let hv = eval_spatial(h, params, centroid)
+                    .map_err(|e| format!("对流边界 {bid} 的 h 求值失败: {e}"))?;
+                let tv = eval_spatial(t_inf, params, centroid)
+                    .map_err(|e| format!("对流边界 {bid} 的 T_inf 求值失败: {e}"))?;
+                if hv < 0.0 {
+                    return Err(format!("对流换热系数 h 不能为负数（边界 {bid}: {hv}）"));
+                }
+                if hv > 0.0 {
+                    for node in nodes {
+                        state.is_robin[node as usize] = true;
+                    }
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            let m = if a == b { area / 6.0 } else { area / 12.0 };
+                            state.triplets.push((nodes[a], nodes[b], hv * m));
+                        }
+                        state.rhs[nodes[a] as usize] += hv * tv * area / 3.0;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_electro_bc_face(
+    electro_bcs: &[ParsedElectroBc],
+    bid: u32,
+    nodes: [u32; 3],
+    pos: [glam::DVec3; 3],
+    centroid: glam::DVec3,
+    area: f64,
+    params: &HashMap<String, f64>,
+    state: &mut BoundaryAssemblyState<'_>,
+) -> Result<(), String> {
+    for bc in electro_bcs {
+        match bc {
+            ParsedElectroBc::Ground { boundary } if *boundary == bid => {
+                for node in nodes {
+                    assign_dirichlet(state.is_dirichlet, state.dir_value, node, 0.0, &format!("接地边界 {bid}"))?;
+                }
+            }
+            ParsedElectroBc::Potential { boundary, value } if *boundary == bid => {
+                for (node, p) in nodes.into_iter().zip(pos) {
+                    let v = eval_spatial(value, params, p)
+                        .map_err(|e| format!("固定电势边界 {bid} 求值失败: {e}"))?;
+                    assign_dirichlet(state.is_dirichlet, state.dir_value, node, v, &format!("固定电势边界 {bid}"))?;
+                }
+            }
+            ParsedElectroBc::SurfaceCharge { boundary, value } if *boundary == bid => {
+                let sigma = eval_spatial(value, params, centroid)
+                    .map_err(|e| format!("表面电荷边界 {bid} 求值失败: {e}"))?;
+                let sigma_scaled = sigma / EPS0;
+                for node in nodes {
+                    state.rhs[node as usize] += sigma_scaled * area / 3.0;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn apply_current_bc_face(
+    current_bcs: &[ParsedCurrentBc],
+    bid: u32,
+    nodes: [u32; 3],
+    pos: [glam::DVec3; 3],
+    centroid: glam::DVec3,
+    area: f64,
+    params: &HashMap<String, f64>,
+    state: &mut BoundaryAssemblyState<'_>,
+) -> Result<(), String> {
+    for bc in current_bcs {
+        match bc {
+            ParsedCurrentBc::Ground { boundary } if *boundary == bid => {
+                for node in nodes {
+                    assign_dirichlet(state.is_dirichlet, state.dir_value, node, 0.0, &format!("接地边界 {bid}"))?;
+                }
+            }
+            ParsedCurrentBc::Potential { boundary, value } if *boundary == bid => {
+                for (node, p) in nodes.into_iter().zip(pos) {
+                    let v = eval_spatial(value, params, p)
+                        .map_err(|e| format!("固定电势边界 {bid} 求值失败: {e}"))?;
+                    assign_dirichlet(state.is_dirichlet, state.dir_value, node, v, &format!("固定电势边界 {bid}"))?;
+                }
+            }
+            ParsedCurrentBc::NormalCurrentDensity { boundary, value } if *boundary == bid => {
+                let jn = eval_spatial(value, params, centroid)
+                    .map_err(|e| format!("法向电流密度边界 {bid} 求值失败: {e}"))?;
+                for node in nodes {
+                    state.rhs[node as usize] += jn * area / 3.0;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn assemble_boundary_terms(
+    mesh: &MeshData,
+    bcs: &ParsedPhysicsBcs,
+    params: &HashMap<String, f64>,
+    state: &mut BoundaryAssemblyState<'_>,
+) -> Result<(), String> {
     for face in &mesh.boundary_faces {
-        let [ia, ib, ic] = face.tri;
-        let pa = mesh.node_vec(ia);
-        let pb = mesh.node_vec(ib);
-        let pc = mesh.node_vec(ic);
-        let area = (pb - pa).cross(pc - pa).length() * 0.5;
+        let nodes = face.tri;
+        let pos = [mesh.node_vec(nodes[0]), mesh.node_vec(nodes[1]), mesh.node_vec(nodes[2])];
+        let area = (pos[1] - pos[0]).cross(pos[2] - pos[0]).length() * 0.5;
         if area < 1e-26 || !area.is_finite() {
             continue;
         }
-        let centroid = (pa + pb + pc) / 3.0;
+        let centroid = (pos[0] + pos[1] + pos[2]) / 3.0;
         let bid = face.boundary_id;
-        match kind {
-            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => {
-                for bc in &heat_bcs {
-                    match bc {
-                        ParsedHeatBc::Temperature { boundary, value } if *boundary == bid => {
-                            for (node, pos) in [(ia, pa), (ib, pb), (ic, pc)] {
-                                let v = eval_spatial(value, params, pos)
-                                    .map_err(|e| format!("固定温度边界 {bid} 求值失败: {e}"))?;
-                                assign_dirichlet(&mut is_dirichlet, &mut dir_value, node, v, &format!("固定温度边界 {bid}"))?;
-                            }
-                        }
-                        ParsedHeatBc::HeatFlux { boundary, value } if *boundary == bid => {
-                            let q = eval_spatial(value, params, centroid)
-                                .map_err(|e| format!("热通量边界 {bid} 求值失败: {e}"))?;
-                            for node in [ia, ib, ic] {
-                                rhs[node as usize] += q * area / 3.0;
-                            }
-                        }
-                        ParsedHeatBc::Convection { boundary, h, t_inf } if *boundary == bid => {
-                            let hv = eval_spatial(h, params, centroid)
-                                .map_err(|e| format!("对流边界 {bid} 的 h 求值失败: {e}"))?;
-                            let tv = eval_spatial(t_inf, params, centroid)
-                                .map_err(|e| format!("对流边界 {bid} 的 T_inf 求值失败: {e}"))?;
-                            if hv < 0.0 {
-                                return Err(format!("对流换热系数 h 不能为负数（边界 {bid}: {hv}）"));
-                            }
-                            if hv > 0.0 {
-                                let nodes = [ia, ib, ic];
-                                for node in nodes {
-                                    is_robin[node as usize] = true;
-                                }
-                                for a in 0..3 {
-                                    for b in 0..3 {
-                                        let m = if a == b { area / 6.0 } else { area / 12.0 };
-                                        triplets.push((nodes[a], nodes[b], hv * m));
-                                    }
-                                    rhs[nodes[a] as usize] += hv * tv * area / 3.0;
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            PhysicsKind::Electrostatics => {
-                for bc in &electro_bcs {
-                    match bc {
-                        ParsedElectroBc::Ground { boundary } if *boundary == bid => {
-                            for node in [ia, ib, ic] {
-                                assign_dirichlet(&mut is_dirichlet, &mut dir_value, node, 0.0, &format!("接地边界 {bid}"))?;
-                            }
-                        }
-                        ParsedElectroBc::Potential { boundary, value } if *boundary == bid => {
-                            for (node, pos) in [(ia, pa), (ib, pb), (ic, pc)] {
-                                let v = eval_spatial(value, params, pos)
-                                    .map_err(|e| format!("固定电势边界 {bid} 求值失败: {e}"))?;
-                                assign_dirichlet(&mut is_dirichlet, &mut dir_value, node, v, &format!("固定电势边界 {bid}"))?;
-                            }
-                        }
-                        ParsedElectroBc::SurfaceCharge { boundary, value } if *boundary == bid => {
-                            let sigma = eval_spatial(value, params, centroid)
-                                .map_err(|e| format!("表面电荷边界 {bid} 求值失败: {e}"))?;
-                            let sigma_scaled = sigma / EPS0;
-                            for node in [ia, ib, ic] {
-                                rhs[node as usize] += sigma_scaled * area / 3.0;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            PhysicsKind::ElectricCurrents => {
-                for bc in &current_bcs {
-                    match bc {
-                        ParsedCurrentBc::Ground { boundary } if *boundary == bid => {
-                            for node in [ia, ib, ic] {
-                                assign_dirichlet(&mut is_dirichlet, &mut dir_value, node, 0.0, &format!("接地边界 {bid}"))?;
-                            }
-                        }
-                        ParsedCurrentBc::Potential { boundary, value } if *boundary == bid => {
-                            for (node, pos) in [(ia, pa), (ib, pb), (ic, pc)] {
-                                let v = eval_spatial(value, params, pos)
-                                    .map_err(|e| format!("固定电势边界 {bid} 求值失败: {e}"))?;
-                                assign_dirichlet(&mut is_dirichlet, &mut dir_value, node, v, &format!("固定电势边界 {bid}"))?;
-                            }
-                        }
-                        ParsedCurrentBc::NormalCurrentDensity { boundary, value } if *boundary == bid => {
-                            let jn = eval_spatial(value, params, centroid)
-                                .map_err(|e| format!("法向电流密度边界 {bid} 求值失败: {e}"))?;
-                            for node in [ia, ib, ic] {
-                                rhs[node as usize] += jn * area / 3.0;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
+        match bcs {
+            ParsedPhysicsBcs::Heat(list) => apply_heat_bc_face(list, bid, nodes, pos, centroid, area, params, state)?,
+            ParsedPhysicsBcs::Electro(list) => apply_electro_bc_face(list, bid, nodes, pos, centroid, area, params, state)?,
+            ParsedPhysicsBcs::Current(list) => apply_current_bc_face(list, bid, nodes, pos, centroid, area, params, state)?,
         }
     }
+    Ok(())
+}
 
-    // Assembly Identity Pairs: enforce field continuity across enabled touching interfaces
-    // via symmetric consistent mortar/penalty quadrature (works for both conforming and non-conforming meshes).
+fn collect_explicit_bc_boundaries(project: &Project, kind: PhysicsKind) -> std::collections::HashSet<u32> {
+    match kind {
+        PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => {
+            project.physics.heat.boundaries.iter().map(|bc| bc.boundary).collect()
+        }
+        PhysicsKind::Electrostatics => {
+            project.physics.electro.boundaries.iter().map(|bc| bc.boundary).collect()
+        }
+        PhysicsKind::ElectricCurrents => {
+            project.physics.current.boundaries.iter().map(|bc| bc.boundary).collect()
+        }
+    }
+}
+
+fn assemble_scalar_system(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    kind: PhysicsKind,
+    extra_tet_source: Option<&[f64]>,
+    cancel: &AtomicBool,
+) -> Result<AssembledSystem, String> {
+    let n = mesh.nodes.len();
+    if n == 0 || mesh.tets.is_empty() {
+        return Err("网格为空，无法求解".to_owned());
+    }
+
+    let (source_asts, mat_asts) = parse_domain_sources_and_materials(project, features, kind)?;
+    let parsed_bcs = parse_physics_bcs(project, kind)?;
+
+    let mut triplets: Vec<(u32, u32, f64)> =
+        Vec::with_capacity(mesh.tets.len() * 16 + mesh.boundary_faces.len() * 9);
+    let mut rhs = vec![0.0f64; n];
+    let mut is_dirichlet = vec![false; n];
+    let mut dir_value = vec![0.0f64; n];
+    let mut is_robin = vec![false; n];
+
+    let dom_k = assemble_volume_terms(
+        mesh,
+        features,
+        params,
+        kind,
+        &source_asts,
+        &mat_asts,
+        extra_tet_source,
+        cancel,
+        &mut triplets,
+        &mut rhs,
+    )?;
+
+    let mut bc_state = BoundaryAssemblyState {
+        triplets: &mut triplets,
+        rhs: &mut rhs,
+        is_dirichlet: &mut is_dirichlet,
+        dir_value: &mut dir_value,
+        is_robin: &mut is_robin,
+    };
+    assemble_boundary_terms(mesh, &parsed_bcs, params, &mut bc_state)?;
+
     let mut coupled_edges: Vec<(u32, u32)> = Vec::new();
     let active_pairs = project.active_identity_pairs(&mesh.identity_pairs);
     if !active_pairs.is_empty() {
-        let mut explicit_bcs: std::collections::HashSet<u32> = std::collections::HashSet::new();
-        match kind {
-            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => {
-                for bc in &project.physics.heat.boundaries {
-                    explicit_bcs.insert(bc.boundary);
-                }
-            }
-            PhysicsKind::Electrostatics => {
-                for bc in &project.physics.electro.boundaries {
-                    explicit_bcs.insert(bc.boundary);
-                }
-            }
-            PhysicsKind::ElectricCurrents => {
-                for bc in &project.physics.current.boundaries {
-                    explicit_bcs.insert(bc.boundary);
-                }
-            }
-        }
-        let dom_k: Vec<f64> = dom_diff_sum
-            .iter()
-            .zip(&dom_diff_cnt)
-            .map(|(&s, &c)| if c > 0 { s / c as f64 } else { 1.0 })
-            .collect();
+        let explicit_bcs = collect_explicit_bc_boundaries(project, kind);
         assemble_identity_pairs(
             mesh,
             &active_pairs,
