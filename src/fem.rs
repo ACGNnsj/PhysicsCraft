@@ -19,6 +19,7 @@ use std::time::Instant;
 mod fluid;
 mod freq;
 mod p2;
+mod solver;
 
 
 pub const CANCELLED_MSG: &str = "已取消求解";
@@ -219,13 +220,8 @@ impl Csr {
     }
 
     fn matvec(&self, x: &[f64], y: &mut [f64]) {
-        // Only parallelize very large matrices so per-call thread overhead is amortized.
         let n_threads = if self.values.len() >= 1_000_000 {
-            std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(1)
-                .min(8)
-                .min((self.n / 2048).max(1))
+            solver::cached_spmv_threads().min((self.n / 2048).max(1))
         } else {
             1
         };
@@ -233,35 +229,7 @@ impl Csr {
     }
 
     fn matvec_with_threads(&self, x: &[f64], y: &mut [f64], n_threads: usize) {
-        if n_threads <= 1 {
-            for i in 0..self.n {
-                let mut sum = 0.0;
-                for k in self.row_ptr[i]..self.row_ptr[i + 1] {
-                    sum += self.values[k] * x[self.col_idx[k] as usize];
-                }
-                y[i] = sum;
-            }
-            return;
-        }
-        let chunk = self.n.div_ceil(n_threads);
-        let row_ptr = &self.row_ptr;
-        let col_idx = &self.col_idx;
-        let values = &self.values;
-        std::thread::scope(|s| {
-            for (t, y_chunk) in y[..self.n].chunks_mut(chunk).enumerate() {
-                let row_start = t * chunk;
-                s.spawn(move || {
-                    for (local_i, yi) in y_chunk.iter_mut().enumerate() {
-                        let i = row_start + local_i;
-                        let mut sum = 0.0;
-                        for k in row_ptr[i]..row_ptr[i + 1] {
-                            sum += values[k] * x[col_idx[k] as usize];
-                        }
-                        *yi = sum;
-                    }
-                });
-            }
-        });
+        solver::parallel_spmv(self, x, y, n_threads);
     }
 
     fn diag_values(&self) -> Vec<f64> {
@@ -1288,8 +1256,8 @@ fn parse_transient_config(
     mesh: &MeshData,
 ) -> Result<TransientConfig, String> {
     let kind = project.physics.kind;
-    if !kind.uses_heat() || kind == PhysicsKind::ConjugateHeatTransfer {
-        return Err("瞬态求解仅支持固体传热、焦耳热、热应力与电热力耦合（共轭传热暂仅支持稳态）。".to_owned());
+    if !kind.uses_heat() && !kind.uses_fluid() {
+        return Err("瞬态求解支持固体传热、焦耳热、热应力、电热力耦合、层流与共轭传热。".to_owned());
     }
     let dt = expr::eval(&project.study.time_step, params)
         .map_err(|e| format!("时间步长 '{}': {e}", project.study.time_step))?;
@@ -1431,6 +1399,20 @@ pub fn solve_transient_cases(
     mut progress: impl FnMut(usize, usize, usize, f64, f64, f64),
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
     let cfg = parse_transient_config(project, params, mesh)?;
+    if cfg.kind.uses_fluid() {
+        return fluid::solve_fluid_transient_cases(
+            project,
+            params,
+            mesh,
+            features,
+            cfg.dt,
+            cfg.steps,
+            cfg.t0,
+            cancel,
+            on_step,
+            progress,
+        );
+    }
     let (v_values, q_joule, ec_converged, ec_rel_res) =
         solve_transient_electric_presolve(project, params, mesh, features, cancel)?;
 
@@ -4806,5 +4788,122 @@ mod tests {
             }
             assert!((y_par[i] - expected).abs() < 1e-12, "row {i}: got {}, expected {expected}", y_par[i]);
         }
+    }
+
+    #[test]
+    fn ilu0_preconditioner_accelerates_nonsymmetric_bicgstab() {
+        let n = 80usize;
+        let mut triplets = Vec::new();
+        let mut rhs = vec![1.0f64; n];
+        for i in 0..n {
+            triplets.push((i as u32, i as u32, 4.0));
+            if i + 1 < n {
+                triplets.push((i as u32, (i + 1) as u32, -1.6));
+            }
+            if i > 0 {
+                triplets.push((i as u32, (i - 1) as u32, -0.4));
+            }
+        }
+        rhs[0] = 0.0;
+        let a = Csr::from_triplets(n, triplets).unwrap();
+        let diag = a.diag_values();
+        let ilu = solver::Ilu0Precond::factorize(&a).expect("ILU(0) should succeed");
+        let (x_jac, it_jac, _, ok_jac) =
+            fluid::solve_bicgstab(&a, &rhs, None, 1e-10, 500, &quiet_cancel(), |r, z| {
+                for i in 0..n {
+                    z[i] = r[i] / diag[i];
+                }
+            })
+            .unwrap();
+        let (x_ilu, it_ilu, _, ok_ilu) =
+            fluid::solve_bicgstab(&a, &rhs, None, 1e-10, 500, &quiet_cancel(), |r, z| {
+                ilu.apply(r, z);
+            })
+            .unwrap();
+        assert!(ok_jac && ok_ilu);
+        assert!(it_ilu <= it_jac, "ILU(0) ({it_ilu}) should converge no slower than Jacobi ({it_jac})");
+        for i in 0..n {
+            assert!((x_jac[i] - x_ilu[i]).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn transient_laminar_flow_and_cht_advance_in_time() {
+        use crate::model::StudyKind;
+
+        let mut p = Project::demo_poiseuille_channel();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.study.kind = StudyKind::Transient;
+        p.study.time_step = "0.05".into();
+        p.study.time_steps = 3;
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let cases = solve_transient_cases(&p, &params, &mesh, &features, &quiet_cancel(), |_, _, _| {}, |_, _, _, _, _, _| {}).unwrap();
+        assert_eq!(cases.len(), 4);
+        assert_eq!(cases[0].result.max, 0.0);
+        assert!(cases[3].result.max > 0.015, "flow should accelerate from rest, got {}", cases[3].result.max);
+        assert!(cases[3].stats.converged);
+
+        let mut pc = Project::demo_heatsink_cht();
+        pc.study.kind = StudyKind::Transient;
+        pc.study.time_step = "0.5".into();
+        pc.study.time_steps = 2;
+        pc.study.initial_temp = "293.15".into();
+        let params_c = pc.param_map();
+        let feats_c = resolve_features(&pc, &params_c).unwrap();
+        let mesh_c = generate_mesh(&pc, &params_c).unwrap();
+        let cht_cases = solve_transient_cases(&pc, &params_c, &mesh_c, &feats_c, &quiet_cancel(), |_, _, _| {}, |_, _, _, _, _, _| {}).unwrap();
+        assert_eq!(cht_cases.len(), 3);
+        assert!(cht_cases[2].result.max > 293.15, "heated solid block should warm up in transient CHT");
+        assert!(cht_cases[2].stats.converged);
+    }
+
+    #[test]
+    fn local_mesh_refinement_templates_and_html_report_export() {
+        let mut p = Project::demo_heatsink_cht();
+        let params = p.param_map();
+        let m_coarse = generate_mesh(&p, &params).unwrap();
+        p.mesh.set_domain_factor(1, 0.5);
+        let m_fine = generate_mesh(&p, &params).unwrap();
+        assert!(
+            m_fine.tets.len() > m_coarse.tets.len(),
+            "local 0.5x factor should refine mesh: {} vs {}",
+            m_fine.tets.len(),
+            m_coarse.tets.len()
+        );
+        p.remove_domain(0);
+        assert_eq!(p.physics.fluid.fluid_domains, vec![0]);
+        assert!((p.mesh.domain_factor(0) - 0.5).abs() < 1e-9);
+
+        let pf = Project::demo_poiseuille_channel();
+        let prm = pf.param_map();
+        let feats = resolve_features(&pf, &prm).unwrap();
+        let mesh = generate_mesh(&pf, &prm).unwrap();
+        let (res, stats, conv) = solve_case(&pf, &prm, &mesh, &feats, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
+        assert!(stats.converged);
+        let case = CaseSolution {
+            param_value: None,
+            case_label: "稳态".into(),
+            mesh: Arc::clone(&mesh),
+            features: Arc::new(feats),
+            result: res,
+            stats,
+            convergence: conv,
+            physics: pf.physics.kind,
+        };
+        let tmp = std::env::temp_dir().join("physiccraft_pr13_test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let vtk_path = tmp.join("out.vtk");
+        let html_path = tmp.join("report.html");
+        crate::results::export_vtk(&vtk_path, &mesh, &case.result).unwrap();
+        crate::results::export_html_report(&html_path, &pf, &case).unwrap();
+        let vtk_txt = std::fs::read_to_string(&vtk_path).unwrap();
+        let html_txt = std::fs::read_to_string(&html_path).unwrap();
+        assert!(vtk_txt.contains("VECTORS velocity double"));
+        assert!(vtk_txt.contains("SCALARS pressure double 1"));
+        assert!(html_txt.contains("PhysicsCraft 仿真报告"));
+        assert!(html_txt.contains("场量统计"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

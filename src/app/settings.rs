@@ -1778,6 +1778,31 @@ impl WorkbenchApp {
         }
         hint_card(ui, pal, "二阶 P2（10 节点四面体）可消除薄壁/细长梁弯曲剪切自锁，显著提升固体力学、热应力、特征频率与频域分析精度。");
 
+        if !self.project.geometry.is_empty() {
+            ui.add_space(4.0);
+            section_title(ui, pal, "局部网格加密（按几何域倍率）");
+            let mut dom_changed = false;
+            for d in 0..self.project.geometry.len() {
+                let gname = self.project.geometry[d].name.clone();
+                let mut fac = self.project.mesh.domain_factor(d);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("域 {} · {}", d + 1, gname)).size(11.5).color(pal.text_muted));
+                    if ui.add(egui::Slider::new(&mut fac, 0.25..=2.0).fixed_decimals(2).suffix("x")).changed() {
+                        self.project.mesh.set_domain_factor(d, fac);
+                        dom_changed = true;
+                    }
+                });
+            }
+            if dom_changed {
+                if self.mesh.is_some() {
+                    self.mesh_stale = true;
+                }
+                self.solution = None;
+                self.invalidate_results();
+            }
+            hint_card(ui, pal, "倍率 < 1.0 表示对该域局部加密（如 0.50x 为双倍细化），修改后请重新点击「生成网格」。");
+        }
+
         let mut gen = false;
         ui.horizontal(|ui| {
             if ui.add(egui::Button::new(RichText::new("生成网格").strong())).clicked() {
@@ -1962,8 +1987,8 @@ impl WorkbenchApp {
                         ui.label(RichText::new("× 时间步长 Δt 必须为正数").size(11.5).color(pal.error));
                     }
                 }
-                if !self.project.physics.kind.uses_heat() {
-                    ui.label(RichText::new("提示：内置瞬态步进目前支持“固体传热”与“焦耳热耦合”接口。").size(11.0).color(pal.warning));
+                if !self.project.physics.kind.uses_heat() && !self.project.physics.kind.uses_fluid() {
+                    ui.label(RichText::new("提示：内置瞬态步进支持固体传热、焦耳热、热应力、电热力、层流与共轭传热接口。").size(11.0).color(pal.warning));
                 }
             });
         } else {
@@ -2359,6 +2384,39 @@ impl WorkbenchApp {
         // Domain sources
         let params = self.params.clone();
         let domains = self.project.geometry.len();
+        if kind.uses_fluid() && domains > 0 {
+            section_title(ui, pal, "流体域选择（空 = 全部域为流体）");
+            let mut fd_changed = false;
+            card(ui, pal, |ui| {
+                for d in 0..domains {
+                    let gname = self.project.geometry.get(d).map(|g| g.name.as_str()).unwrap_or("");
+                    let mut is_fl = self.project.physics.fluid.fluid_domains.contains(&d);
+                    if ui.checkbox(&mut is_fl, format!("域 {} · {}（流体）", d + 1, gname)).changed() {
+                        if is_fl {
+                            if !self.project.physics.fluid.fluid_domains.contains(&d) {
+                                self.project.physics.fluid.fluid_domains.push(d);
+                                self.project.physics.fluid.fluid_domains.sort_unstable();
+                            }
+                        } else {
+                            self.project.physics.fluid.fluid_domains.retain(|&x| x != d);
+                        }
+                        fd_changed = true;
+                    }
+                }
+                let hint = if self.project.physics.fluid.fluid_domains.is_empty() {
+                    "当前未勾选特定域：默认全部几何域均作为流体域求解。".to_owned()
+                } else {
+                    let nf = self.project.physics.fluid.fluid_domains.len();
+                    format!("已指定 {nf} 个流体域，其余 {} 个域作为固体域（CHT 仅导热、流固界面无滑移）。", domains.saturating_sub(nf))
+                };
+                ui.label(RichText::new(hint).size(11.0).color(pal.text_faint));
+            });
+            if fd_changed {
+                self.solution = None;
+                self.invalidate_results();
+            }
+            ui.add_space(4.0);
+        }
         section_title(ui, pal, "域条件");
         if domains == 0 {
             hint_card(ui, pal, "几何为空，暂无域条件。");

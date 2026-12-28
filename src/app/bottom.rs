@@ -433,7 +433,16 @@ impl WorkbenchApp {
             .and_then(|s| s.sweep_parameter.clone())
             .unwrap_or_else(|| self.project.study.sweep_parameter.clone());
         let has_multi = self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false);
-        let plot_title = if is_transient { "瞬态曲线" } else { "参数扫描" };
+        let is_freq = self.solution.as_ref()
+            .and_then(|s| s.cases.first())
+            .is_some_and(|c| c.result.frequency_hz.is_some());
+        let plot_title = if is_transient {
+            "瞬态曲线"
+        } else if is_freq {
+            "频域响应 (FRF)"
+        } else {
+            "参数扫描"
+        };
         let sweep_label = match (has_multi, is_transient) {
             (true, true) => format!("{series_name} 随时间变化"),
             (true, false) => format!("{series_name} 随 {sweep_param} 变化"),
@@ -455,6 +464,15 @@ impl WorkbenchApp {
             ui.label(RichText::new(plot_title).size(12.5).strong().color(pal.text));
             badge(ui, pal, &sweep_label, badge_color);
             Self::ui_series_selector(ui, &derived_defs, &mut self.plot_series_id);
+            if is_freq {
+                ui.checkbox(&mut self.frf_db_scale, "dB 幅频");
+                let phase_ok = self.plot_series_id.is_none();
+                if !phase_ok {
+                    self.frf_show_phase = false;
+                }
+                ui.add_enabled(phase_ok, egui::Checkbox::new(&mut self.frf_show_phase, "相频 (°)"))
+                    .on_disabled_hover_text("仅主场复位移响应支持相频曲线，请将纵轴切换回默认主场");
+            }
         });
         ui.add_space(2.0);
         if series_pts.len() < 2 {
@@ -463,7 +481,30 @@ impl WorkbenchApp {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, &sweep_note, FontId::proportional(12.5), pal.text_muted);
             return;
         }
-        let x_axis_label = if is_transient { "时间 t [s]".to_owned() } else { format!("参数 {sweep_param}") };
+        let (plot_pts, y_label, line_name) = if is_freq && self.frf_show_phase && self.plot_series_id.is_none() {
+            if let Some(sol) = self.solution.as_ref() {
+                if self.frf_phase_cache_gen != Some(sol.generation) {
+                    self.frf_phase_cache = compute_frf_phase_points(&sol.cases);
+                    self.frf_phase_cache_gen = Some(sol.generation);
+                }
+            }
+            (self.frf_phase_cache.clone(), "峰值位移相位角 [°]".to_owned(), "峰值位移相位角".to_owned())
+        } else if is_freq && self.frf_db_scale {
+            let db_pts: Vec<[f64; 2]> = series_pts
+                .iter()
+                .map(|p| [p[0], 20.0 * p[1].abs().max(1e-30).log10()])
+                .collect();
+            (db_pts, format!("{series_name} [dB]"), format!("{series_name} (dB)"))
+        } else {
+            (series_pts, format!("{series_name} [{series_unit}]"), series_name.to_owned())
+        };
+        let x_axis_label = if is_transient {
+            "时间 t [s]".to_owned()
+        } else if is_freq {
+            "频率 f [Hz]".to_owned()
+        } else {
+            format!("参数 {sweep_param}")
+        };
         let accent = pal.accent;
         let highlight = pal.highlight;
         Self::styled_1d_plot(
@@ -471,13 +512,14 @@ impl WorkbenchApp {
             plot_h,
             pal.stroke,
             x_axis_label,
-            format!("{series_name} [{series_unit}]"),
+            y_label,
         )
         .show(ui, |plot_ui| {
-            plot_ui.line(Line::new(series_name.to_owned(), series_pts.clone()).color(accent).width(2.2));
-            plot_ui.points(Points::new(if is_transient { "时间点" } else { "工况点" }, series_pts).radius(3.4).color(highlight));
+            plot_ui.line(Line::new(line_name, plot_pts.clone()).color(accent).width(2.2));
+            plot_ui.points(Points::new(if is_transient { "时间点" } else if is_freq { "频点" } else { "工况点" }, plot_pts).radius(3.4).color(highlight));
         });
-        ui.label(RichText::new(&sweep_note).size(11.0).color(pal.text_muted));
+        let eff_note = if is_freq && self.frf_show_phase { format!("{} 个频点 · 纵轴为 峰值位移相位角 [°]", self.frf_phase_cache.len()) } else { sweep_note };
+        ui.label(RichText::new(&eff_note).size(11.0).color(pal.text_muted));
     }
 
     pub(super) fn ui_plots(&mut self, ui: &mut egui::Ui) {
@@ -505,4 +547,41 @@ impl WorkbenchApp {
                 });
             });
     }
+}
+
+/// Compute FRF phase angle (°) at the single global peak-amplitude node and
+/// dominant displacement component across the entire frequency sweep.
+fn compute_frf_phase_points(cases: &[std::sync::Arc<crate::fem::CaseSolution>]) -> Vec<[f64; 2]> {
+    let mut best_mag2 = -1.0f64;
+    let mut ref_node = 0usize;
+    let mut ref_comp = 0usize;
+    for c in cases {
+        if let (Some(re), Some(im)) = (
+            c.result.displacement.as_deref(),
+            c.result.displacement_imag.as_deref(),
+        ) {
+            for (ni, (r, q)) in re.iter().zip(im.iter()).enumerate() {
+                for comp in 0..3 {
+                    let m2 = r[comp] * r[comp] + q[comp] * q[comp];
+                    if m2 > best_mag2 {
+                        best_mag2 = m2;
+                        ref_node = ni;
+                        ref_comp = comp;
+                    }
+                }
+            }
+        }
+    }
+    if best_mag2 < 0.0 {
+        return Vec::new();
+    }
+    cases
+        .iter()
+        .filter_map(|c| {
+            let f = c.result.frequency_hz?;
+            let re = c.result.displacement.as_deref()?.get(ref_node)?[ref_comp];
+            let im = c.result.displacement_imag.as_deref()?.get(ref_node)?[ref_comp];
+            Some([f, im.atan2(re).to_degrees()])
+        })
+        .collect()
 }

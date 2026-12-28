@@ -3,7 +3,7 @@
 use super::widgets::{draw_icon, ribbon_button, with_alpha, Icon};
 use super::*;
 use crate::model::{BooleanOp, ColormapKind, DisplayMode, GeometryFinalization, MeshPreset, PhysicsKind, StudyKind};
-use crate::results::{export_field_csv, export_vtk};
+use crate::results::{export_field_csv, export_html_report, export_vtk};
 use crate::theme::Palette;
 
 pub(super) enum RibbonAction {
@@ -12,6 +12,10 @@ pub(super) enum RibbonAction {
     Save,
     SaveAs,
     Demo,
+    TemplateFrf,
+    TemplatePoiseuille,
+    TemplateCht,
+    ExportHtmlReport,
     GenerateMesh,
     Solve,
     Cancel,
@@ -310,7 +314,10 @@ impl WorkbenchApp {
                     btn(ui, Icon::Save, "另存为", true, false, false, "将工程另存到新的 JSON 文件", RibbonAction::SaveAs);
                 });
                 group(ui, pal, "模型", |ui| {
-                    btn(ui, Icon::Demo, "演示案例", true, false, false, "一键加载：带局部热源与对流散热的 3D 金属散热块", RibbonAction::Demo);
+                    btn(ui, Icon::Demo, "热传导案例", true, false, false, "一键加载：带局部热源与对流散热的 3D 金属散热块", RibbonAction::Demo);
+                    btn(ui, Icon::Curve, "悬臂梁FRF", true, false, false, "一键加载：二阶 P2 悬臂钢梁频域谐响应扫频模板", RibbonAction::TemplateFrf);
+                    btn(ui, Icon::Demo, "微流道层流", true, false, false, "一键加载：3D 微流道 Poiseuille 层流模板", RibbonAction::TemplatePoiseuille);
+                    btn(ui, Icon::Demo, "散热器CHT", true, false, false, "一键加载：发热铝基板 + 冷却流道共轭传热模板", RibbonAction::TemplateCht);
                     btn(ui, Icon::Mesh, "生成网格", !solving, false, false, "按当前网格预设生成 3D 四面体网格并显示线框", RibbonAction::GenerateMesh);
                     btn(ui, Icon::Solve, "计算", !solving, true, false, "在后台运行内置 3D 有限元求解器（CSR + CG）", RibbonAction::Solve);
                     btn(ui, Icon::Stop, "停止", solving, false, false, "取消当前求解任务", RibbonAction::Cancel);
@@ -485,7 +492,8 @@ impl WorkbenchApp {
                 });
                 group(ui, pal, "导出", |ui| {
                     btn(ui, Icon::Export, "导出 CSV", true, false, false, "导出当前标量场的节点数据为 CSV", RibbonAction::ExportCsv);
-                    btn(ui, Icon::Export, "导出 VTK", true, false, false, "导出当前网格与标量场为 legacy VTK", RibbonAction::ExportVtk);
+                    btn(ui, Icon::Export, "导出 VTK", true, false, false, "导出当前网格与标量/矢量场为 legacy VTK", RibbonAction::ExportVtk);
+                    btn(ui, Icon::Export, "导出报告", true, false, false, "导出当前仿真参数、网格与场量统计的独立 HTML 报告", RibbonAction::ExportHtmlReport);
                 });
             }
         }
@@ -498,6 +506,10 @@ impl WorkbenchApp {
             RibbonAction::Save => self.action_save_project(false),
             RibbonAction::SaveAs => self.action_save_project(true),
             RibbonAction::Demo => self.action_load_demo(),
+            RibbonAction::TemplateFrf => self.action_load_template(Project::demo_cantilever_frf(), "悬臂梁频域谐响应 (FRF)"),
+            RibbonAction::TemplatePoiseuille => self.action_load_template(Project::demo_poiseuille_channel(), "微流道层流 (Poiseuille)"),
+            RibbonAction::TemplateCht => self.action_load_template(Project::demo_heatsink_cht(), "散热基板共轭传热 (CHT)"),
+            RibbonAction::ExportHtmlReport => self.action_export_html_report(),
             RibbonAction::GenerateMesh => {
                 self.do_generate_mesh();
                 self.selection = Selection::Mesh;
@@ -734,6 +746,24 @@ impl WorkbenchApp {
         match export_field_csv(&path, &case.mesh, &case.result) {
             Ok(()) => self.push_log(LogLevel::Success, format!("已导出节点场 CSV: {}", path.display())),
             Err(e) => self.push_log(LogLevel::Error, format!("导出 CSV 失败: {e}")),
+        }
+    }
+
+    pub(super) fn action_export_html_report(&mut self) {
+        let Some(case) = self.active_case().cloned() else {
+            self.push_log(LogLevel::Error, "导出报告失败：请先完成求解");
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("HTML 仿真报告", &["html"])
+            .set_file_name("simulation_report.html")
+            .save_file()
+        else {
+            return;
+        };
+        match export_html_report(&path, &self.project, &case) {
+            Ok(()) => self.push_log(LogLevel::Success, format!("已导出 HTML 仿真报告: {}", path.display())),
+            Err(e) => self.push_log(LogLevel::Error, format!("导出报告失败: {e}")),
         }
     }
 

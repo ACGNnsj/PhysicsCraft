@@ -405,31 +405,58 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
     let preset = project.mesh.preset;
     let h_target = max_extent / preset.factor();
 
+    let min_box_factor = features
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.shape, Shape::Box { .. }))
+        .map(|(d, _)| project.mesh.domain_factor(d))
+        .fold(f64::INFINITY, f64::min);
+    let box_factor = if min_box_factor.is_finite() { min_box_factor } else { 1.0 };
     let box_grid = if project.geometry_finalization == GeometryFinalization::FormUnion && features.len() > 1 {
-        build_conforming_box_grid(&features, h_target)
+        build_conforming_box_grid(&features, h_target * box_factor)
     } else {
         None
     };
 
     let mut b = MeshBuilder::new();
-    for feat in &features {
+    for (d, feat) in features.iter().enumerate() {
+        let h_dom = h_target * project.mesh.domain_factor(d);
         match &feat.shape {
-            Shape::Box { half } => mesh_box(&mut b, feat, *half, h_target, box_grid.as_ref()),
+            Shape::Box { half } => mesh_box(&mut b, feat, *half, h_dom, box_grid.as_ref()),
             Shape::Cylinder { radius, half_height } => {
-                mesh_cylinder(&mut b, feat, *radius, *half_height, h_target)
+                let mut h_cap = h_dom;
+                if project.geometry_finalization == GeometryFinalization::FormUnion {
+                    let cap_tol = (h_target * 0.05).max(1e-5);
+                    for (od, other) in features.iter().enumerate() {
+                        if od == d {
+                            continue;
+                        }
+                        if let Shape::Cylinder { radius: r2, half_height: hh2 } = other.shape {
+                            let dx = (feat.center.x - other.center.x).abs();
+                            let dy = (feat.center.y - other.center.y).abs();
+                            let dz = (feat.center.z - other.center.z).abs();
+                            if dx <= cap_tol && dy <= cap_tol && (radius - r2).abs() <= cap_tol
+                                && (dz - (half_height + hh2)).abs() <= cap_tol
+                            {
+                                h_cap = h_cap.min(h_target * project.mesh.domain_factor(od));
+                            }
+                        }
+                    }
+                }
+                mesh_cylinder(&mut b, feat, *radius, *half_height, h_dom, h_cap)
             }
-            Shape::Sphere { radius } => mesh_sphere(&mut b, feat, *radius, h_target),
+            Shape::Sphere { radius } => mesh_sphere(&mut b, feat, *radius, h_dom),
             Shape::Imported { triangles } => mesh_voxel_predicate(
                 &mut b,
                 feat,
-                h_target,
+                h_dom,
                 |p| point_in_closed_mesh(p, triangles),
                 "无法在导入网格内部生成体素，请确认它是封闭表面或尝试更粗/更细的网格预设",
             )?,
             Shape::Boolean { .. } => mesh_voxel_predicate(
                 &mut b,
                 feat,
-                h_target,
+                h_dom,
                 |p| shape_contains_point(feat, p),
                 "布尔运算结果体积为空，请检查几何体位置与尺寸",
             )?,
@@ -751,11 +778,11 @@ fn mesh_box(
     });
 }
 
-fn mesh_cylinder(b: &mut MeshBuilder, feat: &ResolvedFeature, radius: f64, half_height: f64, h: f64) {
+fn mesh_cylinder(b: &mut MeshBuilder, feat: &ResolvedFeature, radius: f64, half_height: f64, h_axial: f64, h_cap: f64) {
     let domain = feat.index;
-    let mut n_theta = (((std::f64::consts::TAU * radius / h).round() as usize + 2) / 4 * 4).clamp(16, 48);
-    let mut nr = ((radius / h).round() as usize).clamp(2, 10);
-    let mut nz = ((2.0 * half_height / h).round() as usize).clamp(1, 14);
+    let mut n_theta = (((std::f64::consts::TAU * radius / h_cap).round() as usize + 2) / 4 * 4).clamp(16, 48);
+    let mut nr = ((radius / h_cap).round() as usize).clamp(2, 10);
+    let mut nz = ((2.0 * half_height / h_axial).round() as usize).clamp(1, 14);
     while (nz + 1) * (1 + nr * n_theta) > 26_000 {
         if nz > 2 {
             nz -= 1;
