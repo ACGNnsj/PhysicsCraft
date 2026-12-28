@@ -4,10 +4,11 @@
 use crate::expr;
 use crate::fem::{CaseSolution, FieldResult};
 use crate::geometry::{Bounds, ResolvedFeature, SurfaceTri};
-use crate::mesh::MeshData;
+use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, triangle_barycentric, MeshData, UniformGrid3D};
 use crate::model::{
-    ClipAxis, ColormapKind, CutLineDef, DatasetDef, DatasetKind, DisplayMode, PlotGroupKind,
-    ProbeDef, ResultsConfig,
+    ClipAxis, ColormapKind, CutLineDef, DatasetDef, DatasetKind, DerivedValueDef,
+    DerivedValueKind, DisplayMode, PhysicsKind, PlotGroupKind, ProbeDef, Project, ResultsConfig,
+    EPS0,
 };
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
@@ -750,6 +751,782 @@ pub fn export_resolved_dataset_csv(path: &Path, resolved: &ResolvedDataset) -> R
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Derived Values (Volume / Surface / Outward Normal Flux / Point Probe) & CSV
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct DerivedValueEval {
+    pub id: String,
+    pub name: String,
+    pub kind: DerivedValueKind,
+    pub scope_label: String,
+    pub value: Option<f64>,
+    pub unit: String,
+    /// Total integrated volume [m³] or surface area [m²], when applicable.
+    pub measure: Option<f64>,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DerivedSweepRow {
+    pub case_label: String,
+    pub param_value: Option<f64>,
+    pub evals: Vec<DerivedValueEval>,
+}
+
+fn derived_unit(kind: DerivedValueKind, physics: PhysicsKind) -> String {
+    match kind {
+        DerivedValueKind::VolumeIntegral => format!("{}·m³", physics.unit()),
+        DerivedValueKind::SurfaceIntegral => format!("{}·m²", physics.unit()),
+        DerivedValueKind::SurfaceFluxIntegral => physics.flux_unit().to_owned(),
+        _ => physics.unit().to_owned(),
+    }
+}
+
+fn derived_scope_label(def: &DerivedValueDef, mesh: &MeshData) -> String {
+    if def.kind.is_volume() {
+        match def.domain {
+            None => "全部域".to_owned(),
+            Some(d) => mesh
+                .domains
+                .get(d)
+                .map(|dom| format!("域 {} ({})", d + 1, dom.name))
+                .unwrap_or_else(|| format!("域 {}", d + 1)),
+        }
+    } else if def.kind.is_surface() {
+        match def.boundary {
+            None => "全部外边界".to_owned(),
+            Some(bid) => mesh
+                .boundaries
+                .iter()
+                .find(|b| b.id == bid)
+                .map(|b| format!("边界 {bid} ({})", b.name))
+                .unwrap_or_else(|| format!("边界 {bid}")),
+        }
+    } else {
+        format!("({}, {}, {})", def.point[0], def.point[1], def.point[2])
+    }
+}
+
+fn parse_material_diffusivities(
+    project: &Project,
+    physics: PhysicsKind,
+) -> Vec<Result<(String, expr::Expr), String>> {
+    project
+        .materials
+        .iter()
+        .map(|mat| {
+            let expr_str = match physics {
+                PhysicsKind::HeatTransfer => &mat.k,
+                PhysicsKind::Electrostatics => &mat.eps_r,
+                PhysicsKind::ElectricCurrents => &mat.sigma,
+            };
+            expr::parse(expr_str.trim())
+                .map(|ast| (mat.name.clone(), ast))
+                .map_err(|e| format!("材料 '{}' 物性表达式解析失败: {e}", mat.name))
+        })
+        .collect()
+}
+
+fn eval_material_diffusivity_at(
+    parsed_materials: &[Result<(String, expr::Expr), String>],
+    physics: PhysicsKind,
+    material_idx: usize,
+    params: &HashMap<String, f64>,
+    p: DVec3,
+) -> Result<f64, String> {
+    let entry = parsed_materials
+        .get(material_idx)
+        .ok_or_else(|| format!("缺少材料索引 {material_idx}"))?;
+    let (mat_name, ast) = entry.as_ref().map_err(Clone::clone)?;
+    let val = expr::eval_ast(ast, &mut |name| match name {
+        "x" => Some(p.x),
+        "y" => Some(p.y),
+        "z" => Some(p.z),
+        other => params
+            .get(other)
+            .copied()
+            .or_else(|| expr::builtin_constant(other)),
+    })
+    .map_err(|e| format!("材料 '{mat_name}' 物性求值失败: {e}"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!("材料 '{mat_name}' 物性必须为正有限数值（当前 {val}）"));
+    }
+    Ok(match physics {
+        PhysicsKind::HeatTransfer | PhysicsKind::ElectricCurrents => val,
+        PhysicsKind::Electrostatics => EPS0 * val,
+    })
+}
+
+/// For each boundary face that overlaps an active FormAssembly contact pair,
+/// collect the coplanar overlap polygons so "全部外边界" queries subtract only
+/// the covered contact area while keeping exposed portions of partial contacts.
+fn internal_interface_overlaps(
+    active_pairs: &[crate::model::IdentityPair],
+    mesh: &MeshData,
+    normals: &[Option<DVec3>],
+) -> Vec<Vec<Vec<DVec3>>> {
+    let mut overlaps: Vec<Vec<Vec<DVec3>>> = vec![Vec::new(); mesh.boundary_faces.len()];
+    if active_pairs.is_empty() {
+        return overlaps;
+    }
+    struct FaceItem {
+        face_idx: usize,
+        pts: [DVec3; 3],
+        outward: DVec3,
+        mn: DVec3,
+        mx: DVec3,
+    }
+    let collect_side = |dom: usize, bnds: &[u32]| -> Vec<FaceItem> {
+        let mut items = Vec::new();
+        for (fi, (f, opt_n)) in mesh.boundary_faces.iter().zip(normals).enumerate() {
+            let Some(outward) = *opt_n else {
+                continue;
+            };
+            if f.domain as usize != dom || !bnds.contains(&f.boundary_id) {
+                continue;
+            }
+            let p0 = mesh.node_vec(f.tri[0]);
+            let p1 = mesh.node_vec(f.tri[1]);
+            let p2 = mesh.node_vec(f.tri[2]);
+            items.push(FaceItem {
+                face_idx: fi,
+                pts: [p0, p1, p2],
+                outward,
+                mn: p0.min(p1).min(p2),
+                mx: p0.max(p1).max(p2),
+            });
+        }
+        items
+    };
+    let tol = mesh.contact_tol;
+    let pad = DVec3::splat(tol);
+    for pair in active_pairs {
+        let src_items = collect_side(pair.domain_a, &pair.source_boundaries);
+        let dst_items = collect_side(pair.domain_b, &pair.destination_boundaries);
+        if src_items.is_empty() || dst_items.is_empty() {
+            continue;
+        }
+        let mut c_min = DVec3::splat(f64::INFINITY);
+        let mut c_max = DVec3::splat(f64::NEG_INFINITY);
+        for it in src_items.iter().chain(dst_items.iter()) {
+            c_min = c_min.min(it.mn);
+            c_max = c_max.max(it.mx);
+        }
+        let mut grid = UniformGrid3D::new(c_min - pad, c_max + pad, dst_items.len(), 24);
+        for (ti, it) in dst_items.iter().enumerate() {
+            grid.insert(it.mn - pad, it.mx + pad, ti);
+        }
+        let mut visited = vec![0u32; dst_items.len()];
+        let mut stamp = 0u32;
+        for s in &src_items {
+            grid.query_unique(s.mn - pad, s.mx + pad, &mut visited, &mut stamp, |ti| {
+                let d = &dst_items[ti];
+                if s.outward.dot(d.outward) > -0.7 {
+                    return false;
+                }
+                if let Some(poly) = coplanar_triangle_overlap(s.pts, d.pts, tol) {
+                    overlaps[s.face_idx].push(poly.clone());
+                    overlaps[d.face_idx].push(poly);
+                }
+                false
+            });
+        }
+    }
+    overlaps
+}
+
+fn poly_signed_area_2d(poly: &[[f64; 2]]) -> f64 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    0.5 * sum
+}
+
+fn clip_poly_halfplane_2d(
+    poly: &[[f64; 2]],
+    a: [f64; 2],
+    b: [f64; 2],
+    keep_left: bool,
+    eps: f64,
+) -> Vec<[f64; 2]> {
+    if poly.is_empty() {
+        return Vec::new();
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let side = |p: [f64; 2]| -> f64 {
+        let c = dx * (p[1] - a[1]) - dy * (p[0] - a[0]);
+        if keep_left { c } else { -c }
+    };
+    let mut out = Vec::with_capacity(poly.len() + 1);
+    let mut prev = *poly.last().unwrap();
+    let mut prev_s = side(prev);
+    for &curr in poly {
+        let curr_s = side(curr);
+        let prev_in = prev_s >= -eps;
+        let curr_in = curr_s >= -eps;
+        if curr_in != prev_in {
+            let denom = prev_s - curr_s;
+            if denom.abs() > 1e-30 {
+                let t = (prev_s / denom).clamp(0.0, 1.0);
+                out.push([
+                    prev[0] + t * (curr[0] - prev[0]),
+                    prev[1] + t * (curr[1] - prev[1]),
+                ]);
+            }
+        }
+        if curr_in {
+            out.push(curr);
+        }
+        prev = curr;
+        prev_s = curr_s;
+    }
+    out
+}
+
+/// Partition `tri \ (⋃ polys)` into exact exposed convex 2D polygons so that
+/// area, linear-field integral, and extrema exclude all covered regions
+/// (including original vertices strictly inside the contact union and internal
+/// seams between adjacent overlap polygons) without double-subtracting.
+fn exposed_triangle_contribution(
+    tri: [DVec3; 3],
+    u: [f64; 3],
+    area: f64,
+    polys: &[Vec<DVec3>],
+    _tol: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let full_int = ((u[0] + u[1] + u[2]) / 3.0) * area;
+    if polys.is_empty() {
+        let mn = u[0].min(u[1]).min(u[2]);
+        let mx = u[0].max(u[1]).max(u[2]);
+        return Some((area, full_int, mn, mx));
+    }
+    let e0 = tri[1] - tri[0];
+    let e0_len = e0.length();
+    if e0_len < 1e-26 {
+        return None;
+    }
+    let normal = e0.cross(tri[2] - tri[0]);
+    let n_len = normal.length();
+    if n_len < 1e-26 {
+        return None;
+    }
+    let bx = e0 / e0_len;
+    let by = (normal / n_len).cross(bx);
+    let to_2d = |p: DVec3| -> [f64; 2] {
+        let d = p - tri[0];
+        [d.dot(bx), d.dot(by)]
+    };
+    let from_2d = |q: [f64; 2]| -> DVec3 { tri[0] + bx * q[0] + by * q[1] };
+    let eval_u_2d = |q: [f64; 2]| -> f64 {
+        let p = from_2d(q);
+        triangle_barycentric(p, tri[0], tri[1], tri[2])
+            .map(|w| w[0] * u[0] + w[1] * u[1] + w[2] * u[2])
+            .unwrap_or((u[0] + u[1] + u[2]) / 3.0)
+    };
+
+    let eps = 1e-12 * area;
+    let min_piece_area = 1e-12 * area;
+    let mut tri_2d = vec![to_2d(tri[0]), to_2d(tri[1]), to_2d(tri[2])];
+    if poly_signed_area_2d(&tri_2d) < 0.0 {
+        tri_2d.reverse();
+    }
+    let mut exposed_pieces: Vec<Vec<[f64; 2]>> = vec![tri_2d];
+
+    for poly in polys {
+        if poly.len() < 3 || exposed_pieces.is_empty() {
+            continue;
+        }
+        let mut clip: Vec<[f64; 2]> = poly.iter().map(|&pt| to_2d(pt)).collect();
+        let ca = poly_signed_area_2d(&clip);
+        if ca.abs() <= min_piece_area {
+            continue;
+        }
+        if ca < 0.0 {
+            clip.reverse();
+        }
+        let mut next_pieces = Vec::new();
+        for piece in exposed_pieces {
+            let mut rem = piece;
+            for i in 0..clip.len() {
+                let a = clip[i];
+                let b = clip[(i + 1) % clip.len()];
+                if (b[0] - a[0]).hypot(b[1] - a[1]) <= 1e-12 * area.sqrt() {
+                    continue;
+                }
+                let outside = clip_poly_halfplane_2d(&rem, a, b, false, eps);
+                if poly_signed_area_2d(&outside).abs() > min_piece_area {
+                    next_pieces.push(outside);
+                }
+                rem = clip_poly_halfplane_2d(&rem, a, b, true, eps);
+                if poly_signed_area_2d(&rem).abs() <= min_piece_area {
+                    break;
+                }
+            }
+        }
+        exposed_pieces = next_pieces;
+    }
+
+    let mut exposed_area = 0.0f64;
+    let mut exposed_int = 0.0f64;
+    let mut smin = f64::INFINITY;
+    let mut smax = f64::NEG_INFINITY;
+    for piece in &exposed_pieces {
+        if piece.len() < 3 {
+            continue;
+        }
+        let u0 = eval_u_2d(piece[0]);
+        smin = smin.min(u0);
+        smax = smax.max(u0);
+        for k in 1..piece.len() {
+            let uk = eval_u_2d(piece[k]);
+            smin = smin.min(uk);
+            smax = smax.max(uk);
+        }
+        let q0 = piece[0];
+        for k in 1..piece.len() - 1 {
+            let q1 = piece[k];
+            let q2 = piece[k + 1];
+            let da = 0.5 * ((q1[0] - q0[0]) * (q2[1] - q0[1]) - (q2[0] - q0[0]) * (q1[1] - q0[1])).abs();
+            if da < 1e-26 || !da.is_finite() {
+                continue;
+            }
+            let u1 = eval_u_2d(q1);
+            let u2 = eval_u_2d(q2);
+            exposed_area += da;
+            exposed_int += ((u0 + u1 + u2) / 3.0) * da;
+        }
+    }
+    if exposed_area <= 1e-10 * area || !smin.is_finite() || !smax.is_finite() {
+        return None;
+    }
+    Some((exposed_area, exposed_int, smin, smax))
+}
+
+/// Evaluate all configured derived values for a single solved case.
+pub fn evaluate_derived_values(
+    defs: &[DerivedValueDef],
+    project: &Project,
+    params: &HashMap<String, f64>,
+    case: &CaseSolution,
+) -> Vec<DerivedValueEval> {
+    let mesh = case.mesh.as_ref();
+    let values = &case.result.values;
+    let physics = case.physics;
+
+    let needs_flux = defs
+        .iter()
+        .any(|d| d.kind == DerivedValueKind::SurfaceFluxIntegral);
+    let needs_all_exterior_surface = defs
+        .iter()
+        .any(|d| d.kind.is_surface() && d.boundary.is_none());
+    let active_pairs = if needs_all_exterior_surface {
+        project.active_identity_pairs(&mesh.identity_pairs)
+    } else {
+        Vec::new()
+    };
+    let untagged_external_multi_domain =
+        case.stats.external && case.features.len() > 1 && mesh.domains.len() != case.features.len();
+
+    let mut face_parent: HashMap<[u32; 3], usize> = HashMap::new();
+    let mut face_normals: Vec<Option<DVec3>> = Vec::new();
+    let mut parsed_materials: Vec<Result<(String, expr::Expr), String>> = Vec::new();
+    if needs_flux || !active_pairs.is_empty() {
+        face_normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
+    }
+    let internal_overlaps = if !active_pairs.is_empty() {
+        internal_interface_overlaps(&active_pairs, mesh, &face_normals)
+    } else {
+        Vec::new()
+    };
+    if needs_flux {
+        parsed_materials = parse_material_diffusivities(project, physics);
+        let tet_faces = [[0usize, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
+        for (ti, t) in mesh.tets.iter().enumerate() {
+            for f in &tet_faces {
+                let mut key = [t[f[0]], t[f[1]], t[f[2]]];
+                key.sort_unstable();
+                face_parent.entry(key).or_insert(ti);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(defs.len());
+    for def in defs {
+        let unit = derived_unit(def.kind, physics);
+        let scope_label = derived_scope_label(def, mesh);
+        let name = if def.name.trim().is_empty() {
+            def.kind.label().to_owned()
+        } else {
+            def.name.trim().to_owned()
+        };
+        if values.len() != mesh.nodes.len() {
+            out.push(DerivedValueEval {
+                id: def.id.clone(),
+                name,
+                kind: def.kind,
+                scope_label,
+                value: None,
+                unit,
+                measure: None,
+                message: Some("结果数组长度与网格节点数不匹配".to_owned()),
+            });
+            continue;
+        }
+        let eval = match def.kind {
+            DerivedValueKind::VolumeAverage
+            | DerivedValueKind::VolumeIntegral
+            | DerivedValueKind::VolumeMax
+            | DerivedValueKind::VolumeMin => {
+                if def.domain.is_some() && untagged_external_multi_domain {
+                    (
+                        None,
+                        None,
+                        Some("外部求解器返回的替换网格未保留多域映射，无法按单个域统计（请切换为“全部域”）".to_owned()),
+                    )
+                } else {
+                let mut vol_sum = 0.0f64;
+                let mut int_sum = 0.0f64;
+                let mut vmin = f64::INFINITY;
+                let mut vmax = f64::NEG_INFINITY;
+                let mut count = 0usize;
+                for (ti, tet) in mesh.tets.iter().enumerate() {
+                    let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+                    if let Some(target_dom) = def.domain {
+                        if dom != target_dom {
+                            continue;
+                        }
+                    }
+                    let p0 = mesh.node_vec(tet[0]);
+                    let p1 = mesh.node_vec(tet[1]);
+                    let p2 = mesh.node_vec(tet[2]);
+                    let p3 = mesh.node_vec(tet[3]);
+                    let vol = (p1 - p0).dot((p2 - p0).cross(p3 - p0)).abs() / 6.0;
+                    if vol < 1e-26 || !vol.is_finite() {
+                        continue;
+                    }
+                    let u = [
+                        values[tet[0] as usize],
+                        values[tet[1] as usize],
+                        values[tet[2] as usize],
+                        values[tet[3] as usize],
+                    ];
+                    let u_avg = 0.25 * (u[0] + u[1] + u[2] + u[3]);
+                    vol_sum += vol;
+                    int_sum += u_avg * vol;
+                    for &uv in &u {
+                        vmin = vmin.min(uv);
+                        vmax = vmax.max(uv);
+                    }
+                    count += 1;
+                }
+                if count == 0 || vol_sum <= 0.0 {
+                    (None, None, Some("选定域内没有有效单元".to_owned()))
+                } else {
+                    let v = match def.kind {
+                        DerivedValueKind::VolumeAverage => int_sum / vol_sum,
+                        DerivedValueKind::VolumeIntegral => int_sum,
+                        DerivedValueKind::VolumeMax => vmax,
+                        DerivedValueKind::VolumeMin => vmin,
+                        _ => unreachable!(),
+                    };
+                    if v.is_finite() {
+                        (Some(v), Some(vol_sum), None)
+                    } else {
+                        (None, Some(vol_sum), Some("积分结果非有限数值".to_owned()))
+                    }
+                }
+                }
+            }
+            DerivedValueKind::SurfaceAverage
+            | DerivedValueKind::SurfaceIntegral
+            | DerivedValueKind::SurfaceMax
+            | DerivedValueKind::SurfaceMin => {
+                let mut area_sum = 0.0f64;
+                let mut int_sum = 0.0f64;
+                let mut smin = f64::INFINITY;
+                let mut smax = f64::NEG_INFINITY;
+                let mut count = 0usize;
+                for (fi, face) in mesh.boundary_faces.iter().enumerate() {
+                    if let Some(target_bid) = def.boundary {
+                        if face.boundary_id != target_bid {
+                            continue;
+                        }
+                    }
+                    let p0 = mesh.node_vec(face.tri[0]);
+                    let p1 = mesh.node_vec(face.tri[1]);
+                    let p2 = mesh.node_vec(face.tri[2]);
+                    let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+                    if area < 1e-26 || !area.is_finite() {
+                        continue;
+                    }
+                    let u = [
+                        values[face.tri[0] as usize],
+                        values[face.tri[1] as usize],
+                        values[face.tri[2] as usize],
+                    ];
+                    let polys: &[Vec<DVec3>] = if def.boundary.is_none() {
+                        internal_overlaps.get(fi).map(Vec::as_slice).unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    let Some((exp_area, exp_int, fmin, fmax)) =
+                        exposed_triangle_contribution([p0, p1, p2], u, area, polys, mesh.contact_tol)
+                    else {
+                        continue;
+                    };
+                    area_sum += exp_area;
+                    int_sum += exp_int;
+                    smin = smin.min(fmin);
+                    smax = smax.max(fmax);
+                    count += 1;
+                }
+                if count == 0 || area_sum <= 0.0 {
+                    (None, None, Some("选定边界内没有有效面片".to_owned()))
+                } else {
+                    let v = match def.kind {
+                        DerivedValueKind::SurfaceAverage => int_sum / area_sum,
+                        DerivedValueKind::SurfaceIntegral => int_sum,
+                        DerivedValueKind::SurfaceMax => smax,
+                        DerivedValueKind::SurfaceMin => smin,
+                        _ => unreachable!(),
+                    };
+                    if v.is_finite() {
+                        (Some(v), Some(area_sum), None)
+                    } else {
+                        (None, Some(area_sum), Some("面积分结果非有限数值".to_owned()))
+                    }
+                }
+            }
+            DerivedValueKind::SurfaceFluxIntegral => {
+                if untagged_external_multi_domain {
+                    (
+                        None,
+                        None,
+                        Some("外部求解器返回的替换网格未保留多域材料映射，无法计算多域法向通量积分".to_owned()),
+                    )
+                } else {
+                let mut area_sum = 0.0f64;
+                let mut flux_sum = 0.0f64;
+                let mut count = 0usize;
+                let mut err: Option<String> = None;
+                for (fi, face) in mesh.boundary_faces.iter().enumerate() {
+                    if let Some(target_bid) = def.boundary {
+                        if face.boundary_id != target_bid {
+                            continue;
+                        }
+                    }
+                    let Some(outward) = face_normals.get(fi).copied().flatten() else {
+                        continue;
+                    };
+                    let mut key = face.tri;
+                    key.sort_unstable();
+                    let Some(&ti) = face_parent.get(&key) else {
+                        continue;
+                    };
+                    let p0 = mesh.node_vec(face.tri[0]);
+                    let p1 = mesh.node_vec(face.tri[1]);
+                    let p2 = mesh.node_vec(face.tri[2]);
+                    let raw_area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+                    if raw_area < 1e-26 || !raw_area.is_finite() {
+                        continue;
+                    }
+                    let polys: &[Vec<DVec3>] = if def.boundary.is_none() {
+                        internal_overlaps.get(fi).map(Vec::as_slice).unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    let Some((area, _, _, _)) = exposed_triangle_contribution(
+                        [p0, p1, p2],
+                        [0.0; 3],
+                        raw_area,
+                        polys,
+                        mesh.contact_tol,
+                    ) else {
+                        continue;
+                    };
+                    let tet = mesh.tets[ti];
+                    let tp = [
+                        mesh.node_vec(tet[0]),
+                        mesh.node_vec(tet[1]),
+                        mesh.node_vec(tet[2]),
+                        mesh.node_vec(tet[3]),
+                    ];
+                    let j = glam::DMat3::from_cols(tp[1] - tp[0], tp[2] - tp[0], tp[3] - tp[0]);
+                    let det = j.determinant();
+                    if det.abs() < 1e-26 || !det.is_finite() {
+                        continue;
+                    }
+                    let inv_t = j.inverse().transpose();
+                    let g1 = inv_t.x_axis;
+                    let g2 = inv_t.y_axis;
+                    let g3 = inv_t.z_axis;
+                    let g0 = -(g1 + g2 + g3);
+                    let grad_u = g0 * values[tet[0] as usize]
+                        + g1 * values[tet[1] as usize]
+                        + g2 * values[tet[2] as usize]
+                        + g3 * values[tet[3] as usize];
+                    let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+                    let mat_idx = case
+                        .features
+                        .get(dom)
+                        .map(|f| f.material)
+                        .or_else(|| mesh.domains.get(dom).map(|d| d.material))
+                        .unwrap_or(0);
+                    let centroid = (tp[0] + tp[1] + tp[2] + tp[3]) * 0.25;
+                    match eval_material_diffusivity_at(&parsed_materials, physics, mat_idx, params, centroid) {
+                        Ok(coeff) => {
+                            let outward_flux = -coeff * grad_u.dot(outward);
+                            flux_sum += outward_flux * area;
+                            area_sum += area;
+                            count += 1;
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = err {
+                    (None, None, Some(e))
+                } else if count == 0 || area_sum <= 0.0 {
+                    (None, None, Some("选定边界内没有有效面片".to_owned()))
+                } else if flux_sum.is_finite() {
+                    (Some(flux_sum), Some(area_sum), None)
+                } else {
+                    (None, Some(area_sum), Some("通量积分结果非有限数值".to_owned()))
+                }
+                }
+            }
+            DerivedValueKind::PointProbe => {
+                let mut xyz = [0.0f64; 3];
+                let mut err: Option<String> = None;
+                for k in 0..3 {
+                    match expr::eval(&def.point[k], params) {
+                        Ok(v) => xyz[k] = v,
+                        Err(e) => {
+                            err = Some(format!("坐标 {}: {e}", ["x", "y", "z"][k]));
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = err {
+                    (None, None, Some(e))
+                } else {
+                    let pt = DVec3::new(xyz[0], xyz[1], xyz[2]);
+                    match mesh.interpolate(values, pt) {
+                        Some(v) => (Some(v), None, None),
+                        None => (None, None, Some("探针点位于几何域之外".to_owned())),
+                    }
+                }
+            }
+        };
+        out.push(DerivedValueEval {
+            id: def.id.clone(),
+            name,
+            kind: def.kind,
+            scope_label,
+            value: eval.0,
+            unit,
+            measure: eval.1,
+            message: eval.2,
+        });
+    }
+    out
+}
+
+/// Evaluate all derived values across all solved cases (stationary or parametric sweep).
+pub fn evaluate_derived_values_sweep(
+    defs: &[DerivedValueDef],
+    project: &Project,
+    base_params: &HashMap<String, f64>,
+    cases: &[Arc<CaseSolution>],
+    sweep_param: Option<&str>,
+) -> Vec<DerivedSweepRow> {
+    let mut rows = Vec::with_capacity(cases.len());
+    for case in cases {
+        let mut eff_params = base_params.clone();
+        if let (Some(pname), Some(pval)) = (sweep_param, case.param_value) {
+            if !pname.is_empty() {
+                eff_params.insert(pname.to_owned(), pval);
+            }
+        }
+        let evals = evaluate_derived_values(defs, project, &eff_params, case);
+        rows.push(DerivedSweepRow {
+            case_label: case.case_label.clone(),
+            param_value: case.param_value,
+            evals,
+        });
+    }
+    rows
+}
+
+/// Write evaluated derived values (single case or parametric sweep table) as UTF-8 CSV.
+pub fn write_derived_values_csv(
+    writer: &mut impl Write,
+    rows: &[DerivedSweepRow],
+) -> Result<(), String> {
+    if rows.len() <= 1 {
+        writeln!(writer, "id,name,kind,scope,value,unit,measure").map_err(io_err)?;
+        if let Some(row) = rows.first() {
+            for ev in &row.evals {
+                let val_str = ev.value.map(|v| format!("{v:.9e}")).unwrap_or_default();
+                let meas_str = ev.measure.map(|m| format!("{m:.9e}")).unwrap_or_default();
+                writeln!(
+                    writer,
+                    "{},{},{},{},{val_str},{},{meas_str}",
+                    csv_escape(&ev.id),
+                    csv_escape(&ev.name),
+                    csv_escape(ev.kind.label()),
+                    csv_escape(&ev.scope_label),
+                    csv_escape(&ev.unit),
+                )
+                .map_err(io_err)?;
+            }
+        }
+        return Ok(());
+    }
+    let mut header = vec!["case".to_owned(), "param_value".to_owned()];
+    if let Some(first) = rows.first() {
+        for ev in &first.evals {
+            header.push(csv_escape(&format!("{} [{}]", ev.name, ev.unit)));
+        }
+    }
+    writeln!(writer, "{}", header.join(",")).map_err(io_err)?;
+    for row in rows {
+        let mut cols = vec![
+            csv_escape(&row.case_label),
+            row.param_value
+                .map(|v| format!("{v:.9e}"))
+                .unwrap_or_default(),
+        ];
+        for ev in &row.evals {
+            cols.push(ev.value.map(|v| format!("{v:.9e}")).unwrap_or_default());
+        }
+        writeln!(writer, "{}", cols.join(",")).map_err(io_err)?;
+    }
+    Ok(())
+}
+
+/// Export evaluated derived values (single case or parametric sweep table) to UTF-8 CSV.
+pub fn export_derived_values_csv(
+    path: &Path,
+    rows: &[DerivedSweepRow],
+) -> Result<(), String> {
+    ensure_parent(path)?;
+    let mut file = std::fs::File::create(path).map_err(|e| format!("无法创建 CSV 文件: {e}"))?;
+    write_derived_values_csv(&mut file, rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,5 +1722,310 @@ mod tests {
         });
         assert!(evaluate_plot_group("pg_bad", &project.results, &source, &params).is_err());
         assert_eq!(csv_escape("probe,1"), "\"probe,1\"");
+    }
+
+    #[test]
+    fn derived_values_volume_surface_flux_and_csv_match_analytical() {
+        use crate::fem::CaseSolution;
+        use crate::model::{
+            CurrentBc, CurrentBcKind, DerivedValueDef, DerivedValueKind, GeometryFeature,
+            GeometryKind, PhysicsKind,
+        };
+
+        // 1. Electric Currents: 0.1 x 0.04 x 0.04 m copper block (sigma = 5.96e7 S/m)
+        // V(0) = 0, V(0.1) = 10 V -> V(x) = 100*x, E_x = -100 V/m, J_x = -5.96e9 A/m^2.
+        // Cross-section A = 0.04 * 0.04 = 1.6e-3 m^2, Volume = 1.6e-4 m^3.
+        // Total current exiting x = 0 (-X face, bid 1, outward n = -x) = +J_x * (-1) * A = +9.536e6 A.
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::ElectricCurrents;
+        p.mesh.preset = MeshPreset::Coarser;
+        p.geometry = vec![GeometryFeature {
+            name: "铜块".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.1".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.05".into(), "0.0".into(), "0.0".into()],
+        }];
+        p.physics.current.domain_sources.clear();
+        p.physics.current.boundaries = vec![
+            CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+            CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+        ];
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (res, stats, conv) =
+            solve_case(&p, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+        let case = Arc::new(CaseSolution {
+            mesh: mesh.clone(),
+            features,
+            result: res,
+            stats,
+            convergence: conv,
+            param_value: None,
+            physics: PhysicsKind::ElectricCurrents,
+            case_label: "稳态".into(),
+        });
+
+        let defs = vec![
+            DerivedValueDef {
+                id: "dv1".into(),
+                name: "体平均电势".into(),
+                kind: DerivedValueKind::VolumeAverage,
+                domain: Some(0),
+                boundary: None,
+                point: ["0".into(), "0".into(), "0".into()],
+            },
+            DerivedValueDef {
+                id: "dv2".into(),
+                name: "体电势积分".into(),
+                kind: DerivedValueKind::VolumeIntegral,
+                domain: None,
+                boundary: None,
+                point: ["0".into(), "0".into(), "0".into()],
+            },
+            DerivedValueDef {
+                id: "dv3".into(),
+                name: "右端面平均电势".into(),
+                kind: DerivedValueKind::SurfaceAverage,
+                domain: None,
+                boundary: Some(2),
+                point: ["0".into(), "0".into(), "0".into()],
+            },
+            DerivedValueDef {
+                id: "dv4".into(),
+                name: "左端面流出电流".into(),
+                kind: DerivedValueKind::SurfaceFluxIntegral,
+                domain: None,
+                boundary: Some(1),
+                point: ["0".into(), "0".into(), "0".into()],
+            },
+            DerivedValueDef {
+                id: "dv5".into(),
+                name: "中心点电势".into(),
+                kind: DerivedValueKind::PointProbe,
+                domain: None,
+                boundary: None,
+                point: ["0.05".into(), "0".into(), "0".into()],
+            },
+        ];
+
+        let evals = evaluate_derived_values(&defs, &p, &params, &case);
+        assert_eq!(evals.len(), 5);
+        // Volume average of V(x) = 100*x on [0, 0.1] is 5.0 V.
+        assert!((evals[0].value.unwrap() - 5.0).abs() < 1e-3, "vol avg = {:?}", evals[0]);
+        assert!((evals[0].measure.unwrap() - 1.6e-4).abs() < 1e-7);
+        // Volume integral = 5.0 * 1.6e-4 = 8.0e-4 V*m^3.
+        assert!((evals[1].value.unwrap() - 8.0e-4).abs() < 1e-6, "vol int = {:?}", evals[1]);
+        assert_eq!(evals[1].unit, "V·m³");
+        // Surface average on x = 0.1 (bid 2) is 10.0 V.
+        assert!((evals[2].value.unwrap() - 10.0).abs() < 1e-3, "surf avg = {:?}", evals[2]);
+        assert!((evals[2].measure.unwrap() - 1.6e-3).abs() < 1e-6);
+        // Outward current at x = 0 (bid 1): I = sigma * (10 / 0.1) * 1.6e-3 = 9.536e6 A.
+        let exact_i = 5.96e7 * 100.0 * 1.6e-3;
+        let rel_err = (evals[3].value.unwrap() - exact_i).abs() / exact_i;
+        assert!(rel_err < 1e-3, "flux I = {:?}, exact = {exact_i}", evals[3]);
+        assert_eq!(evals[3].unit, "A");
+        // Point probe at x = 0.05 is 5.0 V.
+        assert!((evals[4].value.unwrap() - 5.0).abs() < 1e-3, "probe = {:?}", evals[4]);
+
+        // CSV export (single-case and multi-case sweep) via in-memory writer.
+        let single_rows = evaluate_derived_values_sweep(&defs, &p, &params, &[case.clone()], None);
+        let mut single_buf = Vec::new();
+        write_derived_values_csv(&mut single_buf, &single_rows).unwrap();
+        let single_text = String::from_utf8(single_buf).unwrap();
+        assert!(single_text.contains("id,name,kind,scope,value,unit,measure"));
+        assert!(single_text.contains("左端面流出电流"));
+
+        let sweep_rows =
+            evaluate_derived_values_sweep(&defs, &p, &params, &[case.clone(), case], Some("V0"));
+        let mut sweep_buf = Vec::new();
+        write_derived_values_csv(&mut sweep_buf, &sweep_rows).unwrap();
+        let sweep_text = String::from_utf8(sweep_buf).unwrap();
+        assert!(sweep_text.starts_with("case,param_value,"));
+        assert_eq!(sweep_text.lines().count(), 3);
+    }
+
+    #[test]
+    fn derived_values_form_assembly_excludes_internal_contact_faces() {
+        use crate::fem::CaseSolution;
+        use crate::model::{
+            CurrentBc, CurrentBcKind, DerivedValueDef, DerivedValueKind, GeometryFeature,
+            GeometryFinalization, GeometryKind, PhysicsKind,
+        };
+
+        // Two touching 0.05 x 0.04 x 0.04 m blocks forming a 0.1 x 0.04 x 0.04 m bar.
+        // True exterior area = 2*(0.04*0.04) + 4*(0.1*0.04) = 0.0032 + 0.016 = 0.0192 m^2.
+        // If internal contact faces were included, area would be 0.0192 + 2*(0.0016) = 0.0224 m^2.
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::ElectricCurrents;
+        p.mesh.preset = MeshPreset::Coarser;
+        p.geometry_finalization = GeometryFinalization::FormAssembly;
+        p.geometry = vec![
+            GeometryFeature {
+                name: "左块".into(),
+                material: 0,
+                kind: GeometryKind::Box {
+                    width: "0.05".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.025".into(), "0.0".into(), "0.0".into()],
+            },
+            GeometryFeature {
+                name: "右块".into(),
+                material: 0,
+                kind: GeometryKind::Box {
+                    width: "0.05".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.075".into(), "0.0".into(), "0.0".into()],
+            },
+        ];
+        p.physics.current.domain_sources.clear();
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        p.sync_identity_pairs(mesh.identity_pairs.clone());
+        assert!(!p.active_identity_pairs(&mesh.identity_pairs).is_empty());
+
+        let left_bid = mesh
+            .boundaries
+            .iter()
+            .find(|b| b.domain == 0 && b.name.contains("-X"))
+            .unwrap()
+            .id;
+        let right_bid = mesh
+            .boundaries
+            .iter()
+            .find(|b| b.domain == 1 && b.name.contains("+X"))
+            .unwrap()
+            .id;
+        p.physics.current.boundaries = vec![
+            CurrentBc { id: 1, boundary: left_bid, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+            CurrentBc { id: 2, boundary: right_bid, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+        ];
+        let cancel = AtomicBool::new(false);
+        let (res, stats, conv) =
+            solve_case(&p, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+        let case = Arc::new(CaseSolution {
+            mesh: mesh.clone(),
+            features,
+            result: res,
+            stats,
+            convergence: conv,
+            param_value: None,
+            physics: PhysicsKind::ElectricCurrents,
+            case_label: "稳态".into(),
+        });
+
+        let defs = vec![DerivedValueDef {
+            id: "dv_ext".into(),
+            name: "外表面平均电势".into(),
+            kind: DerivedValueKind::SurfaceAverage,
+            domain: None,
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+        }];
+        let evals = evaluate_derived_values(&defs, &p, &params, &case);
+        let area = evals[0].measure.unwrap();
+        assert!(
+            (area - 0.0192).abs() < 1e-5,
+            "expected exterior area ~0.0192 m^2 (excluding internal contact seam), got {area}"
+        );
+
+        // Partial contact: small 0.02 x 0.02 x 0.02 m block touching part of a 0.05 x 0.04 x 0.04 m block.
+        // Total surface area of big block = 2*(0.05*0.04 + 0.05*0.04 + 0.04*0.04) = 0.0112 m^2.
+        // Total surface area of small block = 6*(0.02*0.02) = 0.0024 m^2.
+        // Contact area = 0.02*0.02 = 0.0004 m^2 (removed from BOTH sides -> 2*0.0004 = 0.0008 m^2).
+        // True exterior area = 0.0112 + 0.0024 - 0.0008 = 0.0128 m^2.
+        let mut p2 = Project::demo();
+        p2.physics.kind = PhysicsKind::ElectricCurrents;
+        p2.mesh.preset = MeshPreset::Coarser;
+        p2.geometry_finalization = GeometryFinalization::FormAssembly;
+        p2.geometry = vec![
+            GeometryFeature {
+                name: "大块".into(),
+                material: 0,
+                kind: GeometryKind::Box {
+                    width: "0.05".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.025".into(), "0.0".into(), "0.0".into()],
+            },
+            GeometryFeature {
+                name: "小块".into(),
+                material: 0,
+                kind: GeometryKind::Box {
+                    width: "0.02".into(),
+                    depth: "0.02".into(),
+                    height: "0.02".into(),
+                },
+                position: ["0.06".into(), "0.0".into(), "0.0".into()],
+            },
+        ];
+        p2.physics.current.domain_sources.clear();
+        let params2 = p2.param_map();
+        let features2 = resolve_features(&p2, &params2).unwrap();
+        let mesh2 = generate_mesh(&p2, &params2).unwrap();
+        p2.sync_identity_pairs(mesh2.identity_pairs.clone());
+        let left_bid2 = mesh2
+            .boundaries
+            .iter()
+            .find(|b| b.domain == 0 && b.name.contains("-X"))
+            .unwrap()
+            .id;
+        let right_bid2 = mesh2
+            .boundaries
+            .iter()
+            .find(|b| b.domain == 1 && b.name.contains("+X"))
+            .unwrap()
+            .id;
+        p2.physics.current.boundaries = vec![
+            CurrentBc { id: 1, boundary: left_bid2, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+            CurrentBc { id: 2, boundary: right_bid2, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+        ];
+        let (res2, stats2, conv2) =
+            solve_case(&p2, &params2, &mesh2, &features2, &cancel, &mut |_, _, _| {}).unwrap();
+        let case2 = Arc::new(CaseSolution {
+            mesh: mesh2.clone(),
+            features: features2,
+            result: res2,
+            stats: stats2,
+            convergence: conv2,
+            param_value: None,
+            physics: PhysicsKind::ElectricCurrents,
+            case_label: "稳态".into(),
+        });
+        let evals2 = evaluate_derived_values(&defs, &p2, &params2, &case2);
+        let area2 = evals2[0].measure.unwrap();
+        assert!(
+            (area2 - 0.0128).abs() < 1e-4,
+            "expected partial-contact exterior area ~0.0128 m^2, got {area2}"
+        );
+
+        // Verify covered triangle vertex is excluded from exposed SurfaceMax/SurfaceMin.
+        let tri = [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(1.0, 0.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+        ];
+        // Contact covers the corner around (0,0) with u=10 up to x+y <= 0.5; max on exposed part is 5.0.
+        let contact = vec![
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.5, 0.0, 0.0),
+            DVec3::new(0.0, 0.5, 0.0),
+        ];
+        let (exp_a, _exp_i, exp_min, exp_max) =
+            exposed_triangle_contribution(tri, [10.0, 0.0, 0.0], 0.5, &[contact], 1e-9).unwrap();
+        assert!((exp_a - 0.375).abs() < 1e-9, "exp_a={exp_a}");
+        assert!((exp_min - 0.0).abs() < 1e-9, "exp_min={exp_min}");
+        assert!((exp_max - 5.0).abs() < 1e-9, "exp_max={exp_max}");
     }
 }

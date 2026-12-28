@@ -529,6 +529,7 @@ pub fn builtin_materials() -> Vec<MaterialDef> {
 pub enum PhysicsKind {
     HeatTransfer,
     Electrostatics,
+    ElectricCurrents,
 }
 
 impl PhysicsKind {
@@ -536,6 +537,7 @@ impl PhysicsKind {
         match self {
             PhysicsKind::HeatTransfer => "固体传热（稳态）",
             PhysicsKind::Electrostatics => "静电场",
+            PhysicsKind::ElectricCurrents => "静电流场",
         }
     }
 
@@ -543,27 +545,36 @@ impl PhysicsKind {
         match self {
             PhysicsKind::HeatTransfer => "固体传热",
             PhysicsKind::Electrostatics => "静电场",
+            PhysicsKind::ElectricCurrents => "静电流场",
         }
     }
 
     pub fn field_name(self) -> &'static str {
         match self {
             PhysicsKind::HeatTransfer => "温度",
-            PhysicsKind::Electrostatics => "电势",
+            PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "电势",
         }
     }
 
     pub fn field_symbol(self) -> &'static str {
         match self {
             PhysicsKind::HeatTransfer => "T",
-            PhysicsKind::Electrostatics => "V",
+            PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "V",
         }
     }
 
     pub fn unit(self) -> &'static str {
         match self {
             PhysicsKind::HeatTransfer => "K",
-            PhysicsKind::Electrostatics => "V",
+            PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "V",
+        }
+    }
+
+    pub fn flux_unit(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer => "W",
+            PhysicsKind::Electrostatics => "C",
+            PhysicsKind::ElectricCurrents => "A",
         }
     }
 
@@ -571,6 +582,7 @@ impl PhysicsKind {
         match self {
             PhysicsKind::HeatTransfer => "热源 Q [W/m³]",
             PhysicsKind::Electrostatics => "体电荷密度 ρ [C/m³]",
+            PhysicsKind::ElectricCurrents => "体电流源 Qj [A/m³]",
         }
     }
 
@@ -578,6 +590,7 @@ impl PhysicsKind {
         match self {
             PhysicsKind::HeatTransfer => "导热系数 k [W/(m·K)]",
             PhysicsKind::Electrostatics => "相对介电常数 εr [-]",
+            PhysicsKind::ElectricCurrents => "电导率 σ [S/m]",
         }
     }
 }
@@ -683,11 +696,47 @@ pub struct ElectroPhysics {
     pub boundaries: Vec<ElectroBc>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CurrentBcKind {
+    Ground,
+    Potential,
+    NormalCurrentDensity,
+}
+
+impl CurrentBcKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            CurrentBcKind::Ground => "接地 (V = 0)",
+            CurrentBcKind::Potential => "固定电势",
+            CurrentBcKind::NormalCurrentDensity => "法向电流密度",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CurrentBc {
+    pub id: u32,
+    pub boundary: u32,
+    pub kind: CurrentBcKind,
+    /// Potential [V] or inward normal current density [A/m²].
+    pub value: String,
+    #[serde(default)]
+    pub selection: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CurrentPhysics {
+    pub domain_sources: Vec<DomainCondition>,
+    pub boundaries: Vec<CurrentBc>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PhysicsConfig {
     pub kind: PhysicsKind,
     pub heat: HeatPhysics,
     pub electro: ElectroPhysics,
+    #[serde(default)]
+    pub current: CurrentPhysics,
 }
 
 // ---------------------------------------------------------------------------
@@ -936,6 +985,88 @@ pub struct PlotGroupDef {
     pub kind: PlotGroupKind,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DerivedValueKind {
+    VolumeAverage,
+    VolumeIntegral,
+    VolumeMax,
+    VolumeMin,
+    SurfaceAverage,
+    SurfaceIntegral,
+    SurfaceMax,
+    SurfaceMin,
+    SurfaceFluxIntegral,
+    PointProbe,
+}
+
+impl DerivedValueKind {
+    pub const ALL: [DerivedValueKind; 10] = [
+        DerivedValueKind::VolumeAverage,
+        DerivedValueKind::VolumeIntegral,
+        DerivedValueKind::VolumeMax,
+        DerivedValueKind::VolumeMin,
+        DerivedValueKind::SurfaceAverage,
+        DerivedValueKind::SurfaceIntegral,
+        DerivedValueKind::SurfaceMax,
+        DerivedValueKind::SurfaceMin,
+        DerivedValueKind::SurfaceFluxIntegral,
+        DerivedValueKind::PointProbe,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VolumeAverage => "域体积平均",
+            Self::VolumeIntegral => "域体积分",
+            Self::VolumeMax => "域最大值",
+            Self::VolumeMin => "域最小值",
+            Self::SurfaceAverage => "边界面平均",
+            Self::SurfaceIntegral => "边界面积分",
+            Self::SurfaceMax => "边界面最大值",
+            Self::SurfaceMin => "边界面最小值",
+            Self::SurfaceFluxIntegral => "边界法向通量积分",
+            Self::PointProbe => "点探针",
+        }
+    }
+
+    pub fn is_volume(self) -> bool {
+        matches!(
+            self,
+            Self::VolumeAverage | Self::VolumeIntegral | Self::VolumeMax | Self::VolumeMin
+        )
+    }
+
+    pub fn is_surface(self) -> bool {
+        matches!(
+            self,
+            Self::SurfaceAverage
+                | Self::SurfaceIntegral
+                | Self::SurfaceMax
+                | Self::SurfaceMin
+                | Self::SurfaceFluxIntegral
+        )
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DerivedValueDef {
+    pub id: String,
+    pub name: String,
+    pub kind: DerivedValueKind,
+    /// `None` = all domains; `Some(d)` = 0-based domain index.
+    #[serde(default)]
+    pub domain: Option<usize>,
+    /// `None` = all exterior boundaries; `Some(bid)` = 1-based boundary ID.
+    #[serde(default)]
+    pub boundary: Option<u32>,
+    /// World-space coordinates `(x, y, z)` for [`DerivedValueKind::PointProbe`].
+    #[serde(default = "default_point_expr")]
+    pub point: [String; 3],
+}
+
+fn default_point_expr() -> [String; 3] {
+    ["0".to_owned(), "0".to_owned(), "0".to_owned()]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResultsConfig {
     pub mode: DisplayMode,
@@ -960,6 +1091,10 @@ pub struct ResultsConfig {
     pub next_ds_seq: usize,
     #[serde(default)]
     pub next_pg_seq: usize,
+    #[serde(default)]
+    pub derived_values: Vec<DerivedValueDef>,
+    #[serde(default)]
+    pub next_dv_seq: usize,
 }
 
 impl ResultsConfig {
@@ -1054,6 +1189,62 @@ impl ResultsConfig {
             .max()
             .unwrap_or(4);
         self.next_pg_seq = self.next_pg_seq.max(max_pg + 1);
+        if self.derived_values.is_empty() && self.next_dv_seq == 0 {
+            self.derived_values = vec![
+                DerivedValueDef {
+                    id: "dv1".into(),
+                    name: "全域体积平均".into(),
+                    kind: DerivedValueKind::VolumeAverage,
+                    domain: None,
+                    boundary: None,
+                    point: default_point_expr(),
+                },
+                DerivedValueDef {
+                    id: "dv2".into(),
+                    name: "全域最大值".into(),
+                    kind: DerivedValueKind::VolumeMax,
+                    domain: None,
+                    boundary: None,
+                    point: default_point_expr(),
+                },
+                DerivedValueDef {
+                    id: "dv3".into(),
+                    name: "总边界法向通量".into(),
+                    kind: DerivedValueKind::SurfaceFluxIntegral,
+                    domain: None,
+                    boundary: None,
+                    point: default_point_expr(),
+                },
+            ];
+        }
+        let max_dv = self
+            .derived_values
+            .iter()
+            .filter_map(|d| trailing_number(&d.id))
+            .max()
+            .unwrap_or(self.derived_values.len());
+        self.next_dv_seq = self.next_dv_seq.max(max_dv + 1);
+    }
+
+    pub fn add_derived_value(&mut self, kind: DerivedValueKind) -> String {
+        let mut n = self.next_dv_seq.max(self.derived_values.len() + 1);
+        loop {
+            let cand = format!("dv{n}");
+            n += 1;
+            if !self.derived_values.iter().any(|d| d.id == cand) {
+                self.next_dv_seq = n;
+                let name = format!("{} {}", kind.label(), n - 1);
+                self.derived_values.push(DerivedValueDef {
+                    id: cand.clone(),
+                    name,
+                    kind,
+                    domain: None,
+                    boundary: None,
+                    point: default_point_expr(),
+                });
+                return cand;
+            }
+        }
     }
 
     /// Return names of datasets and plot groups referencing `dataset_id`.
@@ -1423,7 +1614,14 @@ impl Project {
     }
 
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let mut p: Project = serde_json::from_str(text).map_err(|e| format!("解析工程文件失败: {e}"))?;
+        let raw: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| format!("解析工程文件失败: {e}"))?;
+        let has_current_section = raw
+            .get("physics")
+            .and_then(|ph| ph.get("current"))
+            .is_some();
+        let mut p: Project =
+            serde_json::from_value(raw).map_err(|e| format!("解析工程文件失败: {e}"))?;
         if p.format != PROJECT_FORMAT {
             return Err(format!(
                 "不是受支持的工程文件格式（format = {}）",
@@ -1432,6 +1630,56 @@ impl Project {
         }
         if p.materials.is_empty() {
             return Err("工程文件缺少材料定义".to_owned());
+        }
+        p.ensure_domain_conditions(p.geometry.len().max(1));
+        if !has_current_section && p.physics.current.boundaries.is_empty() && !p.geometry.is_empty() {
+            let mut next_id = p.next_bc_id();
+            for eb in &p.physics.electro.boundaries {
+                match eb.kind {
+                    ElectroBcKind::Ground => {
+                        p.physics.current.boundaries.push(CurrentBc {
+                            id: next_id,
+                            boundary: eb.boundary,
+                            kind: CurrentBcKind::Ground,
+                            value: "0".into(),
+                            selection: eb.selection.clone(),
+                        });
+                        next_id += 1;
+                    }
+                    ElectroBcKind::Potential => {
+                        p.physics.current.boundaries.push(CurrentBc {
+                            id: next_id,
+                            boundary: eb.boundary,
+                            kind: CurrentBcKind::Potential,
+                            value: eb.value.clone(),
+                            selection: eb.selection.clone(),
+                        });
+                        next_id += 1;
+                    }
+                    ElectroBcKind::SurfaceCharge => {}
+                }
+            }
+            if p.physics.current.boundaries.is_empty() {
+                let pot_val = if p.parameters.iter().any(|par| par.name == "V0") {
+                    "V0".to_owned()
+                } else {
+                    "10".to_owned()
+                };
+                p.physics.current.boundaries.push(CurrentBc {
+                    id: next_id,
+                    boundary: 1,
+                    kind: CurrentBcKind::Ground,
+                    value: "0".into(),
+                    selection: None,
+                });
+                p.physics.current.boundaries.push(CurrentBc {
+                    id: next_id + 1,
+                    boundary: 2,
+                    kind: CurrentBcKind::Potential,
+                    value: pot_val,
+                    selection: None,
+                });
+            }
         }
         p.results.ensure_defaults();
         Ok(p)
@@ -1512,6 +1760,10 @@ impl Project {
                     vec![DomainCondition { domain: 0, expression: "0".into() }],
                     vec![],
                 ),
+                current: CurrentPhysics {
+                    domain_sources: vec![DomainCondition { domain: 0, expression: "0".into() }],
+                    boundaries: vec![],
+                },
             },
             mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true },
             study: StudyConfig {
@@ -1537,6 +1789,8 @@ impl Project {
                 active_plot_group: None,
                 next_ds_seq: 0,
                 next_pg_seq: 0,
+                derived_values: Vec::new(),
+                next_dv_seq: 0,
             },
             external: ExternalConfig {
                 command: String::new(),
@@ -1612,6 +1866,10 @@ impl Project {
                     vec![DomainCondition { domain: 0, expression: "0".into() }],
                     vec![],
                 ),
+                current: CurrentPhysics {
+                    domain_sources: vec![DomainCondition { domain: 0, expression: "0".into() }],
+                    boundaries: vec![],
+                },
             },
             mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true },
             study: StudyConfig {
@@ -1637,6 +1895,8 @@ impl Project {
                 active_plot_group: None,
                 next_ds_seq: 0,
                 next_pg_seq: 0,
+                derived_values: Vec::new(),
+                next_dv_seq: 0,
             },
             external: ExternalConfig {
                 command: String::new(),
@@ -1654,6 +1914,9 @@ impl Project {
             max_id = max_id.max(b.id);
         }
         for b in &self.physics.electro.boundaries {
+            max_id = max_id.max(b.id);
+        }
+        for b in &self.physics.current.boundaries {
             max_id = max_id.max(b.id);
         }
         max_id + 1
@@ -1703,6 +1966,17 @@ impl Project {
                 selection: None,
             });
         }
+        // Electric Currents: ground on -X, potential on +X, insulated elsewhere.
+        for (bin, kind, value) in [(0u32, CurrentBcKind::Ground, "0"), (1, CurrentBcKind::Potential, "V0")] {
+            let id = self.next_bc_id();
+            self.physics.current.boundaries.push(CurrentBc {
+                id,
+                boundary: base + bin + 1,
+                kind,
+                value: value.into(),
+                selection: None,
+            });
+        }
         self.ensure_domain_conditions(domain + 1);
     }
 
@@ -1714,9 +1988,13 @@ impl Project {
             if !self.physics.electro.domain_sources.iter().any(|c| c.domain == d) {
                 self.physics.electro.domain_sources.push(DomainCondition { domain: d, expression: "0".into() });
             }
+            if !self.physics.current.domain_sources.iter().any(|c| c.domain == d) {
+                self.physics.current.domain_sources.push(DomainCondition { domain: d, expression: "0".into() });
+            }
         }
         self.physics.heat.domain_sources.retain(|c| c.domain < domains);
         self.physics.electro.domain_sources.retain(|c| c.domain < domains);
+        self.physics.current.domain_sources.retain(|c| c.domain < domains);
     }
 
     /// Remove boundary conditions and domain conditions belonging to a removed
@@ -1737,7 +2015,39 @@ impl Project {
                 b.boundary -= 6;
             }
         }
-        for conds in [&mut self.physics.heat.domain_sources, &mut self.physics.electro.domain_sources] {
+        self.physics.current.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        for b in &mut self.physics.current.boundaries {
+            if b.boundary > hi {
+                b.boundary -= 6;
+            }
+        }
+        self.results.derived_values.retain(|dv| {
+            let domain_removed = dv.kind.is_volume() && dv.domain == Some(removed);
+            let boundary_removed =
+                dv.kind.is_surface() && dv.boundary.is_some_and(|bid| bid >= lo && bid <= hi);
+            !domain_removed && !boundary_removed
+        });
+        for dv in &mut self.results.derived_values {
+            if let Some(d) = dv.domain {
+                if d == removed {
+                    dv.domain = None;
+                } else if d > removed {
+                    dv.domain = Some(d - 1);
+                }
+            }
+            if let Some(bid) = dv.boundary {
+                if bid >= lo && bid <= hi {
+                    dv.boundary = None;
+                } else if bid > hi {
+                    dv.boundary = Some(bid - 6);
+                }
+            }
+        }
+        for conds in [
+            &mut self.physics.heat.domain_sources,
+            &mut self.physics.electro.domain_sources,
+            &mut self.physics.current.domain_sources,
+        ] {
             conds.retain(|c| c.domain != removed);
             for c in conds.iter_mut() {
                 if c.domain > removed {
@@ -1826,6 +2136,7 @@ impl Project {
         let list = match physics {
             PhysicsKind::HeatTransfer => &self.physics.heat.domain_sources,
             PhysicsKind::Electrostatics => &self.physics.electro.domain_sources,
+            PhysicsKind::ElectricCurrents => &self.physics.current.domain_sources,
         };
         list.iter()
             .find(|c| c.domain == domain)
@@ -1837,6 +2148,7 @@ impl Project {
         let list = match physics {
             PhysicsKind::HeatTransfer => &mut self.physics.heat.domain_sources,
             PhysicsKind::Electrostatics => &mut self.physics.electro.domain_sources,
+            PhysicsKind::ElectricCurrents => &mut self.physics.current.domain_sources,
         };
         if let Some(c) = list.iter_mut().find(|c| c.domain == domain) {
             c.expression = expr;
@@ -2017,5 +2329,25 @@ mod tests {
         p.remove_domain(0);
         assert!(p.physics.heat.boundaries.iter().all(|b| b.boundary <= 6));
         assert!(p.physics.heat.domain_sources.iter().all(|c| c.domain == 0));
+    }
+
+    #[test]
+    fn from_json_migrates_legacy_current_but_preserves_explicit_empty() {
+        let mut p = Project::demo();
+        // Explicitly cleared current BCs must stay empty after save + reload.
+        p.physics.current.boundaries.clear();
+        let saved = p.to_json().unwrap();
+        let reloaded = Project::from_json(&saved).unwrap();
+        assert!(reloaded.physics.current.boundaries.is_empty());
+
+        // Legacy JSON missing physics.current must migrate from electro.boundaries.
+        let mut raw: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        raw.get_mut("physics")
+            .and_then(|ph| ph.as_object_mut())
+            .unwrap()
+            .remove("current");
+        let legacy_text = serde_json::to_string(&raw).unwrap();
+        let migrated = Project::from_json(&legacy_text).unwrap();
+        assert!(!migrated.physics.current.boundaries.is_empty());
     }
 }

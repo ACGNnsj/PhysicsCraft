@@ -633,11 +633,12 @@ impl WorkbenchApp {
         let kind = self.project.physics.kind;
         let phys_icon = match kind {
             PhysicsKind::HeatTransfer => Icon::Heat,
-            PhysicsKind::Electrostatics => Icon::Bolt,
+            PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => Icon::Bolt,
         };
         let phys_color = match kind {
             PhysicsKind::HeatTransfer => pal.cat_amber,
             PhysicsKind::Electrostatics => pal.cat_blue,
+            PhysicsKind::ElectricCurrents => pal.cat_cyan,
         };
         let phys_badge = if self.solution_active() { Some(("已求解", pal.success)) } else { None };
         let phys_label = format!(
@@ -646,6 +647,7 @@ impl WorkbenchApp {
             match kind {
                 PhysicsKind::HeatTransfer => "ht",
                 PhysicsKind::Electrostatics => "es",
+                PhysicsKind::ElectricCurrents => "ec",
             }
         );
         let out = tree_row(
@@ -686,6 +688,7 @@ impl WorkbenchApp {
             let bc_count = match kind {
                 PhysicsKind::HeatTransfer => self.project.physics.heat.boundaries.len(),
                 PhysicsKind::Electrostatics => self.project.physics.electro.boundaries.len(),
+                PhysicsKind::ElectricCurrents => self.project.physics.current.boundaries.len(),
             };
             let out = tree_row(
                 ui,
@@ -931,11 +934,13 @@ impl WorkbenchApp {
                 (ResultView::Slice, Icon::Slice, "剖切面云图"),
                 (ResultView::Probes, Icon::Probe, "点探针"),
                 (ResultView::CutLine, Icon::Curve, "1D 剖线图"),
+                (ResultView::DerivedValues, Icon::Sigma, "衍生值"),
             ];
             for (view, icon, label) in rows {
                 let badge = match view {
                     ResultView::Probes => Some(format!("{}", self.project.results.probes.len())),
                     ResultView::CutLine => Some(format!("{} 点", self.project.results.cut_line.samples)),
+                    ResultView::DerivedValues => Some(format!("{}", self.project.results.derived_values.len())),
                     _ => None,
                 };
                 let out = tree_row(
@@ -969,6 +974,7 @@ impl WorkbenchApp {
                 pal.cat_amber,
             ),
             PhysicsKind::Electrostatics => ("静电场 (es)".to_owned(), Icon::Bolt, pal.cat_blue),
+            PhysicsKind::ElectricCurrents => ("静电流场 (ec)".to_owned(), Icon::Bolt, pal.cat_cyan),
         };
         let mut entries: Vec<Entry> = vec![
             ("参数 1".into(), Icon::Sigma, pal.cat_blue, Selection::Parameters, RibbonTab::Definitions, Some("global"), None),
@@ -989,6 +995,7 @@ impl WorkbenchApp {
             ("剖切面云图".into(), Icon::Slice, pal.cat_purple, Selection::Results(ResultView::Slice), RibbonTab::Results, Some("results"), None),
             ("点探针".into(), Icon::Probe, pal.cat_purple, Selection::Results(ResultView::Probes), RibbonTab::Results, Some("results"), None),
             ("1D 剖线图".into(), Icon::Curve, pal.cat_purple, Selection::Results(ResultView::CutLine), RibbonTab::Results, Some("results"), None),
+            ("衍生值".into(), Icon::Sigma, pal.cat_purple, Selection::Results(ResultView::DerivedValues), RibbonTab::Results, Some("results"), None),
         ];
         for (i, g) in self.project.geometry.iter().enumerate() {
             let icon = match g.kind {
@@ -1111,7 +1118,7 @@ impl WorkbenchApp {
                 self.project.results.clip_enabled = true;
                 self.project.results.clip_show_slice = true;
             }
-            Selection::Results(ResultView::CutLine | ResultView::Probes) => {
+            Selection::Results(ResultView::CutLine | ResultView::Probes | ResultView::DerivedValues) => {
                 self.invalidate_results();
             }
             Selection::Results(ResultView::Dataset(_)) => {

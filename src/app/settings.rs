@@ -9,12 +9,14 @@ use super::*;
 use crate::expr;
 use crate::geometry::{boundary_id, domain_of_boundary};
 use crate::model::{
-    builtin_materials, parse_sweep_values, ClipAxis, ColormapKind, CutLineDef, DatasetDef,
-    DatasetKind, DisplayMode, ElectroBc, ElectroBcKind, GeometryKind, HeatBc, HeatBcKind,
-    MaterialDef, MeshPreset, PlotGroupDef, PlotGroupKind, ProbeDef, StudyKind,
+    builtin_materials, parse_sweep_values, ClipAxis, ColormapKind, CurrentBc, CurrentBcKind,
+    CutLineDef, DatasetDef, DatasetKind, DerivedValueKind, DisplayMode, ElectroBc, ElectroBcKind,
+    GeometryKind, HeatBc, HeatBcKind, MaterialDef, MeshPreset, PlotGroupDef, PlotGroupKind,
+    ProbeDef, StudyKind,
 };
 use crate::results::{
-    evaluate_dataset, export_cutline_csv, export_resolved_dataset_csv, fmt_smart, ResolvedDataset,
+    evaluate_dataset, evaluate_derived_values_sweep, export_cutline_csv,
+    export_derived_values_csv, export_resolved_dataset_csv, fmt_smart, ResolvedDataset,
 };
 use crate::theme::Palette;
 
@@ -136,6 +138,7 @@ fn icon_for_selection(sel: Selection) -> Icon {
         Selection::Results(ResultView::Slice) => Icon::Slice,
         Selection::Results(ResultView::Probes) => Icon::Probe,
         Selection::Results(ResultView::CutLine) => Icon::Curve,
+        Selection::Results(ResultView::DerivedValues) => Icon::Sigma,
         Selection::Results(ResultView::Dataset(_)) => Icon::Library,
         Selection::Results(ResultView::PlotGroup(_)) => Icon::Results,
     }
@@ -214,6 +217,7 @@ impl WorkbenchApp {
                         match kind {
                             PhysicsKind::HeatTransfer => "ht",
                             PhysicsKind::Electrostatics => "es",
+                            PhysicsKind::ElectricCurrents => "ec",
                         }
                     ),
                     format!("组件 1 · {}", kind.label()),
@@ -662,6 +666,12 @@ impl WorkbenchApp {
                 r"-\nabla \cdot (\varepsilon_0 \varepsilon_r \nabla V) = \rho(x, y, z) \quad (\Omega)",
                 r"\int_{\Omega} \varepsilon_0 \varepsilon_r \nabla V \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} \rho v \,\mathrm{d}\Omega + \int_{\partial\Omega} D_n v \,\mathrm{d}S",
             ),
+            PhysicsKind::ElectricCurrents => (
+                "静电流场 (ec · 稳态)",
+                "−∇·( σ ∇V ) = Qj(x, y, z)    in Ω",
+                r"-\nabla \cdot (\sigma \nabla V) = Q_j(x, y, z) \quad (\Omega)",
+                r"\int_{\Omega} \sigma \nabla V \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} Q_j v \,\mathrm{d}\Omega + \int_{\partial\Omega} J_n v \,\mathrm{d}S",
+            ),
         };
         ui.label(RichText::new(title).size(13.5).strong().color(pal.accent));
         ui.add_space(4.0);
@@ -704,6 +714,7 @@ impl WorkbenchApp {
                     let prop = match kind {
                         PhysicsKind::HeatTransfer => format!("k = {}", val(&m.k, &self.params)),
                         PhysicsKind::Electrostatics => format!("εr = {}", val(&m.eps_r, &self.params)),
+                        PhysicsKind::ElectricCurrents => format!("σ = {}", val(&m.sigma, &self.params)),
                     };
                     (m.name.clone(), prop)
                 }
@@ -726,6 +737,14 @@ impl WorkbenchApp {
                     .iter()
                     .find(|c| c.domain == i)
                     .map(|c| format!("ρ = {}", val(&c.expression, &self.params))),
+                PhysicsKind::ElectricCurrents => self
+                    .project
+                    .physics
+                    .current
+                    .domain_sources
+                    .iter()
+                    .find(|c| c.domain == i)
+                    .map(|c| format!("Qj = {}", val(&c.expression, &self.params))),
             }
             .unwrap_or_else(|| "源项 = 0".to_owned());
             mono(
@@ -770,12 +789,26 @@ impl WorkbenchApp {
                     mono(ui, "    （未显式设置，其余边界默认零电荷）", pal.text_muted);
                 }
             }
+            PhysicsKind::ElectricCurrents => {
+                for b in &self.project.physics.current.boundaries {
+                    let txt = match b.kind {
+                        CurrentBcKind::Ground => format!("边界 {}: V = 0（接地）", b.boundary),
+                        CurrentBcKind::Potential => format!("边界 {}: V = {}", b.boundary, val(&b.value, &self.params)),
+                        CurrentBcKind::NormalCurrentDensity => format!("边界 {}: J_n = {}", b.boundary, val(&b.value, &self.params)),
+                    };
+                    mono(ui, &format!("    {txt}"), pal.text);
+                }
+                if self.project.physics.current.boundaries.is_empty() {
+                    mono(ui, "    （未显式设置，其余边界默认电绝缘）", pal.text_muted);
+                }
+            }
         }
         ui.add_space(8.0);
         mono(ui, "常数", pal.text_muted);
         match kind {
             PhysicsKind::HeatTransfer => mono(ui, "    k —— 材料导热系数 [W/(m·K)]；Q —— 体热源 [W/m³]", pal.text_muted),
             PhysicsKind::Electrostatics => mono(ui, "    ε0 = 8.8541878e-12 F/m；εr —— 相对介电常数；ρ —— 体电荷密度 [C/m³]", pal.text_muted),
+            PhysicsKind::ElectricCurrents => mono(ui, "    σ —— 材料电导率 [S/m]；Qj —— 体电流源 [A/m³]；J_n —— 向内法向电流密度 [A/m²]", pal.text_muted),
         }
     }
 
@@ -956,6 +989,7 @@ impl WorkbenchApp {
                 let active_label = match kind {
                     PhysicsKind::HeatTransfer => "当前接口使用：导热系数 k",
                     PhysicsKind::Electrostatics => "当前接口使用：相对介电常数 εr",
+                    PhysicsKind::ElectricCurrents => "当前接口使用：电导率 σ",
                 };
                 ui.label(RichText::new(active_label).size(11.0).color(pal.accent));
             });
@@ -1421,6 +1455,7 @@ impl WorkbenchApp {
                 let prop = match self.project.physics.kind {
                     PhysicsKind::HeatTransfer => format!("k = {}", m.k),
                     PhysicsKind::Electrostatics => format!("εr = {}", m.eps_r),
+                    PhysicsKind::ElectricCurrents => format!("σ = {}", m.sigma),
                 };
                 ui.label(RichText::new(format!("当前物理场使用: {prop}")).size(11.5).color(pal.text_muted));
             }
@@ -1797,6 +1832,22 @@ impl WorkbenchApp {
                     (parts.join(" + "), true)
                 }
             }
+            PhysicsKind::ElectricCurrents => {
+                let list: Vec<&CurrentBc> = self.project.physics.current.boundaries.iter().filter(|b| b.boundary == bid).collect();
+                if list.is_empty() {
+                    ("默认（电绝缘）".to_owned(), false)
+                } else {
+                    let parts: Vec<String> = list
+                        .iter()
+                        .map(|b| match b.kind {
+                            CurrentBcKind::Ground => "接地 V = 0".to_owned(),
+                            CurrentBcKind::Potential => format!("固定电势 V = {}", b.value),
+                            CurrentBcKind::NormalCurrentDensity => format!("法向电流密度 Jn = {}", b.value),
+                        })
+                        .collect();
+                    (parts.join(" + "), true)
+                }
+            }
         }
     }
 
@@ -1814,6 +1865,9 @@ impl WorkbenchApp {
             if pill_button(ui, pal, "静电场", kind == PhysicsKind::Electrostatics, true).clicked() {
                 switch = Some(PhysicsKind::Electrostatics);
             }
+            if pill_button(ui, pal, "静电流场", kind == PhysicsKind::ElectricCurrents, true).clicked() {
+                switch = Some(PhysicsKind::ElectricCurrents);
+            }
         });
         if let Some(k) = switch {
             if k != kind {
@@ -1827,6 +1881,7 @@ impl WorkbenchApp {
             match kind {
                 PhysicsKind::HeatTransfer => "控制方程：−∇·(k∇T) = Q（稳态）。边界：固定温度、向内热通量、对流换热；未设置时默认绝热。",
                 PhysicsKind::Electrostatics => "控制方程：−∇·(ε0·εr∇V) = ρ。边界：接地、固定电势、表面电荷密度；未设置时默认零电荷（绝缘）。",
+                PhysicsKind::ElectricCurrents => "控制方程：−∇·(σ∇V) = Qj（稳态传导电流）。边界：接地、固定电势、向内法向电流密度；未设置时默认电绝缘。",
             },
         );
 
@@ -1847,6 +1902,7 @@ impl WorkbenchApp {
                     let (label, unit) = match kind {
                         PhysicsKind::HeatTransfer => ("热源 Q", "W/m³"),
                         PhysicsKind::Electrostatics => ("体电荷 ρ", "C/m³"),
+                        PhysicsKind::ElectricCurrents => ("体电流源 Qj", "A/m³"),
                     };
                     changed |= expr_field(ui, pal, label, ("domain_src", d), &mut exprs[d], &params, sample, unit, 1.0, "");
                     ui.label(RichText::new("可使用 x、y、z 与全局参数，例如 Q0*exp(-(x^2+y^2)/(2*Rq^2))。").size(11.0).color(pal.text_faint));
@@ -1855,6 +1911,7 @@ impl WorkbenchApp {
                         let lhs = match kind {
                             PhysicsKind::HeatTransfer => "Q",
                             PhysicsKind::Electrostatics => r"\rho",
+                            PhysicsKind::ElectricCurrents => "Q_j",
                         };
                         let latex = format!("{lhs} = {body}");
                         crate::math_render::equation_box(
@@ -1954,6 +2011,7 @@ impl WorkbenchApp {
                 match kind {
                     PhysicsKind::HeatTransfer => self.heat_bc_editor(ui, pal, bid, &params, sample),
                     PhysicsKind::Electrostatics => self.electro_bc_editor(ui, pal, bid, &params, sample),
+                    PhysicsKind::ElectricCurrents => self.current_bc_editor(ui, pal, bid, &params, sample),
                 }
             }
         } else {
@@ -2170,6 +2228,98 @@ impl WorkbenchApp {
         }
     }
 
+    fn current_bc_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        bid: u32,
+        params: &HashMap<String, f64>,
+        sample: Option<[f64; 3]>,
+    ) {
+        let mut drafts: Vec<CurrentBc> = self.project.physics.current.boundaries.iter().filter(|b| b.boundary == bid).cloned().collect();
+        let next_id = self.project.next_bc_id();
+        if drafts.is_empty() {
+            hint_card(ui, pal, "该边界当前为默认条件（电绝缘，J·n = 0）。可添加接地、固定电势或法向电流密度。");
+        }
+        let mut changed = false;
+        let mut remove_idx: Option<usize> = None;
+        let mut add_kind: Option<CurrentBcKind> = None;
+        for (di, bc) in drafts.iter_mut().enumerate() {
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("边界条件 {}", di + 1)).size(12.5).strong().color(pal.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("移除").size(11.5).color(pal.error)).frame(false)).clicked() {
+                            remove_idx = Some(di);
+                        }
+                    });
+                });
+                let resp = egui::ComboBox::from_id_salt(("cbc_kind", bid, di))
+                    .selected_text(bc.kind.label())
+                    .width(170.0)
+                    .show_ui(ui, |ui| {
+                        let mut c = false;
+                        for k in [CurrentBcKind::Ground, CurrentBcKind::Potential, CurrentBcKind::NormalCurrentDensity] {
+                            if ui.selectable_value(&mut bc.kind, k, k.label()).changed() {
+                                c = true;
+                            }
+                        }
+                        c
+                    });
+                if resp.inner.unwrap_or(false) {
+                    changed = true;
+                }
+                ui.add_space(2.0);
+                match bc.kind {
+                    CurrentBcKind::Ground => {
+                        ui.label(RichText::new("Dirichlet 条件：V = 0 V。").size(11.5).color(pal.text_muted));
+                    }
+                    CurrentBcKind::Potential => {
+                        changed |= expr_field(ui, pal, "电势 V [V]", ("cbc_val", bid, di), &mut bc.value, params, sample, "V", 1.0, "");
+                        ui.label(RichText::new("Dirichlet 条件：该边界节点电势固定为给定值。").size(11.0).color(pal.text_faint));
+                    }
+                    CurrentBcKind::NormalCurrentDensity => {
+                        changed |= expr_field(ui, pal, "法向电流密度 Jn", ("cbc_val", bid, di), &mut bc.value, params, sample, "A/m²", 1.0, "");
+                        ui.label(RichText::new("Neumann 条件：正值表示电流向内流入域内（−σ∇V·n_in = Jn）。").size(11.0).color(pal.text_faint));
+                    }
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("＋ 接地").clicked() {
+                add_kind = Some(CurrentBcKind::Ground);
+            }
+            if ui.button("＋ 固定电势").clicked() {
+                add_kind = Some(CurrentBcKind::Potential);
+            }
+            if ui.button("＋ 法向电流密度").clicked() {
+                add_kind = Some(CurrentBcKind::NormalCurrentDensity);
+            }
+        });
+        if let Some(i) = remove_idx {
+            if i < drafts.len() {
+                drafts.remove(i);
+                changed = true;
+            }
+        }
+        if let Some(k) = add_kind {
+            let value = match k {
+                CurrentBcKind::Ground => "0".to_owned(),
+                CurrentBcKind::Potential => if params.contains_key("V0") { "V0".to_owned() } else { "10".to_owned() },
+                CurrentBcKind::NormalCurrentDensity => "1e4".to_owned(),
+            };
+            drafts.push(CurrentBc { id: next_id, boundary: bid, kind: k, value, selection: None });
+            changed = true;
+        }
+        if changed {
+            self.project.physics.current.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.current.boundaries.extend(drafts);
+            self.solution = None;
+            self.live_convergence.clear();
+            self.invalidate_results();
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Results
     // -----------------------------------------------------------------------
@@ -2182,6 +2332,7 @@ impl WorkbenchApp {
                 (ResultView::Slice, "剖切面"),
                 (ResultView::Probes, "点探针"),
                 (ResultView::CutLine, "剖线图"),
+                (ResultView::DerivedValues, "衍生值"),
             ] {
                 if pill_button(ui, pal, label, view == v, true).clicked() {
                     switch_view = Some(v);
@@ -2252,6 +2403,9 @@ impl WorkbenchApp {
                 self.results_clip_section(ui, pal);
                 self.results_probes_section(ui, pal);
                 self.results_export_section(ui, pal);
+            }
+            ResultView::DerivedValues => {
+                self.results_derived_values_section(ui, pal);
             }
             ResultView::Dataset(idx) => {
                 self.results_dataset_section(ui, pal, idx);
@@ -2972,6 +3126,262 @@ impl WorkbenchApp {
         hint_card(ui, pal, "CSV 包含节点坐标与场值；VTK 为 legacy ASCII UNSTRUCTURED_GRID（4 节点四面体，单元类型 10），可在 ParaView 中直接打开。");
     }
 
+    fn derived_values_cache_sig(&self) -> Option<u64> {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let sol = self.solution.as_ref()?;
+        let mut h = DefaultHasher::new();
+        sol.cases.len().hash(&mut h);
+        std::mem::discriminant(&sol.physics).hash(&mut h);
+        sol.sweep_parameter.hash(&mut h);
+        for def in &self.project.results.derived_values {
+            def.id.hash(&mut h);
+            def.name.hash(&mut h);
+            std::mem::discriminant(&def.kind).hash(&mut h);
+            def.domain.hash(&mut h);
+            def.boundary.hash(&mut h);
+            def.point.hash(&mut h);
+        }
+        let mut sorted_params: Vec<(&str, u64)> = self
+            .params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.to_bits()))
+            .collect();
+        sorted_params.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        sorted_params.hash(&mut h);
+        for mat in &self.project.materials {
+            mat.name.hash(&mut h);
+            mat.k.hash(&mut h);
+            mat.eps_r.hash(&mut h);
+            mat.sigma.hash(&mut h);
+        }
+        std::mem::discriminant(&self.project.geometry_finalization).hash(&mut h);
+        for ip in &self.project.identity_pairs {
+            ip.id.hash(&mut h);
+            ip.enabled.hash(&mut h);
+            ip.domain_a.hash(&mut h);
+            ip.domain_b.hash(&mut h);
+            ip.source_boundaries.hash(&mut h);
+            ip.destination_boundaries.hash(&mut h);
+        }
+        Some(h.finish())
+    }
+
+    fn results_derived_values_section(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        section_title(ui, pal, "衍生值与全局求值 (Derived Values)");
+        hint_card(
+            ui,
+            pal,
+            "计算选定域/边界的体积或面积平均、积分、最值、法向通量积分（总热功率 W / 总电荷 C / 总电流 A）及点探针，支持参数扫描结果表与 CSV 导出。",
+        );
+
+        let cache_sig = self.derived_values_cache_sig();
+        let cache_hit = matches!(
+            (&self.derived_eval_cache, cache_sig, &self.solution),
+            (Some((gen, s, _)), Some(sig), Some(sol))
+                if *gen == sol.generation && *s == sig
+        );
+        if !cache_hit {
+            if let (Some(sig), Some(sol)) = (cache_sig, &self.solution) {
+                let rows = evaluate_derived_values_sweep(
+                    &self.project.results.derived_values,
+                    &self.project,
+                    &self.params,
+                    &sol.cases,
+                    sol.sweep_parameter.as_deref(),
+                );
+                self.derived_eval_cache = Some((sol.generation, sig, rows));
+            } else {
+                self.derived_eval_cache = None;
+            }
+        }
+        let sweep_rows = self
+            .derived_eval_cache
+            .as_ref()
+            .map(|(_, _, rows)| rows.clone())
+            .unwrap_or_default();
+        let active_idx = self
+            .solution
+            .as_ref()
+            .map(|s| s.active_case.min(s.cases.len().saturating_sub(1)))
+            .unwrap_or(0);
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("＋ 体积平均").clicked() {
+                self.project.results.add_derived_value(DerivedValueKind::VolumeAverage);
+            }
+            if ui.button("＋ 面平均").clicked() {
+                self.project.results.add_derived_value(DerivedValueKind::SurfaceAverage);
+            }
+            if ui.button("＋ 法向通量积分").clicked() {
+                self.project.results.add_derived_value(DerivedValueKind::SurfaceFluxIntegral);
+            }
+            if ui.button("＋ 点探针").clicked() {
+                self.project.results.add_derived_value(DerivedValueKind::PointProbe);
+            }
+            if ui
+                .add_enabled(!sweep_rows.is_empty() && !self.project.results.derived_values.is_empty(), egui::Button::new("导出 CSV..."))
+                .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("CSV", &["csv"])
+                    .set_file_name("derived_values.csv")
+                    .save_file()
+                {
+                    match export_derived_values_csv(&path, &sweep_rows) {
+                        Ok(()) => self.push_log(
+                            LogLevel::Success,
+                            format!("已导出衍生值 CSV: {}", path.display()),
+                        ),
+                        Err(e) => self.push_log(LogLevel::Error, format!("导出衍生值 CSV 失败: {e}")),
+                    }
+                }
+            }
+        });
+
+        let domain_names: Vec<String> = self.project.geometry.iter().map(|g| g.name.clone()).collect();
+        let boundaries: Vec<(u32, String)> = self
+            .active_case()
+            .map(|c| c.mesh.boundaries.iter().map(|b| (b.id, b.name.clone())).collect())
+            .or_else(|| {
+                self.preview
+                    .as_ref()
+                    .map(|p| p.boundaries.iter().map(|b| (b.id, b.name.clone())).collect())
+            })
+            .unwrap_or_default();
+
+        let mut remove_idx: Option<usize> = None;
+        for (i, def) in self.project.results.derived_values.iter_mut().enumerate() {
+            let active_eval = sweep_rows
+                .get(active_idx)
+                .and_then(|r| r.evals.get(i));
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&def.id).size(11.5).monospace().color(pal.text_faint));
+                    ui.add(egui::TextEdit::singleline(&mut def.name).desired_width(140.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("移除").size(11.5).color(pal.error)).frame(false))
+                            .clicked()
+                        {
+                            remove_idx = Some(i);
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("类型").size(12.0).color(pal.text_muted));
+                    egui::ComboBox::from_id_salt(("dv_kind", i))
+                        .selected_text(def.kind.label())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for k in DerivedValueKind::ALL {
+                                ui.selectable_value(&mut def.kind, k, k.label());
+                            }
+                        });
+                });
+                if def.kind.is_volume() {
+                    let dom_label = match def.domain {
+                        None => "全部域".to_owned(),
+                        Some(d) => domain_names
+                            .get(d)
+                            .map(|n| format!("域 {} ({n})", d + 1))
+                            .unwrap_or_else(|| format!("域 {}", d + 1)),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("作用域").size(12.0).color(pal.text_muted));
+                        egui::ComboBox::from_id_salt(("dv_dom", i))
+                            .selected_text(dom_label)
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut def.domain, None, "全部域");
+                                for (d, n) in domain_names.iter().enumerate() {
+                                    ui.selectable_value(&mut def.domain, Some(d), format!("域 {} ({n})", d + 1));
+                                }
+                            });
+                    });
+                } else if def.kind.is_surface() {
+                    let bnd_label = match def.boundary {
+                        None => "全部外边界".to_owned(),
+                        Some(bid) => boundaries
+                            .iter()
+                            .find(|(id, _)| *id == bid)
+                            .map(|(id, n)| format!("边界 {id} ({n})"))
+                            .unwrap_or_else(|| format!("边界 {bid}")),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("边界").size(12.0).color(pal.text_muted));
+                        egui::ComboBox::from_id_salt(("dv_bnd", i))
+                            .selected_text(bnd_label)
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut def.boundary, None, "全部外边界");
+                                for (bid, name) in &boundaries {
+                                    ui.selectable_value(&mut def.boundary, Some(*bid), format!("边界 {bid} ({name})"));
+                                }
+                            });
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        for (k, lbl) in ["x", "y", "z"].iter().enumerate() {
+                            ui.label(RichText::new(*lbl).size(11.5).color(pal.text_muted));
+                            ui.add(egui::TextEdit::singleline(&mut def.point[k]).desired_width(56.0));
+                        }
+                    });
+                }
+                if let Some(ev) = active_eval {
+                    ui.add_space(2.0);
+                    if let Some(v) = ev.value {
+                        let meas = ev.measure.map(|m| {
+                            if def.kind.is_volume() {
+                                format!("  (体积 = {} m³)", fmt_smart(m))
+                            } else {
+                                format!("  (面积 = {} m²)", fmt_smart(m))
+                            }
+                        }).unwrap_or_default();
+                        ui.label(
+                            RichText::new(format!("结果：{} {}{meas}", fmt_smart(v), ev.unit))
+                                .size(12.5)
+                                .strong()
+                                .color(pal.accent),
+                        );
+                    } else if let Some(msg) = &ev.message {
+                        ui.label(RichText::new(msg).size(11.5).color(pal.error));
+                    }
+                }
+            });
+        }
+        if let Some(idx) = remove_idx {
+            if idx < self.project.results.derived_values.len() {
+                self.project.results.derived_values.remove(idx);
+            }
+        }
+
+        if sweep_rows.len() > 1 {
+            ui.add_space(6.0);
+            section_title(ui, pal, "参数扫描求值表");
+            egui::ScrollArea::horizontal().show(ui, |ui| {
+                egui::Grid::new("dv_sweep_table").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
+                    ui.label(RichText::new("工况").size(11.5).strong().color(pal.text));
+                    if let Some(first) = sweep_rows.first() {
+                        for ev in &first.evals {
+                            ui.label(RichText::new(format!("{} [{}]", ev.name, ev.unit)).size(11.5).strong().color(pal.text));
+                        }
+                    }
+                    ui.end_row();
+                    for row in &sweep_rows {
+                        ui.label(RichText::new(&row.case_label).size(11.5).color(pal.text_muted));
+                        for ev in &row.evals {
+                            let txt = ev.value.map(fmt_smart).unwrap_or_else(|| "—".to_owned());
+                            ui.label(RichText::new(txt).size(11.5).monospace().color(pal.text));
+                        }
+                        ui.end_row();
+                    }
+                });
+            });
+        }
+    }
+
     pub(super) fn action_export_cutline_csv(&mut self) {
         let unit = self.active_case().map(|c| c.result.unit.clone()).unwrap_or_else(|| self.project.physics.kind.unit().to_owned());
         if self.cut_line.points.is_empty() {
@@ -3047,6 +3457,7 @@ fn v_title(v: ResultView) -> &'static str {
         ResultView::Slice => "剖切面云图",
         ResultView::Probes => "点探针",
         ResultView::CutLine => "1D 剖线图",
+        ResultView::DerivedValues => "衍生值",
         ResultView::Dataset(_) => "数据集",
         ResultView::PlotGroup(_) => "绘图组",
     }

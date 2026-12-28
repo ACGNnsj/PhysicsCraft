@@ -24,7 +24,7 @@ use crate::model::{
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
     build_slice_tris, compute_cut_line, evaluate_plot_group, evaluate_probes,
-    slice_plane_coord, CutLineResult, DatasetSource, ProbeEval, ResolvedDataset,
+    slice_plane_coord, CutLineResult, DatasetSource, DerivedSweepRow, ProbeEval, ResolvedDataset,
 };
 use crate::theme::{apply_theme, Palette, ThemeMode};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Vec2};
@@ -87,6 +87,7 @@ pub enum ResultView {
     Slice,
     Probes,
     CutLine,
+    DerivedValues,
     Dataset(usize),
     PlotGroup(usize),
 }
@@ -129,6 +130,7 @@ impl Selection {
             Selection::Results(ResultView::Slice) => "剖切面云图",
             Selection::Results(ResultView::Probes) => "点探针",
             Selection::Results(ResultView::CutLine) => "1D 剖线图",
+            Selection::Results(ResultView::DerivedValues) => "衍生值",
             Selection::Results(ResultView::Dataset(_)) => "数据集",
             Selection::Results(ResultView::PlotGroup(_)) => "绘图组",
         }
@@ -159,8 +161,15 @@ pub struct LogEntry {
     pub text: String,
 }
 
+fn next_solution_gen() -> u64 {
+    use std::sync::atomic::AtomicU64;
+    static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+    NEXT_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug)]
 pub struct SolutionData {
+    pub generation: u64,
     pub cases: Vec<Arc<CaseSolution>>,
     pub physics: PhysicsKind,
     pub active_case: usize,
@@ -361,6 +370,7 @@ pub struct WorkbenchApp {
     pub cut_line: CutLineResult,
     pub sweep_plot: Vec<(f64, f64)>,
     pub dataset_eval_cache: Option<(u64, String, Result<Arc<ResolvedDataset>, String>)>,
+    pub derived_eval_cache: Option<(u64, u64, Vec<DerivedSweepRow>)>,
     pub plot_eval_error: Option<String>,
     pub active_solve_sweep_param: Option<String>,
     solve_scene_rev: u64,
@@ -470,6 +480,7 @@ impl WorkbenchApp {
             cut_line: CutLineResult::default(),
             sweep_plot: Vec::new(),
             dataset_eval_cache: None,
+            derived_eval_cache: None,
             plot_eval_error: None,
             active_solve_sweep_param: None,
             solve_scene_rev: 0,
@@ -977,7 +988,7 @@ impl WorkbenchApp {
         };
         let in_legacy_sampling = matches!(
             self.selection,
-            Selection::Results(ResultView::CutLine | ResultView::Probes)
+            Selection::Results(ResultView::CutLine | ResultView::Probes | ResultView::DerivedValues)
         );
         if !in_legacy_sampling {
             if let Some(pg_id) = self.project.results.active_plot_group.clone() {
@@ -1260,6 +1271,7 @@ impl WorkbenchApp {
         self.live_convergence.clear();
         self.sweep_plot.clear();
         self.dataset_eval_cache = None;
+        self.derived_eval_cache = None;
         self.plot_eval_error = None;
         self.active_solve_sweep_param = None;
         self.solving = false;
@@ -2260,6 +2272,7 @@ impl WorkbenchApp {
                 let external = solution.stats.external;
                 let sweep_param = if external { None } else { self.active_solve_sweep_param.clone() };
                 let mut sol = self.solution.take().unwrap_or(SolutionData {
+                    generation: 0,
                     cases: Vec::new(),
                     physics: solution.physics,
                     active_case: 0,
@@ -2268,6 +2281,7 @@ impl WorkbenchApp {
                 });
                 if external || sol.external {
                     sol = SolutionData {
+                        generation: next_solution_gen(),
                         cases: vec![solution.clone()],
                         physics: solution.physics,
                         active_case: 0,
@@ -2275,6 +2289,7 @@ impl WorkbenchApp {
                         sweep_parameter: None,
                     };
                 } else {
+                    sol.generation = next_solution_gen();
                     sol.sweep_parameter = sweep_param;
                     if sol.cases.len() <= index {
                         sol.cases.resize(index + 1, solution.clone());
@@ -3077,7 +3092,7 @@ impl WorkbenchApp {
                 let resolved_mode = self.elmer_mode.resolve(self.project.physics.kind);
                 if resolved_mode == crate::sif::ResolvedElmerPhysics::JouleHeating {
                     ui.label(
-                        RichText::new("焦耳热耦合：同时导出电学边界（接地/固定电势）与热学边界（温度/热通量/对流），使用材料电导率 σ 与热物性。")
+                        RichText::new("焦耳热耦合：同时导出静电流场边界（接地/固定电势/法向电流密度）与热学边界（温度/热通量/对流），使用材料电导率 σ 与热物性。")
                             .size(11.0)
                             .color(pal.text_muted),
                     );
