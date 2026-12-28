@@ -1122,6 +1122,225 @@ fn exposed_triangle_contribution(
     Some((exposed_area, exposed_int, smin, smax))
 }
 
+type DerivedEvalTuple = (Option<f64>, Option<f64>, Option<String>);
+
+struct DerivedFluxContext<'a> {
+    face_parent: &'a HashMap<[u32; 3], usize>,
+    face_normals: &'a [Option<DVec3>],
+    internal_overlaps: &'a [Vec<Vec<DVec3>>],
+    parsed_materials: &'a [Result<(String, expr::Expr), String>],
+    untagged_external_multi_domain: bool,
+}
+
+fn eval_derived_volume(
+    def: &DerivedValueDef,
+    mesh: &MeshData,
+    values: &[f64],
+    untagged_external_multi_domain: bool,
+) -> DerivedEvalTuple {
+    if def.domain.is_some() && untagged_external_multi_domain {
+        return (
+            None,
+            None,
+            Some("外部求解器返回的替换网格未保留多域映射，无法按单个域统计（请切换为“全部域”）".to_owned()),
+        );
+    }
+    let mut vol_sum = 0.0f64;
+    let mut int_sum = 0.0f64;
+    let mut vmin = f64::INFINITY;
+    let mut vmax = f64::NEG_INFINITY;
+    let mut count = 0usize;
+    for (ti, tet) in mesh.tets.iter().enumerate() {
+        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+        if def.domain.is_some_and(|target| dom != target) {
+            continue;
+        }
+        let p0 = mesh.node_vec(tet[0]);
+        let p1 = mesh.node_vec(tet[1]);
+        let p2 = mesh.node_vec(tet[2]);
+        let p3 = mesh.node_vec(tet[3]);
+        let vol = (p1 - p0).dot((p2 - p0).cross(p3 - p0)).abs() / 6.0;
+        if vol < 1e-26 || !vol.is_finite() {
+            continue;
+        }
+        let u = [
+            values[tet[0] as usize],
+            values[tet[1] as usize],
+            values[tet[2] as usize],
+            values[tet[3] as usize],
+        ];
+        vol_sum += vol;
+        int_sum += 0.25 * (u[0] + u[1] + u[2] + u[3]) * vol;
+        for &uv in &u {
+            vmin = vmin.min(uv);
+            vmax = vmax.max(uv);
+        }
+        count += 1;
+    }
+    if count == 0 || vol_sum <= 0.0 {
+        return (None, None, Some("选定域内没有有效单元".to_owned()));
+    }
+    let v = match def.kind {
+        DerivedValueKind::VolumeAverage => int_sum / vol_sum,
+        DerivedValueKind::VolumeIntegral => int_sum,
+        DerivedValueKind::VolumeMax => vmax,
+        DerivedValueKind::VolumeMin => vmin,
+        _ => unreachable!(),
+    };
+    if v.is_finite() {
+        (Some(v), Some(vol_sum), None)
+    } else {
+        (None, Some(vol_sum), Some("积分结果非有限数值".to_owned()))
+    }
+}
+
+fn eval_derived_surface(
+    def: &DerivedValueDef,
+    mesh: &MeshData,
+    values: &[f64],
+    internal_overlaps: &[Vec<Vec<DVec3>>],
+) -> DerivedEvalTuple {
+    let mut area_sum = 0.0f64;
+    let mut int_sum = 0.0f64;
+    let mut smin = f64::INFINITY;
+    let mut smax = f64::NEG_INFINITY;
+    let mut count = 0usize;
+    for (fi, face) in mesh.boundary_faces.iter().enumerate() {
+        if def.boundary.is_some_and(|target| face.boundary_id != target) {
+            continue;
+        }
+        let p0 = mesh.node_vec(face.tri[0]);
+        let p1 = mesh.node_vec(face.tri[1]);
+        let p2 = mesh.node_vec(face.tri[2]);
+        let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+        if area < 1e-26 || !area.is_finite() {
+            continue;
+        }
+        let u = [
+            values[face.tri[0] as usize],
+            values[face.tri[1] as usize],
+            values[face.tri[2] as usize],
+        ];
+        let polys: &[Vec<DVec3>] = if def.boundary.is_none() {
+            internal_overlaps.get(fi).map(Vec::as_slice).unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let Some((exp_area, exp_int, fmin, fmax)) =
+            exposed_triangle_contribution([p0, p1, p2], u, area, polys, mesh.contact_tol)
+        else {
+            continue;
+        };
+        area_sum += exp_area;
+        int_sum += exp_int;
+        smin = smin.min(fmin);
+        smax = smax.max(fmax);
+        count += 1;
+    }
+    if count == 0 || area_sum <= 0.0 {
+        return (None, None, Some("选定边界内没有有效面片".to_owned()));
+    }
+    let v = match def.kind {
+        DerivedValueKind::SurfaceAverage => int_sum / area_sum,
+        DerivedValueKind::SurfaceIntegral => int_sum,
+        DerivedValueKind::SurfaceMax => smax,
+        DerivedValueKind::SurfaceMin => smin,
+        _ => unreachable!(),
+    };
+    if v.is_finite() {
+        (Some(v), Some(area_sum), None)
+    } else {
+        (None, Some(area_sum), Some("面积分结果非有限数值".to_owned()))
+    }
+}
+
+fn eval_derived_surface_flux(
+    def: &DerivedValueDef,
+    case: &CaseSolution,
+    params: &HashMap<String, f64>,
+    ctx: &DerivedFluxContext<'_>,
+) -> DerivedEvalTuple {
+    if ctx.untagged_external_multi_domain {
+        return (
+            None,
+            None,
+            Some("外部求解器返回的替换网格未保留多域材料映射，无法计算多域法向通量积分".to_owned()),
+        );
+    }
+    let mesh = case.mesh.as_ref();
+    let values = &case.result.values;
+    let mut area_sum = 0.0f64;
+    let mut flux_sum = 0.0f64;
+    let mut count = 0usize;
+    for (fi, face) in mesh.boundary_faces.iter().enumerate() {
+        if def.boundary.is_some_and(|target| face.boundary_id != target) {
+            continue;
+        }
+        let Some(outward) = ctx.face_normals.get(fi).copied().flatten() else {
+            continue;
+        };
+        let mut key = face.tri;
+        key.sort_unstable();
+        let Some(&ti) = ctx.face_parent.get(&key) else {
+            continue;
+        };
+        let p0 = mesh.node_vec(face.tri[0]);
+        let p1 = mesh.node_vec(face.tri[1]);
+        let p2 = mesh.node_vec(face.tri[2]);
+        let raw_area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+        if raw_area < 1e-26 || !raw_area.is_finite() {
+            continue;
+        }
+        let polys: &[Vec<DVec3>] = if def.boundary.is_none() {
+            ctx.internal_overlaps.get(fi).map(Vec::as_slice).unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let Some((area, _, _, _)) =
+            exposed_triangle_contribution([p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol)
+        else {
+            continue;
+        };
+        let Some((centroid, _vol, grad_u)) = tet_grad_vol_centroid(mesh, values, mesh.tets[ti]) else {
+            continue;
+        };
+        match tet_diffusivity(case, ctx.parsed_materials, params, ti, centroid) {
+            Ok(coeff) => {
+                flux_sum += -coeff * grad_u.dot(outward) * area;
+                area_sum += area;
+                count += 1;
+            }
+            Err(e) => return (None, None, Some(e)),
+        }
+    }
+    if count == 0 || area_sum <= 0.0 {
+        (None, None, Some("选定边界内没有有效面片".to_owned()))
+    } else if flux_sum.is_finite() {
+        (Some(flux_sum), Some(area_sum), None)
+    } else {
+        (None, Some(area_sum), Some("通量积分结果非有限数值".to_owned()))
+    }
+}
+
+fn eval_derived_point_probe(
+    def: &DerivedValueDef,
+    mesh: &MeshData,
+    values: &[f64],
+    params: &HashMap<String, f64>,
+) -> DerivedEvalTuple {
+    let mut xyz = [0.0f64; 3];
+    for (k, axis) in ["x", "y", "z"].iter().enumerate() {
+        match expr::eval(&def.point[k], params) {
+            Ok(v) => xyz[k] = v,
+            Err(e) => return (None, None, Some(format!("坐标 {axis}: {e}"))),
+        }
+    }
+    match mesh.interpolate(values, DVec3::new(xyz[0], xyz[1], xyz[2])) {
+        Some(v) => (Some(v), None, None),
+        None => (None, None, Some("探针点位于几何域之外".to_owned())),
+    }
+}
+
 /// Evaluate all configured derived values for a single solved case.
 pub fn evaluate_derived_values(
     defs: &[DerivedValueDef],
@@ -1133,12 +1352,8 @@ pub fn evaluate_derived_values(
     let values = &case.result.values;
     let physics = case.physics;
 
-    let needs_flux = defs
-        .iter()
-        .any(|d| d.kind == DerivedValueKind::SurfaceFluxIntegral);
-    let needs_all_exterior_surface = defs
-        .iter()
-        .any(|d| d.kind.is_surface() && d.boundary.is_none());
+    let needs_flux = defs.iter().any(|d| d.kind == DerivedValueKind::SurfaceFluxIntegral);
+    let needs_all_exterior_surface = defs.iter().any(|d| d.kind.is_surface() && d.boundary.is_none());
     let active_pairs = if needs_all_exterior_surface {
         project.active_identity_pairs(&mesh.identity_pairs)
     } else {
@@ -1147,19 +1362,18 @@ pub fn evaluate_derived_values(
     let untagged_external_multi_domain =
         case.stats.external && case.features.len() > 1 && mesh.domains.len() != case.features.len();
 
-    let mut face_parent: HashMap<[u32; 3], usize> = HashMap::new();
-    let mut face_normals: Vec<Option<DVec3>> = Vec::new();
-    let mut parsed_materials: Vec<Result<(String, expr::Expr), String>> = Vec::new();
-    if needs_flux || !active_pairs.is_empty() {
-        face_normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
-    }
+    let face_normals = if needs_flux || !active_pairs.is_empty() {
+        boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces)
+    } else {
+        Vec::new()
+    };
     let internal_overlaps = if !active_pairs.is_empty() {
         internal_interface_overlaps(&active_pairs, mesh, &face_normals)
     } else {
         Vec::new()
     };
-    if needs_flux {
-        parsed_materials = parse_material_diffusivities(project, physics);
+    let mut face_parent: HashMap<[u32; 3], usize> = HashMap::new();
+    let parsed_materials = if needs_flux {
         let tet_faces = [[0usize, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
         for (ti, t) in mesh.tets.iter().enumerate() {
             for f in &tet_faces {
@@ -1168,7 +1382,18 @@ pub fn evaluate_derived_values(
                 face_parent.entry(key).or_insert(ti);
             }
         }
-    }
+        parse_material_diffusivities(project, physics)
+    } else {
+        Vec::new()
+    };
+
+    let flux_ctx = DerivedFluxContext {
+        face_parent: &face_parent,
+        face_normals: &face_normals,
+        internal_overlaps: &internal_overlaps,
+        parsed_materials: &parsed_materials,
+        untagged_external_multi_domain,
+    };
 
     let mut out = Vec::with_capacity(defs.len());
     for def in defs {
@@ -1179,241 +1404,26 @@ pub fn evaluate_derived_values(
         } else {
             def.name.trim().to_owned()
         };
-        if values.len() != mesh.nodes.len() {
-            out.push(DerivedValueEval {
-                id: def.id.clone(),
-                name,
-                kind: def.kind,
-                scope_label,
-                value: None,
-                unit,
-                measure: None,
-                message: Some("结果数组长度与网格节点数不匹配".to_owned()),
-            });
-            continue;
-        }
-        let eval = match def.kind {
-            DerivedValueKind::VolumeAverage
-            | DerivedValueKind::VolumeIntegral
-            | DerivedValueKind::VolumeMax
-            | DerivedValueKind::VolumeMin => {
-                if def.domain.is_some() && untagged_external_multi_domain {
-                    (
-                        None,
-                        None,
-                        Some("外部求解器返回的替换网格未保留多域映射，无法按单个域统计（请切换为“全部域”）".to_owned()),
-                    )
-                } else {
-                let mut vol_sum = 0.0f64;
-                let mut int_sum = 0.0f64;
-                let mut vmin = f64::INFINITY;
-                let mut vmax = f64::NEG_INFINITY;
-                let mut count = 0usize;
-                for (ti, tet) in mesh.tets.iter().enumerate() {
-                    let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
-                    if let Some(target_dom) = def.domain {
-                        if dom != target_dom {
-                            continue;
-                        }
-                    }
-                    let p0 = mesh.node_vec(tet[0]);
-                    let p1 = mesh.node_vec(tet[1]);
-                    let p2 = mesh.node_vec(tet[2]);
-                    let p3 = mesh.node_vec(tet[3]);
-                    let vol = (p1 - p0).dot((p2 - p0).cross(p3 - p0)).abs() / 6.0;
-                    if vol < 1e-26 || !vol.is_finite() {
-                        continue;
-                    }
-                    let u = [
-                        values[tet[0] as usize],
-                        values[tet[1] as usize],
-                        values[tet[2] as usize],
-                        values[tet[3] as usize],
-                    ];
-                    let u_avg = 0.25 * (u[0] + u[1] + u[2] + u[3]);
-                    vol_sum += vol;
-                    int_sum += u_avg * vol;
-                    for &uv in &u {
-                        vmin = vmin.min(uv);
-                        vmax = vmax.max(uv);
-                    }
-                    count += 1;
+        let eval = if values.len() != mesh.nodes.len() {
+            (None, None, Some("结果数组长度与网格节点数不匹配".to_owned()))
+        } else {
+            match def.kind {
+                DerivedValueKind::VolumeAverage
+                | DerivedValueKind::VolumeIntegral
+                | DerivedValueKind::VolumeMax
+                | DerivedValueKind::VolumeMin => {
+                    eval_derived_volume(def, mesh, values, untagged_external_multi_domain)
                 }
-                if count == 0 || vol_sum <= 0.0 {
-                    (None, None, Some("选定域内没有有效单元".to_owned()))
-                } else {
-                    let v = match def.kind {
-                        DerivedValueKind::VolumeAverage => int_sum / vol_sum,
-                        DerivedValueKind::VolumeIntegral => int_sum,
-                        DerivedValueKind::VolumeMax => vmax,
-                        DerivedValueKind::VolumeMin => vmin,
-                        _ => unreachable!(),
-                    };
-                    if v.is_finite() {
-                        (Some(v), Some(vol_sum), None)
-                    } else {
-                        (None, Some(vol_sum), Some("积分结果非有限数值".to_owned()))
-                    }
+                DerivedValueKind::SurfaceAverage
+                | DerivedValueKind::SurfaceIntegral
+                | DerivedValueKind::SurfaceMax
+                | DerivedValueKind::SurfaceMin => {
+                    eval_derived_surface(def, mesh, values, &internal_overlaps)
                 }
+                DerivedValueKind::SurfaceFluxIntegral => {
+                    eval_derived_surface_flux(def, case, params, &flux_ctx)
                 }
-            }
-            DerivedValueKind::SurfaceAverage
-            | DerivedValueKind::SurfaceIntegral
-            | DerivedValueKind::SurfaceMax
-            | DerivedValueKind::SurfaceMin => {
-                let mut area_sum = 0.0f64;
-                let mut int_sum = 0.0f64;
-                let mut smin = f64::INFINITY;
-                let mut smax = f64::NEG_INFINITY;
-                let mut count = 0usize;
-                for (fi, face) in mesh.boundary_faces.iter().enumerate() {
-                    if let Some(target_bid) = def.boundary {
-                        if face.boundary_id != target_bid {
-                            continue;
-                        }
-                    }
-                    let p0 = mesh.node_vec(face.tri[0]);
-                    let p1 = mesh.node_vec(face.tri[1]);
-                    let p2 = mesh.node_vec(face.tri[2]);
-                    let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
-                    if area < 1e-26 || !area.is_finite() {
-                        continue;
-                    }
-                    let u = [
-                        values[face.tri[0] as usize],
-                        values[face.tri[1] as usize],
-                        values[face.tri[2] as usize],
-                    ];
-                    let polys: &[Vec<DVec3>] = if def.boundary.is_none() {
-                        internal_overlaps.get(fi).map(Vec::as_slice).unwrap_or(&[])
-                    } else {
-                        &[]
-                    };
-                    let Some((exp_area, exp_int, fmin, fmax)) =
-                        exposed_triangle_contribution([p0, p1, p2], u, area, polys, mesh.contact_tol)
-                    else {
-                        continue;
-                    };
-                    area_sum += exp_area;
-                    int_sum += exp_int;
-                    smin = smin.min(fmin);
-                    smax = smax.max(fmax);
-                    count += 1;
-                }
-                if count == 0 || area_sum <= 0.0 {
-                    (None, None, Some("选定边界内没有有效面片".to_owned()))
-                } else {
-                    let v = match def.kind {
-                        DerivedValueKind::SurfaceAverage => int_sum / area_sum,
-                        DerivedValueKind::SurfaceIntegral => int_sum,
-                        DerivedValueKind::SurfaceMax => smax,
-                        DerivedValueKind::SurfaceMin => smin,
-                        _ => unreachable!(),
-                    };
-                    if v.is_finite() {
-                        (Some(v), Some(area_sum), None)
-                    } else {
-                        (None, Some(area_sum), Some("面积分结果非有限数值".to_owned()))
-                    }
-                }
-            }
-            DerivedValueKind::SurfaceFluxIntegral => {
-                if untagged_external_multi_domain {
-                    (
-                        None,
-                        None,
-                        Some("外部求解器返回的替换网格未保留多域材料映射，无法计算多域法向通量积分".to_owned()),
-                    )
-                } else {
-                let mut area_sum = 0.0f64;
-                let mut flux_sum = 0.0f64;
-                let mut count = 0usize;
-                let mut err: Option<String> = None;
-                for (fi, face) in mesh.boundary_faces.iter().enumerate() {
-                    if let Some(target_bid) = def.boundary {
-                        if face.boundary_id != target_bid {
-                            continue;
-                        }
-                    }
-                    let Some(outward) = face_normals.get(fi).copied().flatten() else {
-                        continue;
-                    };
-                    let mut key = face.tri;
-                    key.sort_unstable();
-                    let Some(&ti) = face_parent.get(&key) else {
-                        continue;
-                    };
-                    let p0 = mesh.node_vec(face.tri[0]);
-                    let p1 = mesh.node_vec(face.tri[1]);
-                    let p2 = mesh.node_vec(face.tri[2]);
-                    let raw_area = 0.5 * (p1 - p0).cross(p2 - p0).length();
-                    if raw_area < 1e-26 || !raw_area.is_finite() {
-                        continue;
-                    }
-                    let polys: &[Vec<DVec3>] = if def.boundary.is_none() {
-                        internal_overlaps.get(fi).map(Vec::as_slice).unwrap_or(&[])
-                    } else {
-                        &[]
-                    };
-                    let Some((area, _, _, _)) = exposed_triangle_contribution(
-                        [p0, p1, p2],
-                        [0.0; 3],
-                        raw_area,
-                        polys,
-                        mesh.contact_tol,
-                    ) else {
-                        continue;
-                    };
-                    let Some((centroid, _vol, grad_u)) =
-                        tet_grad_vol_centroid(mesh, values, mesh.tets[ti])
-                    else {
-                        continue;
-                    };
-                    match tet_diffusivity(case, &parsed_materials, params, ti, centroid) {
-                        Ok(coeff) => {
-                            let outward_flux = -coeff * grad_u.dot(outward);
-                            flux_sum += outward_flux * area;
-                            area_sum += area;
-                            count += 1;
-                        }
-                        Err(e) => {
-                            err = Some(e);
-                            break;
-                        }
-                    }
-                }
-                if let Some(e) = err {
-                    (None, None, Some(e))
-                } else if count == 0 || area_sum <= 0.0 {
-                    (None, None, Some("选定边界内没有有效面片".to_owned()))
-                } else if flux_sum.is_finite() {
-                    (Some(flux_sum), Some(area_sum), None)
-                } else {
-                    (None, Some(area_sum), Some("通量积分结果非有限数值".to_owned()))
-                }
-                }
-            }
-            DerivedValueKind::PointProbe => {
-                let mut xyz = [0.0f64; 3];
-                let mut err: Option<String> = None;
-                for k in 0..3 {
-                    match expr::eval(&def.point[k], params) {
-                        Ok(v) => xyz[k] = v,
-                        Err(e) => {
-                            err = Some(format!("坐标 {}: {e}", ["x", "y", "z"][k]));
-                            break;
-                        }
-                    }
-                }
-                if let Some(e) = err {
-                    (None, None, Some(e))
-                } else {
-                    let pt = DVec3::new(xyz[0], xyz[1], xyz[2]);
-                    match mesh.interpolate(values, pt) {
-                        Some(v) => (Some(v), None, None),
-                        None => (None, None, Some("探针点位于几何域之外".to_owned())),
-                    }
-                }
+                DerivedValueKind::PointProbe => eval_derived_point_probe(def, mesh, values, params),
             }
         };
         out.push(DerivedValueEval {

@@ -282,157 +282,88 @@ impl WorkbenchApp {
             });
     }
 
-    fn tree_contents(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        // ---------------- 全局定义 ----------------
+    fn tree_global_definitions(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let global_open = is_expanded(&self.expanded, "global");
         let out = tree_row(ui, pal, 0, Icon::Folder, pal.cat_blue, "全局定义", false, Some(global_open), None, None);
         if out.arrow_clicked || out.clicked {
             toggle_set(&mut self.expanded, "global");
         }
-        if global_open {
-            let param_badge = format!("{}", self.project.parameters.len());
-            let out = tree_row(
-                ui,
-                pal,
-                1,
-                Icon::Sigma,
-                pal.cat_blue,
-                "参数 1",
-                self.selection == Selection::Parameters,
-                None,
-                Some((&param_badge, pal.text_muted)),
-                None,
-            );
-            if out.clicked {
-                self.select_node(Selection::Parameters, RibbonTab::Definitions);
-            }
-            let funcs_open = is_expanded(&self.expanded, "functions");
-            let func_badge = format!("{}", self.project.functions.len());
-            let out = tree_row(
-                ui,
-                pal,
-                1,
-                Icon::Sigma,
-                pal.cat_blue,
-                "函数",
-                self.selection == Selection::Functions,
-                Some(funcs_open),
-                Some((&func_badge, pal.text_muted)),
-                None,
-            );
-            if out.arrow_clicked {
-                toggle_set(&mut self.expanded, "functions");
-            } else if out.clicked {
-                self.expanded.insert("functions".into());
-                self.select_node(Selection::Functions, RibbonTab::Definitions);
-            }
-            if funcs_open {
-                let signatures: Vec<String> = self
-                    .project
-                    .functions
-                    .iter()
-                    .map(|f| {
-                        if f.args.is_empty() {
-                            format!("{}()", f.name)
-                        } else {
-                            format!("{}({})", f.name, f.args.join(", "))
-                        }
-                    })
-                    .collect();
-                for signature in signatures {
-                    let out = tree_row(ui, pal, 2, Icon::Sigma, pal.cat_blue, &signature, false, None, None, None);
-                    if out.clicked {
-                        self.select_node(Selection::Functions, RibbonTab::Definitions);
-                    }
-                }
-            }
-            let out = tree_row(
-                ui,
-                pal,
-                1,
-                Icon::Library,
-                pal.cat_amber,
-                "材料库",
-                self.selection == Selection::MaterialLibrary,
-                None,
-                Some(("6 种", pal.text_muted)),
-                None,
-            );
-            if out.clicked {
-                self.select_node(Selection::MaterialLibrary, RibbonTab::Materials);
-            }
-            let out = tree_row(
-                ui,
-                pal,
-                1,
-                Icon::Info,
-                pal.cat_gray,
-                "方程视图",
-                self.selection == Selection::EquationView,
-                None,
-                None,
-                None,
-            );
-            if out.clicked {
-                self.select_node(Selection::EquationView, RibbonTab::Definitions);
-            }
-            let cs_open = is_expanded(&self.expanded, "csys");
-            let cs_badge = format!("{}", self.project.coord_systems.len());
-            let out = tree_row(
-                ui,
-                pal,
-                1,
-                Icon::Layout,
-                pal.cat_blue,
-                "坐标系",
-                self.selection == Selection::CoordSystems,
-                Some(cs_open),
-                Some((&cs_badge, pal.text_muted)),
-                None,
-            );
-            if out.arrow_clicked {
-                toggle_set(&mut self.expanded, "csys");
-            } else if out.clicked {
-                self.expanded.insert("csys".into());
-                self.select_node(Selection::CoordSystems, RibbonTab::Definitions);
-            }
-            if cs_open {
-                let names: Vec<String> = self.project.coord_systems.iter().map(|c| c.name.clone()).collect();
-                for name in names {
-                    let out = tree_row(ui, pal, 2, Icon::Layout, pal.cat_blue, &name, false, None, None, None);
-                    if out.clicked {
-                        self.select_node(Selection::CoordSystems, RibbonTab::Definitions);
-                    }
-                }
-            }
-        }
-
-        tree_divider(ui, pal);
-        // ---------------- 组件 1 ----------------
-        let comp_open = is_expanded(&self.expanded, "component");
-        let out = tree_row(ui, pal, 0, Icon::Component, pal.cat_blue, "组件 1 (comp1)", false, Some(comp_open), None, None);
-        if out.arrow_clicked || out.clicked {
-            toggle_set(&mut self.expanded, "component");
-        }
-        if !comp_open {
-            self.tree_research_results(ui, pal);
+        if !global_open {
             return;
         }
+        let param_badge = format!("{}", self.project.parameters.len());
+        let out = tree_row(
+            ui, pal, 1, Icon::Sigma, pal.cat_blue, "参数 1",
+            self.selection == Selection::Parameters, None, Some((&param_badge, pal.text_muted)), None,
+        );
+        if out.clicked {
+            self.select_node(Selection::Parameters, RibbonTab::Definitions);
+        }
+        let funcs_open = is_expanded(&self.expanded, "functions");
+        let func_badge = format!("{}", self.project.functions.len());
+        let out = tree_row(
+            ui, pal, 1, Icon::Sigma, pal.cat_blue, "函数",
+            self.selection == Selection::Functions, Some(funcs_open), Some((&func_badge, pal.text_muted)), None,
+        );
+        if out.arrow_clicked {
+            toggle_set(&mut self.expanded, "functions");
+        } else if out.clicked {
+            self.expanded.insert("functions".into());
+            self.select_node(Selection::Functions, RibbonTab::Definitions);
+        }
+        if funcs_open {
+            let signatures: Vec<String> = self
+                .project
+                .functions
+                .iter()
+                .map(|f| if f.args.is_empty() { format!("{}()", f.name) } else { format!("{}({})", f.name, f.args.join(", ")) })
+                .collect();
+            for signature in signatures {
+                if tree_row(ui, pal, 2, Icon::Sigma, pal.cat_blue, &signature, false, None, None, None).clicked {
+                    self.select_node(Selection::Functions, RibbonTab::Definitions);
+                }
+            }
+        }
+        if tree_row(
+            ui, pal, 1, Icon::Library, pal.cat_amber, "材料库",
+            self.selection == Selection::MaterialLibrary, None, Some(("6 种", pal.text_muted)), None,
+        ).clicked {
+            self.select_node(Selection::MaterialLibrary, RibbonTab::Materials);
+        }
+        if tree_row(
+            ui, pal, 1, Icon::Info, pal.cat_gray, "方程视图",
+            self.selection == Selection::EquationView, None, None, None,
+        ).clicked {
+            self.select_node(Selection::EquationView, RibbonTab::Definitions);
+        }
+        let cs_open = is_expanded(&self.expanded, "csys");
+        let cs_badge = format!("{}", self.project.coord_systems.len());
+        let out = tree_row(
+            ui, pal, 1, Icon::Layout, pal.cat_blue, "坐标系",
+            self.selection == Selection::CoordSystems, Some(cs_open), Some((&cs_badge, pal.text_muted)), None,
+        );
+        if out.arrow_clicked {
+            toggle_set(&mut self.expanded, "csys");
+        } else if out.clicked {
+            self.expanded.insert("csys".into());
+            self.select_node(Selection::CoordSystems, RibbonTab::Definitions);
+        }
+        if cs_open {
+            let names: Vec<String> = self.project.coord_systems.iter().map(|c| c.name.clone()).collect();
+            for name in names {
+                if tree_row(ui, pal, 2, Icon::Layout, pal.cat_blue, &name, false, None, None, None).clicked {
+                    self.select_node(Selection::CoordSystems, RibbonTab::Definitions);
+                }
+            }
+        }
+    }
 
-        // 几何
+    fn tree_geometry_section(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let geom_open = is_expanded(&self.expanded, "geometry");
         let geom_badge = format!("{} 个域", self.project.geometry.len());
         let out = tree_row(
-            ui,
-            pal,
-            1,
-            Icon::Cube,
-            pal.cat_orange,
-            "几何 1",
-            self.selection == Selection::Geometry,
-            Some(geom_open),
-            Some((&geom_badge, pal.text_muted)),
-            None,
+            ui, pal, 1, Icon::Cube, pal.cat_orange, "几何 1",
+            self.selection == Selection::Geometry, Some(geom_open), Some((&geom_badge, pal.text_muted)), None,
         );
         if out.arrow_clicked {
             toggle_set(&mut self.expanded, "geometry");
@@ -440,73 +371,55 @@ impl WorkbenchApp {
             self.expanded.insert("geometry".into());
             self.select_node(Selection::Geometry, RibbonTab::Geometry);
         }
-        if geom_open {
-            let n = self.project.geometry.len();
-            for i in 0..n {
-                let (name, icon) = {
-                    let g = &self.project.geometry[i];
-                    let icon = match g.kind {
-                        GeometryKind::Box { .. } => Icon::Cube,
-                        GeometryKind::Cylinder { .. } => Icon::Cylinder,
-                        GeometryKind::Sphere { .. } => Icon::Sphere,
-                        GeometryKind::Imported { .. } => Icon::Import,
-                        GeometryKind::Boolean { .. } => Icon::Layout,
-                    };
-                    (g.name.clone(), icon)
+        if !geom_open {
+            return;
+        }
+        let n = self.project.geometry.len();
+        for i in 0..n {
+            let (name, icon) = {
+                let g = &self.project.geometry[i];
+                let icon = match g.kind {
+                    GeometryKind::Box { .. } => Icon::Cube,
+                    GeometryKind::Cylinder { .. } => Icon::Cylinder,
+                    GeometryKind::Sphere { .. } => Icon::Sphere,
+                    GeometryKind::Imported { .. } => Icon::Import,
+                    GeometryKind::Boolean { .. } => Icon::Layout,
                 };
-                let mat_name = self
-                    .project
-                    .geometry
-                    .get(i)
-                    .and_then(|g| self.project.materials.get(g.material))
-                    .map(|m| m.name.clone())
-                    .unwrap_or_default();
-                let out = tree_row(
-                    ui,
-                    pal,
-                    2,
-                    icon,
-                    pal.cat_orange,
-                    &name,
-                    self.selection == Selection::GeometryFeature(i),
-                    None,
-                    None,
-                    Some(&mat_name),
-                );
-                if out.clicked {
-                    self.selected_domain = Some(i);
-                    self.select_node(Selection::GeometryFeature(i), RibbonTab::Geometry);
-                }
-            }
-            if n == 0 {
-                let out = tree_row(ui, pal, 2, Icon::Add, pal.text_faint, "添加图元（几何为空）", false, None, None, None);
-                if out.clicked {
-                    self.select_node(Selection::Geometry, RibbonTab::Geometry);
-                }
-            } else {
-                let fin = self.project.geometry_finalization;
-                let fin_label = format!("{} (fin)", fin.label());
-                let out = tree_row(ui, pal, 2, Icon::Layout, pal.text_muted, &fin_label, false, None, None, Some("完成"));
-                if out.clicked {
-                    self.select_node(Selection::Geometry, RibbonTab::Geometry);
-                }
+                (g.name.clone(), icon)
+            };
+            let mat_name = self
+                .project
+                .geometry
+                .get(i)
+                .and_then(|g| self.project.materials.get(g.material))
+                .map(|m| m.name.clone())
+                .unwrap_or_default();
+            if tree_row(
+                ui, pal, 2, icon, pal.cat_orange, &name,
+                self.selection == Selection::GeometryFeature(i), None, None, Some(&mat_name),
+            ).clicked {
+                self.selected_domain = Some(i);
+                self.select_node(Selection::GeometryFeature(i), RibbonTab::Geometry);
             }
         }
+        if n == 0 {
+            if tree_row(ui, pal, 2, Icon::Add, pal.text_faint, "添加图元（几何为空）", false, None, None, None).clicked {
+                self.select_node(Selection::Geometry, RibbonTab::Geometry);
+            }
+        } else {
+            let fin_label = format!("{} (fin)", self.project.geometry_finalization.label());
+            if tree_row(ui, pal, 2, Icon::Layout, pal.text_muted, &fin_label, false, None, None, Some("完成")).clicked {
+                self.select_node(Selection::Geometry, RibbonTab::Geometry);
+            }
+        }
+    }
 
-        // 变量 (组件 1 › 定义 › 变量)
+    fn tree_variables_and_pairs(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let vars_open = is_expanded(&self.expanded, "variables");
         let var_badge = format!("{}", self.project.variables.len());
         let out = tree_row(
-            ui,
-            pal,
-            1,
-            Icon::Sigma,
-            pal.cat_blue,
-            "变量 1",
-            self.selection == Selection::Variables,
-            Some(vars_open),
-            Some((&var_badge, pal.text_muted)),
-            None,
+            ui, pal, 1, Icon::Sigma, pal.cat_blue, "变量 1",
+            self.selection == Selection::Variables, Some(vars_open), Some((&var_badge, pal.text_muted)), None,
         );
         if out.arrow_clicked {
             toggle_set(&mut self.expanded, "variables");
@@ -517,30 +430,19 @@ impl WorkbenchApp {
         if vars_open {
             let names: Vec<String> = self.project.variables.iter().map(|v| v.name.clone()).collect();
             for name in names {
-                let out = tree_row(ui, pal, 2, Icon::Sigma, pal.cat_blue, &name, false, None, None, None);
-                if out.clicked {
+                if tree_row(ui, pal, 2, Icon::Sigma, pal.cat_blue, &name, false, None, None, None).clicked {
                     self.select_node(Selection::Variables, RibbonTab::Definitions);
                 }
             }
         }
-
-        // 一致对 (组件 1 › 定义 › 对，在形成装配模式下自动生成)
         if self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly
             || !self.project.identity_pairs.is_empty()
         {
             let pairs_open = is_expanded(&self.expanded, "pairs");
             let pair_badge = format!("{}", self.project.identity_pairs.len());
             let out = tree_row(
-                ui,
-                pal,
-                1,
-                Icon::Layout,
-                pal.cat_blue,
-                "一致对",
-                self.selection == Selection::IdentityPairs,
-                Some(pairs_open),
-                Some((&pair_badge, pal.text_muted)),
-                None,
+                ui, pal, 1, Icon::Layout, pal.cat_blue, "一致对",
+                self.selection == Selection::IdentityPairs, Some(pairs_open), Some((&pair_badge, pal.text_muted)), None,
             );
             if out.arrow_clicked {
                 toggle_set(&mut self.expanded, "pairs");
@@ -557,39 +459,21 @@ impl WorkbenchApp {
                     .collect();
                 for (name, enabled) in items {
                     let badge = if enabled { ("启用", pal.accent) } else { ("禁用", pal.text_muted) };
-                    let out = tree_row(
-                        ui,
-                        pal,
-                        2,
-                        Icon::Layout,
-                        if enabled { pal.cat_blue } else { pal.text_muted },
-                        &name,
-                        false,
-                        None,
-                        Some(badge),
-                        None,
-                    );
-                    if out.clicked {
+                    let color = if enabled { pal.cat_blue } else { pal.text_muted };
+                    if tree_row(ui, pal, 2, Icon::Layout, color, &name, false, None, Some(badge), None).clicked {
                         self.select_node(Selection::IdentityPairs, RibbonTab::Definitions);
                     }
                 }
             }
         }
+    }
 
-        // 材料
+    fn tree_materials_section(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let mats_open = is_expanded(&self.expanded, "materials");
         let mat_badge = format!("{} 种", self.project.materials.len());
         let out = tree_row(
-            ui,
-            pal,
-            1,
-            Icon::Material,
-            pal.cat_amber,
-            "材料",
-            self.selection == Selection::Materials,
-            Some(mats_open),
-            Some((&mat_badge, pal.text_muted)),
-            None,
+            ui, pal, 1, Icon::Material, pal.cat_amber, "材料",
+            self.selection == Selection::Materials, Some(mats_open), Some((&mat_badge, pal.text_muted)), None,
         );
         if out.arrow_clicked {
             toggle_set(&mut self.expanded, "materials");
@@ -597,38 +481,26 @@ impl WorkbenchApp {
             self.expanded.insert("materials".into());
             self.select_node(Selection::Materials, RibbonTab::Materials);
         }
-        if mats_open {
-            let mats: Vec<(String, bool)> = self
-                .project
-                .materials
-                .iter()
-                .enumerate()
-                .map(|(i, m)| {
-                    let used = self.project.geometry.iter().any(|g| g.material == i);
-                    (m.name.clone(), used)
-                })
-                .collect();
-            for (i, (name, used)) in mats.into_iter().enumerate() {
-                let out = tree_row(
-                    ui,
-                    pal,
-                    2,
-                    Icon::Material,
-                    if used { pal.cat_amber } else { pal.text_faint },
-                    &name,
-                    false,
-                    None,
-                    if used { Some(("已指派", pal.success)) } else { None },
-                    None,
-                );
-                if out.clicked {
-                    self.select_node(Selection::Materials, RibbonTab::Materials);
-                    let _ = i;
-                }
+        if !mats_open {
+            return;
+        }
+        let mats: Vec<(String, bool)> = self
+            .project
+            .materials
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.name.clone(), self.project.geometry.iter().any(|g| g.material == i)))
+            .collect();
+        for (name, used) in mats {
+            let color = if used { pal.cat_amber } else { pal.text_faint };
+            let badge = if used { Some(("已指派", pal.success)) } else { None };
+            if tree_row(ui, pal, 2, Icon::Material, color, &name, false, None, badge, None).clicked {
+                self.select_node(Selection::Materials, RibbonTab::Materials);
             }
         }
+    }
 
-        // 物理场
+    fn tree_physics_section(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let phys_open = is_expanded(&self.expanded, "physics");
         let kind = self.project.physics.kind;
         let phys_icon = match kind {
@@ -642,27 +514,16 @@ impl WorkbenchApp {
             PhysicsKind::JouleHeating => pal.cat_orange,
         };
         let phys_badge = if self.solution_active() { Some(("已求解", pal.success)) } else { None };
-        let phys_label = format!(
-            "{} ({})",
-            kind.short_label(),
-            match kind {
-                PhysicsKind::HeatTransfer => "ht",
-                PhysicsKind::Electrostatics => "es",
-                PhysicsKind::ElectricCurrents => "ec",
-                PhysicsKind::JouleHeating => "jh",
-            }
-        );
+        let tag = match kind {
+            PhysicsKind::HeatTransfer => "ht",
+            PhysicsKind::Electrostatics => "es",
+            PhysicsKind::ElectricCurrents => "ec",
+            PhysicsKind::JouleHeating => "jh",
+        };
+        let phys_label = format!("{} ({tag})", kind.short_label());
         let out = tree_row(
-            ui,
-            pal,
-            1,
-            phys_icon,
-            phys_color,
-            &phys_label,
-            self.selection == Selection::Physics,
-            Some(phys_open),
-            phys_badge,
-            None,
+            ui, pal, 1, phys_icon, phys_color, &phys_label,
+            self.selection == Selection::Physics, Some(phys_open), phys_badge, None,
         );
         if out.arrow_clicked {
             toggle_set(&mut self.expanded, "physics");
@@ -670,95 +531,68 @@ impl WorkbenchApp {
             self.expanded.insert("physics".into());
             self.select_node(Selection::Physics, RibbonTab::Physics);
         }
-        if phys_open {
-            let domain_count = self.project.geometry.len();
-            let out = tree_row(
-                ui,
-                pal,
-                2,
-                Icon::Sigma,
-                pal.cat_blue,
-                "域条件 1",
-                false,
-                None,
-                Some((&format!("{domain_count}"), pal.text_muted)),
-                None,
-            );
-            if out.clicked {
-                self.select_node(Selection::Physics, RibbonTab::Physics);
+        if !phys_open {
+            return;
+        }
+        let domain_count = format!("{}", self.project.geometry.len());
+        if tree_row(ui, pal, 2, Icon::Sigma, pal.cat_blue, "域条件 1", false, None, Some((&domain_count, pal.text_muted)), None).clicked {
+            self.select_node(Selection::Physics, RibbonTab::Physics);
+        }
+        let bc_count = match kind {
+            PhysicsKind::HeatTransfer => self.project.physics.heat.boundaries.len(),
+            PhysicsKind::Electrostatics => self.project.physics.electro.boundaries.len(),
+            PhysicsKind::ElectricCurrents => self.project.physics.current.boundaries.len(),
+            PhysicsKind::JouleHeating => {
+                self.project.physics.heat.boundaries.len() + self.project.physics.current.boundaries.len()
             }
-            let bc_count = match kind {
-                PhysicsKind::HeatTransfer => self.project.physics.heat.boundaries.len(),
-                PhysicsKind::Electrostatics => self.project.physics.electro.boundaries.len(),
-                PhysicsKind::ElectricCurrents => self.project.physics.current.boundaries.len(),
-                PhysicsKind::JouleHeating => {
-                    self.project.physics.heat.boundaries.len()
-                        + self.project.physics.current.boundaries.len()
-                }
-            };
-            let out = tree_row(
-                ui,
-                pal,
-                2,
-                Icon::Boundary,
-                pal.accent,
-                "边界条件",
-                false,
-                None,
-                Some((&format!("{bc_count}"), pal.text_muted)),
-                None,
-            );
-            if out.clicked {
+        };
+        let bc_badge = format!("{bc_count}");
+        if tree_row(ui, pal, 2, Icon::Boundary, pal.accent, "边界条件", false, None, Some((&bc_badge, pal.text_muted)), None).clicked {
+            self.select_node(Selection::Physics, RibbonTab::Physics);
+        }
+        if let Some(bid) = self.selected_boundary {
+            let name = self
+                .preview
+                .as_ref()
+                .and_then(|p| p.boundaries.iter().find(|b| b.id == bid))
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| format!("边界 {bid}"));
+            if tree_row(ui, pal, 2, Icon::ProbePoint, pal.highlight, &format!("已选: {name}"), false, None, None, None).clicked {
                 self.select_node(Selection::Physics, RibbonTab::Physics);
-            }
-            if let Some(bid) = self.selected_boundary {
-                let name = self
-                    .preview
-                    .as_ref()
-                    .and_then(|p| p.boundaries.iter().find(|b| b.id == bid))
-                    .map(|b| b.name.clone())
-                    .unwrap_or_else(|| format!("边界 {bid}"));
-                let out = tree_row(ui, pal, 2, Icon::ProbePoint, pal.highlight, &format!("已选: {name}"), false, None, None, None);
-                if out.clicked {
-                    self.select_node(Selection::Physics, RibbonTab::Physics);
-                }
             }
         }
+    }
 
-        // 网格
-        let mesh_badge_text;
-        let mesh_badge_color;
-        match &self.mesh {
-            Some(m) if self.mesh_stale => {
-                mesh_badge_text = "需重建".to_owned();
-                mesh_badge_color = pal.warning;
-            }
-            Some(m) => {
-                mesh_badge_text = format!("{} 节点", m.nodes.len());
-                mesh_badge_color = pal.success;
-            }
-            None => {
-                mesh_badge_text = "未生成".to_owned();
-                mesh_badge_color = pal.text_muted;
-            }
-        }
+    fn tree_mesh_row(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        let (mesh_badge_text, mesh_badge_color) = match &self.mesh {
+            Some(_) if self.mesh_stale => ("需重建".to_owned(), pal.warning),
+            Some(m) => (format!("{} 节点", m.nodes.len()), pal.success),
+            None => ("未生成".to_owned(), pal.text_muted),
+        };
         let preset_label = self.project.mesh.preset.label().to_owned();
-        let out = tree_row(
-            ui,
-            pal,
-            1,
-            Icon::Mesh,
-            pal.cat_gray,
-            "网格 1",
-            self.selection == Selection::Mesh,
-            None,
-            Some((&mesh_badge_text, mesh_badge_color)),
-            Some(&preset_label),
-        );
-        if out.clicked {
+        if tree_row(
+            ui, pal, 1, Icon::Mesh, pal.cat_gray, "网格 1",
+            self.selection == Selection::Mesh, None, Some((&mesh_badge_text, mesh_badge_color)), Some(&preset_label),
+        ).clicked {
             self.select_node(Selection::Mesh, RibbonTab::Mesh);
         }
+    }
 
+    fn tree_contents(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        self.tree_global_definitions(ui, pal);
+        tree_divider(ui, pal);
+        let comp_open = is_expanded(&self.expanded, "component");
+        let out = tree_row(ui, pal, 0, Icon::Component, pal.cat_blue, "组件 1 (comp1)", false, Some(comp_open), None, None);
+        if out.arrow_clicked || out.clicked {
+            toggle_set(&mut self.expanded, "component");
+        }
+        if comp_open {
+            self.tree_geometry_section(ui, pal);
+            self.tree_variables_and_pairs(ui, pal);
+            self.tree_materials_section(ui, pal);
+            self.tree_physics_section(ui, pal);
+            self.tree_mesh_row(ui, pal);
+        }
         self.tree_research_results(ui, pal);
     }
 
