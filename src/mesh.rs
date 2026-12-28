@@ -230,7 +230,7 @@ impl MeshData {
                             }
                         }
                     }
-                    Shape::Imported { .. } | Shape::Boolean { .. } => {}
+                    Shape::Imported { .. } | Shape::Boolean { .. } | Shape::Cone { .. } | Shape::Torus { .. } | Shape::Extrude2D { .. } | Shape::Mirror { .. } => {}
                 }
             }
             let scalar = match values {
@@ -470,7 +470,7 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
                 |p| point_in_closed_mesh(p, triangles),
                 "无法在导入网格内部生成体素，请确认它是封闭表面或尝试更粗/更细的网格预设",
             )?,
-            Shape::Boolean { .. } => mesh_voxel_predicate(
+            Shape::Boolean { .. } | Shape::Cone { .. } | Shape::Torus { .. } | Shape::Extrude2D { .. } | Shape::Mirror { .. } => mesh_voxel_predicate(
                 &mut b,
                 feat,
                 h_dom,
@@ -2425,5 +2425,76 @@ mod tests {
         assert_eq!(m_legacy.identity_pairs.len(), 1);
         assert!(!m_legacy.identity_pairs[0].enabled, "legacy FormAssembly project must keep pairs disabled by default");
         assert!(p_legacy.active_identity_pairs(&m_legacy.identity_pairs).is_empty());
+    }
+
+    #[test]
+    fn cone_torus_extrude2d_mirror_and_measure_work() {
+        use crate::model::{GeometryFeature, GeometryKind, MeshPreset, MirrorAxis, Project};
+        let mut p = Project::blank();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.geometry = vec![
+            GeometryFeature {
+                name: "圆台".into(),
+                kind: GeometryKind::Cone {
+                    bottom_radius: "0.03".into(),
+                    top_radius: "0.015".into(),
+                    height: "0.05".into(),
+                },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+            GeometryFeature {
+                name: "圆环".into(),
+                kind: GeometryKind::Torus {
+                    major_radius: "0.03".into(),
+                    minor_radius: "0.01".into(),
+                },
+                position: ["0.10".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+            GeometryFeature {
+                name: "L型拉伸".into(),
+                kind: GeometryKind::Extrude2D {
+                    polygon: "-0.02,-0.02; 0.02,-0.02; 0.02,0.0; 0.0,0.0; 0.0,0.02; -0.02,0.02".into(),
+                    height: "0.03".into(),
+                },
+                position: ["0".into(), "0.10".into(), "0".into()],
+                material: 0,
+            },
+        ];
+        let src_box = GeometryFeature {
+            name: "源块".into(),
+            kind: GeometryKind::Box {
+                width: "0.02".into(),
+                depth: "0.02".into(),
+                height: "0.02".into(),
+            },
+            position: ["0.03".into(), "-0.08".into(), "0".into()],
+            material: 0,
+        };
+        p.geometry.push(GeometryFeature {
+            name: "镜像块".into(),
+            kind: GeometryKind::Mirror {
+                axis: MirrorAxis::X,
+                offset: "0".into(),
+                source: Box::new(src_box),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        });
+        let params = crate::model::evaluate_project_parameters(&p).0;
+        let feats = crate::geometry::resolve_features(&p, &params).unwrap();
+        assert_eq!(feats.len(), 4);
+        let prev = crate::geometry::build_preview(&feats);
+        assert!(prev.tris.len() > 20);
+        let mesh = generate_mesh(&p, &params).unwrap();
+        assert!(!mesh.tets.is_empty());
+        assert!(!mesh.boundary_faces.is_empty());
+        let (dist, delta) = crate::geometry::measure_two_points(
+            glam::DVec3::new(0.0, 0.0, 0.0),
+            glam::DVec3::new(3.0, 4.0, 0.0),
+        );
+        assert!((dist - 5.0).abs() < 1e-12);
+        assert!((delta.x - 3.0).abs() < 1e-12 && (delta.y - 4.0).abs() < 1e-12);
     }
 }

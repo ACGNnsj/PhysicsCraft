@@ -338,6 +338,9 @@ impl ElmerExportOptions {
         if study_kind == crate::model::StudyKind::LinearBuckling {
             return Err("Elmer SIF 导出暂不支持线性屈曲特征值研究，请使用内置求解器".to_owned());
         }
+        if study_kind == crate::model::StudyKind::TopologyOptimization {
+            return Err("Elmer SIF 导出暂不支持 SIMP 拓扑优化研究，请使用内置求解器".to_owned());
+        }
         if matches!(
             study_kind,
             crate::model::StudyKind::Eigenfrequency | crate::model::StudyKind::FrequencyDomain

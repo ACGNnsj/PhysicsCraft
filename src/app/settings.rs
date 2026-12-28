@@ -43,7 +43,7 @@ pub(super) fn eval_spatial(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn expr_field(
+pub(super) fn expr_field(
     ui: &mut egui::Ui,
     pal: &Palette,
     label: &str,
@@ -1507,6 +1507,10 @@ impl WorkbenchApp {
                 GeometryKind::Box { .. } => Icon::Cube,
                 GeometryKind::Cylinder { .. } => Icon::Cylinder,
                 GeometryKind::Sphere { .. } => Icon::Sphere,
+                GeometryKind::Cone { .. } => Icon::Cylinder,
+                GeometryKind::Torus { .. } => Icon::Sphere,
+                GeometryKind::Extrude2D { .. } => Icon::Cube,
+                GeometryKind::Mirror { .. } => Icon::Layout,
                 GeometryKind::Imported { .. } => Icon::Import,
                 GeometryKind::Boolean { .. } => Icon::Layout,
             };
@@ -1537,6 +1541,19 @@ impl WorkbenchApp {
                     }
                     GeometryKind::Sphere { radius } => {
                         rows.push(("半径".into(), show_eval(radius, &params)));
+                    }
+                    GeometryKind::Cone { bottom_radius, top_radius, height } => {
+                        rows.push(("底/顶半径 / 高".into(), format!("{} / {} / {}", show_eval(bottom_radius, &params), show_eval(top_radius, &params), show_eval(height, &params))));
+                    }
+                    GeometryKind::Torus { major_radius, minor_radius } => {
+                        rows.push(("主/管半径".into(), format!("{} / {}", show_eval(major_radius, &params), show_eval(minor_radius, &params))));
+                    }
+                    GeometryKind::Extrude2D { height, .. } => {
+                        rows.push(("2D 拉伸高度".into(), show_eval(height, &params)));
+                    }
+                    GeometryKind::Mirror { axis, offset, source } => {
+                        rows.push(("镜像平面".into(), format!("{} @ {}", axis.label(), show_eval(offset, &params))));
+                        rows.push(("源对象".into(), source.name.clone()));
                     }
                     GeometryKind::Imported { source, triangles } => {
                         rows.push(("来源".into(), source.clone()));
@@ -1608,6 +1625,7 @@ impl WorkbenchApp {
         if let Some(mode) = next_fin {
             self.action_set_finalization(mode);
         }
+        self.ui_two_point_measurement_card(ui, pal);
         ui.add_space(4.0);
         if ui.button("生成网格").clicked() {
             self.do_generate_mesh();
@@ -1668,6 +1686,12 @@ impl WorkbenchApp {
                 GeometryKind::Sphere { radius } => {
                     changed |= expr_field(ui, pal, "半径 radius", "g_r", radius, &params, None, "m", 1000.0, "mm");
                     ui.label(RichText::new("球体中心位于“位置”处。").size(11.5).color(pal.text_faint));
+                }
+                kind @ (GeometryKind::Cone { .. }
+                | GeometryKind::Torus { .. }
+                | GeometryKind::Extrude2D { .. }
+                | GeometryKind::Mirror { .. }) => {
+                    changed |= Self::ui_advanced_geometry_fields(ui, pal, kind, &params);
                 }
                 GeometryKind::Imported { source, triangles } => {
                     ui.label(RichText::new(format!("来源文件: {source}")).size(12.0).color(pal.text));
@@ -2020,6 +2044,9 @@ impl WorkbenchApp {
             if pill_button(ui, pal, "线性屈曲", self.project.study.kind == StudyKind::LinearBuckling, true).clicked() {
                 new_kind = Some(StudyKind::LinearBuckling);
             }
+            if pill_button(ui, pal, "拓扑优化", self.project.study.kind == StudyKind::TopologyOptimization, true).clicked() {
+                new_kind = Some(StudyKind::TopologyOptimization);
+            }
         });
         if let Some(k) = new_kind {
             if self.project.study.kind != k {
@@ -2106,6 +2133,8 @@ impl WorkbenchApp {
                     ui.label(RichText::new("⚠ 线性屈曲分析仅适用于结构力学类物理场（固体力学 / 热应力 / 电热力）。").size(11.5).color(pal.error));
                 }
             });
+        } else if self.project.study.kind == StudyKind::TopologyOptimization {
+            self.ui_topology_study_card(ui, pal);
         } else if self.project.study.kind == StudyKind::Transient {
             let params_snap = self.params.clone();
             let is_fluid = self.project.physics.kind.uses_fluid();
@@ -2176,8 +2205,9 @@ impl WorkbenchApp {
             hint_card(ui, pal, "稳态求解：在当前参数下执行一次有限元求解。若修改了参数、材料或边界条件，请重新点击“计算”。");
         }
 
-        section_title(ui, pal, "内置求解器（CSR + CG）");
+        section_title(ui, pal, "内置求解器（CG / 稀疏直接 LDLᵀ）");
         card(ui, pal, |ui| {
+            self.ui_linear_solver_selector(ui, pal);
             expr_field(ui, pal, "收敛容差", "study_tol", &mut self.project.study.tolerance, &self.params.clone(), None, "", 1.0, "");
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());

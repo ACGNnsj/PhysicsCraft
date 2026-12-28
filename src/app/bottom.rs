@@ -382,7 +382,9 @@ impl WorkbenchApp {
             .y_axis_label(y_label)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ui_cutline_column(
+        &mut self,
         ui: &mut egui::Ui,
         pal: &Palette,
         cut: &crate::results::CutLineResult,
@@ -391,9 +393,17 @@ impl WorkbenchApp {
         unit: &str,
         plot_h: f32,
     ) {
+        let multi_cases = self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false);
+        let mut export_svg_clicked = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new("1D 剖线图").size(12.5).strong().color(pal.text));
             badge(ui, pal, &format!("{field_name} {field_symbol} [{unit}]"), pal.accent);
+            if multi_cases {
+                ui.checkbox(&mut self.cutline_overlay_multi, "多工况叠加");
+            }
+            if !cut.points.is_empty() && ui.small_button("导出 SVG").clicked() {
+                export_svg_clicked = true;
+            }
         });
         ui.add_space(2.0);
         if cut.points.is_empty() {
@@ -409,8 +419,44 @@ impl WorkbenchApp {
             );
             return;
         }
-        let pts = cut.points.clone();
-        let accent = pal.accent;
+        let mut overlay_series: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
+        if self.cutline_overlay_multi && multi_cases {
+            if let Some(sol) = &self.solution {
+                let step = (sol.cases.len() / 6).max(1);
+                for (ci, case) in sol.cases.iter().enumerate() {
+                    if ci % step == 0 || ci + 1 == sol.cases.len() {
+                        let c = crate::results::compute_cut_line(
+                            &self.project.results.cut_line,
+                            &self.params,
+                            Some(case.mesh.as_ref()),
+                            Some(&case.result.values),
+                        );
+                        if !c.points.is_empty() {
+                            overlay_series.push((case.case_label.clone(), c.points));
+                        }
+                    }
+                }
+            }
+        }
+        if overlay_series.is_empty() {
+            overlay_series.push((format!("剖线 {field_symbol}"), cut.points.clone()));
+        }
+        if export_svg_clicked {
+            self.action_export_cutline_svg(&overlay_series, "弧长 s [m]", &format!("{field_symbol} [{unit}]"));
+        }
+        let peak_pt = cut
+            .points
+            .iter()
+            .copied()
+            .max_by(|a, b| a[1].partial_cmp(&b[1]).unwrap_or(std::cmp::Ordering::Equal));
+        let palette_colors = [
+            pal.accent,
+            pal.highlight,
+            pal.success,
+            pal.warning,
+            egui::Color32::from_rgb(124, 58, 237),
+            egui::Color32::from_rgb(8, 145, 178),
+        ];
         Self::styled_1d_plot(
             "cutline_plot",
             plot_h,
@@ -419,7 +465,13 @@ impl WorkbenchApp {
             format!("{field_symbol} [{unit}]"),
         )
         .show(ui, |plot_ui| {
-            plot_ui.line(Line::new(format!("剖线 {field_symbol}"), pts).color(accent).width(2.2));
+            for (si, (name, pts)) in overlay_series.iter().enumerate() {
+                let color = palette_colors[si % palette_colors.len()];
+                plot_ui.line(Line::new(name.clone(), pts.clone()).color(color).width(2.2));
+            }
+            if let Some(pk) = peak_pt {
+                plot_ui.points(Points::new("峰值", vec![pk]).radius(4.0).color(pal.error));
+            }
         });
         let summary = if let (Some(mn), Some(mx)) = (cut.min, cut.max) {
             format!("长度 {} m · 采样 {} 点 · 范围 {} … {} {}", fmt_smart(cut.length), cut.points.len(), fmt_smart(mn), fmt_smart(mx), unit)
@@ -580,7 +632,7 @@ impl WorkbenchApp {
             .show(ui, |ui| {
                 let plot_h = (ui.available_height() - 50.0).max(80.0);
                 ui.columns(2, |cols| {
-                    Self::ui_cutline_column(&mut cols[0], &pal, &cut, &field_name, &field_symbol, &unit, plot_h);
+                    self.ui_cutline_column(&mut cols[0], &pal, &cut, &field_name, &field_symbol, &unit, plot_h);
                     self.ui_sweep_column(&mut cols[1], &pal, is_transient, series_pts, &series_name, &series_unit, plot_h);
                 });
             });

@@ -1,0 +1,311 @@
+//! Native VTK XML UnstructuredGrid (`.vtu`) and ParaView Collection (`.pvd`)
+//! exporter for internal FEM solutions.
+
+use crate::fem::CaseSolution;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn append_scalar_array(buf: &mut String, name: &str, values: &[f64]) {
+    let _ = writeln!(
+        buf,
+        "        <DataArray type=\"Float64\" Name=\"{}\" NumberOfComponents=\"1\" format=\"ascii\">",
+        xml_escape(name)
+    );
+    buf.push_str("          ");
+    for (i, &v) in values.iter().enumerate() {
+        if i > 0 {
+            buf.push(if i % 8 == 0 { '\n' } else { ' ' });
+            if i % 8 == 0 {
+                buf.push_str("          ");
+            }
+        }
+        let val = if v.is_finite() { v } else { 0.0 };
+        let _ = write!(buf, "{val:.8e}");
+    }
+    buf.push_str("\n        </DataArray>\n");
+}
+
+fn append_vector_array(buf: &mut String, name: &str, vectors: &[[f64; 3]]) {
+    let _ = writeln!(
+        buf,
+        "        <DataArray type=\"Float64\" Name=\"{}\" NumberOfComponents=\"3\" format=\"ascii\">",
+        xml_escape(name)
+    );
+    for v in vectors {
+        let x = if v[0].is_finite() { v[0] } else { 0.0 };
+        let y = if v[1].is_finite() { v[1] } else { 0.0 };
+        let z = if v[2].is_finite() { v[2] } else { 0.0 };
+        let _ = writeln!(buf, "          {x:.8e} {y:.8e} {z:.8e}");
+    }
+    buf.push_str("        </DataArray>\n");
+}
+
+/// Build the ASCII XML `.vtu` payload for a single solved case.
+pub fn build_case_vtu_string(case: &CaseSolution) -> Result<String, String> {
+    let mesh = &case.mesh;
+    let n_pts = mesh.nodes.len();
+    let n_cells = mesh.tets.len();
+    if n_pts == 0 || n_cells == 0 {
+        return Err("网格为空，无法导出 VTU 文件".to_owned());
+    }
+    let res = &case.result;
+    if res.values.len() != n_pts {
+        return Err(format!(
+            "结果节点数 ({}) 与网格节点数 ({}) 不一致，无法导出 VTU",
+            res.values.len(),
+            n_pts
+        ));
+    }
+
+    let mut out = String::with_capacity(n_pts * 64 + n_cells * 48);
+    out.push_str("<?xml version=\"1.0\"?>\n");
+    out.push_str("<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n");
+    out.push_str("  <UnstructuredGrid>\n");
+    let _ = writeln!(
+        out,
+        "    <Piece NumberOfPoints=\"{n_pts}\" NumberOfCells=\"{n_cells}\">"
+    );
+
+    // PointData
+    let primary_name = if res.field.trim().is_empty() {
+        "Primary"
+    } else {
+        res.field.as_str()
+    };
+    let _ = writeln!(
+        out,
+        "      <PointData Scalars=\"{}\">",
+        xml_escape(primary_name)
+    );
+    append_scalar_array(&mut out, primary_name, &res.values);
+
+    if let Some(sec) = &res.secondary_values {
+        if sec.len() == n_pts {
+            append_scalar_array(&mut out, "ElectricPotential", sec);
+        }
+    }
+    if let Some(temp) = &res.temperature {
+        if temp.len() == n_pts {
+            append_scalar_array(&mut out, "Temperature", temp);
+        }
+    }
+    if let Some(disp) = &res.displacement {
+        if disp.len() == n_pts {
+            append_vector_array(&mut out, "Displacement", disp);
+        }
+    }
+    if let Some(disp_im) = &res.displacement_imag {
+        if disp_im.len() == n_pts {
+            append_vector_array(&mut out, "DisplacementImag", disp_im);
+        }
+    }
+    if let Some(vm) = &res.von_mises {
+        if vm.len() == n_pts {
+            append_scalar_array(&mut out, "VonMisesStress", vm);
+        }
+    }
+    if let Some(ep) = &res.plastic_strain {
+        if ep.len() == n_pts {
+            append_scalar_array(&mut out, "PlasticStrain", ep);
+        }
+    }
+    if let Some(rho) = &res.topology_density {
+        if rho.len() == n_pts {
+            append_scalar_array(&mut out, "TopologyDensity", rho);
+        }
+    }
+    if let Some(vel) = &res.velocity {
+        if vel.len() == n_pts {
+            append_vector_array(&mut out, "Velocity", vel);
+        }
+    }
+    if let Some(p) = &res.pressure {
+        if p.len() == n_pts {
+            append_scalar_array(&mut out, "Pressure", p);
+        }
+    }
+    out.push_str("      </PointData>\n");
+
+    // CellData: domain id per tetrahedron
+    out.push_str("      <CellData Scalars=\"DomainId\">\n");
+    out.push_str("        <DataArray type=\"Int32\" Name=\"DomainId\" format=\"ascii\">\n");
+    out.push_str("          ");
+    for (i, &dom) in mesh.tet_domain.iter().enumerate() {
+        if i > 0 {
+            out.push(if i % 16 == 0 { '\n' } else { ' ' });
+            if i % 16 == 0 {
+                out.push_str("          ");
+            }
+        }
+        let _ = write!(out, "{dom}");
+    }
+    out.push_str("\n        </DataArray>\n");
+    out.push_str("      </CellData>\n");
+
+    // Points
+    out.push_str("      <Points>\n");
+    out.push_str("        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">\n");
+    for p in &mesh.nodes {
+        let _ = writeln!(out, "          {:.8e} {:.8e} {:.8e}", p[0], p[1], p[2]);
+    }
+    out.push_str("        </DataArray>\n");
+    out.push_str("      </Points>\n");
+
+    // Cells (VTK_TETRA = 10)
+    out.push_str("      <Cells>\n");
+    out.push_str("        <DataArray type=\"Int32\" Name=\"connectivity\" format=\"ascii\">\n");
+    for tet in &mesh.tets {
+        let _ = writeln!(out, "          {} {} {} {}", tet[0], tet[1], tet[2], tet[3]);
+    }
+    out.push_str("        </DataArray>\n");
+    out.push_str("        <DataArray type=\"Int32\" Name=\"offsets\" format=\"ascii\">\n");
+    out.push_str("          ");
+    for i in 0..n_cells {
+        if i > 0 {
+            out.push(if i % 16 == 0 { '\n' } else { ' ' });
+            if i % 16 == 0 {
+                out.push_str("          ");
+            }
+        }
+        let _ = write!(out, "{}", (i + 1) * 4);
+    }
+    out.push_str("\n        </DataArray>\n");
+    out.push_str("        <DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">\n");
+    out.push_str("          ");
+    for i in 0..n_cells {
+        if i > 0 {
+            out.push(if i % 24 == 0 { '\n' } else { ' ' });
+            if i % 24 == 0 {
+                out.push_str("          ");
+            }
+        }
+        out.push_str("10");
+    }
+    out.push_str("\n        </DataArray>\n");
+    out.push_str("      </Cells>\n");
+
+    out.push_str("    </Piece>\n");
+    out.push_str("  </UnstructuredGrid>\n");
+    out.push_str("</VTKFile>\n");
+    Ok(out)
+}
+
+/// Export a single solved case to a `.vtu` file.
+pub fn export_case_vtu(path: &Path, case: &CaseSolution) -> Result<(), String> {
+    let xml = build_case_vtu_string(case)?;
+    std::fs::write(path, xml).map_err(|e| format!("写入 VTU 文件失败 ({}): {e}", path.display()))
+}
+
+/// Export a multi-case solution (transient, parametric sweep, modal, frequency, buckling)
+/// as a `.pvd` ParaView collection plus per-case `.vtu` files in `dir`.
+pub fn export_solution_pvd(
+    dir: &Path,
+    stem: &str,
+    cases: &[Arc<CaseSolution>],
+) -> Result<PathBuf, String> {
+    if cases.is_empty() {
+        return Err("没有可导出的求解工况".to_owned());
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("创建导出目录失败 ({}): {e}", dir.display()))?;
+    let safe_stem: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let safe_stem = if safe_stem.is_empty() {
+        "solution".to_owned()
+    } else {
+        safe_stem
+    };
+
+    let mut pvd = String::new();
+    pvd.push_str("<?xml version=\"1.0\"?>\n");
+    pvd.push_str("<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n");
+    pvd.push_str("  <Collection>\n");
+    for (idx, case) in cases.iter().enumerate() {
+        let vtu_name = format!("{safe_stem}_{idx:04}.vtu");
+        let vtu_path = dir.join(&vtu_name);
+        export_case_vtu(&vtu_path, case)?;
+        let ts = case
+            .param_value
+            .or(case.result.frequency_hz)
+            .or(case.result.eigenfrequency_hz)
+            .or(case.result.buckling_factor)
+            .unwrap_or(idx as f64);
+        let _ = writeln!(
+            pvd,
+            "    <DataSet timestep=\"{ts:.8e}\" group=\"\" part=\"0\" file=\"{}\"/>",
+            xml_escape(&vtu_name)
+        );
+    }
+    pvd.push_str("  </Collection>\n");
+    pvd.push_str("</VTKFile>\n");
+
+    let pvd_path = dir.join(format!("{safe_stem}.pvd"));
+    std::fs::write(&pvd_path, pvd)
+        .map_err(|e| format!("写入 PVD 索引文件失败 ({}): {e}", pvd_path.display()))?;
+    Ok(pvd_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fem::{run_study, SolverMsg};
+    use crate::model::{MeshPreset, Project};
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    #[test]
+    fn vtu_and_pvd_export_roundtrip_and_vtu_reader_compatibility() {
+        let mut p = Project::demo();
+        p.mesh.preset = MeshPreset::Coarser;
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_study(p, tx, Arc::new(AtomicBool::new(false)));
+        let mut cases = Vec::new();
+        for msg in rx {
+            if let SolverMsg::CaseDone { solution, .. } = msg {
+                cases.push(solution);
+            } else if let SolverMsg::Failed { message } = msg {
+                panic!("demo study failed: {message}");
+            }
+        }
+        assert_eq!(cases.len(), 1);
+        let case = &cases[0];
+
+        let dir = std::env::temp_dir().join(format!("pc_vtu_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let vtu_path = dir.join("case_0.vtu");
+        export_case_vtu(&vtu_path, case).unwrap();
+        let xml = std::fs::read_to_string(&vtu_path).unwrap();
+        assert!(xml.contains("<VTKFile type=\"UnstructuredGrid\""));
+        assert!(xml.contains("Name=\"types\""));
+        assert!(xml.contains("10"));
+
+        let n_nodes = case.mesh.nodes.len();
+        let read_back = crate::sif::read_vtu_scalar(&vtu_path, &case.result.field, n_nodes)
+            .or_else(|_| crate::sif::read_vtu_scalar(&vtu_path, "Temperature", n_nodes))
+            .unwrap();
+        assert_eq!(read_back.len(), case.result.values.len());
+        let max_err = read_back
+            .iter()
+            .zip(case.result.values.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_err < 1e-4, "VTU round-trip mismatch: {max_err}");
+
+        let pvd_path = export_solution_pvd(&dir, "series", &cases).unwrap();
+        let pvd_xml = std::fs::read_to_string(&pvd_path).unwrap();
+        assert!(pvd_xml.contains("<VTKFile type=\"Collection\""));
+        assert!(pvd_xml.contains("series_0000.vtu"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

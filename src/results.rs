@@ -1962,6 +1962,14 @@ pub fn compute_plot_nodal_values(
             }
             Err("当前工况无等效塑性应变场（需在材料中设置屈服应力 σ_y > 0 并使用内置求解器）".to_owned())
         }
+        PlotQuantity::TopologyDensity => {
+            if let Some(rho) = &case.result.topology_density {
+                if rho.len() == mesh.nodes.len() {
+                    return Ok((rho.as_ref().clone(), "拓扑密度 ρ".to_owned(), "1".to_owned()));
+                }
+            }
+            Err("当前工况无拓扑密度场（仅「拓扑优化」研究包含）".to_owned())
+        }
         PlotQuantity::DisplacementX | PlotQuantity::DisplacementY | PlotQuantity::DisplacementZ => {
             let (axis, lbl) = match qty {
                 PlotQuantity::DisplacementX => (0usize, "位移 u_x"),
