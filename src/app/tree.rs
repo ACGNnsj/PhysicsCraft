@@ -3,7 +3,7 @@
 use super::widgets::{draw_icon, icon_hue, panel_header, with_alpha, Icon};
 use super::*;
 use crate::geometry::Shape;
-use crate::model::GeometryKind;
+use crate::model::{DatasetKind, GeometryKind, PlotGroupKind};
 use crate::theme::Palette;
 
 struct RowOut {
@@ -748,6 +748,124 @@ impl WorkbenchApp {
             self.select_node(Selection::Results(ResultView::Surface), RibbonTab::Results);
         }
         if res_open {
+            // 数据集子分支
+            let ds_open = is_expanded(&self.expanded, "results_datasets");
+            let ds_count = format!("{}", self.project.results.datasets.len());
+            let ds_out = tree_row(
+                ui,
+                pal,
+                1,
+                Icon::Library,
+                pal.cat_purple,
+                "数据集",
+                false,
+                Some(ds_open),
+                Some((&ds_count, pal.text_muted)),
+                None,
+            );
+            if ds_out.arrow_clicked {
+                toggle_set(&mut self.expanded, "results_datasets");
+            } else if ds_out.clicked {
+                self.expanded.insert("results_datasets".into());
+                if !self.project.results.datasets.is_empty() {
+                    self.select_node(Selection::Results(ResultView::Dataset(0)), RibbonTab::Results);
+                }
+            }
+            if ds_open {
+                let items: Vec<(usize, String, &'static str, Icon)> = self
+                    .project
+                    .results
+                    .datasets
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ds)| {
+                        let icon = match ds.kind {
+                            DatasetKind::Solution { .. } => Icon::Results,
+                            DatasetKind::CutPlane { .. } => Icon::Slice,
+                            DatasetKind::CutLine3D { .. } => Icon::Curve,
+                            DatasetKind::CutPoint3D { .. } => Icon::Probe,
+                        };
+                        (i, ds.name.clone(), ds.kind_badge(), icon)
+                    })
+                    .collect();
+                for (i, name, badge_lbl, icon) in items {
+                    let out = tree_row(
+                        ui,
+                        pal,
+                        2,
+                        icon,
+                        pal.cat_purple,
+                        &name,
+                        current_view == Some(ResultView::Dataset(i)),
+                        None,
+                        Some((badge_lbl, pal.text_muted)),
+                        None,
+                    );
+                    if out.clicked {
+                        self.select_node(Selection::Results(ResultView::Dataset(i)), RibbonTab::Results);
+                    }
+                }
+            }
+
+            // 绘图组子分支
+            let pg_open = is_expanded(&self.expanded, "results_plots");
+            let pg_count = format!("{}", self.project.results.plot_groups.len());
+            let pg_out = tree_row(
+                ui,
+                pal,
+                1,
+                Icon::Surface,
+                pal.cat_purple,
+                "绘图组",
+                false,
+                Some(pg_open),
+                Some((&pg_count, pal.text_muted)),
+                None,
+            );
+            if pg_out.arrow_clicked {
+                toggle_set(&mut self.expanded, "results_plots");
+            } else if pg_out.clicked {
+                self.expanded.insert("results_plots".into());
+                if !self.project.results.plot_groups.is_empty() {
+                    self.select_node(Selection::Results(ResultView::PlotGroup(0)), RibbonTab::Results);
+                }
+            }
+            if pg_open {
+                let items: Vec<(usize, String, String, Icon)> = self
+                    .project
+                    .results
+                    .plot_groups
+                    .iter()
+                    .enumerate()
+                    .map(|(i, pg)| {
+                        let icon = match pg.kind {
+                            PlotGroupKind::Surface3D { .. } => Icon::Surface,
+                            PlotGroupKind::Slice3D { .. } => Icon::Slice,
+                            PlotGroupKind::LineGraph1D => Icon::Curve,
+                            PlotGroupKind::PointEval => Icon::Probe,
+                        };
+                        (i, pg.name.clone(), pg.dataset_id.clone(), icon)
+                    })
+                    .collect();
+                for (i, name, ds_id, icon) in items {
+                    let out = tree_row(
+                        ui,
+                        pal,
+                        2,
+                        icon,
+                        pal.cat_purple,
+                        &name,
+                        current_view == Some(ResultView::PlotGroup(i)),
+                        None,
+                        Some((&ds_id, pal.text_muted)),
+                        None,
+                    );
+                    if out.clicked {
+                        self.select_node(Selection::Results(ResultView::PlotGroup(i)), RibbonTab::Results);
+                    }
+                }
+            }
+
             let rows = [
                 (ResultView::Surface, Icon::Surface, "3D 表面云图"),
                 (ResultView::Slice, Icon::Slice, "剖切面云图"),
@@ -833,6 +951,12 @@ impl WorkbenchApp {
         for c in &self.project.coord_systems {
             entries.push((c.name.clone(), Icon::Layout, pal.cat_blue, Selection::CoordSystems, RibbonTab::Definitions, Some("csys"), None));
         }
+        for (i, ds) in self.project.results.datasets.iter().enumerate() {
+            entries.push((ds.name.clone(), Icon::Library, pal.cat_purple, Selection::Results(ResultView::Dataset(i)), RibbonTab::Results, Some("results_datasets"), Some(ds.id.clone())));
+        }
+        for (i, pg) in self.project.results.plot_groups.iter().enumerate() {
+            entries.push((pg.name.clone(), Icon::Surface, pal.cat_purple, Selection::Results(ResultView::PlotGroup(i)), RibbonTab::Results, Some("results_plots"), Some(pg.dataset_id.clone())));
+        }
         let matches: Vec<&Entry> = entries
             .iter()
             .filter(|e| e.0.to_lowercase().contains(&needle))
@@ -867,14 +991,63 @@ impl WorkbenchApp {
                 self.selected_domain = Some(i);
             }
             Selection::Results(ResultView::Surface) => {
+                let target = self
+                    .project
+                    .results
+                    .plot_groups
+                    .iter()
+                    .find(|p| p.id == "pg1" && matches!(p.kind, PlotGroupKind::Surface3D { .. }))
+                    .or_else(|| {
+                        self.project
+                            .results
+                            .plot_groups
+                            .iter()
+                            .find(|p| matches!(p.kind, PlotGroupKind::Surface3D { .. }))
+                    })
+                    .map(|p| p.id.clone());
+                if let Some(id) = target {
+                    self.activate_plot_group(&id);
+                } else {
+                    self.project.results.active_plot_group = None;
+                    self.invalidate_results();
+                }
                 self.project.results.mode = DisplayMode::SurfaceContour;
-                self.invalidate_results();
             }
             Selection::Results(ResultView::Slice) => {
+                let target = self
+                    .project
+                    .results
+                    .plot_groups
+                    .iter()
+                    .find(|p| p.id == "pg2" && matches!(p.kind, PlotGroupKind::Slice3D { .. }))
+                    .or_else(|| {
+                        self.project
+                            .results
+                            .plot_groups
+                            .iter()
+                            .find(|p| matches!(p.kind, PlotGroupKind::Slice3D { .. }))
+                    })
+                    .map(|p| p.id.clone());
+                if let Some(id) = target {
+                    self.activate_plot_group(&id);
+                } else {
+                    self.project.results.active_plot_group = None;
+                    self.invalidate_results();
+                }
                 self.project.results.mode = DisplayMode::SliceContour;
                 self.project.results.clip_enabled = true;
                 self.project.results.clip_show_slice = true;
+            }
+            Selection::Results(ResultView::CutLine | ResultView::Probes) => {
                 self.invalidate_results();
+            }
+            Selection::Results(ResultView::Dataset(_)) => {
+                self.invalidate_results();
+            }
+            Selection::Results(ResultView::PlotGroup(i)) => {
+                if let Some(pg) = self.project.results.plot_groups.get(i).cloned() {
+                    self.activate_plot_group(&pg.id);
+                }
             }
             _ => {}
         }

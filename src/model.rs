@@ -766,7 +766,7 @@ impl ClipAxis {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ProbeDef {
     pub name: String,
     pub x: String,
@@ -774,11 +774,80 @@ pub struct ProbeDef {
     pub z: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct CutLineDef {
     pub start: [String; 3],
     pub end: [String; 3],
     pub samples: u32,
+}
+
+/// Decoupled post-processing dataset definition (COMSOL 结果 › 数据集).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum DatasetKind {
+    Solution { case_index: usize },
+    CutPlane { source: String, axis: ClipAxis, offset: f32 },
+    CutLine3D { source: String, cut_line: CutLineDef },
+    CutPoint3D { source: String, probes: Vec<ProbeDef> },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DatasetDef {
+    pub id: String,
+    pub name: String,
+    pub kind: DatasetKind,
+}
+
+impl DatasetDef {
+    pub fn kind_badge(&self) -> &'static str {
+        match self.kind {
+            DatasetKind::Solution { .. } => "解",
+            DatasetKind::CutPlane { .. } => "截平面",
+            DatasetKind::CutLine3D { .. } => "截线",
+            DatasetKind::CutPoint3D { .. } => "截点",
+        }
+    }
+
+    pub fn source_id(&self) -> Option<&str> {
+        match &self.kind {
+            DatasetKind::Solution { .. } => None,
+            DatasetKind::CutPlane { source, .. }
+            | DatasetKind::CutLine3D { source, .. }
+            | DatasetKind::CutPoint3D { source, .. } => Some(source.as_str()),
+        }
+    }
+}
+
+/// Decoupled plot group bound to a dataset by id (COMSOL 结果 › 绘图组).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum PlotGroupKind {
+    Surface3D { colormap: ColormapKind, colorbar: bool },
+    Slice3D { colormap: ColormapKind, colorbar: bool },
+    LineGraph1D,
+    PointEval,
+}
+
+impl PlotGroupKind {
+    pub fn accepts_dataset(&self, ds: &DatasetKind) -> bool {
+        matches!(
+            (self, ds),
+            (PlotGroupKind::Surface3D { .. }, DatasetKind::Solution { .. })
+                | (PlotGroupKind::Slice3D { .. }, DatasetKind::CutPlane { .. })
+                | (PlotGroupKind::LineGraph1D, DatasetKind::CutLine3D { .. })
+                | (PlotGroupKind::PointEval, DatasetKind::CutPoint3D { .. })
+        )
+    }
+
+    pub fn is_3d(&self) -> bool {
+        matches!(self, PlotGroupKind::Surface3D { .. } | PlotGroupKind::Slice3D { .. })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PlotGroupDef {
+    pub id: String,
+    pub name: String,
+    pub dataset_id: String,
+    pub kind: PlotGroupKind,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -795,6 +864,300 @@ pub struct ResultsConfig {
     pub cut_line: CutLineDef,
     #[serde(default)]
     pub active_case: usize,
+    #[serde(default)]
+    pub datasets: Vec<DatasetDef>,
+    #[serde(default)]
+    pub plot_groups: Vec<PlotGroupDef>,
+    #[serde(default)]
+    pub active_plot_group: Option<String>,
+    #[serde(default)]
+    pub next_ds_seq: usize,
+    #[serde(default)]
+    pub next_pg_seq: usize,
+}
+
+impl ResultsConfig {
+    /// Populate default COMSOL-style datasets (`dset1`, `cpl1`, `cln1`, `cpt1`)
+    /// and plot groups (`pg1`..`pg4`) when missing (e.g. legacy JSON files).
+    pub fn ensure_defaults(&mut self) {
+        if self.datasets.is_empty() {
+            self.datasets = vec![
+                DatasetDef {
+                    id: "dset1".into(),
+                    name: "研究 1 / 解 1".into(),
+                    kind: DatasetKind::Solution { case_index: self.active_case },
+                },
+                DatasetDef {
+                    id: "cpl1".into(),
+                    name: "三维截平面 1".into(),
+                    kind: DatasetKind::CutPlane {
+                        source: "dset1".into(),
+                        axis: self.clip_axis,
+                        offset: self.clip_offset,
+                    },
+                },
+                DatasetDef {
+                    id: "cln1".into(),
+                    name: "三维截线 1".into(),
+                    kind: DatasetKind::CutLine3D {
+                        source: "dset1".into(),
+                        cut_line: self.cut_line.clone(),
+                    },
+                },
+                DatasetDef {
+                    id: "cpt1".into(),
+                    name: "三维截点 1".into(),
+                    kind: DatasetKind::CutPoint3D {
+                        source: "dset1".into(),
+                        probes: self.probes.clone(),
+                    },
+                },
+            ];
+        }
+        if self.plot_groups.is_empty() {
+            self.plot_groups = vec![
+                PlotGroupDef {
+                    id: "pg1".into(),
+                    name: "3D 表面云图".into(),
+                    dataset_id: "dset1".into(),
+                    kind: PlotGroupKind::Surface3D {
+                        colormap: self.colormap,
+                        colorbar: self.colorbar,
+                    },
+                },
+                PlotGroupDef {
+                    id: "pg2".into(),
+                    name: "剖切面云图".into(),
+                    dataset_id: "cpl1".into(),
+                    kind: PlotGroupKind::Slice3D {
+                        colormap: self.colormap,
+                        colorbar: self.colorbar,
+                    },
+                },
+                PlotGroupDef {
+                    id: "pg3".into(),
+                    name: "1D 剖线图".into(),
+                    dataset_id: "cln1".into(),
+                    kind: PlotGroupKind::LineGraph1D,
+                },
+                PlotGroupDef {
+                    id: "pg4".into(),
+                    name: "点探针求值".into(),
+                    dataset_id: "cpt1".into(),
+                    kind: PlotGroupKind::PointEval,
+                },
+            ];
+        }
+        if self.active_plot_group.is_none() {
+            self.active_plot_group = Some(match self.mode {
+                DisplayMode::SliceContour => "pg2".into(),
+                _ => "pg1".into(),
+            });
+        }
+        let max_ds = self
+            .datasets
+            .iter()
+            .filter_map(|d| trailing_number(&d.id))
+            .max()
+            .unwrap_or(1);
+        self.next_ds_seq = self.next_ds_seq.max(max_ds + 1);
+        let max_pg = self
+            .plot_groups
+            .iter()
+            .filter_map(|p| trailing_number(&p.id))
+            .max()
+            .unwrap_or(4);
+        self.next_pg_seq = self.next_pg_seq.max(max_pg + 1);
+    }
+
+    /// Return names of datasets and plot groups referencing `dataset_id`.
+    pub fn dataset_dependents(&self, dataset_id: &str) -> Vec<String> {
+        self.datasets
+            .iter()
+            .filter(|d| d.id != dataset_id && d.source_id() == Some(dataset_id))
+            .map(|d| format!("数据集“{}”", d.name))
+            .chain(
+                self.plot_groups
+                    .iter()
+                    .filter(|p| p.dataset_id == dataset_id)
+                    .map(|p| format!("绘图组“{}”", p.name)),
+            )
+            .collect()
+    }
+
+    /// Walk upstream dataset links (with cycle guard) to resolve the effective solution case index.
+    pub fn resolve_dataset_case_index(&self, dataset_id: &str) -> Option<usize> {
+        let mut cur = dataset_id;
+        let mut seen = std::collections::HashSet::new();
+        while seen.insert(cur) {
+            let ds = self.datasets.iter().find(|d| d.id == cur)?;
+            match &ds.kind {
+                DatasetKind::Solution { case_index } => return Some(*case_index),
+                _ => cur = ds.source_id()?,
+            }
+        }
+        None
+    }
+
+    /// Update only the legacy active case and the canonical `dset1` solution dataset.
+    pub fn set_legacy_case(&mut self, case_index: usize) {
+        self.active_case = case_index;
+        if let Some(ds) = self.datasets.iter_mut().find(|d| d.id == "dset1") {
+            if let DatasetKind::Solution { case_index: idx } = &mut ds.kind {
+                *idx = case_index;
+            }
+        }
+    }
+
+    /// Update colormap on the legacy field and only on the currently active 3D plot group.
+    pub fn set_active_colormap(&mut self, cm: ColormapKind) {
+        self.colormap = cm;
+        if let Some(pg) = self.active_3d_plot_group_mut() {
+            match &mut pg.kind {
+                PlotGroupKind::Surface3D { colormap, .. }
+                | PlotGroupKind::Slice3D { colormap, .. } => *colormap = cm,
+                _ => {}
+            }
+        }
+    }
+
+    /// Update colorbar visibility on the legacy field and only on the currently active 3D plot group.
+    pub fn set_active_colorbar(&mut self, show: bool) {
+        self.colorbar = show;
+        if let Some(pg) = self.active_3d_plot_group_mut() {
+            match &mut pg.kind {
+                PlotGroupKind::Surface3D { colorbar, .. }
+                | PlotGroupKind::Slice3D { colorbar, .. } => *colorbar = show,
+                _ => {}
+            }
+        }
+    }
+
+    /// Update clip axis on the legacy field and only on the active slice group's bound cut plane.
+    pub fn set_active_clip_axis(&mut self, axis: ClipAxis) {
+        self.clip_axis = axis;
+        if let Some(ds) = self.active_cut_plane_dataset_mut() {
+            if let DatasetKind::CutPlane { axis: a, .. } = &mut ds.kind {
+                *a = axis;
+            }
+        }
+    }
+
+    /// Update clip offset on the legacy field and only on the active slice group's bound cut plane.
+    pub fn set_active_clip_offset(&mut self, offset: f32) {
+        self.clip_offset = offset;
+        if let Some(ds) = self.active_cut_plane_dataset_mut() {
+            if let DatasetKind::CutPlane { offset: o, .. } = &mut ds.kind {
+                *o = offset;
+            }
+        }
+    }
+
+    fn active_3d_plot_group_mut(&mut self) -> Option<&mut PlotGroupDef> {
+        let target_id = self.active_plot_group.clone();
+        if let Some(id) = target_id {
+            if let Some(pos) = self.plot_groups.iter().position(|p| p.id == id && p.kind.is_3d()) {
+                return self.plot_groups.get_mut(pos);
+            }
+        }
+        let fallback_id = if self.mode == DisplayMode::SliceContour { "pg2" } else { "pg1" };
+        self.plot_groups.iter_mut().find(|p| p.id == fallback_id)
+    }
+
+    fn active_cut_plane_dataset_mut(&mut self) -> Option<&mut DatasetDef> {
+        let bound_id = self
+            .active_plot_group
+            .as_deref()
+            .and_then(|pg_id| self.plot_groups.iter().find(|p| p.id == pg_id))
+            .filter(|p| matches!(p.kind, PlotGroupKind::Slice3D { .. }))
+            .map(|p| p.dataset_id.clone());
+        if let Some(ds_id) = bound_id {
+            if let Some(pos) = self
+                .datasets
+                .iter()
+                .position(|d| d.id == ds_id && matches!(d.kind, DatasetKind::CutPlane { .. }))
+            {
+                return self.datasets.get_mut(pos);
+            }
+        }
+        self.datasets
+            .iter_mut()
+            .find(|d| d.id == "cpl1" && matches!(d.kind, DatasetKind::CutPlane { .. }))
+    }
+
+    /// Mirror a chosen plot group and its bound dataset into legacy viewport fields.
+    pub fn apply_plot_group(&mut self, plot_id: &str) {
+        self.ensure_defaults();
+        let Some(pg) = self.plot_groups.iter().find(|p| p.id == plot_id).cloned() else {
+            return;
+        };
+        self.active_plot_group = Some(pg.id.clone());
+        if let Some(case_idx) = self.resolve_dataset_case_index(&pg.dataset_id) {
+            self.active_case = case_idx;
+        }
+        let ds = self.datasets.iter().find(|d| d.id == pg.dataset_id).cloned();
+        match pg.kind {
+            PlotGroupKind::Surface3D { colormap, colorbar } => {
+                self.mode = DisplayMode::SurfaceContour;
+                self.colormap = colormap;
+                self.colorbar = colorbar;
+            }
+            PlotGroupKind::Slice3D { colormap, colorbar } => {
+                self.mode = DisplayMode::SliceContour;
+                self.colormap = colormap;
+                self.colorbar = colorbar;
+                self.clip_enabled = true;
+                self.clip_show_slice = true;
+                if let Some(DatasetDef { kind: DatasetKind::CutPlane { axis, offset, .. }, .. }) = ds {
+                    self.clip_axis = axis;
+                    self.clip_offset = offset;
+                }
+            }
+            PlotGroupKind::LineGraph1D => {
+                if let Some(DatasetDef { kind: DatasetKind::CutLine3D { cut_line, .. }, .. }) = ds {
+                    self.cut_line = cut_line;
+                }
+            }
+            PlotGroupKind::PointEval => {
+                if let Some(DatasetDef { kind: DatasetKind::CutPoint3D { probes, .. }, .. }) = ds {
+                    self.probes = probes;
+                }
+            }
+        }
+    }
+
+    pub fn next_dataset_id(&mut self, prefix: &str) -> String {
+        let mut n = self.next_ds_seq.max(2);
+        loop {
+            let cand = format!("{prefix}{n}");
+            n += 1;
+            if !self.datasets.iter().any(|d| d.id == cand) {
+                self.next_ds_seq = n;
+                return cand;
+            }
+        }
+    }
+
+    pub fn next_plot_group_id(&mut self) -> String {
+        let mut n = self.next_pg_seq.max(5);
+        loop {
+            let cand = format!("pg{n}");
+            n += 1;
+            if !self.plot_groups.iter().any(|p| p.id == cand) {
+                self.next_pg_seq = n;
+                return cand;
+            }
+        }
+    }
+}
+
+fn trailing_number(s: &str) -> Option<usize> {
+    let digits_start = s.rfind(|c: char| !c.is_ascii_digit()).map(|i| i + 1).unwrap_or(0);
+    if digits_start < s.len() {
+        s[digits_start..].parse().ok()
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -966,7 +1329,7 @@ impl Project {
     }
 
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let p: Project = serde_json::from_str(text).map_err(|e| format!("解析工程文件失败: {e}"))?;
+        let mut p: Project = serde_json::from_str(text).map_err(|e| format!("解析工程文件失败: {e}"))?;
         if p.format != PROJECT_FORMAT {
             return Err(format!(
                 "不是受支持的工程文件格式（format = {}）",
@@ -976,6 +1339,7 @@ impl Project {
         if p.materials.is_empty() {
             return Err("工程文件缺少材料定义".to_owned());
         }
+        p.results.ensure_defaults();
         Ok(p)
     }
 
@@ -1071,6 +1435,11 @@ impl Project {
                 probes: vec![Self::default_probe()],
                 cut_line: Self::default_cut_line(),
                 active_case: 0,
+                datasets: Vec::new(),
+                plot_groups: Vec::new(),
+                active_plot_group: None,
+                next_ds_seq: 0,
+                next_pg_seq: 0,
             },
             external: ExternalConfig {
                 command: String::new(),
@@ -1078,6 +1447,7 @@ impl Project {
             },
         };
         p.add_domain_defaults(0);
+        p.results.ensure_defaults();
         p
     }
 
@@ -1162,6 +1532,11 @@ impl Project {
                 probes: vec![Self::default_probe()],
                 cut_line: Self::default_cut_line(),
                 active_case: 0,
+                datasets: Vec::new(),
+                plot_groups: Vec::new(),
+                active_plot_group: None,
+                next_ds_seq: 0,
+                next_pg_seq: 0,
             },
             external: ExternalConfig {
                 command: String::new(),
@@ -1169,6 +1544,7 @@ impl Project {
             },
         };
         p.add_domain_defaults(0);
+        p.results.ensure_defaults();
         p
     }
 

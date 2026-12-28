@@ -296,7 +296,11 @@ impl WorkbenchApp {
             .map(|c| c.result.field.clone())
             .unwrap_or_else(|| self.project.physics.kind.field_symbol().to_owned());
         let sweep = self.sweep_plot.clone();
-        let sweep_param = self.project.study.sweep_parameter.clone();
+        let sweep_param = self
+            .solution
+            .as_ref()
+            .and_then(|s| s.sweep_parameter.clone())
+            .unwrap_or_else(|| self.project.study.sweep_parameter.clone());
         let sweep_label = if self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false) {
             format!("最大值随 {} 变化", sweep_param)
         } else {

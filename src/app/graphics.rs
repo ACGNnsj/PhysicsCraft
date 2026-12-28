@@ -612,7 +612,7 @@ impl WorkbenchApp {
                     let t = ((pos.x - track_left) / (track_right - track_left)).clamp(0.0, 1.0);
                     let offset = t * 2.0 - 1.0;
                     if (offset - self.project.results.clip_offset).abs() > 1e-4 {
-                        self.project.results.clip_offset = offset;
+                        self.project.results.set_active_clip_offset(offset);
                         self.invalidate_results();
                         ctx.request_repaint();
                     }
@@ -627,24 +627,27 @@ impl WorkbenchApp {
                 StrokeKind::Inside,
             );
             draw_icon(&painter, Pos2::new(slider_rect.left() + 17.0, track_y), 14.0, Icon::Slice, pal.accent);
+            let (disp_axis, disp_offset, disp_bbox) = self
+                .scene_cache
+                .clip_plane
+                .unwrap_or_else(|| (self.project.results.clip_axis, self.project.results.clip_offset, self.active_bbox()));
             painter.text(
                 Pos2::new(slider_rect.left() + 28.0, track_y),
                 Align2::LEFT_CENTER,
-                format!("{} 剖切", self.project.results.clip_axis.label()),
+                format!("{} 剖切", disp_axis.label()),
                 FontId::proportional(12.0),
                 pal.text,
             );
             painter.line_segment([Pos2::new(track_left, track_y), Pos2::new(track_right, track_y)], Stroke::new(3.0, pal.stroke_strong));
-            let t = (self.project.results.clip_offset + 1.0) * 0.5;
+            let t = (disp_offset + 1.0) * 0.5;
             let hx = track_left + t * (track_right - track_left);
             painter.line_segment([Pos2::new(track_left, track_y), Pos2::new(hx, track_y)], Stroke::new(3.0, pal.accent));
             painter.circle_filled(Pos2::new(hx, track_y), 7.5, pal.accent_text);
             painter.circle_stroke(Pos2::new(hx, track_y), 7.5, Stroke::new(2.5, pal.accent));
-            let coord_text = if let Some(case) = self.active_case() {
-                let bbox = case.mesh.bbox;
-                fmt_smart(slice_plane_coord(bbox, self.project.results.clip_axis, self.project.results.clip_offset) * 1000.0) + "mm"
+            let coord_text = if !disp_bbox.is_empty() {
+                fmt_smart(slice_plane_coord(disp_bbox, disp_axis, disp_offset) * 1000.0) + "mm"
             } else {
-                format!("{:+.0}%", self.project.results.clip_offset * 100.0)
+                format!("{:+.0}%", disp_offset * 100.0)
             };
             painter.text(
                 Pos2::new(slider_rect.right() - 10.0, track_y),

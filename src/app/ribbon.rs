@@ -623,28 +623,30 @@ impl WorkbenchApp {
                 self.active_ribbon = RibbonTab::Study;
             }
             RibbonAction::Display(mode) => {
-                self.project.results.mode = mode;
                 match mode {
-                    DisplayMode::SurfaceContour => self.selection = Selection::Results(ResultView::Surface),
-                    DisplayMode::SliceContour => {
-                        self.project.results.clip_enabled = true;
-                        self.project.results.clip_show_slice = true;
-                        self.selection = Selection::Results(ResultView::Slice);
+                    DisplayMode::SurfaceContour => {
+                        self.select_node(Selection::Results(ResultView::Surface), RibbonTab::Results);
                     }
-                    DisplayMode::Geometry => {}
+                    DisplayMode::SliceContour => {
+                        self.select_node(Selection::Results(ResultView::Slice), RibbonTab::Results);
+                    }
+                    DisplayMode::Geometry => {
+                        self.project.results.mode = DisplayMode::Geometry;
+                        self.active_ribbon = RibbonTab::Results;
+                        self.invalidate_results();
+                    }
                 }
-                self.active_ribbon = RibbonTab::Results;
                 if mode != DisplayMode::Geometry && self.solution.is_none() {
                     self.push_log(LogLevel::Warn, "当前尚无计算结果，视口仍显示几何。请先点击“计算”。");
                 }
-                self.invalidate_results();
             }
             RibbonAction::Colormap(kind) => {
-                self.project.results.colormap = kind;
+                self.project.results.set_active_colormap(kind);
                 self.invalidate_results();
             }
             RibbonAction::ToggleColorbar => {
-                self.project.results.colorbar = !self.project.results.colorbar;
+                let next = !self.project.results.colorbar;
+                self.project.results.set_active_colorbar(next);
                 self.invalidate_results();
             }
             RibbonAction::ExportCsv => self.action_export_csv(),
@@ -653,24 +655,10 @@ impl WorkbenchApp {
             RibbonAction::RunExternal => self.start_external_solve(ctx),
             RibbonAction::RunElmer => self.start_elmer_solve(ctx),
             RibbonAction::OpenResults(view) => {
-                self.selection = Selection::Results(view);
-                self.active_ribbon = RibbonTab::Results;
-                match view {
-                    ResultView::Surface => {
-                        self.project.results.mode = DisplayMode::SurfaceContour;
-                    }
-                    ResultView::Slice => {
-                        self.project.results.mode = DisplayMode::SliceContour;
-                        self.project.results.clip_enabled = true;
-                        self.project.results.clip_show_slice = true;
-                    }
-                    _ => {}
-                }
-                self.invalidate_results();
+                self.select_node(Selection::Results(view), RibbonTab::Results);
             }
             RibbonAction::OpenPlotsTab => {
-                self.selection = Selection::Results(ResultView::CutLine);
-                self.active_ribbon = RibbonTab::Results;
+                self.select_node(Selection::Results(ResultView::CutLine), RibbonTab::Results);
                 let target = self
                     .dock
                     .iter_all_tabs()
