@@ -1538,6 +1538,7 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
             return;
         };
         let max_iter = project.study.max_iterations.clamp(10, 50_000);
+        let mut ec_unconverged = false;
         let mut unconverged_steps: Vec<String> = Vec::new();
         let res = solve_transient_cases(
             &project,
@@ -1548,14 +1549,21 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
             |idx, total, sol| {
                 let conv_note = if sol.stats.converged {
                     ""
+                } else if idx == 0 {
+                    ec_unconverged = true;
+                    " [电学预求解未完全收敛]"
                 } else {
                     unconverged_steps.push(sol.case_label.clone());
                     " [未完全收敛]"
                 };
+                let step_prefix = if idx == 0 {
+                    format!("初始态（{}）", sol.case_label)
+                } else {
+                    let total_steps = total.saturating_sub(1);
+                    format!("时间步 {idx}/{total_steps}（{}）", sol.case_label)
+                };
                 let _ = tx.send(SolverMsg::Log(format!(
-                    "时间步 {}/{total}（{}）：范围 [{:.4}, {:.4}] {}{conv_note}",
-                    idx + 1,
-                    sol.case_label,
+                    "{step_prefix}：范围 [{:.4}, {:.4}] {}{conv_note}",
                     sol.result.min,
                     sol.result.max,
                     sol.result.unit
@@ -1576,6 +1584,11 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
         );
         match res {
             Ok(solved_cases) => {
+                if ec_unconverged {
+                    let _ = tx.send(SolverMsg::Log(
+                        "警告：瞬态焦耳热的稳态电学预求解未完全收敛，后续焦耳热源可能存在偏差。".to_owned(),
+                    ));
+                }
                 if !unconverged_steps.is_empty() {
                     let _ = tx.send(SolverMsg::Log(format!(
                         "警告：瞬态求解中共有 {} 个时间步未完全收敛（首个：{}），建议增大最大迭代次数或减小时间步长。",
