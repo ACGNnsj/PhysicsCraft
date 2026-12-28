@@ -510,6 +510,8 @@ pub(super) fn assemble_solid_p2_system(
             &explicit_bcs,
             &dom_e,
             3,
+            false,
+            params,
             &mut triplets,
             &mut coupled_edges,
         );

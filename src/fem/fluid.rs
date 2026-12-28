@@ -921,6 +921,8 @@ fn solve_cht_energy_step(
             &explicit_heat_bnds,
             &dom_k,
             1,
+            true,
+            params,
             &mut triplets,
             &mut coupled_edges,
         );

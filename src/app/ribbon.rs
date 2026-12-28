@@ -17,6 +17,7 @@ pub(super) enum RibbonAction {
     TemplateCht,
     ExportHtmlReport,
     GenerateMesh,
+    ImportMesh,
     Solve,
     Cancel,
     ResetView,
@@ -443,6 +444,7 @@ impl WorkbenchApp {
                 });
                 group(ui, pal, "操作", |ui| {
                     btn(ui, Icon::Mesh, "生成网格", !solving, true, false, "一键生成 3D 四面体网格并在视口显示线框", RibbonAction::GenerateMesh);
+                    btn(ui, Icon::Open, "导入网格", !solving, false, false, "导入外部 Gmsh (.msh) 或 STL (.stl) 3D 网格并自动分组边界面", RibbonAction::ImportMesh);
                     btn(ui, Icon::Wireframe, "线框", true, false, self.project.mesh.show_wireframe, "显示 / 隐藏线框叠加", RibbonAction::ToggleWireframe);
                     btn(ui, Icon::Info, "网格设置", true, false, false, "打开网格设置面板", RibbonAction::OpenMesh);
                 });
@@ -510,6 +512,7 @@ impl WorkbenchApp {
             RibbonAction::TemplatePoiseuille => self.action_load_template(Project::demo_poiseuille_channel(), "微流道层流 (Poiseuille)"),
             RibbonAction::TemplateCht => self.action_load_template(Project::demo_heatsink_cht(), "散热基板共轭传热 (CHT)"),
             RibbonAction::ExportHtmlReport => self.action_export_html_report(),
+            RibbonAction::ImportMesh => self.action_import_mesh(),
             RibbonAction::GenerateMesh => {
                 self.do_generate_mesh();
                 self.selection = Selection::Mesh;

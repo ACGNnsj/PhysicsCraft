@@ -391,6 +391,23 @@ impl MeshBuilder {
 
 /// Generate a 3D tetrahedral mesh for the project using the configured preset.
 pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result<Arc<MeshData>, String> {
+    let imported = project.mesh.imported_mesh_path.trim();
+    if !imported.is_empty() {
+        let mut mesh = crate::mesh_import::import_mesh_file(
+            std::path::Path::new(imported),
+            project.mesh.preset,
+            project.mesh.feature_angle_deg,
+        )?;
+        for (di, dom) in mesh.domains.iter_mut().enumerate() {
+            let mat_idx = project
+                .geometry
+                .get(di)
+                .map(|g| g.material)
+                .unwrap_or(0);
+            dom.material = if mat_idx < project.materials.len() { mat_idx } else { 0 };
+        }
+        return Ok(Arc::new(mesh));
+    }
     let start = Instant::now();
     let features = resolve_features(project, params)?;
     if features.is_empty() {
@@ -1610,6 +1627,8 @@ fn detect_identity_pairs(
                     source_boundaries,
                     destination_boundaries,
                     key,
+                    thermal_conductance: String::new(),
+                    contact_stiffness: String::new(),
                 });
                 next_id += 1;
             }

@@ -380,6 +380,7 @@ pub struct WorkbenchApp {
     pub solution: Option<SolutionData>,
     pub solving: bool,
     pub solve_is_external: bool,
+    pub solve_started_at: Option<Instant>,
     pub solver_rx: Option<Receiver<SolverMsg>>,
     pub cancel: Arc<AtomicBool>,
     pub live_convergence: Vec<ConvergencePoint>,
@@ -505,6 +506,7 @@ impl WorkbenchApp {
             solution: None,
             solving: false,
             solve_is_external: false,
+            solve_started_at: None,
             solver_rx: None,
             cancel: Arc::new(AtomicBool::new(false)),
             live_convergence: Vec::new(),
@@ -2282,8 +2284,8 @@ impl WorkbenchApp {
             self.push_log(LogLevel::Error, format!("无法求解：{err}"));
             return;
         }
-        if self.project.geometry.is_empty() {
-            self.push_log(LogLevel::Error, "无法求解：几何为空");
+        if self.project.geometry.is_empty() && self.project.mesh.imported_mesh_path.trim().is_empty() {
+            self.push_log(LogLevel::Error, "无法求解：几何为空且未导入外部网格");
             return;
         }
         self.solution = None;
@@ -2306,6 +2308,7 @@ impl WorkbenchApp {
         self.transient_playing = false;
         self.solving = true;
         self.solve_is_external = false;
+        self.solve_started_at = Some(Instant::now());
         self.cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         self.solver_rx = Some(rx);
@@ -2518,6 +2521,38 @@ impl WorkbenchApp {
             self.cancel.store(true, Ordering::Relaxed);
             self.push_log(LogLevel::Warn, "已请求取消求解…");
         }
+    }
+
+    pub fn action_import_mesh(&mut self) {
+        if self.solving {
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("导入外部 3D 网格 (.msh / .stl)")
+            .add_filter("3D 网格文件 (.msh, .stl)", &["msh", "stl"])
+            .pick_file()
+        else {
+            return;
+        };
+        let path_str = path.to_string_lossy().into_owned();
+        let prev = std::mem::replace(&mut self.project.mesh.imported_mesh_path, path_str.clone());
+        if self.do_generate_mesh() {
+            self.push_log(LogLevel::Success, format!("已导入外部网格: {path_str}"));
+        } else {
+            self.project.mesh.imported_mesh_path = prev;
+        }
+    }
+
+    pub fn action_clear_imported_mesh(&mut self) {
+        if self.solving || self.project.mesh.imported_mesh_path.is_empty() {
+            return;
+        }
+        self.project.mesh.imported_mesh_path.clear();
+        self.mesh = None;
+        self.mesh_stale = true;
+        self.solution = None;
+        self.invalidate_results();
+        self.push_log(LogLevel::Info, "已清除导入网格，恢复内置几何网格剖分。");
     }
 
     fn poll_solver(&mut self, ctx: &egui::Context) {
