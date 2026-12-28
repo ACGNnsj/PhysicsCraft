@@ -1357,13 +1357,12 @@ fn build_sif_with_plan(
     // spatially varying; otherwise use standard defaults when absent.
     let init_temp_clause = if resolved.uses_heat() {
         if matches!(options.time, ElmerTimeMode::Transient { .. }) {
-            format_scalar_sif_clause(
-                "Temperature",
-                &project.study.initial_temp,
-                params,
-                None,
-                "瞬态初始温度",
-            )?
+            let t0 = crate::expr::eval(&project.study.initial_temp, params)
+                .map_err(|e| format!("瞬态初始温度 '{}': {e}", project.study.initial_temp))?;
+            if !t0.is_finite() {
+                return Err(format!("瞬态初始温度必须为有限数值（当前 {t0}）"));
+            }
+            format!("  Temperature = Real {}\n", fmt_sif(t0))
         } else {
             match project
                 .physics
@@ -3180,6 +3179,15 @@ End
         };
         let trans_sif = build_sif_with_options(&p, &params, mesh.as_ref(), &trans_opts).unwrap();
         assert!(trans_sif.contains("Temperature = Real 315.500000000"), "transient SIF must use study.initial_temp");
+
+        // Scalar variable named `x` must be evaluated as a scalar parameter, not MATC coordinate tx(0).
+        p.study.initial_temp = "x".into();
+        assert!(build_sif_with_options(&p, &params, mesh.as_ref(), &trans_opts).is_err());
+        let mut params_with_x = params.clone();
+        params_with_x.insert("x".into(), 315.0);
+        let trans_sif_x = build_sif_with_options(&p, &params_with_x, mesh.as_ref(), &trans_opts).unwrap();
+        assert!(trans_sif_x.contains("Temperature = Real 315.000000000"));
+        assert!(!trans_sif_x.contains("Temperature = Variable Coordinate"));
 
         // Blank additional heat source in JouleHeating must be rejected like internal FEM.
         p.physics.heat.domain_sources = vec![crate::model::DomainCondition {

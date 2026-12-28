@@ -791,24 +791,7 @@ impl WorkbenchApp {
         ui.add_space(8.0);
         mono(ui, "边界条件", pal.text_muted);
         match kind {
-            PhysicsKind::HeatTransfer => {
-                for b in &self.project.physics.heat.boundaries {
-                    let txt = match b.kind {
-                        HeatBcKind::Temperature => format!("边界 {}: T = {}", b.boundary, val(&b.value, &self.params)),
-                        HeatBcKind::HeatFlux => format!("边界 {}: q_n = {}", b.boundary, val(&b.value, &self.params)),
-                        HeatBcKind::Convection => format!(
-                            "边界 {}: q_n = h (T∞ − T), h = {}, T∞ = {}",
-                            b.boundary,
-                            val(&b.h, &self.params),
-                            val(&b.t_inf, &self.params)
-                        ),
-                    };
-                    mono(ui, &format!("    {txt}"), pal.text);
-                }
-                if self.project.physics.heat.boundaries.is_empty() {
-                    mono(ui, "    （未显式设置，其余边界默认绝热）", pal.text_muted);
-                }
-            }
+            PhysicsKind::HeatTransfer => self.render_heat_bc_equations(ui, pal, "    "),
             PhysicsKind::Electrostatics => {
                 for b in &self.project.physics.electro.boundaries {
                     let txt = match b.kind {
@@ -822,49 +805,12 @@ impl WorkbenchApp {
                     mono(ui, "    （未显式设置，其余边界默认零电荷）", pal.text_muted);
                 }
             }
-            PhysicsKind::ElectricCurrents => {
-                for b in &self.project.physics.current.boundaries {
-                    let txt = match b.kind {
-                        CurrentBcKind::Ground => format!("边界 {}: V = 0（接地）", b.boundary),
-                        CurrentBcKind::Potential => format!("边界 {}: V = {}", b.boundary, val(&b.value, &self.params)),
-                        CurrentBcKind::NormalCurrentDensity => format!("边界 {}: J_n = {}", b.boundary, val(&b.value, &self.params)),
-                    };
-                    mono(ui, &format!("    {txt}"), pal.text);
-                }
-                if self.project.physics.current.boundaries.is_empty() {
-                    mono(ui, "    （未显式设置，其余边界默认电绝缘）", pal.text_muted);
-                }
-            }
+            PhysicsKind::ElectricCurrents => self.render_current_bc_equations(ui, pal, "    "),
             PhysicsKind::JouleHeating => {
                 mono(ui, "    [静电流场 ec]", pal.text_muted);
-                for b in &self.project.physics.current.boundaries {
-                    let txt = match b.kind {
-                        CurrentBcKind::Ground => format!("边界 {}: V = 0（接地）", b.boundary),
-                        CurrentBcKind::Potential => format!("边界 {}: V = {}", b.boundary, val(&b.value, &self.params)),
-                        CurrentBcKind::NormalCurrentDensity => format!("边界 {}: J_n = {}", b.boundary, val(&b.value, &self.params)),
-                    };
-                    mono(ui, &format!("      {txt}"), pal.text);
-                }
-                if self.project.physics.current.boundaries.is_empty() {
-                    mono(ui, "      （未显式设置，其余边界默认电绝缘）", pal.text_muted);
-                }
+                self.render_current_bc_equations(ui, pal, "      ");
                 mono(ui, "    [固体传热 ht]", pal.text_muted);
-                for b in &self.project.physics.heat.boundaries {
-                    let txt = match b.kind {
-                        HeatBcKind::Temperature => format!("边界 {}: T = {}", b.boundary, val(&b.value, &self.params)),
-                        HeatBcKind::HeatFlux => format!("边界 {}: q_n = {}", b.boundary, val(&b.value, &self.params)),
-                        HeatBcKind::Convection => format!(
-                            "边界 {}: q_n = h (T∞ − T), h = {}, T∞ = {}",
-                            b.boundary,
-                            val(&b.h, &self.params),
-                            val(&b.t_inf, &self.params)
-                        ),
-                    };
-                    mono(ui, &format!("      {txt}"), pal.text);
-                }
-                if self.project.physics.heat.boundaries.is_empty() {
-                    mono(ui, "      （未显式设置，其余边界默认绝热）", pal.text_muted);
-                }
+                self.render_heat_bc_equations(ui, pal, "      ");
             }
         }
         ui.add_space(8.0);
@@ -874,6 +820,55 @@ impl WorkbenchApp {
             PhysicsKind::Electrostatics => mono(ui, "    ε0 = 8.8541878e-12 F/m；εr —— 相对介电常数；ρ —— 体电荷密度 [C/m³]", pal.text_muted),
             PhysicsKind::ElectricCurrents => mono(ui, "    σ —— 材料电导率 [S/m]；Qj —— 体电流源 [A/m³]；J_n —— 向内法向电流密度 [A/m²]", pal.text_muted),
             PhysicsKind::JouleHeating => mono(ui, "    σ —— 电导率 [S/m]；k —— 导热系数 [W/(m·K)]；ρ·Cp —— 体积热容 [J/(m³·K)]；焦耳热源 Q_J = σ|∇V|²", pal.text_muted),
+        }
+    }
+
+    fn eq_mono(ui: &mut egui::Ui, text: &str, color: Color32) {
+        ui.add(
+            egui::Label::new(
+                RichText::new(text).font(egui::FontId::monospace(12.5)).color(color),
+            )
+            .wrap(),
+        );
+    }
+
+    fn eq_val(&self, expr: &str) -> String {
+        match crate::expr::eval(expr, &self.params) {
+            Ok(v) => format!("{expr}  (= {})", fmt_smart(v)),
+            Err(err) => format!("{expr}  (错误: {err})"),
+        }
+    }
+
+    fn render_heat_bc_equations(&self, ui: &mut egui::Ui, pal: &Palette, indent: &str) {
+        for b in &self.project.physics.heat.boundaries {
+            let txt = match b.kind {
+                HeatBcKind::Temperature => format!("边界 {}: T = {}", b.boundary, self.eq_val(&b.value)),
+                HeatBcKind::HeatFlux => format!("边界 {}: q_n = {}", b.boundary, self.eq_val(&b.value)),
+                HeatBcKind::Convection => format!(
+                    "边界 {}: q_n = h (T∞ − T), h = {}, T∞ = {}",
+                    b.boundary,
+                    self.eq_val(&b.h),
+                    self.eq_val(&b.t_inf)
+                ),
+            };
+            Self::eq_mono(ui, &format!("{indent}{txt}"), pal.text);
+        }
+        if self.project.physics.heat.boundaries.is_empty() {
+            Self::eq_mono(ui, &format!("{indent}（未显式设置，其余边界默认绝热）"), pal.text_muted);
+        }
+    }
+
+    fn render_current_bc_equations(&self, ui: &mut egui::Ui, pal: &Palette, indent: &str) {
+        for b in &self.project.physics.current.boundaries {
+            let txt = match b.kind {
+                CurrentBcKind::Ground => format!("边界 {}: V = 0（接地）", b.boundary),
+                CurrentBcKind::Potential => format!("边界 {}: V = {}", b.boundary, self.eq_val(&b.value)),
+                CurrentBcKind::NormalCurrentDensity => format!("边界 {}: J_n = {}", b.boundary, self.eq_val(&b.value)),
+            };
+            Self::eq_mono(ui, &format!("{indent}{txt}"), pal.text);
+        }
+        if self.project.physics.current.boundaries.is_empty() {
+            Self::eq_mono(ui, &format!("{indent}（未显式设置，其余边界默认电绝缘）"), pal.text_muted);
         }
     }
 
@@ -3400,31 +3395,7 @@ impl WorkbenchApp {
             "计算选定域/边界的体积或面积平均、积分、最值、法向通量积分（总热功率 W / 总电荷 C / 总电流 A）及点探针，支持参数扫描结果表与 CSV 导出。",
         );
 
-        let cache_sig = self.derived_values_cache_sig();
-        let cache_hit = matches!(
-            (&self.derived_eval_cache, cache_sig, &self.solution),
-            (Some((gen, s, _)), Some(sig), Some(sol))
-                if *gen == sol.generation && *s == sig
-        );
-        if !cache_hit {
-            if let (Some(sig), Some(sol)) = (cache_sig, &self.solution) {
-                let rows = evaluate_derived_values_sweep(
-                    &self.project.results.derived_values,
-                    &self.project,
-                    &self.params,
-                    &sol.cases,
-                    sol.sweep_parameter.as_deref(),
-                );
-                self.derived_eval_cache = Some((sol.generation, sig, rows));
-            } else {
-                self.derived_eval_cache = None;
-            }
-        }
-        let sweep_rows = self
-            .derived_eval_cache
-            .as_ref()
-            .map(|(_, _, rows)| rows.clone())
-            .unwrap_or_default();
+        let sweep_rows = self.ensure_derived_eval_cache();
         let active_idx = self
             .solution
             .as_ref()

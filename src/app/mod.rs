@@ -2446,9 +2446,10 @@ impl WorkbenchApp {
                 if cases > 1 {
                     let is_transient = self.solution.as_ref().map(|s| s.is_transient).unwrap_or(false);
                     if is_transient {
+                        let steps = cases.saturating_sub(1);
                         self.push_log(
                             LogLevel::Success,
-                            format!("瞬态求解完成：共 {cases} 个时间步。可在“结果 → 表面云图”中播放或切换时间步，或在“剖线 / 扫描图”查看随时间演化曲线。"),
+                            format!("瞬态求解完成：共 {steps} 个时间步（{cases} 个时间点）。可在“结果 → 表面云图”中播放或切换时间步，或在“剖线 / 扫描图”查看随时间演化曲线。"),
                         );
                     } else {
                         self.push_log(

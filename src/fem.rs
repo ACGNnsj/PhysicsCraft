@@ -1043,15 +1043,21 @@ pub fn solve_case(
 
 /// Solve a transient Backward-Euler (BDF1) thermal or Joule-heating sequence on an
 /// existing mesh, returning `(t = 0, t = dt, ..., t = N*dt)` results.
-pub fn solve_transient_cases(
+struct TransientConfig {
+    kind: PhysicsKind,
+    dt: f64,
+    steps: usize,
+    t0: f64,
+    tol: f64,
+    max_iter: u32,
+    dof: usize,
+}
+
+fn parse_transient_config(
     project: &Project,
     params: &HashMap<String, f64>,
-    mesh: &Arc<MeshData>,
-    features: &[ResolvedFeature],
-    cancel: &AtomicBool,
-    mut on_step: impl FnMut(usize, usize, Arc<CaseSolution>),
-    mut progress: impl FnMut(usize, usize, usize, f64, f64, f64),
-) -> Result<Vec<Arc<CaseSolution>>, String> {
+    mesh: &MeshData,
+) -> Result<TransientConfig, String> {
     let kind = project.physics.kind;
     if !matches!(kind, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) {
         return Err("瞬态求解仅支持“固体传热”或“焦耳热”物理场（静电场/静电流场为稳态方程）。".to_owned());
@@ -1061,7 +1067,6 @@ pub fn solve_transient_cases(
     if !(dt > 0.0) || !dt.is_finite() {
         return Err(format!("时间步长必须为正有限数值（当前 {dt}）"));
     }
-    let steps = project.study.time_steps.clamp(1, 2000) as usize;
     let t0 = expr::eval(&project.study.initial_temp, params)
         .map_err(|e| format!("初始温度 '{}': {e}", project.study.initial_temp))?;
     if !t0.is_finite() {
@@ -1072,33 +1077,88 @@ pub fn solve_transient_cases(
     if !(tol > 0.0 && tol <= 0.1) {
         return Err("收敛容差必须在 (0, 0.1] 范围内，例如 1e-8".to_owned());
     }
-    let max_iter = project.study.max_iterations.clamp(10, 50_000);
-    let n = mesh.nodes.len();
-    if n == 0 || mesh.tets.is_empty() {
+    let dof = mesh.nodes.len();
+    if dof == 0 || mesh.tets.is_empty() {
         return Err("网格为空，无法求解".to_owned());
     }
+    Ok(TransientConfig {
+        kind,
+        dt,
+        steps: project.study.time_steps.clamp(1, 2000) as usize,
+        t0,
+        tol,
+        max_iter: project.study.max_iterations.clamp(10, 50_000),
+        dof,
+    })
+}
 
-    let (v_values, q_joule, ec_converged, ec_rel_res) = if kind == PhysicsKind::JouleHeating {
-        let (v_res, ec_stats, _) = solve_single_steady(
-            project,
-            params,
-            mesh,
-            features,
-            PhysicsKind::ElectricCurrents,
-            None,
-            cancel,
-            &mut |_, _, _| {},
-        )?;
-        let qj = compute_joule_heating_per_tet(project, params, mesh, features, &v_res.values)?;
-        (
-            Some(Arc::new(v_res.values)),
-            Some(qj),
-            ec_stats.converged,
-            ec_stats.final_rel_residual,
-        )
-    } else {
-        (None, None, true, 0.0)
-    };
+fn solve_transient_electric_presolve(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &Arc<MeshData>,
+    features: &[ResolvedFeature],
+    cancel: &AtomicBool,
+) -> Result<(Option<Arc<Vec<f64>>>, Option<Vec<f64>>, bool, f64), String> {
+    if project.physics.kind != PhysicsKind::JouleHeating {
+        return Ok((None, None, true, 0.0));
+    }
+    let (v_res, ec_stats, _) = solve_single_steady(
+        project,
+        params,
+        mesh,
+        features,
+        PhysicsKind::ElectricCurrents,
+        None,
+        cancel,
+        &mut |_, _, _| {},
+    )?;
+    let qj = compute_joule_heating_per_tet(project, params, mesh, features, &v_res.values)?;
+    Ok((
+        Some(Arc::new(v_res.values)),
+        Some(qj),
+        ec_stats.converged,
+        ec_stats.final_rel_residual,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_transient_case(
+    mesh: &Arc<MeshData>,
+    shared_features: &Arc<Vec<ResolvedFeature>>,
+    values: Vec<f64>,
+    v_values: &Option<Arc<Vec<f64>>>,
+    kind: PhysicsKind,
+    stats: SolveStats,
+    convergence: Vec<ConvergencePoint>,
+    t_now: f64,
+    case_label: String,
+) -> Result<Arc<CaseSolution>, String> {
+    let mut res = FieldResult::from_values(values, kind)?;
+    res.secondary_values = v_values.clone();
+    Ok(Arc::new(CaseSolution {
+        mesh: mesh.clone(),
+        features: shared_features.clone(),
+        result: res,
+        stats,
+        convergence,
+        param_value: Some(t_now),
+        physics: kind,
+        case_label,
+    }))
+}
+
+pub fn solve_transient_cases(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &Arc<MeshData>,
+    features: &[ResolvedFeature],
+    cancel: &AtomicBool,
+    mut on_step: impl FnMut(usize, usize, Arc<CaseSolution>),
+    mut progress: impl FnMut(usize, usize, usize, f64, f64, f64),
+) -> Result<Vec<Arc<CaseSolution>>, String> {
+    let cfg = parse_transient_config(project, params, mesh)?;
+    let (v_values, q_joule, ec_converged, ec_rel_res) =
+        solve_transient_electric_presolve(project, params, mesh, features, cancel)?;
 
     let sys = assemble_scalar_system(
         project,
@@ -1111,14 +1171,14 @@ pub fn solve_transient_cases(
     )?;
 
     let mass_triplets = assemble_thermal_mass_triplets(project, params, mesh, features)?;
-    let mass_csr = Csr::from_triplets(n, mass_triplets.clone())?;
-    let inv_dt = 1.0 / dt;
+    let mass_csr = Csr::from_triplets(cfg.dof, mass_triplets.clone())?;
+    let inv_dt = 1.0 / cfg.dt;
     let mut a_triplets = sys.triplets;
     a_triplets.reserve(mass_triplets.len());
     for (r, c, v) in mass_triplets {
         a_triplets.push((r, c, v * inv_dt));
     }
-    let mut a_mat = Csr::from_triplets(n, a_triplets)?;
+    let mut a_mat = Csr::from_triplets(cfg.dof, a_triplets)?;
     let nnz = a_mat.values.len();
     let dirichlet_nodes = sys.is_dirichlet.iter().filter(|b| **b).count();
 
@@ -1126,47 +1186,46 @@ pub fn solve_transient_cases(
     a_mat.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut base_rhs);
 
     let shared_features = Arc::new(features.to_vec());
-    let total_cases = steps + 1;
+    let total_cases = cfg.steps + 1;
     let mut out = Vec::with_capacity(total_cases);
-    let mut all_converged = ec_converged;
 
-    let mut t_prev = vec![t0; n];
-    let mut res0 = FieldResult::from_values(t_prev.clone(), kind)?;
-    res0.secondary_values = v_values.clone();
-    let case0 = Arc::new(CaseSolution {
-        mesh: mesh.clone(),
-        features: shared_features.clone(),
-        result: res0,
-        stats: SolveStats {
-            iterations: 0,
-            final_rel_residual: if ec_converged { 0.0 } else { ec_rel_res },
-            initial_residual: 0.0,
-            time_ms: 0.0,
-            dof: n,
-            nnz,
-            dirichlet_nodes,
-            converged: all_converged,
-            max_iterations: max_iter,
-            external: false,
-        },
-        convergence: Vec::new(),
-        param_value: Some(0.0),
-        physics: kind,
-        case_label: "t = 0 s".to_owned(),
-    });
+    let mut t_prev = vec![cfg.t0; cfg.dof];
+    let stats0 = SolveStats {
+        iterations: 0,
+        final_rel_residual: if ec_converged { 0.0 } else { ec_rel_res },
+        initial_residual: 0.0,
+        time_ms: 0.0,
+        dof: cfg.dof,
+        nnz,
+        dirichlet_nodes,
+        converged: ec_converged,
+        max_iterations: cfg.max_iter,
+        external: false,
+    };
+    let case0 = build_transient_case(
+        mesh,
+        &shared_features,
+        t_prev.clone(),
+        &v_values,
+        cfg.kind,
+        stats0,
+        Vec::new(),
+        0.0,
+        "t = 0 s".to_owned(),
+    )?;
     on_step(0, total_cases, case0.clone());
     out.push(case0);
 
-    let mut m_prev = vec![0.0f64; n];
-    let mut step_rhs = vec![0.0f64; n];
-    for step in 1..=steps {
+    let mut m_prev = vec![0.0f64; cfg.dof];
+    let mut step_rhs = vec![0.0f64; cfg.dof];
+    for step in 1..=cfg.steps {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED_MSG.to_owned());
         }
         let step_start = Instant::now();
-        let t_now = step as f64 * dt;
+        let t_now = step as f64 * cfg.dt;
         mass_csr.matvec(&t_prev, &mut m_prev);
-        for i in 0..n {
+        for i in 0..cfg.dof {
             step_rhs[i] = if sys.is_dirichlet[i] {
                 sys.dir_value[i]
             } else {
@@ -1181,35 +1240,34 @@ pub fn solve_transient_cases(
             &step_rhs,
             &sys.is_dirichlet,
             &sys.dir_value,
-            tol,
-            max_iter,
+            cfg.tol,
+            cfg.max_iter,
             cancel,
             &mut step_cb,
         )?;
-        all_converged &= step_converged;
-        let mut res = FieldResult::from_values(t_next.clone(), kind)?;
-        res.secondary_values = v_values.clone();
-        let case = Arc::new(CaseSolution {
-            mesh: mesh.clone(),
-            features: shared_features.clone(),
-            result: res,
-            stats: SolveStats {
-                iterations: conv.last().map(|c| c.iter).unwrap_or(0),
-                final_rel_residual: conv.last().map(|c| c.rel_residual).unwrap_or(0.0),
-                initial_residual: conv.first().map(|c| c.residual).unwrap_or(0.0),
-                time_ms: step_start.elapsed().as_secs_f64() * 1000.0,
-                dof: n,
-                nnz,
-                dirichlet_nodes,
-                converged: all_converged,
-                max_iterations: max_iter,
-                external: false,
-            },
-            convergence: conv,
-            param_value: Some(t_now),
-            physics: kind,
-            case_label: format!("t = {} s", fmt_num(t_now)),
-        });
+        let stats = SolveStats {
+            iterations: conv.last().map(|c| c.iter).unwrap_or(0),
+            final_rel_residual: conv.last().map(|c| c.rel_residual).unwrap_or(0.0),
+            initial_residual: conv.first().map(|c| c.residual).unwrap_or(0.0),
+            time_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+            dof: cfg.dof,
+            nnz,
+            dirichlet_nodes,
+            converged: ec_converged && step_converged,
+            max_iterations: cfg.max_iter,
+            external: false,
+        };
+        let case = build_transient_case(
+            mesh,
+            &shared_features,
+            t_next.clone(),
+            &v_values,
+            cfg.kind,
+            stats,
+            conv,
+            t_now,
+            format!("t = {} s", fmt_num(t_now)),
+        )?;
         on_step(step, total_cases, case.clone());
         out.push(case);
         t_prev = t_next;
@@ -1430,6 +1488,36 @@ fn assemble_identity_pairs(
     }
 }
 
+fn prepare_mesh_for_study(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    label: &str,
+    tx: &Sender<SolverMsg>,
+) -> Option<(Vec<ResolvedFeature>, Arc<MeshData>)> {
+    let features = match resolve_features(project, params) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = tx.send(SolverMsg::Failed { message: format!("几何解析失败: {e}") });
+            return None;
+        }
+    };
+    let mesh = match generate_mesh(project, params) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = tx.send(SolverMsg::Failed { message: format!("网格生成失败: {e}") });
+            return None;
+        }
+    };
+    let _ = tx.send(SolverMsg::Log(format!(
+        "{label}：{} 节点，{} 四面体单元，{} 边界面（{:.1} ms）",
+        mesh.nodes.len(),
+        mesh.tets.len(),
+        mesh.boundary_faces.len(),
+        mesh.generation_ms
+    )));
+    Some((features, mesh))
+}
+
 /// Run a stationary or single-parameter-sweep study on a background thread.
 pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool>) {
     let (params, evals) = evaluate_project_parameters(&project);
@@ -1446,27 +1534,9 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
     }
     let mut cases: Vec<(Option<f64>, HashMap<String, f64>, String)> = Vec::new();
     if project.study.kind == crate::model::StudyKind::Transient {
-        let features = match resolve_features(&project, &params) {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = tx.send(SolverMsg::Failed { message: format!("几何解析失败: {e}") });
-                return;
-            }
+        let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "瞬态求解网格", &tx) else {
+            return;
         };
-        let mesh = match generate_mesh(&project, &params) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = tx.send(SolverMsg::Failed { message: format!("网格生成失败: {e}") });
-                return;
-            }
-        };
-        let _ = tx.send(SolverMsg::Log(format!(
-            "瞬态求解网格：{} 节点，{} 四面体单元，{} 边界面（{:.1} ms）",
-            mesh.nodes.len(),
-            mesh.tets.len(),
-            mesh.boundary_faces.len(),
-            mesh.generation_ms
-        )));
         let max_iter = project.study.max_iterations.clamp(10, 50_000);
         let mut unconverged_steps: Vec<String> = Vec::new();
         let res = solve_transient_cases(
@@ -1567,27 +1637,9 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
             total,
             case_label
         )));
-        let features = match resolve_features(&project, &case_params) {
-            Ok(f) => f,
-            Err(e) => {
-                let _ = tx.send(SolverMsg::Failed { message: format!("几何解析失败: {e}") });
-                return;
-            }
+        let Some((features, mesh)) = prepare_mesh_for_study(&project, &case_params, "网格", &tx) else {
+            return;
         };
-        let mesh = match generate_mesh(&project, &case_params) {
-            Ok(m) => m,
-            Err(e) => {
-                let _ = tx.send(SolverMsg::Failed { message: format!("网格生成失败: {e}") });
-                return;
-            }
-        };
-        let _ = tx.send(SolverMsg::Log(format!(
-            "网格：{} 节点，{} 四面体单元，{} 边界面（{:.1} ms）",
-            mesh.nodes.len(),
-            mesh.tets.len(),
-            mesh.boundary_faces.len(),
-            mesh.generation_ms
-        )));
         let max_iter = project.study.max_iterations.clamp(10, 50_000);
         let mut progress_cb = |iter: usize, residual: f64, rel: f64| {
             let _ = tx.send(SolverMsg::Progress {

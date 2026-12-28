@@ -284,6 +284,202 @@ impl WorkbenchApp {
         }
     }
 
+    fn resolve_sweep_series(
+        &mut self,
+        unit: &str,
+        field_symbol: &str,
+    ) -> (Vec<[f64; 2]>, String, String) {
+        let derived_defs = self.project.results.derived_values.clone();
+        if let Some(id) = self.plot_series_id.as_deref() {
+            if !derived_defs.iter().any(|d| d.id == id) {
+                self.plot_series_id = None;
+            }
+        }
+        let selected_idx = self
+            .plot_series_id
+            .as_deref()
+            .and_then(|id| derived_defs.iter().position(|d| d.id == id));
+        let Some(dv_idx) = selected_idx else {
+            let pts: Vec<[f64; 2]> = self.sweep_plot.iter().map(|(a, b)| [*a, *b]).collect();
+            return (pts, format!("{field_symbol} 最大值"), unit.to_owned());
+        };
+        let rows = self.ensure_derived_eval_cache();
+        let mut pts = Vec::new();
+        let mut y_unit = unit.to_owned();
+        let mut y_name = derived_defs
+            .get(dv_idx)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| "衍生值".to_owned());
+        for (ci, row) in rows.iter().enumerate() {
+            if let Some(ev) = row.evals.get(dv_idx) {
+                y_unit = ev.unit.clone();
+                y_name = ev.name.clone();
+                if let Some(yv) = ev.value {
+                    pts.push([row.param_value.unwrap_or(ci as f64), yv]);
+                }
+            }
+        }
+        (pts, y_name, y_unit)
+    }
+
+    fn styled_1d_plot(
+        id: &'static str,
+        plot_h: f32,
+        grid: egui::Color32,
+        x_label: String,
+        y_label: String,
+    ) -> Plot<'static> {
+        Plot::new(id)
+            .height(plot_h)
+            .allow_drag(true)
+            .allow_zoom(true)
+            .allow_scroll(true)
+            .show_background(false)
+            .show_grid([true, true])
+            .grid_color(grid)
+            .x_grid_spacer(|input| linear_marks(input.bounds, 6))
+            .y_grid_spacer(|input| linear_marks(input.bounds, 4))
+            .y_axis_min_width(46.0)
+            .x_axis_label(x_label)
+            .y_axis_label(y_label)
+    }
+
+    fn ui_cutline_column(
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        cut: &crate::results::CutLineResult,
+        field_name: &str,
+        field_symbol: &str,
+        unit: &str,
+        plot_h: f32,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("1D 剖线图").size(12.5).strong().color(pal.text));
+            badge(ui, pal, &format!("{field_name} {field_symbol} [{unit}]"), pal.accent);
+        });
+        ui.add_space(2.0);
+        if cut.points.is_empty() {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), plot_h), Sense::hover());
+            ui.painter().rect_filled(r, egui::CornerRadius::same(6), pal.panel_alt);
+            let msg = cut.message.clone().unwrap_or_else(|| "暂无剖线数据".to_owned());
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                format!("{msg}\n请先完成计算，并在“结果 → 1D 剖线图”中设置起点与终点"),
+                FontId::proportional(12.5),
+                pal.text_muted,
+            );
+            return;
+        }
+        let pts = cut.points.clone();
+        let accent = pal.accent;
+        Self::styled_1d_plot(
+            "cutline_plot",
+            plot_h,
+            pal.stroke,
+            "弧长 s [m]".to_owned(),
+            format!("{field_symbol} [{unit}]"),
+        )
+        .show(ui, |plot_ui| {
+            plot_ui.line(Line::new(format!("剖线 {field_symbol}"), pts).color(accent).width(2.2));
+        });
+        let summary = if let (Some(mn), Some(mx)) = (cut.min, cut.max) {
+            format!("长度 {} m · 采样 {} 点 · 范围 {} … {} {}", fmt_smart(cut.length), cut.points.len(), fmt_smart(mn), fmt_smart(mx), unit)
+        } else {
+            format!("长度 {} m · 采样 {} 点", fmt_smart(cut.length), cut.points.len())
+        };
+        ui.label(RichText::new(summary).size(11.0).color(pal.text_muted));
+    }
+
+    fn ui_series_selector(
+        ui: &mut egui::Ui,
+        derived_defs: &[crate::model::DerivedValueDef],
+        selected_id: &mut Option<String>,
+    ) {
+        if derived_defs.is_empty() {
+            return;
+        }
+        let cur_label = selected_id
+            .as_deref()
+            .and_then(|id| derived_defs.iter().find(|d| d.id == id))
+            .map(|d| d.name.as_str())
+            .unwrap_or("主场最大值");
+        egui::ComboBox::from_id_salt("bottom_plot_series_combo")
+            .selected_text(cur_label)
+            .width(120.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(selected_id, None, "主场最大值");
+                for dv in derived_defs {
+                    ui.selectable_value(selected_id, Some(dv.id.clone()), &dv.name);
+                }
+            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ui_sweep_column(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        is_transient: bool,
+        series_pts: Vec<[f64; 2]>,
+        series_name: &str,
+        series_unit: &str,
+        plot_h: f32,
+    ) {
+        let derived_defs = self.project.results.derived_values.clone();
+        let sweep_param = self
+            .solution
+            .as_ref()
+            .and_then(|s| s.sweep_parameter.clone())
+            .unwrap_or_else(|| self.project.study.sweep_parameter.clone());
+        let has_multi = self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false);
+        let plot_title = if is_transient { "瞬态曲线" } else { "参数扫描" };
+        let sweep_label = match (has_multi, is_transient) {
+            (true, true) => format!("{series_name} 随时间变化"),
+            (true, false) => format!("{series_name} 随 {sweep_param} 变化"),
+            (false, true) => "瞬态曲线".to_owned(),
+            (false, false) => "参数扫描曲线".to_owned(),
+        };
+        let sweep_note = if series_pts.len() > 1 {
+            format!(
+                "{} 个{} · 纵轴为 {series_name} [{series_unit}]",
+                series_pts.len(),
+                if is_transient { "时间点" } else { "工况" },
+            )
+        } else {
+            "将研究类型设为“参数扫描”或“瞬态”并完成计算后，这里显示主场最大值或任意衍生值的演化曲线。".to_owned()
+        };
+
+        let badge_color = if series_pts.len() > 1 { pal.success } else { pal.text_muted };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(plot_title).size(12.5).strong().color(pal.text));
+            badge(ui, pal, &sweep_label, badge_color);
+            Self::ui_series_selector(ui, &derived_defs, &mut self.plot_series_id);
+        });
+        ui.add_space(2.0);
+        if series_pts.len() < 2 {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), plot_h), Sense::hover());
+            ui.painter().rect_filled(r, egui::CornerRadius::same(6), pal.panel_alt);
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, &sweep_note, FontId::proportional(12.5), pal.text_muted);
+            return;
+        }
+        let x_axis_label = if is_transient { "时间 t [s]".to_owned() } else { format!("参数 {sweep_param}") };
+        let accent = pal.accent;
+        let highlight = pal.highlight;
+        Self::styled_1d_plot(
+            "sweep_plot",
+            plot_h,
+            pal.stroke,
+            x_axis_label,
+            format!("{series_name} [{series_unit}]"),
+        )
+        .show(ui, |plot_ui| {
+            plot_ui.line(Line::new(series_name.to_owned(), series_pts.clone()).color(accent).width(2.2));
+            plot_ui.points(Points::new(if is_transient { "时间点" } else { "工况点" }, series_pts).radius(3.4).color(highlight));
+        });
+        ui.label(RichText::new(&sweep_note).size(11.0).color(pal.text_muted));
+    }
+
     pub(super) fn ui_plots(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
         let cut = self.cut_line.clone();
@@ -296,176 +492,16 @@ impl WorkbenchApp {
             .map(|c| c.result.field.clone())
             .unwrap_or_else(|| self.project.physics.kind.field_symbol().to_owned());
         let is_transient = self.solution.as_ref().map(|s| s.is_transient).unwrap_or(false);
-        let derived_defs = self.project.results.derived_values.clone();
-        if let Some(id) = self.plot_series_id.as_deref() {
-            if !derived_defs.iter().any(|d| d.id == id) {
-                self.plot_series_id = None;
-            }
-        }
-        let selected_idx = self
-            .plot_series_id
-            .as_deref()
-            .and_then(|id| derived_defs.iter().position(|d| d.id == id));
-        let (series_pts, series_name, series_unit) = if let Some(dv_idx) = selected_idx {
-            let rows = self.ensure_derived_eval_cache();
-            let mut pts = Vec::new();
-            let mut y_unit = unit.clone();
-            let mut y_name = derived_defs
-                .get(dv_idx)
-                .map(|d| d.name.clone())
-                .unwrap_or_else(|| "衍生值".to_owned());
-            for (ci, row) in rows.iter().enumerate() {
-                if let Some(ev) = row.evals.get(dv_idx) {
-                    y_unit = ev.unit.clone();
-                    y_name = ev.name.clone();
-                    if let Some(yv) = ev.value {
-                        let xv = row.param_value.unwrap_or(ci as f64);
-                        pts.push([xv, yv]);
-                    }
-                }
-            }
-            (pts, y_name, y_unit)
-        } else {
-            let pts: Vec<[f64; 2]> = self.sweep_plot.iter().map(|(a, b)| [*a, *b]).collect();
-            (pts, format!("{} 最大值", field_symbol), unit.clone())
-        };
-
-        let sweep_param = self
-            .solution
-            .as_ref()
-            .and_then(|s| s.sweep_parameter.clone())
-            .unwrap_or_else(|| self.project.study.sweep_parameter.clone());
-        let x_axis_label = if is_transient {
-            "时间 t [s]".to_owned()
-        } else {
-            format!("参数 {}", sweep_param)
-        };
-        let plot_title = if is_transient { "瞬态曲线" } else { "参数扫描" };
-        let sweep_label = if self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false) {
-            if is_transient {
-                format!("{} 随时间变化", series_name)
-            } else {
-                format!("{} 随 {} 变化", series_name, sweep_param)
-            }
-        } else if is_transient {
-            "瞬态曲线".to_owned()
-        } else {
-            "参数扫描曲线".to_owned()
-        };
-        let sweep_note = if series_pts.len() > 1 {
-            format!(
-                "{} 个{} · 纵轴为 {} [{}]",
-                series_pts.len(),
-                if is_transient { "时间步" } else { "工况" },
-                series_name,
-                series_unit
-            )
-        } else {
-            "将研究类型设为“参数扫描”或“瞬态”并完成计算后，这里显示主场最大值或任意衍生值的演化曲线。".to_owned()
-        };
+        let (series_pts, series_name, series_unit) = self.resolve_sweep_series(&unit, &field_symbol);
 
         egui::Frame::new()
             .fill(pal.panel_bg)
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
-                let avail_h = ui.available_height();
-                let plot_h = (avail_h - 50.0).max(80.0);
+                let plot_h = (ui.available_height() - 50.0).max(80.0);
                 ui.columns(2, |cols| {
-                    // Cut line
-                    let ui = &mut cols[0];
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("1D 剖线图").size(12.5).strong().color(pal.text));
-                        badge(ui, &pal, &format!("{} {} [{}]", field_name, field_symbol, unit), pal.accent);
-                    });
-                    ui.add_space(2.0);
-                    if cut.points.is_empty() {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), plot_h), Sense::hover());
-                        ui.painter().rect_filled(r, egui::CornerRadius::same(6), pal.panel_alt);
-                        let msg = cut.message.clone().unwrap_or_else(|| "暂无剖线数据".to_owned());
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{msg}\n请先完成计算，并在“结果 → 1D 剖线图”中设置起点与终点"), FontId::proportional(12.5), pal.text_muted);
-                    } else {
-                        let pts = cut.points.clone();
-                        let accent = pal.accent;
-                        let grid = pal.stroke;
-                        Plot::new("cutline_plot")
-                            .height(plot_h)
-                            .allow_drag(true)
-                            .allow_zoom(true)
-                            .allow_scroll(true)
-                            .show_background(false)
-                            .show_grid([true, true])
-                            .grid_color(grid)
-                            .x_grid_spacer(|input| linear_marks(input.bounds, 6))
-                            .y_grid_spacer(|input| linear_marks(input.bounds, 4))
-                            .y_axis_min_width(46.0)
-                            .x_axis_label("弧长 s [m]")
-                            .y_axis_label(format!("{} [{}]", field_symbol, unit))
-                            .show(ui, |plot_ui| {
-                                plot_ui.line(Line::new(format!("剖线 {}", field_symbol), pts).color(accent).width(2.2));
-                            });
-                        let summary = if let (Some(mn), Some(mx)) = (cut.min, cut.max) {
-                            format!("长度 {} m · 采样 {} 点 · 范围 {} … {} {}", fmt_smart(cut.length), cut.points.len(), fmt_smart(mn), fmt_smart(mx), unit)
-                        } else {
-                            format!("长度 {} m · 采样 {} 点", fmt_smart(cut.length), cut.points.len())
-                        };
-                        ui.label(RichText::new(summary).size(11.0).color(pal.text_muted));
-                    }
-
-                    // Sweep / Transient plot
-                    let ui = &mut cols[1];
-                    let mut next_series = self.plot_series_id.clone();
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(plot_title).size(12.5).strong().color(pal.text));
-                        badge(ui, &pal, &sweep_label, if series_pts.len() > 1 { pal.success } else { pal.text_muted });
-                        if !derived_defs.is_empty() {
-                            let cur_label = match next_series.as_deref() {
-                                None => "主场最大值".to_owned(),
-                                Some(id) => derived_defs
-                                    .iter()
-                                    .find(|d| d.id == id)
-                                    .map(|d| d.name.clone())
-                                    .unwrap_or_else(|| "衍生值".to_owned()),
-                            };
-                            egui::ComboBox::from_id_salt("bottom_plot_series_combo")
-                                .selected_text(cur_label)
-                                .width(120.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut next_series, None, "主场最大值");
-                                    for dv in &derived_defs {
-                                        ui.selectable_value(&mut next_series, Some(dv.id.clone()), &dv.name);
-                                    }
-                                });
-                        }
-                    });
-                    self.plot_series_id = next_series;
-                    ui.add_space(2.0);
-                    if series_pts.len() < 2 {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), plot_h), Sense::hover());
-                        ui.painter().rect_filled(r, egui::CornerRadius::same(6), pal.panel_alt);
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, &sweep_note, FontId::proportional(12.5), pal.text_muted);
-                    } else {
-                        let accent = pal.accent;
-                        let highlight = pal.highlight;
-                        let grid = pal.stroke;
-                        Plot::new("sweep_plot")
-                            .height(plot_h)
-                            .allow_drag(true)
-                            .allow_zoom(true)
-                            .allow_scroll(true)
-                            .show_background(false)
-                            .show_grid([true, true])
-                            .grid_color(grid)
-                            .x_grid_spacer(|input| linear_marks(input.bounds, 6))
-                            .y_grid_spacer(|input| linear_marks(input.bounds, 4))
-                            .y_axis_min_width(46.0)
-                            .x_axis_label(x_axis_label)
-                            .y_axis_label(format!("{} [{}]", series_name, series_unit))
-                            .show(ui, |plot_ui| {
-                                plot_ui.line(Line::new(series_name.clone(), series_pts.clone()).color(accent).width(2.2));
-                                plot_ui.points(Points::new(if is_transient { "时间步" } else { "工况点" }, series_pts).radius(3.4).color(highlight));
-                            });
-                        ui.label(RichText::new(&sweep_note).size(11.0).color(pal.text_muted));
-                    }
+                    Self::ui_cutline_column(&mut cols[0], &pal, &cut, &field_name, &field_symbol, &unit, plot_h);
+                    self.ui_sweep_column(&mut cols[1], &pal, is_transient, series_pts, &series_name, &series_unit, plot_h);
                 });
             });
     }

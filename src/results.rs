@@ -1580,6 +1580,64 @@ fn derived_quantity_meta(physics: PhysicsKind, needs_flux: bool) -> (&'static st
     }
 }
 
+fn check_external_multi_domain_flux(case: &CaseSolution, msg: &str) -> Result<(), String> {
+    let mesh = case.mesh.as_ref();
+    if case.stats.external && case.features.len() > 1 && mesh.domains.len() != case.features.len() {
+        return Err(msg.to_owned());
+    }
+    Ok(())
+}
+
+fn compute_gradient_or_flux_nodal(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    needs_flux: bool,
+) -> Result<(Vec<f64>, String, String), String> {
+    if needs_flux {
+        check_external_multi_domain_flux(
+            case,
+            "外部求解器返回的替换网格未保留多域材料映射，无法计算多域通量模",
+        )?;
+    }
+    let mesh = case.mesh.as_ref();
+    let values = &case.result.values;
+    let parsed_materials = if needs_flux {
+        parse_material_diffusivities(project, case.physics)
+    } else {
+        Vec::new()
+    };
+    let n = mesh.nodes.len();
+    let mut accum = vec![0.0f64; n];
+    let mut weight = vec![0.0f64; n];
+    for (ti, &tet) in mesh.tets.iter().enumerate() {
+        let Some((centroid, vol, grad_u)) = tet_grad_vol_centroid(mesh, values, tet) else {
+            continue;
+        };
+        let mag = if needs_flux {
+            let coeff = tet_diffusivity(case, &parsed_materials, params, ti, centroid)?;
+            (coeff * grad_u).length()
+        } else {
+            grad_u.length()
+        };
+        if !mag.is_finite() {
+            continue;
+        }
+        for ni in tet {
+            let idx = ni as usize;
+            accum[idx] += mag * vol;
+            weight[idx] += vol;
+        }
+    }
+    let nodal: Vec<f64> = accum
+        .into_iter()
+        .zip(weight)
+        .map(|(a, w)| if w > 0.0 { a / w } else { 0.0 })
+        .collect();
+    let (label, unit) = derived_quantity_meta(case.physics, needs_flux);
+    Ok((nodal, label.to_owned(), unit.to_owned()))
+}
+
 /// Compute nodal scalar values, display label, and unit for the requested [`PlotQuantity`].
 pub fn compute_plot_nodal_values(
     case: &CaseSolution,
@@ -1606,52 +1664,30 @@ pub fn compute_plot_nodal_values(
             }
             Err("当前工况无电势副场（仅焦耳热耦合求解包含）".to_owned())
         }
-        PlotQuantity::GradientMagnitude | PlotQuantity::FluxMagnitude => {
-            let needs_flux = qty == PlotQuantity::FluxMagnitude;
-            let untagged_external_multi_domain = case.stats.external
-                && case.features.len() > 1
-                && mesh.domains.len() != case.features.len();
-            if needs_flux && untagged_external_multi_domain {
-                return Err(
-                    "外部求解器返回的替换网格未保留多域材料映射，无法计算多域通量模".to_owned(),
-                );
-            }
-            let parsed_materials = if needs_flux {
-                parse_material_diffusivities(project, case.physics)
-            } else {
-                Vec::new()
-            };
-            let n = mesh.nodes.len();
-            let mut accum = vec![0.0f64; n];
-            let mut weight = vec![0.0f64; n];
-            for (ti, &tet) in mesh.tets.iter().enumerate() {
-                let Some((centroid, vol, grad_u)) = tet_grad_vol_centroid(mesh, values, tet) else {
-                    continue;
-                };
-                let mag = if needs_flux {
-                    let coeff = tet_diffusivity(case, &parsed_materials, params, ti, centroid)?;
-                    (coeff * grad_u).length()
-                } else {
-                    grad_u.length()
-                };
-                if !mag.is_finite() {
-                    continue;
-                }
-                for ni in tet {
-                    let idx = ni as usize;
-                    accum[idx] += mag * vol;
-                    weight[idx] += vol;
-                }
-            }
-            let nodal: Vec<f64> = accum
-                .into_iter()
-                .zip(weight)
-                .map(|(a, w)| if w > 0.0 { a / w } else { 0.0 })
-                .collect();
-            let (label, unit) = derived_quantity_meta(case.physics, needs_flux);
-            Ok((nodal, label.to_owned(), unit.to_owned()))
-        }
+        PlotQuantity::GradientMagnitude => compute_gradient_or_flux_nodal(case, project, params, false),
+        PlotQuantity::FluxMagnitude => compute_gradient_or_flux_nodal(case, project, params, true),
     }
+}
+
+fn append_arrow_segments(
+    segs: &mut Vec<([f32; 3], [f32; 3])>,
+    centroid: DVec3,
+    flux: DVec3,
+    max_mag: f64,
+    base_len: f32,
+) {
+    let mag = flux.length();
+    let dir = (flux / mag).as_vec3();
+    let len = base_len * ((mag / max_mag) as f32).clamp(0.18, 1.0);
+    let start = centroid.as_vec3() - dir * (0.4 * len);
+    let tip = start + dir * len;
+    let helper = if dir.x.abs() < 0.8 { glam::Vec3::X } else { glam::Vec3::Y };
+    let side = dir.cross(helper).normalize_or_zero();
+    let head_base = tip - dir * (0.30 * len);
+    let head_offset = side * (0.14 * len);
+    segs.push((start.to_array(), tip.to_array()));
+    segs.push((tip.to_array(), (head_base + head_offset).to_array()));
+    segs.push((tip.to_array(), (head_base - head_offset).to_array()));
 }
 
 /// Build 3D flux vector arrow line segments (`-c ∇u`) sampled uniformly across tetrahedra.
@@ -1667,12 +1703,10 @@ pub fn build_vector_arrows(
     if values.len() != mesh.nodes.len() || mesh.tets.is_empty() {
         return Ok(Vec::new());
     }
-    let untagged_external_multi_domain = case.stats.external
-        && case.features.len() > 1
-        && mesh.domains.len() != case.features.len();
-    if untagged_external_multi_domain {
-        return Err("外部求解器返回的替换网格未保留多域材料映射，无法生成多域通量矢量箭头".to_owned());
-    }
+    check_external_multi_domain_flux(
+        case,
+        "外部求解器返回的替换网格未保留多域材料映射，无法生成多域通量矢量箭头",
+    )?;
     let parsed_materials = parse_material_diffusivities(project, case.physics);
     let max_count = max_arrows.clamp(16, 4000);
     let stride = mesh.tets.len().div_ceil(max_count).max(1);
@@ -1696,39 +1730,14 @@ pub fn build_vector_arrows(
         samples.push((centroid, flux));
     }
 
-    if max_mag <= 1e-30 || samples.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let diag = mesh.bbox.extents().length() as f32;
-    if !diag.is_finite() || diag <= 0.0 {
+    if max_mag <= 1e-30 || samples.is_empty() || !diag.is_finite() || diag <= 0.0 {
         return Ok(Vec::new());
     }
     let base_len = diag * 0.055 * scale.clamp(0.1, 5.0);
     let mut segs = Vec::with_capacity(samples.len() * 3);
     for (centroid, flux) in samples {
-        let mag = flux.length();
-        let dir = (flux / mag).as_vec3();
-        let ratio = ((mag / max_mag) as f32).clamp(0.18, 1.0);
-        let len = base_len * ratio;
-        let c = centroid.as_vec3();
-        let start = c - dir * (0.4 * len);
-        let tip = start + dir * len;
-
-        let helper = if dir.x.abs() < 0.8 {
-            glam::Vec3::X
-        } else {
-            glam::Vec3::Y
-        };
-        let side = dir.cross(helper).normalize_or_zero();
-        let head_len = 0.30 * len;
-        let head_w = 0.14 * len;
-        let b1 = tip - dir * head_len + side * head_w;
-        let b2 = tip - dir * head_len - side * head_w;
-
-        segs.push((start.to_array(), tip.to_array()));
-        segs.push((tip.to_array(), b1.to_array()));
-        segs.push((tip.to_array(), b2.to_array()));
+        append_arrow_segments(&mut segs, centroid, flux, max_mag, base_len);
     }
     Ok(segs)
 }
