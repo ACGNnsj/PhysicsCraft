@@ -25,6 +25,8 @@ pub struct DomainInfo {
     pub material: usize,
     pub node_offset: u32,
     pub node_count: u32,
+    /// Explicit sorted node indices belonging to this domain (accurate even after FormUnion welding).
+    pub nodes: Vec<u32>,
     pub bbox: Bounds,
 }
 
@@ -296,6 +298,7 @@ pub fn mesh_from_external(nodes: Vec<[f64; 3]>, tets: Vec<[u32; 4]>) -> Result<M
         material: 0,
         node_offset: 0,
         node_count: nodes.len() as u32,
+        nodes: (0..nodes.len() as u32).collect(),
         bbox,
     }];
     Ok(MeshData {
@@ -381,10 +384,16 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
     let preset = project.mesh.preset;
     let h_target = max_extent / preset.factor();
 
+    let box_grid = if project.geometry_finalization == GeometryFinalization::FormUnion && features.len() > 1 {
+        build_conforming_box_grid(&features, h_target)
+    } else {
+        None
+    };
+
     let mut b = MeshBuilder::new();
     for feat in &features {
         match &feat.shape {
-            Shape::Box { half } => mesh_box(&mut b, feat, *half, h_target),
+            Shape::Box { half } => mesh_box(&mut b, feat, *half, h_target, box_grid.as_ref()),
             Shape::Cylinder { radius, half_height } => {
                 mesh_cylinder(&mut b, feat, *radius, *half_height, h_target)
             }
@@ -410,7 +419,7 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
     }
     if project.geometry_finalization == GeometryFinalization::FormUnion && features.len() > 1 {
         let weld_tol = (h_target * 1e-4).max(1e-9);
-        weld_shared_nodes_and_interfaces(&mut b, weld_tol);
+        weld_shared_nodes_and_interfaces(&mut b, &features, weld_tol)?;
     }
 
     // Boundary info with areas.
@@ -466,35 +475,155 @@ fn divisions(extent: f64, h: f64, max_div: usize) -> usize {
     ((extent / h).round() as usize).clamp(1, max_div)
 }
 
-fn mesh_box(b: &mut MeshBuilder, feat: &ResolvedFeature, half: DVec3, h: f64) {
-    let domain = feat.index;
-    let dims = half * 2.0;
-    let mut nx = divisions(dims.x, h, 40);
-    let mut ny = divisions(dims.y, h, 40);
-    let mut nz = divisions(dims.z, h, 24);
-    // Keep a single-domain cell count in a comfortable interactive range.
-    while nx * ny * nz > 36_000 {
-        if nx >= ny && nx >= nz && nx > 2 {
-            nx -= 1;
-        } else if ny >= nz && ny > 2 {
-            ny -= 1;
-        } else if nz > 1 {
-            nz -= 1;
+struct ConformingBoxGrid {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    zs: Vec<f64>,
+    tol: f64,
+}
+
+fn subdivide_planes(mut planes: Vec<f64>, h: f64, tol: f64, max_total: usize) -> Vec<f64> {
+    planes.sort_by(|a, b| a.total_cmp(b));
+    let mut uniq: Vec<f64> = Vec::with_capacity(planes.len());
+    for v in planes {
+        if uniq.last().is_none_or(|&prev| (v - prev).abs() > tol) {
+            uniq.push(v);
+        }
+    }
+    if uniq.len() < 2 {
+        return uniq;
+    }
+    let mut seg_divs: Vec<usize> = uniq
+        .windows(2)
+        .map(|w| divisions(w[1] - w[0], h, 24))
+        .collect();
+    while seg_divs.iter().sum::<usize>() > max_total {
+        if let Some((idx, &max_d)) = seg_divs.iter().enumerate().max_by_key(|&(_, d)| d) {
+            if max_d <= 1 {
+                break;
+            }
+            seg_divs[idx] -= 1;
         } else {
             break;
         }
     }
+    let mut coords = Vec::with_capacity(seg_divs.iter().sum::<usize>() + 1);
+    coords.push(uniq[0]);
+    for (w, &d) in uniq.windows(2).zip(&seg_divs) {
+        for s in 1..=d {
+            coords.push(w[0] + (w[1] - w[0]) * (s as f64 / d as f64));
+        }
+    }
+    coords
+}
+
+fn build_conforming_box_grid(features: &[ResolvedFeature], h: f64) -> Option<ConformingBoxGrid> {
+    let mut px = Vec::new();
+    let mut py = Vec::new();
+    let mut pz = Vec::new();
+    let mut box_count = 0usize;
+    for feat in features {
+        if matches!(feat.shape, Shape::Box { .. }) {
+            box_count += 1;
+            px.push(feat.bbox.min.x);
+            px.push(feat.bbox.max.x);
+            py.push(feat.bbox.min.y);
+            py.push(feat.bbox.max.y);
+            pz.push(feat.bbox.min.z);
+            pz.push(feat.bbox.max.z);
+        }
+    }
+    if box_count < 2 {
+        return None;
+    }
+    let tol = (h * 1e-6).max(1e-11);
+    let xs = subdivide_planes(px, h, tol, 40);
+    let ys = subdivide_planes(py, h, tol, 40);
+    let zs = subdivide_planes(pz, h, tol, 24);
+    Some(ConformingBoxGrid { xs, ys, zs, tol })
+}
+
+fn slice_coords(coords: &[f64], lo: f64, hi: f64, tol: f64) -> Option<Vec<f64>> {
+    let sub: Vec<f64> = coords
+        .iter()
+        .copied()
+        .filter(|&v| v >= lo - tol && v <= hi + tol)
+        .collect();
+    if sub.len() >= 2 { Some(sub) } else { None }
+}
+
+fn mesh_box(
+    b: &mut MeshBuilder,
+    feat: &ResolvedFeature,
+    half: DVec3,
+    h: f64,
+    global_grid: Option<&ConformingBoxGrid>,
+) {
+    let domain = feat.index;
+    let dims = half * 2.0;
+    let min = feat.center - half;
+    let max = feat.center + half;
+
+    let (xs, ys, zs) = if let Some(g) = global_grid {
+        if let (Some(sx), Some(sy), Some(sz)) = (
+            slice_coords(&g.xs, min.x, max.x, g.tol),
+            slice_coords(&g.ys, min.y, max.y, g.tol),
+            slice_coords(&g.zs, min.z, max.z, g.tol),
+        ) {
+            (sx, sy, sz)
+        } else {
+            let mut nx = divisions(dims.x, h, 40);
+            let mut ny = divisions(dims.y, h, 40);
+            let mut nz = divisions(dims.z, h, 24);
+            while nx * ny * nz > 36_000 {
+                if nx >= ny && nx >= nz && nx > 2 {
+                    nx -= 1;
+                } else if ny >= nz && ny > 2 {
+                    ny -= 1;
+                } else if nz > 1 {
+                    nz -= 1;
+                } else {
+                    break;
+                }
+            }
+            (
+                (0..=nx).map(|i| min.x + dims.x * (i as f64 / nx as f64)).collect(),
+                (0..=ny).map(|j| min.y + dims.y * (j as f64 / ny as f64)).collect(),
+                (0..=nz).map(|k| min.z + dims.z * (k as f64 / nz as f64)).collect(),
+            )
+        }
+    } else {
+        let mut nx = divisions(dims.x, h, 40);
+        let mut ny = divisions(dims.y, h, 40);
+        let mut nz = divisions(dims.z, h, 24);
+        while nx * ny * nz > 36_000 {
+            if nx >= ny && nx >= nz && nx > 2 {
+                nx -= 1;
+            } else if ny >= nz && ny > 2 {
+                ny -= 1;
+            } else if nz > 1 {
+                nz -= 1;
+            } else {
+                break;
+            }
+        }
+        (
+            (0..=nx).map(|i| min.x + dims.x * (i as f64 / nx as f64)).collect(),
+            (0..=ny).map(|j| min.y + dims.y * (j as f64 / ny as f64)).collect(),
+            (0..=nz).map(|k| min.z + dims.z * (k as f64 / nz as f64)).collect(),
+        )
+    };
+    let nx = xs.len() - 1;
+    let ny = ys.len() - 1;
+    let nz = zs.len() - 1;
     let base = b.nodes.len() as u32;
     let node_at = |i: usize, j: usize, k: usize| -> u32 {
         base + (i + (nx + 1) * (j + (ny + 1) * k)) as u32
     };
-    let min = feat.center - half;
-    let step = DVec3::new(dims.x / nx as f64, dims.y / ny as f64, dims.z / nz as f64);
-    for k in 0..=nz {
-        for j in 0..=ny {
-            for i in 0..=nx {
-                let p = min + DVec3::new(step.x * i as f64, step.y * j as f64, step.z * k as f64);
-                b.add_node(p);
+    for &z in &zs {
+        for &y in &ys {
+            for &x in &xs {
+                b.add_node(DVec3::new(x, y, z));
             }
         }
     }
@@ -571,6 +700,7 @@ fn mesh_box(b: &mut MeshBuilder, feat: &ResolvedFeature, half: DVec3, h: f64) {
         material: feat.material,
         node_offset: base,
         node_count,
+        nodes: (base..base + node_count).collect(),
         bbox: feat.bbox,
     });
 }
@@ -664,6 +794,7 @@ fn mesh_cylinder(b: &mut MeshBuilder, feat: &ResolvedFeature, radius: f64, half_
         material: feat.material,
         node_offset: base,
         node_count,
+        nodes: (base..base + node_count).collect(),
         bbox: feat.bbox,
     });
 }
@@ -754,6 +885,7 @@ fn mesh_sphere(b: &mut MeshBuilder, feat: &ResolvedFeature, radius: f64, h: f64)
         material: feat.material,
         node_offset: base,
         node_count,
+        nodes: (base..base + node_count).collect(),
         bbox: feat.bbox,
     });
 }
@@ -869,21 +1001,51 @@ fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
         material: feat.material,
         node_offset: base,
         node_count,
+        nodes: (base..base + node_count).collect(),
         bbox,
     });
     Ok(())
 }
 
-/// COMSOL "形成联合体" finalization: weld coincident nodes across domains within `tol`
-/// and remove coincident internal interface triangles shared by touching domains.
-fn weld_shared_nodes_and_interfaces(b: &mut MeshBuilder, tol: f64) {
+fn bboxes_share_contact_face(a: Bounds, b: Bounds, tol: f64) -> bool {
+    let ox = a.max.x.min(b.max.x) - a.min.x.max(b.min.x);
+    let oy = a.max.y.min(b.max.y) - a.min.y.max(b.min.y);
+    let oz = a.max.z.min(b.max.z) - a.min.z.max(b.min.z);
+    if ox < -tol || oy < -tol || oz < -tol {
+        return false;
+    }
+    // At least two axes must have positive overlap (> tol) while the third touches or overlaps.
+    let pos_axes = (ox > tol) as u8 + (oy > tol) as u8 + (oz > tol) as u8;
+    pos_axes >= 2
+}
+
+/// COMSOL "形成联合体" finalization: weld coincident nodes *across distinct domains* within `tol`
+/// and remove opposite-facing internal interface triangles shared by touching domains.
+fn weld_shared_nodes_and_interfaces(
+    b: &mut MeshBuilder,
+    features: &[ResolvedFeature],
+    tol: f64,
+) -> Result<(), String> {
+    // Map each pre-weld node index to its owning domain so we never weld intra-domain nodes.
+    let mut orig_domain = vec![u32::MAX; b.nodes.len()];
+    for d in &b.domains {
+        let start = d.node_offset as usize;
+        let end = (start + d.node_count as usize).min(orig_domain.len());
+        for slot in &mut orig_domain[start..end] {
+            *slot = d.index as u32;
+        }
+    }
+
     let inv = 1.0 / tol.max(1e-12);
     let tol_sq = tol * tol;
     let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
     let mut new_nodes: Vec<[f64; 3]> = Vec::with_capacity(b.nodes.len());
+    let mut canon_domains: Vec<Vec<u32>> = Vec::with_capacity(b.nodes.len());
     let mut remap: Vec<u32> = Vec::with_capacity(b.nodes.len());
+    let mut welded_pairs: HashSet<(u32, u32)> = HashSet::new();
 
-    for &p in &b.nodes {
+    for (idx, &p) in b.nodes.iter().enumerate() {
+        let dom = orig_domain[idx];
         let gx = (p[0] * inv).floor() as i64;
         let gy = (p[1] * inv).floor() as i64;
         let gz = (p[2] * inv).floor() as i64;
@@ -893,6 +1055,10 @@ fn weld_shared_nodes_and_interfaces(b: &mut MeshBuilder, tol: f64) {
                 for dx in -1..=1 {
                     if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
                         for &cand in bucket {
+                            // Never merge two nodes from the same domain (prevents thin-domain collapse).
+                            if canon_domains[cand as usize].contains(&dom) {
+                                continue;
+                            }
                             let q = new_nodes[cand as usize];
                             let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2);
                             if d2 <= tol_sq {
@@ -905,10 +1071,18 @@ fn weld_shared_nodes_and_interfaces(b: &mut MeshBuilder, tol: f64) {
             }
         }
         let id = match found {
-            Some(existing) => existing,
+            Some(existing) => {
+                for &other_dom in &canon_domains[existing as usize] {
+                    let pair = if dom < other_dom { (dom, other_dom) } else { (other_dom, dom) };
+                    welded_pairs.insert(pair);
+                }
+                canon_domains[existing as usize].push(dom);
+                existing
+            }
             None => {
                 let id = new_nodes.len() as u32;
                 new_nodes.push(p);
+                canon_domains.push(vec![dom]);
                 grid.entry((gx, gy, gz)).or_default().push(id);
                 id
             }
@@ -916,8 +1090,22 @@ fn weld_shared_nodes_and_interfaces(b: &mut MeshBuilder, tol: f64) {
         remap.push(id);
     }
 
+    // Verify touching domain pairs actually achieved shared nodes.
+    for i in 0..features.len() {
+        for j in (i + 1)..features.len() {
+            if bboxes_share_contact_face(features[i].bbox, features[j].bbox, tol)
+                && !welded_pairs.contains(&(i as u32, j as u32))
+            {
+                return Err(format!(
+                    "形成联合体失败：域 {} ({}) 与域 {} ({}) 的接触面网格不共形，无法焊接共享节点。请先使用布尔并集/组合，或将几何完成方式切换为“形成装配”。",
+                    i + 1, features[i].name, j + 1, features[j].name
+                ));
+            }
+        }
+    }
+
     if new_nodes.len() == b.nodes.len() {
-        return;
+        return Ok(());
     }
 
     b.nodes = new_nodes;
@@ -926,34 +1114,91 @@ fn weld_shared_nodes_and_interfaces(b: &mut MeshBuilder, tol: f64) {
             *v = remap[*v as usize];
         }
     }
-    let mut face_counts: HashMap<[u32; 3], usize> = HashMap::with_capacity(b.boundary_faces.len());
+
     for face in &mut b.boundary_faces {
         for v in face.tri.iter_mut() {
             *v = remap[*v as usize];
         }
-        let mut key = face.tri;
-        key.sort_unstable();
-        *face_counts.entry(key).or_insert(0) += 1;
     }
-    b.boundary_faces.retain(|face| {
+
+    // Group boundary faces by sorted vertex triple. Drop opposite-facing cross-domain pairs
+    // (internal welded interfaces), while keeping one copy of same-facing coincident exterior faces.
+    let mut groups: HashMap<[u32; 3], Vec<usize>> = HashMap::with_capacity(b.boundary_faces.len());
+    for (idx, face) in b.boundary_faces.iter().enumerate() {
         let mut key = face.tri;
         key.sort_unstable();
-        face_counts.get(&key).copied().unwrap_or(0) == 1
-    });
-
-    // Refresh per-domain node statistics after node welding.
-    let mut dom_nodes: Vec<HashSet<u32>> = vec![HashSet::new(); b.domains.len()];
-    for (tet, &dom) in b.tets.iter().zip(&b.tet_domain) {
-        if let Some(set) = dom_nodes.get_mut(dom as usize) {
-            for &v in tet {
-                set.insert(v);
+        groups.entry(key).or_default().push(idx);
+    }
+    let mut keep = vec![true; b.boundary_faces.len()];
+    let face_normal = |face: &BoundaryFace, nodes: &[[f64; 3]]| -> DVec3 {
+        let a = DVec3::from_array(nodes[face.tri[0] as usize]);
+        let bb = DVec3::from_array(nodes[face.tri[1] as usize]);
+        let c = DVec3::from_array(nodes[face.tri[2] as usize]);
+        (bb - a).cross(c - a).normalize_or_zero()
+    };
+    for indices in groups.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let normals: Vec<DVec3> = indices.iter().map(|&i| face_normal(&b.boundary_faces[i], &b.nodes)).collect();
+        let mut matched = vec![false; indices.len()];
+        // First pass: cancel opposite-facing cross-domain interface pairs.
+        for a in 0..indices.len() {
+            if matched[a] {
+                continue;
+            }
+            for c in (a + 1)..indices.len() {
+                if matched[c] {
+                    continue;
+                }
+                let fa = &b.boundary_faces[indices[a]];
+                let fc = &b.boundary_faces[indices[c]];
+                if fa.domain != fc.domain && normals[a].dot(normals[c]) < -0.5 {
+                    matched[a] = true;
+                    matched[c] = true;
+                    keep[indices[a]] = false;
+                    keep[indices[c]] = false;
+                    break;
+                }
+            }
+        }
+        // Second pass: deduplicate remaining same-facing coincident exterior faces (keep one).
+        for a in 0..indices.len() {
+            if !keep[indices[a]] {
+                continue;
+            }
+            for c in (a + 1)..indices.len() {
+                if !keep[indices[c]] {
+                    continue;
+                }
+                if normals[a].dot(normals[c]) > 0.5 {
+                    keep[indices[c]] = false;
+                }
             }
         }
     }
-    for (d, set) in b.domains.iter_mut().zip(dom_nodes) {
-        d.node_offset = set.iter().copied().min().unwrap_or(0);
-        d.node_count = set.len() as u32;
+    let mut idx = 0usize;
+    b.boundary_faces.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
+
+    // Refresh per-domain explicit sorted node lists after node welding.
+    let mut dom_nodes: Vec<Vec<u32>> = vec![Vec::new(); b.domains.len()];
+    for (tet, &dom) in b.tets.iter().zip(&b.tet_domain) {
+        if let Some(list) = dom_nodes.get_mut(dom as usize) {
+            list.extend(tet.iter().copied());
+        }
     }
+    for (d, mut list) in b.domains.iter_mut().zip(dom_nodes) {
+        list.sort_unstable();
+        list.dedup();
+        d.node_offset = list.first().copied().unwrap_or(0);
+        d.node_count = list.len() as u32;
+        d.nodes = list;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1163,5 +1408,97 @@ mod tests {
             m_union.boundary_faces.len(),
             m_asm.boundary_faces.len()
         );
+        // Domain explicit node lists remain exact after welding.
+        assert!(!m_union.domains[0].nodes.is_empty());
+        assert!(!m_union.domains[1].nodes.is_empty());
+        assert_eq!(m_union.domains[1].nodes.len(), m_union.domains[1].node_count as usize);
+    }
+
+    #[test]
+    fn form_union_conforms_touching_boxes_of_different_sizes() {
+        use crate::model::{GeometryFeature, GeometryFinalization, GeometryKind};
+
+        let mut project = Project::demo();
+        project.mesh.preset = MeshPreset::Coarser;
+        project.geometry_finalization = GeometryFinalization::FormUnion;
+        // 0.04m cross-section touching 0.03m cross-section along X (HeyDeer/Gitar regression case).
+        project.geometry = vec![
+            GeometryFeature {
+                name: "大块".into(),
+                kind: GeometryKind::Box { width: "0.06".into(), depth: "0.04".into(), height: "0.04".into() },
+                position: ["-0.03".into(), "0".into(), "0".into()],
+                material: 1,
+            },
+            GeometryFeature {
+                name: "小块".into(),
+                kind: GeometryKind::Box { width: "0.06".into(), depth: "0.03".into(), height: "0.03".into() },
+                position: ["0.03".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+        ];
+        let m_union = generate_mesh(&project, &project.param_map()).unwrap();
+        let mut p_asm = project.clone();
+        p_asm.geometry_finalization = GeometryFinalization::FormAssembly;
+        let m_asm = generate_mesh(&p_asm, &p_asm.param_map()).unwrap();
+
+        let d0: HashSet<u32> = m_union.domains[0].nodes.iter().copied().collect();
+        let shared = m_union.domains[1].nodes.iter().filter(|n| d0.contains(n)).count();
+        assert!(shared >= 9, "different-size boxes should share welded interface nodes, got {shared}");
+        assert_eq!(
+            m_union.nodes.len(),
+            m_union.domains[0].nodes.len() + m_union.domains[1].nodes.len() - shared
+        );
+        let asm_d0: HashSet<u32> = m_asm.domains[0].nodes.iter().copied().collect();
+        let asm_shared = m_asm.domains[1].nodes.iter().filter(|n| asm_d0.contains(n)).count();
+        assert_eq!(asm_shared, 0, "FormAssembly must keep domains disconnected");
+    }
+
+    #[test]
+    fn form_union_does_not_collapse_thin_domain_and_keeps_coincident_exterior() {
+        use crate::model::{GeometryFeature, GeometryFinalization, GeometryKind};
+
+        // 1. Thin domain (0.5 um) alongside a 0.12 m domain must not collapse its own nodes.
+        let mut p_thin = Project::demo();
+        p_thin.mesh.preset = MeshPreset::Coarser;
+        p_thin.geometry_finalization = GeometryFinalization::FormUnion;
+        p_thin.geometry = vec![
+            GeometryFeature {
+                name: "厚块".into(),
+                kind: GeometryKind::Box { width: "0.12".into(), depth: "0.04".into(), height: "0.04".into() },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 1,
+            },
+            GeometryFeature {
+                name: "超薄层".into(),
+                kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "5e-7".into() },
+                position: ["0".into(), "0".into(), "0.05".into()],
+                material: 0,
+            },
+        ];
+        let m_thin = generate_mesh(&p_thin, &p_thin.param_map()).unwrap();
+        for tet in &m_thin.tets {
+            let uniq: HashSet<u32> = tet.iter().copied().collect();
+            assert_eq!(uniq.len(), 4, "no tet may collapse onto repeated vertices");
+        }
+
+        // 2. Identical overlapping boxes must retain exterior boundary faces (not drop all).
+        let mut p_dup = Project::demo();
+        p_dup.mesh.preset = MeshPreset::Coarser;
+        p_dup.geometry_finalization = GeometryFinalization::FormUnion;
+        let b = GeometryFeature {
+            name: "重叠块".into(),
+            kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 1,
+        };
+        p_dup.geometry = vec![b.clone(), b];
+        let m_dup = generate_mesh(&p_dup, &p_dup.param_map()).unwrap();
+        assert!(!m_dup.boundary_faces.is_empty(), "identical boxes must retain exterior boundary faces");
+
+        // 3. Legacy JSON without geometry_finalization deserializes to FormAssembly.
+        let mut v: serde_json::Value = serde_json::to_value(Project::demo()).unwrap();
+        v.as_object_mut().unwrap().remove("geometry_finalization");
+        let legacy = Project::from_json(&v.to_string()).unwrap();
+        assert_eq!(legacy.geometry_finalization, GeometryFinalization::FormAssembly);
     }
 }

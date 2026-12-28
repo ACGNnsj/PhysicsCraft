@@ -317,6 +317,11 @@ pub enum GeometryFinalization {
     FormAssembly,
 }
 
+fn default_finalization_legacy() -> GeometryFinalization {
+    // Legacy project files predate FormUnion; keep their un-welded meshes unchanged.
+    GeometryFinalization::FormAssembly
+}
+
 impl GeometryFinalization {
     pub fn label(self) -> &'static str {
         match self {
@@ -1379,7 +1384,7 @@ pub struct Project {
     #[serde(default)]
     pub box_selections: Vec<BoxSelectionDef>,
     pub geometry: Vec<GeometryFeature>,
-    #[serde(default)]
+    #[serde(default = "default_finalization_legacy")]
     pub geometry_finalization: GeometryFinalization,
     pub materials: Vec<MaterialDef>,
     pub physics: PhysicsConfig,

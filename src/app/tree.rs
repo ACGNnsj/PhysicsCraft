@@ -948,6 +948,10 @@ impl WorkbenchApp {
             };
             entries.push((g.name.clone(), icon, pal.cat_orange, Selection::GeometryFeature(i), RibbonTab::Geometry, Some("geometry"), None));
         }
+        if !self.project.geometry.is_empty() {
+            let fin_label = format!("{} (fin)", self.project.geometry_finalization.label());
+            entries.push((fin_label, Icon::Layout, pal.text_muted, Selection::Geometry, RibbonTab::Geometry, Some("geometry"), None));
+        }
         for m in &self.project.materials {
             entries.push((m.name.clone(), Icon::Material, pal.cat_amber, Selection::Materials, RibbonTab::Materials, Some("materials"), None));
         }

@@ -408,7 +408,7 @@ fn resolve_single_feature(
     } else {
         feat.material.min(material_count - 1)
     };
-    Ok(ResolvedFeature {
+    let resolved = ResolvedFeature {
         index: idx,
         name: label,
         center,
@@ -416,7 +416,46 @@ fn resolve_single_feature(
         material,
         color: DOMAIN_COLORS[idx % DOMAIN_COLORS.len()],
         bbox,
-    })
+    };
+    if matches!(resolved.shape, Shape::Boolean { op: BooleanOp::Intersection, .. }) && !boolean_has_volume(&resolved) {
+        return Err(format!("[{}] 交集为空：两个几何体实际形状无重叠体积", resolved.name));
+    }
+    Ok(resolved)
+}
+
+/// Sample a coarse grid inside `feat.bbox` to verify a Boolean solid has non-empty volume.
+fn boolean_has_volume(feat: &ResolvedFeature) -> bool {
+    let ext = feat.bbox.extents();
+    if ext.x <= 1e-12 || ext.y <= 1e-12 || ext.z <= 1e-12 {
+        return false;
+    }
+    const N: usize = 10;
+    let step = ext / N as f64;
+    for k in 0..N {
+        for j in 0..N {
+            for i in 0..N {
+                let p = feat.bbox.min
+                    + DVec3::new((i as f64 + 0.5) * step.x, (j as f64 + 0.5) * step.y, (k as f64 + 0.5) * step.z);
+                if shape_contains_point(feat, p) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolve and validate a single candidate geometry feature before mutating a project.
+pub fn validate_feature(
+    feat: &GeometryFeature,
+    params: &HashMap<String, f64>,
+    material_count: usize,
+) -> Result<ResolvedFeature, String> {
+    let resolved = resolve_single_feature(feat, 0, DVec3::ZERO, params, material_count)?;
+    if matches!(resolved.shape, Shape::Boolean { .. }) && !boolean_has_volume(&resolved) {
+        return Err(format!("[{}] 布尔运算结果体积为空，请检查两个几何体的位置与尺寸", resolved.name));
+    }
+    Ok(resolved)
 }
 
 /// Evaluate and validate all geometry features against the current parameters.
@@ -953,6 +992,7 @@ fn preview_boolean(
         [p.x as f32, p.y as f32, p.z as f32]
     };
     let dirs: [(i32, i32, i32); 6] = [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)];
+    let mut edge_bins: HashMap<((usize, usize, usize), (usize, usize, usize)), u8> = HashMap::new();
     for k in 0..nz {
         for j in 0..ny {
             for i in 0..nx {
@@ -986,26 +1026,31 @@ fn preview_boolean(
                     let bid = boundary_id(feat.index, bin);
                     push_tri(tris, [q0, q1, q2], [nf; 3], bid, feat.index, feat.color);
                     push_tri(tris, [q0, q2, q3], [nf; 3], bid, feat.index, feat.color);
+                    // Record quad edges with face bin so we emit only crease/silhouette edges.
+                    let corners = match bin {
+                        0 => [(i, j, k), (i, j + 1, k), (i, j + 1, k + 1), (i, j, k + 1)],
+                        1 => [(i + 1, j, k), (i + 1, j, k + 1), (i + 1, j + 1, k + 1), (i + 1, j + 1, k)],
+                        2 => [(i, j, k), (i, j, k + 1), (i + 1, j, k + 1), (i + 1, j, k)],
+                        3 => [(i, j + 1, k), (i + 1, j + 1, k), (i + 1, j + 1, k + 1), (i, j + 1, k + 1)],
+                        4 => [(i, j, k), (i + 1, j, k), (i + 1, j + 1, k), (i, j + 1, k)],
+                        _ => [(i, j, k + 1), (i, j + 1, k + 1), (i + 1, j + 1, k + 1), (i + 1, j, k + 1)],
+                    };
+                    for e in 0..4 {
+                        let a = corners[e];
+                        let b = corners[(e + 1) % 4];
+                        let key = if a < b { (a, b) } else { (b, a) };
+                        let entry = edge_bins.entry(key).or_insert(0u8);
+                        *entry |= 1u8 << bin;
+                    }
                 }
             }
         }
     }
-    let c = [
-        [bbox.min.x as f32, bbox.min.y as f32, bbox.min.z as f32],
-        [bbox.max.x as f32, bbox.min.y as f32, bbox.min.z as f32],
-        [bbox.min.x as f32, bbox.max.y as f32, bbox.min.z as f32],
-        [bbox.max.x as f32, bbox.max.y as f32, bbox.min.z as f32],
-        [bbox.min.x as f32, bbox.min.y as f32, bbox.max.z as f32],
-        [bbox.max.x as f32, bbox.min.y as f32, bbox.max.z as f32],
-        [bbox.min.x as f32, bbox.max.y as f32, bbox.max.z as f32],
-        [bbox.max.x as f32, bbox.max.y as f32, bbox.max.z as f32],
-    ];
-    for (a, b) in [
-        (0, 1), (2, 3), (4, 5), (6, 7),
-        (0, 2), (1, 3), (4, 6), (5, 7),
-        (0, 4), (1, 5), (2, 6), (3, 7),
-    ] {
-        wire.push((c[a], c[b]));
+    for ((a, b), mask) in edge_bins {
+        // Keep edges where at least two different face orientations meet (true crease/outline).
+        if mask.count_ones() >= 2 {
+            wire.push((pt(a.0, a.1, a.2), pt(b.0, b.1, b.2)));
+        }
     }
 }
 

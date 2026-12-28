@@ -1239,6 +1239,9 @@ impl WorkbenchApp {
                     hint_card(ui, pal, "导入网格在预览中按原始三角面片显示；生成体积网格时采用封闭表面体素化 + 四面体剖分。若提示无法生成体素，请确认网格是封闭的并尝试不同预设。");
                 }
                 GeometryKind::Boolean { op, a, b } => {
+                    let prev_op = *op;
+                    let auto_name_before = format!("{} {} {}", a.name, prev_op.symbol(), b.name);
+                    let mut op_changed = false;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("运算类型").size(12.5).color(pal.text_muted));
                         egui::ComboBox::from_id_salt("geom_bool_op")
@@ -1251,11 +1254,20 @@ impl WorkbenchApp {
                                     crate::model::BooleanOp::Intersection,
                                 ] {
                                     if ui.selectable_value(op, cand, format!("{} ({})", cand.label(), cand.symbol())).changed() {
+                                        op_changed = true;
                                         changed = true;
                                     }
                                 }
                             });
+                        if ui.button("交换 A / B").on_hover_text("互换布尔运算的两个输入对象").clicked() {
+                            std::mem::swap(a, b);
+                            op_changed = true;
+                            changed = true;
+                        }
                     });
+                    if op_changed && feat.name == auto_name_before {
+                        feat.name = format!("{} {} {}", a.name, op.symbol(), b.name);
+                    }
                     ui.label(RichText::new(format!("对象 A: {} ({})", a.name, a.kind.kind_label())).size(12.0).color(pal.text));
                     ui.label(RichText::new(format!("对象 B: {} ({})", b.name, b.kind.kind_label())).size(12.0).color(pal.text));
                     hint_card(ui, pal, "布尔复合体按 CSG 集合运算求值并采用体素四面体剖分；下方“位置”将对整个复合体施加整体平移偏移。");

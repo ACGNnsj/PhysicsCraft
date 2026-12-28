@@ -104,7 +104,7 @@ pub fn write_job_file(
     let domains: Vec<Value> = mesh
         .domains
         .iter()
-        .map(|d| json!({"index": d.index, "name": d.name, "material": d.material, "node_offset": d.node_offset, "node_count": d.node_count}))
+        .map(|d| json!({"index": d.index, "name": d.name, "material": d.material, "node_offset": d.node_offset, "node_count": d.node_count, "nodes": d.nodes}))
         .collect();
 
     let job = json!({

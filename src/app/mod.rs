@@ -1788,9 +1788,16 @@ impl WorkbenchApp {
         let axis = axis.min(2);
         let base = self.project.geometry[src].clone();
         let label = ["X", "Y", "Z"][axis];
+        fn mirror_feature_axis(feat: &mut GeometryFeature, axis: usize) {
+            feat.position[axis] = format!("-({})", feat.position[axis]);
+            if let GeometryKind::Boolean { a, b, .. } = &mut feat.kind {
+                mirror_feature_axis(a, axis);
+                mirror_feature_axis(b, axis);
+            }
+        }
         let mut copy = base.clone();
         copy.name = format!("{} (镜像 {label})", base.name);
-        copy.position[axis] = format!("-({})", base.position[axis]);
+        mirror_feature_axis(&mut copy, axis);
         let idx = self.project.geometry.len();
         self.project.geometry.push(copy);
         self.project.add_domain_defaults(idx);
@@ -2527,6 +2534,7 @@ impl WorkbenchApp {
         let op = self.boolean_op;
         let fa = self.project.geometry[a].clone();
         let fb = self.project.geometry[b].clone();
+        let diff_mat = fa.material != fb.material;
         let composite = GeometryFeature {
             name: format!("{} {} {}", fa.name, op.symbol(), fb.name),
             material: fa.material,
@@ -2537,11 +2545,18 @@ impl WorkbenchApp {
             },
             position: ["0".to_owned(), "0".to_owned(), "0".to_owned()],
         };
+        if let Err(err) = crate::geometry::validate_feature(&composite, &self.params, self.project.materials.len()) {
+            self.push_log(LogLevel::Error, format!("布尔{}失败: {err}", op.label()));
+            return;
+        }
         if !self.boolean_keep_inputs {
             let hi = a.max(b);
             let lo = a.min(b);
+            self.project.geometry.remove(hi);
             self.project.remove_domain(hi);
+            self.project.geometry.remove(lo);
             self.project.remove_domain(lo);
+            self.selected_boundary = None;
         }
         let idx = self.project.geometry.len();
         let name = composite.name.clone();
@@ -2552,6 +2567,12 @@ impl WorkbenchApp {
         self.active_ribbon = RibbonTab::Geometry;
         self.recompute_model(true);
         self.fit_view();
+        if diff_mat && op == crate::model::BooleanOp::Union {
+            self.push_log(
+                LogLevel::Warn,
+                format!("布尔{}: 两个对象材料不同，已采用对象 A 的材料；如需保留不同材料域请改用“形成联合体”。", op.label()),
+            );
+        }
         self.push_log(LogLevel::Info, format!("布尔{}: 已生成复合几何体“{name}”。", op.label()));
     }
 
@@ -2567,29 +2588,48 @@ impl WorkbenchApp {
             self.push_log(LogLevel::Warn, "组合: 请至少勾选 2 个几何对象。".to_owned());
             return;
         }
-        let first = self.project.geometry[indices[0]].clone();
-        let material = first.material;
+        let first_mat = self.project.geometry[indices[0]].material;
+        let diff_mat = indices.iter().any(|&i| self.project.geometry[i].material != first_mat);
         let count = indices.len();
-        let mut acc = first;
-        for &idx in &indices[1..] {
-            let rhs = self.project.geometry[idx].clone();
-            acc = GeometryFeature {
-                name: format!("{} ∪ {}", acc.name, rhs.name),
-                material,
-                kind: GeometryKind::Boolean {
-                    op: crate::model::BooleanOp::Union,
-                    a: Box::new(acc),
-                    b: Box::new(rhs),
-                },
-                position: ["0".to_owned(), "0".to_owned(), "0".to_owned()],
-            };
+        // Build a balanced binary union tree so nesting depth stays O(log N) for JSON roundtrip.
+        let mut level: Vec<GeometryFeature> = indices
+            .iter()
+            .map(|&i| self.project.geometry[i].clone())
+            .collect();
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut iter = level.into_iter();
+            while let Some(lhs) = iter.next() {
+                if let Some(rhs) = iter.next() {
+                    next.push(GeometryFeature {
+                        name: format!("{} ∪ {}", lhs.name, rhs.name),
+                        material: first_mat,
+                        kind: GeometryKind::Boolean {
+                            op: crate::model::BooleanOp::Union,
+                            a: Box::new(lhs),
+                            b: Box::new(rhs),
+                        },
+                        position: ["0".to_owned(), "0".to_owned(), "0".to_owned()],
+                    });
+                } else {
+                    next.push(lhs);
+                }
+            }
+            level = next;
         }
+        let mut acc = level.into_iter().next().unwrap();
         acc.name = format!("组合 ({count} 个对象)");
+        if let Err(err) = crate::geometry::validate_feature(&acc, &self.params, self.project.materials.len()) {
+            self.push_log(LogLevel::Error, format!("组合失败: {err}"));
+            return;
+        }
         if !self.combine_keep_inputs {
             indices.sort_unstable();
             for idx in indices.into_iter().rev() {
+                self.project.geometry.remove(idx);
                 self.project.remove_domain(idx);
             }
+            self.selected_boundary = None;
         }
         let new_idx = self.project.geometry.len();
         let name = acc.name.clone();
@@ -2600,6 +2640,12 @@ impl WorkbenchApp {
         self.active_ribbon = RibbonTab::Geometry;
         self.recompute_model(true);
         self.fit_view();
+        if diff_mat {
+            self.push_log(
+                LogLevel::Warn,
+                "组合: 选中对象材料不一致，已统一采用首个对象的材料；如需保留多材料域请改用“形成联合体”。".to_owned(),
+            );
+        }
         self.push_log(LogLevel::Info, format!("组合: 已将 {count} 个对象合并为“{name}”。"));
     }
 
@@ -2626,6 +2672,8 @@ impl WorkbenchApp {
             .collect();
         let mut open = self.show_boolean;
         let mut apply = false;
+        let mut cancel = false;
+        let diff_mat = self.project.geometry[self.boolean_a].material != self.project.geometry[self.boolean_b].material;
         egui::Window::new(format!("几何布尔运算 — {}", self.boolean_op.label()))
             .open(&mut open)
             .resizable(false)
@@ -2669,6 +2717,8 @@ impl WorkbenchApp {
                 ui.checkbox(&mut self.boolean_keep_inputs, "保留输入对象（不删除原图元）");
                 if self.boolean_a == self.boolean_b {
                     ui.colored_label(egui::Color32::from_rgb(200, 90, 40), "对象 A 与对象 B 不能相同。");
+                } else if diff_mat && self.boolean_op == crate::model::BooleanOp::Union {
+                    ui.colored_label(egui::Color32::from_rgb(190, 120, 30), "提示: 两对象材料不同，合并后将采用对象 A 的材料；如需多材料域请用“形成联合体”。");
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -2677,11 +2727,11 @@ impl WorkbenchApp {
                         apply = true;
                     }
                     if ui.button("取消").clicked() {
-                        self.show_boolean = false;
+                        cancel = true;
                     }
                 });
             });
-        self.show_boolean = open && !apply;
+        self.show_boolean = open && !apply && !cancel;
         if apply {
             self.action_apply_boolean();
         }
@@ -2708,6 +2758,13 @@ impl WorkbenchApp {
             .collect();
         let mut open = self.show_combine;
         let mut apply = false;
+        let mut cancel = false;
+        let selected_mats: std::collections::HashSet<usize> = self
+            .combine_selected
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &s)| (s && i < n).then_some(self.project.geometry[i].material))
+            .collect();
         egui::Window::new("组合几何对象")
             .open(&mut open)
             .resizable(false)
@@ -2720,6 +2777,9 @@ impl WorkbenchApp {
                 }
                 ui.add_space(4.0);
                 ui.checkbox(&mut self.combine_keep_inputs, "保留输入对象（不删除原图元）");
+                if selected_mats.len() > 1 {
+                    ui.colored_label(egui::Color32::from_rgb(190, 120, 30), "提示: 选中对象包含不同材料，组合后将采用首个对象的材料。");
+                }
                 let count = self.combine_selected.iter().filter(|&&b| b).count();
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -2727,11 +2787,11 @@ impl WorkbenchApp {
                         apply = true;
                     }
                     if ui.button("取消").clicked() {
-                        self.show_combine = false;
+                        cancel = true;
                     }
                 });
             });
-        self.show_combine = open && !apply;
+        self.show_combine = open && !apply && !cancel;
         if apply {
             self.action_apply_combine();
         }
