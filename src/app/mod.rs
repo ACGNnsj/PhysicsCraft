@@ -2233,13 +2233,16 @@ impl WorkbenchApp {
     // -----------------------------------------------------------------------
 
     pub fn do_generate_mesh(&mut self) -> bool {
-        if let Some(err) = self.geometry_error.clone() {
-            self.push_log(LogLevel::Error, format!("无法生成网格：{err}"));
-            return false;
-        }
-        if self.project.geometry.is_empty() {
-            self.push_log(LogLevel::Error, "无法生成网格：几何为空，请先添加几何图元或加载演示案例");
-            return false;
+        let has_import = !self.project.mesh.imported_mesh_path.trim().is_empty();
+        if !has_import {
+            if let Some(err) = self.geometry_error.clone() {
+                self.push_log(LogLevel::Error, format!("无法生成网格：{err}"));
+                return false;
+            }
+            if self.project.geometry.is_empty() {
+                self.push_log(LogLevel::Error, "无法生成网格：几何为空，请先添加几何图元或导入外部网格");
+                return false;
+            }
         }
         match generate_mesh(&self.project, &self.params) {
             Ok(mesh) => {
@@ -2249,7 +2252,9 @@ impl WorkbenchApp {
                 let ms = mesh.generation_ms;
                 let preset = mesh.preset.label();
                 let pair_count = mesh.identity_pairs.len();
-                self.project.sync_identity_pairs(mesh.identity_pairs.clone());
+                if !has_import {
+                    self.project.sync_identity_pairs(mesh.identity_pairs.clone());
+                }
                 self.mesh = Some(mesh);
                 self.mesh_stale = false;
                 self.solution = None;
@@ -2398,6 +2403,7 @@ impl WorkbenchApp {
         self.solver_rx = Some(rx);
         self.solving = true;
         self.solve_is_external = true;
+        self.solve_started_at = Some(Instant::now());
         self.active_solve_is_transient = false;
         self.transient_playing = false;
         self.solution = None;

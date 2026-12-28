@@ -242,10 +242,11 @@ pub(super) fn solve_laminar_flow_steady(
     on_progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let (res, stats, conv, _) =
-        solve_laminar_flow_impl(project, params, mesh, features, None, 0.0, cancel, on_progress)?;
+        solve_laminar_flow_impl(project, params, mesh, features, None, 0.0, None, cancel, on_progress)?;
     Ok((res, stats, conv))
 }
 
+#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn solve_laminar_flow_impl(
     project: &Project,
@@ -254,6 +255,7 @@ fn solve_laminar_flow_impl(
     features: &[ResolvedFeature],
     prev_state: Option<&[f64]>,
     inv_dt: f64,
+    temp_nl: Option<(&HashMap<usize, super::TempCoeffEntry>, &[f64])>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>, Vec<f64>), String> {
@@ -467,7 +469,16 @@ fn solve_laminar_flow_impl(
             continue;
         }
         let rho = eval_spatial(&mat_props[mid].0, params, centroid)?;
-        let mu = eval_spatial(&mat_props[mid].1, params, centroid)?;
+        let mut mu = eval_spatial(&mat_props[mid].1, params, centroid)?;
+        if let Some((coeffs, t_vals)) = temp_nl {
+            if let Some(c) = coeffs.get(&mid) {
+                if c.beta_mu.abs() > 0.0 && t_vals.len() == mesh.nodes.len() {
+                    let te = 0.25 * (t_vals[t[0] as usize] + t_vals[t[1] as usize]
+                        + t_vals[t[2] as usize] + t_vals[t[3] as usize]);
+                    mu = crate::model::MaterialDef::eval_mu(mu, c.beta_mu, te, c.t_ref);
+                }
+            }
+        }
         if !(rho > 0.0 && rho.is_finite()) {
             return Err(format!("流体密度 ρ 必须为正数（当前 {rho:.3e}）"));
         }
@@ -710,25 +721,63 @@ pub(super) fn solve_conjugate_heat_steady(
     on_progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let start = Instant::now();
-    let (flow_res, flow_stats, mut conv) =
+    let nl_coeffs = super::parse_temp_coeffs_for_kind(project, params, PhysicsKind::ConjugateHeatTransfer)?;
+    let has_nl = !nl_coeffs.is_empty();
+    let (flow_res, mut flow_stats, mut conv) =
         solve_laminar_flow_steady(project, params, mesh, features, cancel, &mut |_, _, _| {})?;
     let vel = flow_res
         .velocity
         .clone()
         .ok_or_else(|| "层流速度场缺失".to_owned())?;
     let pres = flow_res.pressure.clone();
-    let (result, mut stats) =
-        solve_cht_energy_step(project, params, mesh, features, vel, pres, None, 0.0, cancel)?;
-    on_progress(stats.iterations, stats.final_rel_residual, stats.final_rel_residual);
-    conv.push(ConvergencePoint {
-        iter: conv.len() + 1,
-        residual: stats.final_rel_residual,
-        rel_residual: stats.final_rel_residual,
-    });
-    stats.iterations += flow_stats.iterations;
-    stats.initial_residual = flow_stats.initial_residual;
+    let (mut result, mut stats) =
+        solve_cht_energy_step(project, params, mesh, features, vel, pres, None, 0.0, None, cancel)?;
+    let mut total_iters = flow_stats.iterations + stats.iterations;
+    let init_res = flow_stats.initial_residual;
+    if has_nl {
+        let nl_tol = expr::eval(&project.study.tolerance, params).unwrap_or(1e-5).clamp(1e-6, 1e-2);
+        let mut t_cur = result.values.clone();
+        let mut nl_ok = false;
+        for outer in 1..=8usize {
+            let (fr, fs, _, _) = solve_laminar_flow_impl(
+                project, params, mesh, features, None, 0.0, Some((&nl_coeffs, &t_cur)), cancel, &mut |_, _, _| {},
+            )?;
+            let v_next = fr.velocity.clone().ok_or_else(|| "层流速度场缺失".to_owned())?;
+            let (tr, ts) = solve_cht_energy_step(
+                project, params, mesh, features, v_next, fr.pressure.clone(), None, 0.0, Some((&nl_coeffs, &t_cur)), cancel,
+            )?;
+            total_iters += fs.iterations + ts.iterations;
+            flow_stats = fs;
+            stats = ts;
+            let mut max_diff = 0.0f64;
+            let mut max_mag = 1.0f64;
+            for (c_val, &n_val) in t_cur.iter_mut().zip(&tr.values) {
+                max_diff = max_diff.max((n_val - *c_val).abs());
+                max_mag = max_mag.max(n_val.abs());
+                *c_val = 0.3 * *c_val + 0.7 * n_val;
+            }
+            let rel = max_diff / max_mag;
+            conv.push(ConvergencePoint { iter: conv.len() + 1, residual: max_diff, rel_residual: rel });
+            on_progress(outer, max_diff, rel);
+            result = tr;
+            if rel <= nl_tol {
+                nl_ok = true;
+                break;
+            }
+        }
+        stats.converged = flow_stats.converged && stats.converged && nl_ok;
+    } else {
+        on_progress(stats.iterations, stats.final_rel_residual, stats.final_rel_residual);
+        conv.push(ConvergencePoint {
+            iter: conv.len() + 1,
+            residual: stats.final_rel_residual,
+            rel_residual: stats.final_rel_residual,
+        });
+        stats.converged = flow_stats.converged && stats.converged;
+    }
+    stats.iterations = total_iters;
+    stats.initial_residual = init_res;
     stats.time_ms = start.elapsed().as_secs_f64() * 1000.0;
-    stats.converged = flow_stats.converged && stats.converged;
     Ok((result, stats, conv))
 }
 
@@ -742,6 +791,7 @@ fn solve_cht_energy_step(
     pres: Option<Arc<Vec<f64>>>,
     prev_temp: Option<&[f64]>,
     inv_dt: f64,
+    temp_nl: Option<(&HashMap<usize, super::TempCoeffEntry>, &[f64])>,
     cancel: &AtomicBool,
 ) -> Result<(FieldResult, SolveStats), String> {
     let start = Instant::now();
@@ -772,7 +822,16 @@ fn solve_cht_energy_step(
         else {
             continue;
         };
-        let k_val = eval_spatial(&mat_heat[mid].0, params, centroid)?;
+        let mut k_val = eval_spatial(&mat_heat[mid].0, params, centroid)?;
+        if let Some((coeffs, t_vals)) = temp_nl {
+            if let Some(c) = coeffs.get(&mid) {
+                if c.alpha_k.abs() > 0.0 && t_vals.len() == mesh.nodes.len() {
+                    let te = 0.25 * (t_vals[t[0] as usize] + t_vals[t[1] as usize]
+                        + t_vals[t[2] as usize] + t_vals[t[3] as usize]);
+                    k_val = crate::model::MaterialDef::eval_k(k_val, c.alpha_k, te, c.t_ref);
+                }
+            }
+        }
         let rho = eval_spatial(&mat_heat[mid].1, params, centroid)?;
         let cp = eval_spatial(&mat_heat[mid].2, params, centroid)?;
         if !(k_val > 0.0 && rho > 0.0 && cp > 0.0) {
@@ -925,7 +984,7 @@ fn solve_cht_energy_step(
             params,
             &mut triplets,
             &mut coupled_edges,
-        );
+        )?;
     }
     if inv_dt <= 0.0 {
         validate_component_constraints(
@@ -1052,6 +1111,7 @@ pub(super) fn solve_fluid_transient_cases(
             features,
             Some(&prev_state),
             inv_dt,
+            None,
             cancel,
             &mut |it, r, rel| progress(step, total_cases, it, r, rel, time_s),
         )?;
@@ -1069,6 +1129,7 @@ pub(super) fn solve_fluid_transient_cases(
                 pres,
                 Some(&prev_temp),
                 inv_dt,
+                None,
                 cancel,
             )?;
             if let Some(t_arc) = cht_res.temperature.as_ref() {

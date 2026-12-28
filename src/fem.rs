@@ -541,38 +541,70 @@ struct AssembledSystem {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct TempCoeffEntry {
-    alpha_k: f64,
-    alpha_sigma: f64,
-    t_ref: f64,
+pub(super) struct TempCoeffEntry {
+    pub alpha_k: f64,
+    pub alpha_sigma: f64,
+    pub beta_mu: f64,
+    pub t_ref: f64,
 }
 
-fn parse_temp_coeffs(
+pub(super) fn parse_temp_coeffs_for_kind(
     project: &Project,
     params: &HashMap<String, f64>,
+    kind: PhysicsKind,
 ) -> Result<HashMap<usize, TempCoeffEntry>, String> {
+    let use_k = matches!(
+        kind,
+        PhysicsKind::HeatTransfer
+            | PhysicsKind::JouleHeating
+            | PhysicsKind::ThermalStress
+            | PhysicsKind::ElectroThermalStress
+            | PhysicsKind::ConjugateHeatTransfer
+    );
+    let use_sigma = matches!(
+        kind,
+        PhysicsKind::JouleHeating | PhysicsKind::ElectroThermalStress
+    );
+    let use_mu = kind == PhysicsKind::ConjugateHeatTransfer;
+    if !use_k && !use_sigma && !use_mu {
+        return Ok(HashMap::new());
+    }
     let mut out = HashMap::new();
     for (mi, mat) in project.materials.iter().enumerate() {
-        let ak = if mat.k_temp_coeff.trim().is_empty() {
-            0.0
-        } else {
+        let ak = if use_k && !mat.k_temp_coeff.trim().is_empty() {
             expr::eval(&mat.k_temp_coeff, params)
                 .map_err(|e| format!("材料 '{}' 的导热温度系数 α_k: {e}", mat.name))?
-        };
-        let asig = if mat.sigma_temp_coeff.trim().is_empty() {
-            0.0
         } else {
+            0.0
+        };
+        let asig = if use_sigma && !mat.sigma_temp_coeff.trim().is_empty() {
             expr::eval(&mat.sigma_temp_coeff, params)
                 .map_err(|e| format!("材料 '{}' 的电阻率温度系数 α_σ: {e}", mat.name))?
-        };
-        let t_ref = if mat.ref_temp.trim().is_empty() {
-            293.15
         } else {
-            expr::eval(&mat.ref_temp, params)
-                .map_err(|e| format!("材料 '{}' 的参考温度 T_ref: {e}", mat.name))?
+            0.0
         };
-        if ak.abs() > 0.0 || asig.abs() > 0.0 {
-            out.insert(mi, TempCoeffEntry { alpha_k: ak, alpha_sigma: asig, t_ref });
+        let bmu = if use_mu && !mat.mu_temp_coeff.trim().is_empty() {
+            expr::eval(&mat.mu_temp_coeff, params)
+                .map_err(|e| format!("材料 '{}' 的粘度温度系数 β_μ: {e}", mat.name))?
+        } else {
+            0.0
+        };
+        if ak.abs() > 0.0 || asig.abs() > 0.0 || bmu.abs() > 0.0 {
+            let t_ref = if mat.ref_temp.trim().is_empty() {
+                293.15
+            } else {
+                expr::eval(&mat.ref_temp, params)
+                    .map_err(|e| format!("材料 '{}' 的参考温度 T_ref: {e}", mat.name))?
+            };
+            out.insert(
+                mi,
+                TempCoeffEntry {
+                    alpha_k: ak,
+                    alpha_sigma: asig,
+                    beta_mu: bmu,
+                    t_ref,
+                },
+            );
         }
     }
     Ok(out)
@@ -1147,7 +1179,7 @@ fn assemble_scalar_system(
             params,
             &mut triplets,
             &mut coupled_edges,
-        );
+        )?;
     }
 
     Ok(AssembledSystem {
@@ -1421,7 +1453,7 @@ pub fn solve_case(
     ) {
         return solve_thermo_mechanical_steady(project, params, mesh, features, cancel, progress);
     }
-    let nl_coeffs = parse_temp_coeffs(project, params)?;
+    let nl_coeffs = parse_temp_coeffs_for_kind(project, params, project.physics.kind)?;
     if project.physics.kind == PhysicsKind::JouleHeating {
         if has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::JouleHeating) {
             return solve_joule_nonlinear_picard(project, params, mesh, features, &nl_coeffs, cancel, progress);
@@ -1648,7 +1680,9 @@ pub fn solve_transient_cases(
             progress,
         );
     }
-    let (v_values, q_joule, ec_converged, ec_rel_res) =
+    let nl_coeffs = parse_temp_coeffs_for_kind(project, params, cfg.kind)?;
+    let is_nl_transient = has_nonlinear_coeffs(&nl_coeffs, cfg.kind);
+    let (mut v_values, q_joule, ec_converged, ec_rel_res) =
         solve_transient_electric_presolve(project, params, mesh, features, cancel)?;
 
     let sys = assemble_scalar_system(
@@ -1667,11 +1701,11 @@ pub fn solve_transient_cases(
     let inv_dt = 1.0 / cfg.dt;
     let mut a_triplets = sys.triplets;
     a_triplets.reserve(mass_triplets.len());
-    for (r, c, v) in mass_triplets {
+    for &(r, c, v) in &mass_triplets {
         a_triplets.push((r, c, v * inv_dt));
     }
     let mut a_mat = Csr::from_triplets(cfg.dof, a_triplets)?;
-    let nnz = a_mat.values.len();
+    let mut nnz = a_mat.values.len();
     let dirichlet_nodes = sys.is_dirichlet.iter().filter(|b| **b).count();
 
     let mut base_rhs = sys.rhs;
@@ -1720,6 +1754,52 @@ pub fn solve_transient_cases(
         }
         let step_start = Instant::now();
         let t_now = step as f64 * cfg.dt;
+        if is_nl_transient {
+            let step_q = if matches!(cfg.kind, PhysicsKind::JouleHeating | PhysicsKind::ElectroThermalStress) {
+                let (vr, _, _) = solve_single_steady(
+                    project,
+                    params,
+                    mesh,
+                    features,
+                    PhysicsKind::ElectricCurrents,
+                    None,
+                    Some((&nl_coeffs, &t_prev)),
+                    cancel,
+                    &mut |_, _, _| {},
+                )?;
+                let q = compute_joule_heating_per_tet(
+                    project,
+                    params,
+                    mesh,
+                    features,
+                    &vr.values,
+                    Some((&nl_coeffs, &t_prev)),
+                )?;
+                v_values = Some(Arc::new(vr.values));
+                Some(q)
+            } else {
+                None
+            };
+            let nl_sys = assemble_scalar_system(
+                project,
+                params,
+                mesh,
+                features,
+                PhysicsKind::HeatTransfer,
+                step_q.as_deref(),
+                Some((&nl_coeffs, &t_prev)),
+                cancel,
+            )?;
+            let mut nl_trip = nl_sys.triplets;
+            nl_trip.reserve(mass_triplets.len());
+            for &(r, c, v) in &mass_triplets {
+                nl_trip.push((r, c, v * inv_dt));
+            }
+            a_mat = Csr::from_triplets(cfg.dof, nl_trip)?;
+            nnz = a_mat.values.len();
+            base_rhs = nl_sys.rhs;
+            a_mat.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut base_rhs);
+        }
         mass_csr.matvec(&t_prev, &mut m_prev);
         for i in 0..cfg.dof {
             step_rhs[i] = if sys.is_dirichlet[i] {
@@ -1862,7 +1942,7 @@ fn assemble_identity_pairs(
     params: &HashMap<String, f64>,
     triplets: &mut Vec<(u32, u32, f64)>,
     coupled_edges: &mut Vec<(u32, u32)>,
-) {
+) -> Result<(), String> {
     let normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
     let tol = mesh.contact_tol;
     let pad = DVec3::splat(tol);
@@ -1933,17 +2013,19 @@ fn assemble_identity_pairs(
         let mut gamma = 2.0e3 * k_pair / h_avg;
         let mut normal_only_kn: Option<f64> = None;
         if dof_stride == 1 && is_thermal && !pair.thermal_conductance.trim().is_empty() {
-            if let Ok(hc) = expr::eval(&pair.thermal_conductance, params) {
-                if hc.is_finite() && hc > 0.0 {
-                    gamma = hc;
-                }
+            let hc = expr::eval(&pair.thermal_conductance, params)
+                .map_err(|e| format!("一致对 '{}' 的热接触导率 hc '{}': {e}", pair.name, pair.thermal_conductance))?;
+            if !(hc.is_finite() && hc > 0.0) {
+                return Err(format!("一致对 '{}' 的热接触导率 hc 必须为正数（当前 {hc}）", pair.name));
             }
+            gamma = hc;
         } else if dof_stride == 3 && !pair.contact_stiffness.trim().is_empty() {
-            if let Ok(kn) = expr::eval(&pair.contact_stiffness, params) {
-                if kn.is_finite() && kn > 0.0 {
-                    normal_only_kn = Some(kn);
-                }
+            let kn = expr::eval(&pair.contact_stiffness, params)
+                .map_err(|e| format!("一致对 '{}' 的法向接触刚度 kn '{}': {e}", pair.name, pair.contact_stiffness))?;
+            if !(kn.is_finite() && kn > 0.0) {
+                return Err(format!("一致对 '{}' 的法向接触刚度 kn 必须为正数（当前 {kn}）", pair.name));
             }
+            normal_only_kn = Some(kn);
         }
 
         let mut grid = UniformGrid3D::new(c_min - pad, c_max + pad, dst_tris.len(), 24);
@@ -2027,6 +2109,7 @@ fn assemble_identity_pairs(
             });
         }
     }
+    Ok(())
 }
 
 fn prepare_mesh_for_study(
@@ -2035,11 +2118,16 @@ fn prepare_mesh_for_study(
     label: &str,
     tx: &Sender<SolverMsg>,
 ) -> Option<(Vec<ResolvedFeature>, Arc<MeshData>)> {
-    let features = match resolve_features(project, params) {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = tx.send(SolverMsg::Failed { message: format!("几何解析失败: {e}") });
-            return None;
+    let has_import = !project.mesh.imported_mesh_path.trim().is_empty();
+    let mut features = if has_import && project.geometry.is_empty() {
+        Vec::new()
+    } else {
+        match resolve_features(project, params) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: format!("几何解析失败: {e}") });
+                return None;
+            }
         }
     };
     let mesh = match generate_mesh(project, params) {
@@ -2049,6 +2137,21 @@ fn prepare_mesh_for_study(
             return None;
         }
     };
+    if has_import && features.len() < mesh.domains.len() {
+        for dom in &mesh.domains[features.len()..] {
+            let ext = dom.bbox.extents().max(glam::DVec3::splat(1e-6));
+            let center = (dom.bbox.min + dom.bbox.max) * 0.5;
+            features.push(ResolvedFeature {
+                index: dom.index,
+                name: dom.name.clone(),
+                center,
+                shape: crate::geometry::Shape::Box { half: ext * 0.5 },
+                material: dom.material,
+                color: [0.55, 0.65, 0.78],
+                bbox: dom.bbox,
+            });
+        }
+    }
     let _ = tx.send(SolverMsg::Log(format!(
         "{label}：{} 节点，{} 四面体单元，{} 边界面（{:.1} ms）",
         mesh.nodes.len(),
@@ -3179,7 +3282,7 @@ fn assemble_solid_system(
             params,
             &mut triplets,
             &mut coupled_edges,
-        );
+        )?;
     }
 
     Ok(SolidAssembly {
@@ -3307,43 +3410,53 @@ fn solve_thermo_mechanical_steady(
     let mut extra_iters = 0usize;
     let mut pre_converged = true;
 
-    let (v_arc, q_joule) = if project.physics.kind == PhysicsKind::ElectroThermalStress {
-        let (v_res, v_stats, _) = solve_single_steady(
-            project,
-            params,
-            mesh,
-            features,
-            PhysicsKind::ElectricCurrents,
-            None,
-            None,
-            cancel,
-            &mut |_, _, _| {},
+    let nl_coeffs = parse_temp_coeffs_for_kind(project, params, project.physics.kind)?;
+    let (v_arc, t_res, t_stats) = if project.physics.kind == PhysicsKind::ElectroThermalStress
+        && has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::ElectroThermalStress)
+    {
+        let (tr, ts, _) = solve_joule_nonlinear_picard(
+            project, params, mesh, features, &nl_coeffs, cancel, &mut |_, _, _| {},
         )?;
-        extra_iters += v_stats.iterations;
-        pre_converged &= v_stats.converged;
-        let q = compute_joule_heating_per_tet(project, params, mesh, features, &v_res.values, None)?;
-        (Some(Arc::new(v_res.values)), Some(q))
+        let v_a = tr.secondary_values.clone();
+        (v_a, tr, ts)
     } else {
-        (None, None)
-    };
-
-    let nl_coeffs = parse_temp_coeffs(project, params)?;
-    let (t_res, t_stats, _) = if has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::HeatTransfer) {
-        solve_heat_nonlinear_picard(
-            project, params, mesh, features, q_joule.as_deref(), &nl_coeffs, cancel, &mut |_, _, _| {},
-        )?
-    } else {
-        solve_single_steady(
-            project,
-            params,
-            mesh,
-            features,
-            PhysicsKind::HeatTransfer,
-            q_joule.as_deref(),
-            None,
-            cancel,
-            &mut |_, _, _| {},
-        )?
+        let (v_arc, q_joule) = if project.physics.kind == PhysicsKind::ElectroThermalStress {
+            let (v_res, v_stats, _) = solve_single_steady(
+                project,
+                params,
+                mesh,
+                features,
+                PhysicsKind::ElectricCurrents,
+                None,
+                None,
+                cancel,
+                &mut |_, _, _| {},
+            )?;
+            extra_iters += v_stats.iterations;
+            pre_converged &= v_stats.converged;
+            let q = compute_joule_heating_per_tet(project, params, mesh, features, &v_res.values, None)?;
+            (Some(Arc::new(v_res.values)), Some(q))
+        } else {
+            (None, None)
+        };
+        let (tr, ts, _) = if has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::HeatTransfer) {
+            solve_heat_nonlinear_picard(
+                project, params, mesh, features, q_joule.as_deref(), &nl_coeffs, cancel, &mut |_, _, _| {},
+            )?
+        } else {
+            solve_single_steady(
+                project,
+                params,
+                mesh,
+                features,
+                PhysicsKind::HeatTransfer,
+                q_joule.as_deref(),
+                None,
+                cancel,
+                &mut |_, _, _| {},
+            )?
+        };
+        (v_arc, tr, ts)
     };
     extra_iters += t_stats.iterations;
     pre_converged &= t_stats.converged;

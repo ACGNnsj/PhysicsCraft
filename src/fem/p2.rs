@@ -514,7 +514,7 @@ pub(super) fn assemble_solid_p2_system(
             params,
             &mut triplets,
             &mut coupled_edges,
-        );
+        )?;
         let tol2 = (mesh.contact_tol.max(1e-7)).powi(2);
         let pair_pen = 1e6 * max_e * h_ref.max(1e-6);
         for pair in &active_pairs {

@@ -1,7 +1,7 @@
 //! External 3D mesh & CAD importer: Gmsh `.msh` (v2.2 / v4.1 ASCII) and `.stl` (ASCII / Binary),
 //! with automatic feature-angle boundary face grouping for applying physics boundary conditions.
 
-use crate::geometry::{classify_normal, point_in_closed_mesh, Bounds, BoundaryInfo};
+use crate::geometry::{classify_normal, Bounds, BoundaryInfo, BIN_LABELS};
 use crate::mesh::{BoundaryFace, DomainInfo, MeshData, TetLocator};
 use crate::model::MeshPreset;
 use glam::DVec3;
@@ -180,7 +180,7 @@ pub fn group_boundary_faces_by_feature_angle(
             DVec3::Z
         };
         let bin = classify_normal(avg_n);
-        let dir_lbl = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"][bin.min(5)];
+        let dir_lbl = BIN_LABELS[bin.min(5)];
         infos.push(BoundaryInfo {
             id: bid,
             domain: dom as usize,
@@ -352,8 +352,10 @@ fn parse_msh2_elements(
             tets.push(tet);
             tet_doms.push(dom);
         } else if elem_type == 2 && nums.len() >= node_start + 3 {
-            if let Some(tri) = map_nodes_3(&nums[node_start..node_start + 3], id_to_idx) {
-                surf_tags.insert(sorted_tri(tri), phys_tag.max(1) as u32);
+            if n_tags > 0 && nums[tag_start] > 0 {
+                if let Some(tri) = map_nodes_3(&nums[node_start..node_start + 3], id_to_idx) {
+                    surf_tags.insert(sorted_tri(tri), nums[tag_start] as u32);
+                }
             }
         }
     }
@@ -509,16 +511,80 @@ fn voxelize_closed_surface(
     let dy = (bbox.max.y - bbox.min.y) / ny as f64;
     let dz = (bbox.max.z - bbox.min.z) / nz as f64;
 
+    // Precompute triangle YZ bounds for fast O(ny*nz*T_local + nx*ny*nz) scanline ray-casting.
+    struct TriYZ {
+        v0: DVec3,
+        e1: DVec3,
+        e2: DVec3,
+        ymin: f64,
+        ymax: f64,
+        zmin: f64,
+        zmax: f64,
+    }
+    let tri_yz: Vec<TriYZ> = surf_tris
+        .iter()
+        .map(|t| {
+            let v0 = DVec3::new(t[0][0] as f64, t[0][1] as f64, t[0][2] as f64);
+            let v1 = DVec3::new(t[1][0] as f64, t[1][1] as f64, t[1][2] as f64);
+            let v2 = DVec3::new(t[2][0] as f64, t[2][1] as f64, t[2][2] as f64);
+            TriYZ {
+                v0,
+                e1: v1 - v0,
+                e2: v2 - v0,
+                ymin: v0.y.min(v1.y).min(v2.y),
+                ymax: v0.y.max(v1.y).max(v2.y),
+                zmin: v0.z.min(v1.z).min(v2.z),
+                zmax: v0.z.max(v1.z).max(v2.z),
+            }
+        })
+        .collect();
+
     let mut active_voxels = Vec::new();
+    let mut hits: Vec<f64> = Vec::new();
     for iz in 0..nz {
+        // Tiny irrational jitter avoids ray grazing coplanar mesh edges/vertices.
+        let zc = bbox.min.z + (iz as f64 + 0.500_031) * dz;
         for iy in 0..ny {
+            let yc = bbox.min.y + (iy as f64 + 0.500_017) * dy;
+            hits.clear();
+            for tr in &tri_yz {
+                if yc < tr.ymin || yc > tr.ymax || zc < tr.zmin || zc > tr.zmax {
+                    continue;
+                }
+                // Ray along +X: origin = (0, yc, zc), dir = (1, 0, 0).
+                // h = dir x e2 = (0, -e2.z, e2.y); det = e1 . h
+                let det = -tr.e1.y * tr.e2.z + tr.e1.z * tr.e2.y;
+                if det.abs() < 1e-18 {
+                    continue;
+                }
+                let inv_det = 1.0 / det;
+                let s_y = yc - tr.v0.y;
+                let s_z = zc - tr.v0.z;
+                let u = (-s_y * tr.e2.z + s_z * tr.e2.y) * inv_det;
+                if !(0.0..=1.0).contains(&u) {
+                    continue;
+                }
+                // q = s x e1; v = dir . q * inv_det = (s_y * e1.z - s_z * e1.y) * inv_det
+                let v = (s_y * tr.e1.z - s_z * tr.e1.y) * inv_det;
+                if v < 0.0 || u + v > 1.0 {
+                    continue;
+                }
+                let x_hit = tr.v0.x + u * tr.e1.x + v * tr.e2.x;
+                hits.push(x_hit);
+            }
+            if hits.len() < 2 {
+                continue;
+            }
+            hits.sort_by(|a, b| a.total_cmp(b));
+            let mut inside = false;
+            let mut hi = 0usize;
             for ix in 0..nx {
-                let c = DVec3::new(
-                    bbox.min.x + (ix as f64 + 0.5) * dx,
-                    bbox.min.y + (iy as f64 + 0.5) * dy,
-                    bbox.min.z + (iz as f64 + 0.5) * dz,
-                );
-                if point_in_closed_mesh(c, surf_tris) {
+                let xc = bbox.min.x + (ix as f64 + 0.5) * dx;
+                while hi < hits.len() && hits[hi] < xc {
+                    inside = !inside;
+                    hi += 1;
+                }
+                if inside {
                     active_voxels.push((ix, iy, iz));
                 }
             }
@@ -764,7 +830,7 @@ fn assign_physical_surface_tags(
                 DVec3::Z
             };
             let bin = classify_normal(avg_n);
-            let dir_lbl = ["+X", "-X", "+Y", "-Y", "+Z", "-Z"][bin.min(5)];
+            let dir_lbl = BIN_LABELS[bin.min(5)];
             BoundaryInfo {
                 id: bid,
                 domain: dom,
