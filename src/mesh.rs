@@ -1336,7 +1336,9 @@ pub(crate) fn coplanar_triangle_overlap(a: [DVec3; 3], b: [DVec3; 3], tol: f64) 
         poly.reverse();
     }
 
-    // Clip `poly` against the 3 directed half-planes of `tri_a2`.
+    // Clip `poly` against the 3 directed half-planes of `tri_a2` using scale-relative slack.
+    let clip_eps = 1e-12 * area_a2;
+    let denom_eps = 1e-30 * area_a2;
     for e in 0..3 {
         let p0 = tri_a2[e];
         let p1 = tri_a2[(e + 1) % 3];
@@ -1348,11 +1350,11 @@ pub(crate) fn coplanar_triangle_overlap(a: [DVec3; 3], b: [DVec3; 3], tol: f64) 
         let mut prev_d = cross2(p0, p1, prev);
         for &curr in &poly {
             let curr_d = cross2(p0, p1, curr);
-            let prev_in = prev_d >= -1e-12;
-            let curr_in = curr_d >= -1e-12;
+            let prev_in = prev_d >= -clip_eps;
+            let curr_in = curr_d >= -clip_eps;
             if curr_in != prev_in {
                 let denom = prev_d - curr_d;
-                if denom.abs() > 1e-30 {
+                if denom.abs() > denom_eps {
                     let t = (prev_d / denom).clamp(0.0, 1.0);
                     out.push([prev[0] + t * (curr[0] - prev[0]), prev[1] + t * (curr[1] - prev[1])]);
                 }

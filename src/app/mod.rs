@@ -363,6 +363,7 @@ pub struct WorkbenchApp {
     pub dataset_eval_cache: Option<(u64, String, Result<Arc<ResolvedDataset>, String>)>,
     pub plot_eval_error: Option<String>,
     pub active_solve_sweep_param: Option<String>,
+    solve_scene_rev: u64,
     pub screenshot: Option<ScreenshotState>,
     pub auto_solve_pending: bool,
     pub font_desc: String,
@@ -465,6 +466,7 @@ impl WorkbenchApp {
             dataset_eval_cache: None,
             plot_eval_error: None,
             active_solve_sweep_param: None,
+            solve_scene_rev: 0,
             screenshot: opts.screenshot.clone().map(|path| ScreenshotState {
                 path,
                 frame: 0,
@@ -1991,6 +1993,7 @@ impl WorkbenchApp {
         self.live_max_iter = self.project.study.max_iterations;
         self.live_residual = 1.0;
         self.live_param_value = None;
+        self.solve_scene_rev = self.scene_rev;
         self.active_solve_sweep_param = if self.project.study.kind == StudyKind::Parametric {
             let trimmed = self.project.study.sweep_parameter.trim();
             if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
@@ -2258,7 +2261,8 @@ impl WorkbenchApp {
                 let case_count = sol.cases.len();
                 self.solution = Some(sol);
                 if external || case_count <= 1 {
-                    if !external {
+                    let is_sweep = self.active_solve_sweep_param.is_some() || solution.param_value.is_some();
+                    if !external && !is_sweep && self.scene_rev == self.solve_scene_rev {
                         self.project.sync_identity_pairs(solution.mesh.identity_pairs.clone());
                     }
                     self.mesh = Some(solution.mesh.clone());
