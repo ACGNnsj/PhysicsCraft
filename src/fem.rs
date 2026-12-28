@@ -25,8 +25,12 @@ pub struct FieldResult {
     pub secondary_values: Option<Arc<Vec<f64>>>,
     /// Nodal 3D displacement vector [u_x, u_y, u_z] [m] in SolidMechanics mode.
     pub displacement: Option<Arc<Vec<[f64; 3]>>>,
-    /// Nodal volume-averaged von Mises stress [Pa] in SolidMechanics mode.
+    /// Nodal volume-averaged von Mises stress [Pa] in structural modes.
     pub von_mises: Option<Arc<Vec<f64>>>,
+    /// Coupled nodal temperature T [K] in ThermalStress / ElectroThermalStress modes.
+    pub temperature: Option<Arc<Vec<f64>>>,
+    /// Modal eigenfrequency f [Hz] when produced by an Eigenfrequency study.
+    pub eigenfrequency_hz: Option<f64>,
     pub field: String,
     pub field_name: String,
     pub unit: String,
@@ -64,6 +68,8 @@ impl FieldResult {
             secondary_values: None,
             displacement: None,
             von_mises: None,
+            temperature: None,
+            eigenfrequency_hz: None,
             field: physics.field_symbol().to_owned(),
             field_name: physics.field_name().to_owned(),
             unit: physics.unit().to_owned(),
@@ -612,7 +618,9 @@ fn parse_domain_sources_and_materials(
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => (&mat.k, "导热系数 k"),
             PhysicsKind::Electrostatics => (&mat.eps_r, "相对介电常数 εr"),
             PhysicsKind::ElectricCurrents => (&mat.sigma, "电导率 σ"),
-            PhysicsKind::SolidMechanics => (&mat.youngs_modulus, "杨氏模量 E"),
+            PhysicsKind::SolidMechanics
+            | PhysicsKind::ThermalStress
+            | PhysicsKind::ElectroThermalStress => (&mat.youngs_modulus, "杨氏模量 E"),
         };
         let ast = parse_ctx(text, &format!("材料 '{}' 的{what}", mat.name))?;
         mat_asts.insert(mi, ast);
@@ -680,7 +688,9 @@ fn parse_physics_bcs(project: &Project, kind: PhysicsKind) -> Result<ParsedPhysi
             }
             Ok(ParsedPhysicsBcs::Current(bcs))
         }
-        PhysicsKind::SolidMechanics => Err("固体力学请使用矢量弹性求解器".to_owned()),
+        PhysicsKind::SolidMechanics
+        | PhysicsKind::ThermalStress
+        | PhysicsKind::ElectroThermalStress => Err("结构力学请使用矢量弹性求解器".to_owned()),
     }
 }
 
@@ -954,7 +964,9 @@ fn collect_explicit_bc_boundaries(project: &Project, kind: PhysicsKind) -> std::
         PhysicsKind::ElectricCurrents => {
             project.physics.current.boundaries.iter().map(|bc| bc.boundary).collect()
         }
-        PhysicsKind::SolidMechanics => {
+        PhysicsKind::SolidMechanics
+        | PhysicsKind::ThermalStress
+        | PhysicsKind::ElectroThermalStress => {
             project.physics.solid.boundaries.iter().map(|bc| bc.boundary).collect()
         }
     }
@@ -1086,8 +1098,10 @@ fn solve_single_steady(
                 "静电流场问题缺少约束：每个独立连通域至少需要设置一个接地或固定电势边界条件。",
             )?;
         }
-        PhysicsKind::SolidMechanics => {
-            return Err("固体力学请通过 solve_case 入口调用矢量弹性求解器".to_owned());
+        PhysicsKind::SolidMechanics
+        | PhysicsKind::ThermalStress
+        | PhysicsKind::ElectroThermalStress => {
+            return Err("结构力学请通过 solve_case 入口调用矢量弹性求解器".to_owned());
         }
     }
 
@@ -1132,7 +1146,13 @@ pub fn solve_case(
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     if project.physics.kind == PhysicsKind::SolidMechanics {
-        return solve_solid_steady(project, params, mesh, features, cancel, progress);
+        return solve_solid_steady(project, params, mesh, features, None, None, cancel, progress);
+    }
+    if matches!(
+        project.physics.kind,
+        PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress
+    ) {
+        return solve_thermo_mechanical_steady(project, params, mesh, features, cancel, progress);
     }
     if project.physics.kind == PhysicsKind::JouleHeating {
         let start = Instant::now();
@@ -1193,8 +1213,8 @@ fn parse_transient_config(
     mesh: &MeshData,
 ) -> Result<TransientConfig, String> {
     let kind = project.physics.kind;
-    if !matches!(kind, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) {
-        return Err("瞬态求解仅支持“固体传热”或“焦耳热”物理场（静电场/静电流场为稳态方程）。".to_owned());
+    if !kind.uses_heat() {
+        return Err("瞬态求解仅支持含传热的物理场（固体传热、焦耳热、热应力、焦耳热应力）。".to_owned());
     }
     let dt = expr::eval(&project.study.time_step, params)
         .map_err(|e| format!("时间步长 '{}': {e}", project.study.time_step))?;
@@ -1233,7 +1253,7 @@ fn solve_transient_electric_presolve(
     features: &[ResolvedFeature],
     cancel: &AtomicBool,
 ) -> Result<(Option<Arc<Vec<f64>>>, Option<Vec<f64>>, bool, f64), String> {
-    if project.physics.kind != PhysicsKind::JouleHeating {
+    if !project.physics.kind.uses_current() {
         return Ok((None, None, true, 0.0));
     }
     let (v_res, ec_stats, _) = solve_single_steady(
@@ -1279,6 +1299,51 @@ fn build_transient_case(
         physics: kind,
         case_label,
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_transient_step_solution(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &Arc<MeshData>,
+    features: &[ResolvedFeature],
+    shared_features: &Arc<Vec<ResolvedFeature>>,
+    temp: Vec<f64>,
+    v_values: &Option<Arc<Vec<f64>>>,
+    kind: PhysicsKind,
+    stats: SolveStats,
+    conv: Vec<ConvergencePoint>,
+    t_now: f64,
+    case_label: String,
+    cancel: &AtomicBool,
+) -> Result<Arc<CaseSolution>, String> {
+    if kind.is_structural() {
+        let (mut s_res, mut s_stats, s_conv) = solve_solid_steady(
+            project,
+            params,
+            mesh,
+            features,
+            Some(&temp),
+            v_values.clone(),
+            cancel,
+            &mut |_, _, _| {},
+        )?;
+        s_res.temperature = Some(Arc::new(temp));
+        s_stats.iterations += stats.iterations;
+        s_stats.converged = stats.converged && s_stats.converged;
+        s_stats.time_ms += stats.time_ms;
+        return Ok(Arc::new(CaseSolution {
+            mesh: mesh.clone(),
+            features: shared_features.clone(),
+            result: s_res,
+            stats: s_stats,
+            convergence: s_conv,
+            param_value: Some(t_now),
+            physics: kind,
+            case_label,
+        }));
+    }
+    build_transient_case(mesh, shared_features, temp, v_values, kind, stats, conv, t_now, case_label)
 }
 
 pub fn solve_transient_cases(
@@ -1336,8 +1401,11 @@ pub fn solve_transient_cases(
         max_iterations: cfg.max_iter,
         external: false,
     };
-    let case0 = build_transient_case(
+    let case0 = build_transient_step_solution(
+        project,
+        params,
         mesh,
+        features,
         &shared_features,
         t_prev.clone(),
         &v_values,
@@ -1346,6 +1414,7 @@ pub fn solve_transient_cases(
         Vec::new(),
         0.0,
         "t = 0 s".to_owned(),
+        cancel,
     )?;
     on_step(0, total_cases, case0.clone());
     out.push(case0);
@@ -1391,8 +1460,11 @@ pub fn solve_transient_cases(
             max_iterations: cfg.max_iter,
             external: false,
         };
-        let case = build_transient_case(
+        let case = build_transient_step_solution(
+            project,
+            params,
             mesh,
+            features,
             &shared_features,
             t_next.clone(),
             &v_values,
@@ -1401,6 +1473,7 @@ pub fn solve_transient_cases(
             conv,
             t_now,
             format!("t = {} s", fmt_num(t_now)),
+            cancel,
         )?;
         on_step(step, total_cases, case.clone());
         out.push(case);
@@ -1748,11 +1821,38 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
         }
         return;
     }
+    if project.study.kind == crate::model::StudyKind::Eigenfrequency {
+        let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "特征频率网格", &tx) else {
+            return;
+        };
+        match solve_eigenfrequency_cases(&project, &params, &mesh, &features, &cancel, |idx, _total, sol| {
+            let f_hz = sol.result.eigenfrequency_hz.unwrap_or(0.0);
+            let _ = tx.send(SolverMsg::Log(format!(
+                "模态 {}：f = {:.3} Hz（相对残差 {:.2e}，{}）",
+                idx + 1,
+                f_hz,
+                sol.stats.final_rel_residual,
+                if sol.stats.converged { "已收敛" } else { "未完全收敛" }
+            )));
+            let _ = tx.send(SolverMsg::CaseDone { index: idx, solution: sol });
+        }) {
+            Ok(modes) => {
+                let _ = tx.send(SolverMsg::Finished { cases: modes.len() });
+            }
+            Err(e) if e == CANCELLED_MSG => {
+                let _ = tx.send(SolverMsg::Cancelled);
+            }
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+            }
+        }
+        return;
+    }
     match project.study.kind {
         crate::model::StudyKind::Stationary => {
             cases.push((None, params.clone(), "稳态".to_owned()));
         }
-        crate::model::StudyKind::Transient => unreachable!(),
+        crate::model::StudyKind::Transient | crate::model::StudyKind::Eigenfrequency => unreachable!(),
         crate::model::StudyKind::Parametric => {
             let pname = project.study.sweep_parameter.trim().to_owned();
             if pname.is_empty() {
@@ -2017,11 +2117,53 @@ pub(crate) fn eval_tet_elasticity(
     Ok((e_val, d_mat))
 }
 
+pub(crate) fn parse_solid_cte(project: &Project) -> Result<Vec<Expr>, String> {
+    let mut out = Vec::with_capacity(project.materials.len());
+    for mat in &project.materials {
+        let a = expr::parse(&mat.thermal_expansion)
+            .map_err(|e| format!("材料 '{}' 热膨胀系数 α '{}': {e}", mat.name, mat.thermal_expansion))?;
+        out.push(a);
+    }
+    if out.is_empty() {
+        return Err("至少需要定义一个材料以求解热应力".to_owned());
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_tet_thermal_strain(
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    alpha_exprs: &[Expr],
+    params: &HashMap<String, f64>,
+    ti: usize,
+    tet: [u32; 4],
+    centroid: DVec3,
+    temp: &[f64],
+    t_ref: f64,
+) -> Result<f64, String> {
+    let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+    let mat_idx = features
+        .get(dom)
+        .map(|f| f.material)
+        .unwrap_or(0)
+        .min(alpha_exprs.len() - 1);
+    let alpha = eval_spatial(&alpha_exprs[mat_idx], params, centroid)
+        .map_err(|e| format!("热膨胀系数 α 求值失败: {e}"))?;
+    if !alpha.is_finite() {
+        return Err(format!("热膨胀系数 α 必须为有限数值（当前 {alpha}）"));
+    }
+    let t_e = 0.25 * (temp[tet[0] as usize] + temp[tet[1] as usize] + temp[tet[2] as usize] + temp[tet[3] as usize]);
+    Ok(alpha * (t_e - t_ref))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn assemble_solid_volume(
     mesh: &MeshData,
     features: &[ResolvedFeature],
     mat_exprs: &[(Expr, Expr)],
     dom_loads: &[[Expr; 3]],
+    thermal: Option<(&[f64], f64, &[Expr])>,
     params: &HashMap<String, f64>,
     cancel: &AtomicBool,
 ) -> Result<(Vec<(u32, u32, f64)>, Vec<f64>, Vec<f64>), String> {
@@ -2083,6 +2225,20 @@ fn assemble_solid_volume(
             for &ni in tet {
                 for (c, &fc) in fvec.iter().enumerate() {
                     rhs[ni as usize * 3 + c] += 0.25 * vol * fc;
+                }
+            }
+        }
+
+        if let Some((temp, t_ref, alpha_exprs)) = thermal {
+            let eps_th = eval_tet_thermal_strain(mesh, features, alpha_exprs, params, ti, *tet, centroid, temp, t_ref)?;
+            let sigma_th_iso = (d_mat[0][0] + d_mat[0][1] + d_mat[0][2]) * eps_th;
+            if sigma_th_iso != 0.0 {
+                for (a, &ni) in tet.iter().enumerate() {
+                    let g = grads[a];
+                    let base = ni as usize * 3;
+                    rhs[base] += vol * sigma_th_iso * g.x;
+                    rhs[base + 1] += vol * sigma_th_iso * g.y;
+                    rhs[base + 2] += vol * sigma_th_iso * g.z;
                 }
             }
         }
@@ -2378,6 +2534,7 @@ fn compute_solid_von_mises(
     mesh: &MeshData,
     disp: &[[f64; 3]],
     mat_exprs: &[(Expr, Expr)],
+    thermal: Option<(&[f64], f64, &[Expr])>,
     features: &[ResolvedFeature],
     params: &HashMap<String, f64>,
 ) -> Result<Vec<f64>, String> {
@@ -2392,7 +2549,12 @@ fn compute_solid_von_mises(
             + mesh.node_vec(tet[3]))
             * 0.25;
         let (_, d_mat) = eval_tet_elasticity(mesh, features, mat_exprs, params, ti, centroid)?;
-        let Some((vol, stress)) = tet_stress_voigt(mesh, disp, tet, &d_mat) else {
+        let eps_th = if let Some((temp, t_ref, alpha_exprs)) = thermal {
+            eval_tet_thermal_strain(mesh, features, alpha_exprs, params, ti, tet, centroid, temp, t_ref)?
+        } else {
+            0.0
+        };
+        let Some((vol, stress)) = tet_stress_voigt(mesh, disp, tet, &d_mat, eps_th) else {
             continue;
         };
         let d01 = stress[0] - stress[1];
@@ -2420,6 +2582,7 @@ pub(crate) fn tet_stress_voigt(
     disp: &[[f64; 3]],
     tet: [u32; 4],
     d_mat: &[[f64; 6]; 6],
+    eps_th_iso: f64,
 ) -> Option<(f64, [f64; 6])> {
     let p0 = mesh.node_vec(tet[0]);
     let p1 = mesh.node_vec(tet[1]);
@@ -2451,6 +2614,9 @@ pub(crate) fn tet_stress_voigt(
         }
         strain[i] = s;
     }
+    strain[0] -= eps_th_iso;
+    strain[1] -= eps_th_iso;
+    strain[2] -= eps_th_iso;
     let mut stress = [0.0f64; 6];
     for i in 0..6 {
         let mut s = 0.0;
@@ -2583,18 +2749,20 @@ fn validate_solid_rigid_body_constraints(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_solid_system(
     project: &Project,
     params: &HashMap<String, f64>,
     mesh: &MeshData,
     features: &[ResolvedFeature],
     mat_exprs: &[(Expr, Expr)],
+    thermal: Option<(&[f64], f64, &[Expr])>,
     cancel: &AtomicBool,
 ) -> Result<SolidAssembly, String> {
     let n = mesh.nodes.len();
     let dom_loads = eval_solid_body_loads(project, features)?;
     let (mut triplets, mut rhs, dom_e) =
-        assemble_solid_volume(mesh, features, mat_exprs, &dom_loads, params, cancel)?;
+        assemble_solid_volume(mesh, features, mat_exprs, &dom_loads, thermal, params, cancel)?;
 
     let mut is_dirichlet = vec![false; 3 * n];
     let mut dir_value = vec![0.0f64; 3 * n];
@@ -2634,11 +2802,14 @@ fn assemble_solid_system(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_solid_steady(
     project: &Project,
     params: &HashMap<String, f64>,
     mesh: &MeshData,
     features: &[ResolvedFeature],
+    temperature: Option<&[f64]>,
+    potential: Option<Arc<Vec<f64>>>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
@@ -2652,7 +2823,25 @@ fn solve_solid_steady(
     let max_iter = project.study.max_iterations.clamp(10, 50_000);
     let mat_exprs = parse_solid_materials(project)?;
 
-    let mut sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, cancel)?;
+    let thermal_owned = if let Some(temp) = temperature {
+        if temp.len() != n {
+            return Err("耦合温度场节点数与网格不匹配".to_owned());
+        }
+        let t_ref = expr::eval(&project.physics.solid.ref_temperature, params)
+            .map_err(|e| format!("参考温度 T_ref '{}': {e}", project.physics.solid.ref_temperature))?;
+        if !t_ref.is_finite() {
+            return Err(format!("参考温度 T_ref 必须为有限数值（当前 {t_ref}）"));
+        }
+        let alpha_exprs = parse_solid_cte(project)?;
+        Some((temp, t_ref, alpha_exprs))
+    } else {
+        None
+    };
+    let thermal_ref = thermal_owned
+        .as_ref()
+        .map(|(t, tr, a)| (*t, *tr, a.as_slice()));
+
+    let mut sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, thermal_ref, cancel)?;
     validate_solid_rigid_body_constraints(
         mesh,
         &sys.coupled_edges,
@@ -2683,10 +2872,11 @@ fn solve_solid_steady(
         mag.push((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
         disp.push(u);
     }
-    let vm = compute_solid_von_mises(mesh, &disp, &mat_exprs, features, params)?;
-    let mut result = FieldResult::from_values(mag, PhysicsKind::SolidMechanics)?;
+    let vm = compute_solid_von_mises(mesh, &disp, &mat_exprs, thermal_ref, features, params)?;
+    let mut result = FieldResult::from_values(mag, project.physics.kind)?;
     result.displacement = Some(Arc::new(disp));
     result.von_mises = Some(Arc::new(vm));
+    result.secondary_values = potential;
 
     let stats = SolveStats {
         iterations: convergence.last().map(|c| c.iter).unwrap_or(0),
@@ -2701,6 +2891,608 @@ fn solve_solid_steady(
         external: false,
     };
     Ok((result, stats, convergence))
+}
+
+fn solve_thermo_mechanical_steady(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    let start = Instant::now();
+    let mut extra_iters = 0usize;
+    let mut pre_converged = true;
+
+    let (v_arc, q_joule) = if project.physics.kind == PhysicsKind::ElectroThermalStress {
+        let (v_res, v_stats, _) = solve_single_steady(
+            project,
+            params,
+            mesh,
+            features,
+            PhysicsKind::ElectricCurrents,
+            None,
+            cancel,
+            &mut |_, _, _| {},
+        )?;
+        extra_iters += v_stats.iterations;
+        pre_converged &= v_stats.converged;
+        let q = compute_joule_heating_per_tet(project, params, mesh, features, &v_res.values)?;
+        (Some(Arc::new(v_res.values)), Some(q))
+    } else {
+        (None, None)
+    };
+
+    let (t_res, t_stats, _) = solve_single_steady(
+        project,
+        params,
+        mesh,
+        features,
+        PhysicsKind::HeatTransfer,
+        q_joule.as_deref(),
+        cancel,
+        &mut |_, _, _| {},
+    )?;
+    extra_iters += t_stats.iterations;
+    pre_converged &= t_stats.converged;
+
+    let (mut u_res, mut u_stats, u_conv) = solve_solid_steady(
+        project,
+        params,
+        mesh,
+        features,
+        Some(&t_res.values),
+        v_arc,
+        cancel,
+        progress,
+    )?;
+    u_res.temperature = Some(Arc::new(t_res.values));
+    u_stats.iterations += extra_iters;
+    u_stats.converged = u_stats.converged && pre_converged;
+    u_stats.time_ms = start.elapsed().as_secs_f64() * 1000.0;
+    Ok((u_res, u_stats, u_conv))
+}
+
+// ---------------------------------------------------------------------------
+// Structural Eigenfrequency / Modal Analysis (Shift-and-Invert Subspace Iteration)
+// ---------------------------------------------------------------------------
+
+fn assemble_solid_mass_triplets(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+) -> Result<Vec<(u32, u32, f64)>, String> {
+    let mut rho_exprs = Vec::with_capacity(project.materials.len());
+    for mat in &project.materials {
+        let r = expr::parse(&mat.rho)
+            .map_err(|e| format!("材料 '{}' 密度 ρ '{}': {e}", mat.name, mat.rho))?;
+        rho_exprs.push(r);
+    }
+    if rho_exprs.is_empty() {
+        return Err("至少需要定义一个材料以求解特征频率".to_owned());
+    }
+    let mut triplets = Vec::with_capacity(mesh.tets.len() * 48);
+    for (ti, &tet) in mesh.tets.iter().enumerate() {
+        let p0 = mesh.node_vec(tet[0]);
+        let p1 = mesh.node_vec(tet[1]);
+        let p2 = mesh.node_vec(tet[2]);
+        let p3 = mesh.node_vec(tet[3]);
+        let vol = glam::DMat3::from_cols(p1 - p0, p2 - p0, p3 - p0).determinant().abs() / 6.0;
+        if vol < 1e-24 || !vol.is_finite() {
+            continue;
+        }
+        let centroid = (p0 + p1 + p2 + p3) * 0.25;
+        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+        let mat_idx = features
+            .get(dom)
+            .map(|f| f.material)
+            .unwrap_or(0)
+            .min(rho_exprs.len() - 1);
+        let rho = eval_spatial(&rho_exprs[mat_idx], params, centroid)
+            .map_err(|e| format!("密度 ρ 求值失败: {e}"))?;
+        if !(rho > 0.0 && rho.is_finite()) {
+            return Err(format!("特征频率分析要求密度 ρ > 0（当前 {rho}）"));
+        }
+        let factor = rho * vol / 20.0;
+        for a in 0..4 {
+            for b in 0..4 {
+                let m_ab = if a == b { 2.0 * factor } else { factor };
+                for c in 0..3u32 {
+                    triplets.push((tet[a] * 3 + c, tet[b] * 3 + c, m_ab));
+                }
+            }
+        }
+    }
+    Ok(triplets)
+}
+
+/// Symmetric indefinite MINRES solver on free DOFs (for shifted `(K - σM) y = b`).
+fn solve_minres_free(
+    a: &Csr,
+    rhs: &[f64],
+    is_dir: &[bool],
+    tol: f64,
+    max_iter: u32,
+    cancel: &AtomicBool,
+) -> Result<Vec<f64>, String> {
+    let n = a.n;
+    let mut x = vec![0.0f64; n];
+    let mut v_prev = vec![0.0f64; n];
+    let mut v_curr = vec![0.0f64; n];
+    let mut w_prev = vec![0.0f64; n];
+    let mut w_curr = vec![0.0f64; n];
+    let mut av = vec![0.0f64; n];
+
+    let mut b_norm2 = 0.0;
+    for i in 0..n {
+        if !is_dir[i] {
+            v_curr[i] = rhs[i];
+            b_norm2 += rhs[i] * rhs[i];
+        }
+    }
+    let beta1 = b_norm2.sqrt();
+    if beta1 < 1e-30 {
+        return Ok(x);
+    }
+    for v in &mut v_curr {
+        *v /= beta1;
+    }
+
+    let mut beta_prev = 0.0;
+    let mut cs_prev = 1.0;
+    let mut sn_prev = 0.0;
+    let mut cs_curr = 1.0;
+    let mut sn_curr = 0.0;
+    let mut phi_bar = beta1;
+
+    for iter in 0..max_iter {
+        if iter % 64 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MSG.to_owned());
+        }
+        a.matvec(&v_curr, &mut av);
+        let mut alpha = 0.0;
+        for i in 0..n {
+            if is_dir[i] {
+                av[i] = 0.0;
+            } else {
+                alpha += v_curr[i] * av[i];
+            }
+        }
+        let mut beta_next2 = 0.0;
+        for i in 0..n {
+            if !is_dir[i] {
+                av[i] -= alpha * v_curr[i] + beta_prev * v_prev[i];
+                beta_next2 += av[i] * av[i];
+            }
+        }
+        let beta_next = beta_next2.sqrt();
+
+        let eps = sn_prev * beta_prev;
+        let delta1 = cs_prev * beta_prev;
+        let delta2 = cs_curr * delta1 + sn_curr * alpha;
+        let gamma1 = -sn_curr * delta1 + cs_curr * alpha;
+
+        let gamma2 = gamma1.hypot(beta_next);
+        if gamma2 < 1e-30 {
+            break;
+        }
+        let cs_new = gamma1 / gamma2;
+        let sn_new = beta_next / gamma2;
+
+        let tau = cs_new * phi_bar;
+        phi_bar = -sn_new * phi_bar;
+
+        let mut w_next = vec![0.0f64; n];
+        let inv_g2 = 1.0 / gamma2;
+        for i in 0..n {
+            if !is_dir[i] {
+                let wn = (v_curr[i] - delta2 * w_curr[i] - eps * w_prev[i]) * inv_g2;
+                w_next[i] = wn;
+                x[i] += tau * wn;
+            }
+        }
+
+        if phi_bar.abs() <= tol * beta1 || beta_next < 1e-30 {
+            break;
+        }
+
+        v_prev.copy_from_slice(&v_curr);
+        let inv_bn = 1.0 / beta_next;
+        for i in 0..n {
+            v_curr[i] = if is_dir[i] { 0.0 } else { av[i] * inv_bn };
+        }
+        w_prev = w_curr;
+        w_curr = w_next;
+        beta_prev = beta_next;
+        cs_prev = cs_curr;
+        sn_prev = sn_curr;
+        cs_curr = cs_new;
+        sn_curr = sn_new;
+    }
+    Ok(x)
+}
+
+fn dot_free(a: &[f64], b: &[f64], is_dir: &[bool]) -> f64 {
+    let mut s = 0.0;
+    for i in 0..a.len() {
+        if !is_dir[i] {
+            s += a[i] * b[i];
+        }
+    }
+    s
+}
+
+fn m_orthonormalize(basis: &mut [Vec<f64>], m: &Csr, is_dir: &[bool]) -> Result<(), String> {
+    let n = m.n;
+    let mut mv = vec![0.0f64; n];
+    for j in 0..basis.len() {
+        for _pass in 0..2 {
+            m.matvec(&basis[j], &mut mv);
+            for i in 0..j {
+                let proj = dot_free(&basis[i], &mv, is_dir);
+                let bi = basis[i].clone();
+                let bj = &mut basis[j];
+                for k in 0..n {
+                    if !is_dir[k] {
+                        bj[k] -= proj * bi[k];
+                    }
+                }
+            }
+        }
+        m.matvec(&basis[j], &mut mv);
+        let norm_m = dot_free(&basis[j], &mv, is_dir);
+        if norm_m <= 1e-30 || !norm_m.is_finite() {
+            return Err("特征频率子空间正交化退化（可能自由度不足或质量矩阵奇异）".to_owned());
+        }
+        let inv = 1.0 / norm_m.sqrt();
+        for k in 0..n {
+            basis[j][k] = if is_dir[k] { 0.0 } else { basis[j][k] * inv };
+        }
+    }
+    Ok(())
+}
+
+/// Jacobi symmetric eigensolver for small dense `p x p` matrix `a`.
+fn jacobi_symmetric_eigen(mut a: Vec<Vec<f64>>) -> (Vec<f64>, Vec<Vec<f64>>) {
+    let p = a.len();
+    let mut v = vec![vec![0.0f64; p]; p];
+    for i in 0..p {
+        v[i][i] = 1.0;
+    }
+    let max_rot = (20 * p * p).max(120);
+    for _rot in 0..max_rot {
+        let mut max_off = 0.0f64;
+        let mut pi = 0usize;
+        let mut qi = 0usize;
+        for i in 0..p {
+            for j in (i + 1)..p {
+                let val = a[i][j].abs();
+                if val > max_off {
+                    max_off = val;
+                    pi = i;
+                    qi = j;
+                }
+            }
+        }
+        if max_off < 1e-14 {
+            break;
+        }
+        let app = a[pi][pi];
+        let aqq = a[qi][qi];
+        let apq = a[pi][qi];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+
+        a[pi][pi] = app - t * apq;
+        a[qi][qi] = aqq + t * apq;
+        a[pi][qi] = 0.0;
+        a[qi][pi] = 0.0;
+        for r in 0..p {
+            if r != pi && r != qi {
+                let arp = a[r][pi];
+                let arq = a[r][qi];
+                a[r][pi] = c * arp - s * arq;
+                a[pi][r] = a[r][pi];
+                a[r][qi] = s * arp + c * arq;
+                a[qi][r] = a[r][qi];
+            }
+        }
+        for r in 0..p {
+            let vrp = v[pi][r];
+            let vrq = v[qi][r];
+            v[pi][r] = c * vrp - s * vrq;
+            v[qi][r] = s * vrp + c * vrq;
+        }
+    }
+    let evals = (0..p).map(|i| a[i][i]).collect();
+    (evals, v)
+}
+
+pub fn solve_eigenfrequency_cases(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &Arc<MeshData>,
+    features: &[ResolvedFeature],
+    cancel: &AtomicBool,
+    mut on_mode: impl FnMut(usize, usize, Arc<CaseSolution>),
+) -> Result<Vec<Arc<CaseSolution>>, String> {
+    if !project.physics.kind.is_structural() {
+        return Err("特征频率分析仅支持结构力学类物理场（固体力学、热应力、焦耳热应力）。".to_owned());
+    }
+    let start = Instant::now();
+    let n = mesh.nodes.len();
+    if n == 0 || mesh.tets.is_empty() {
+        return Err("网格为空，无法求解特征频率".to_owned());
+    }
+    let tol = expr::eval(&project.study.tolerance, params)
+        .map_err(|e| format!("收敛容差 '{}': {e}", project.study.tolerance))?;
+    if !(tol > 0.0 && tol <= 0.1) {
+        return Err("收敛容差必须在 (0, 0.1] 范围内，例如 1e-8".to_owned());
+    }
+    let shift_hz = expr::eval(&project.study.eigen_shift_hz, params)
+        .map_err(|e| format!("移频 f₀ '{}': {e}", project.study.eigen_shift_hz))?;
+    if !(shift_hz >= 0.0 && shift_hz.is_finite()) {
+        return Err(format!("移频 f₀ 必须为非负有限数值（当前 {shift_hz}）"));
+    }
+    let sigma = (2.0 * std::f64::consts::PI * shift_hz).powi(2);
+    let max_iter = project.study.max_iterations.clamp(50, 50_000);
+    let mat_exprs = parse_solid_materials(project)?;
+
+    let sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, None, cancel)?;
+    if sigma == 0.0 {
+        validate_solid_rigid_body_constraints(
+            mesh,
+            &sys.coupled_edges,
+            &sys.is_dirichlet,
+            &sys.oblique_rollers,
+        )
+        .map_err(|e| format!("{e}（也可设置正移频 f₀ > 0 进行自由模态分析）"))?;
+    }
+
+    let dof = 3 * n;
+    let free_dofs = sys.is_dirichlet.iter().filter(|&&d| !d).count();
+    if free_dofs == 0 {
+        return Err("所有位移自由度均已被约束，无法求解特征频率".to_owned());
+    }
+    let n_modes = (project.study.eigen_modes.clamp(1, 20) as usize).min(free_dofs);
+    let sub_dim = if sigma > 0.0 {
+        (n_modes + 6).max(n_modes * 2 + 2).min(free_dofs).min(n_modes + 14)
+    } else {
+        (n_modes + 4).max(n_modes * 2).min(free_dofs).min(n_modes + 10)
+    };
+    let dir_zero = vec![0.0f64; dof];
+
+    let mass_triplets = assemble_solid_mass_triplets(project, params, mesh, features)?;
+    let m_mat = Csr::from_triplets(dof, mass_triplets.clone())?;
+
+    let mut k_mat = Csr::from_triplets(dof, sys.triplets.clone())?;
+    let nnz = k_mat.values.len();
+    let mut dummy_rhs = vec![0.0f64; dof];
+    k_mat.apply_dirichlet(&sys.is_dirichlet, &dir_zero, &mut dummy_rhs);
+
+    let inv_blocks = if sigma == 0.0 {
+        Some(extract_block3_inv(&k_mat, n))
+    } else {
+        None
+    };
+    let a_shifted = if sigma > 0.0 {
+        let mut sh_triplets = sys.triplets;
+        sh_triplets.reserve(mass_triplets.len());
+        for (r, c, v) in mass_triplets {
+            sh_triplets.push((r, c, -sigma * v));
+        }
+        let mut sh = Csr::from_triplets(dof, sh_triplets)?;
+        sh.apply_dirichlet(&sys.is_dirichlet, &dir_zero, &mut dummy_rhs);
+        Some(sh)
+    } else {
+        None
+    };
+
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut basis: Vec<Vec<f64>> = (0..sub_dim)
+        .map(|_| {
+            (0..dof)
+                .map(|i| {
+                    if sys.is_dirichlet[i] {
+                        0.0
+                    } else {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        ((seed >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    m_orthonormalize(&mut basis, &m_mat, &sys.is_dirichlet)?;
+
+    let inner_tol = (tol * 0.1).clamp(1e-11, 1e-7);
+    let eig_tol = tol.clamp(1e-6, 1e-3);
+    let mut lambdas = vec![0.0f64; sub_dim];
+    let mut mode_residuals = vec![1.0f64; n_modes];
+    let mut subspace_iters = 0usize;
+
+    let mut mv = vec![0.0f64; dof];
+    let mut kv = vec![0.0f64; dof];
+    for outer in 1..=45 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MSG.to_owned());
+        }
+        subspace_iters = outer;
+        let mut y_basis = Vec::with_capacity(sub_dim);
+        for v in &basis {
+            m_mat.matvec(v, &mut mv);
+            for i in 0..dof {
+                if sys.is_dirichlet[i] {
+                    mv[i] = 0.0;
+                }
+            }
+            let mut y = if let Some(blocks) = &inv_blocks {
+                let (sol, _, _) = solve_cg_with_precond(
+                    &k_mat,
+                    &mv,
+                    &sys.is_dirichlet,
+                    &dir_zero,
+                    inner_tol,
+                    max_iter,
+                    cancel,
+                    &mut |_, _, _| {},
+                    |r, z| apply_block3_precond(blocks, r, z),
+                    true,
+                )?;
+                sol
+            } else {
+                solve_minres_free(
+                    a_shifted.as_ref().unwrap(),
+                    &mv,
+                    &sys.is_dirichlet,
+                    inner_tol,
+                    max_iter,
+                    cancel,
+                )?
+            };
+            for i in 0..dof {
+                if sys.is_dirichlet[i] {
+                    y[i] = 0.0;
+                }
+            }
+            y_basis.push(y);
+        }
+        m_orthonormalize(&mut y_basis, &m_mat, &sys.is_dirichlet)?;
+
+        let mut h_mat = vec![vec![0.0f64; sub_dim]; sub_dim];
+        for j in 0..sub_dim {
+            k_mat.matvec(&y_basis[j], &mut kv);
+            for i in 0..=j {
+                let val = dot_free(&y_basis[i], &kv, &sys.is_dirichlet);
+                h_mat[i][j] = val;
+                h_mat[j][i] = val;
+            }
+        }
+        let (evals, evecs) = jacobi_symmetric_eigen(h_mat);
+        let mut order: Vec<usize> = (0..sub_dim).collect();
+        if sigma == 0.0 {
+            order.sort_by(|&a, &b| evals[a].total_cmp(&evals[b]));
+        } else {
+            let two_pi = 2.0 * std::f64::consts::PI;
+            order.sort_by(|&a, &b| {
+                let fa = evals[a].max(0.0).sqrt() / two_pi;
+                let fb = evals[b].max(0.0).sqrt() / two_pi;
+                (fa - shift_hz).abs().total_cmp(&(fb - shift_hz).abs())
+            });
+        }
+
+        let mut next_basis = vec![vec![0.0f64; dof]; sub_dim];
+        for (dst, &src_col) in order.iter().enumerate() {
+            lambdas[dst] = evals[src_col];
+            for r in 0..sub_dim {
+                let coeff = evecs[src_col][r];
+                if coeff != 0.0 {
+                    for k in 0..dof {
+                        next_basis[dst][k] += coeff * y_basis[r][k];
+                    }
+                }
+            }
+        }
+        basis = next_basis;
+
+        let mut residuals_ok = true;
+        for m_idx in 0..n_modes {
+            let lam = lambdas[m_idx];
+            k_mat.matvec(&basis[m_idx], &mut kv);
+            m_mat.matvec(&basis[m_idx], &mut mv);
+            let mut res2 = 0.0;
+            let mut kv2 = 0.0;
+            let mut mv2 = 0.0;
+            for i in 0..dof {
+                if !sys.is_dirichlet[i] {
+                    let r = kv[i] - lam * mv[i];
+                    res2 += r * r;
+                    kv2 += kv[i] * kv[i];
+                    mv2 += mv[i] * mv[i];
+                }
+            }
+            let rel_res = res2.sqrt() / (kv2.sqrt() + lam.abs() * mv2.sqrt() + 1e-30);
+            mode_residuals[m_idx] = rel_res;
+            if rel_res > eig_tol {
+                residuals_ok = false;
+            }
+        }
+        if residuals_ok && outer >= 2 {
+            break;
+        }
+    }
+
+    let dirichlet_dofs = dof - free_dofs;
+    let total_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let shared_features = Arc::new(features.to_vec());
+    let mut out = Vec::with_capacity(n_modes);
+
+    for m_idx in 0..n_modes {
+        let lam = lambdas[m_idx].max(0.0);
+        let freq_hz = lam.sqrt() / (2.0 * std::f64::consts::PI);
+        let vec_m = &basis[m_idx];
+        let mut max_disp = 0.0f64;
+        for i in 0..n {
+            let u = [vec_m[3 * i], vec_m[3 * i + 1], vec_m[3 * i + 2]];
+            let m = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+            if m > max_disp {
+                max_disp = m;
+            }
+        }
+        let inv_max = if max_disp > 1e-30 { 1.0 / max_disp } else { 1.0 };
+        let mut disp = Vec::with_capacity(n);
+        let mut mag = Vec::with_capacity(n);
+        for i in 0..n {
+            let u = [
+                vec_m[3 * i] * inv_max,
+                vec_m[3 * i + 1] * inv_max,
+                vec_m[3 * i + 2] * inv_max,
+            ];
+            mag.push((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
+            disp.push(u);
+        }
+        let vm = compute_solid_von_mises(mesh, &disp, &mat_exprs, None, features, params)?;
+        let mut result = FieldResult::from_values(mag, project.physics.kind)?;
+        result.displacement = Some(Arc::new(disp));
+        result.von_mises = Some(Arc::new(vm));
+        result.eigenfrequency_hz = Some(freq_hz);
+
+        let stats = SolveStats {
+            iterations: subspace_iters,
+            final_rel_residual: mode_residuals[m_idx],
+            initial_residual: mode_residuals[m_idx],
+            time_ms: total_ms,
+            dof,
+            nnz,
+            dirichlet_nodes: dirichlet_dofs,
+            converged: mode_residuals[m_idx] <= eig_tol,
+            max_iterations: 45,
+            external: false,
+        };
+        let sol = Arc::new(CaseSolution {
+            mesh: mesh.clone(),
+            features: shared_features.clone(),
+            result,
+            stats,
+            convergence: Vec::new(),
+            param_value: Some(freq_hz),
+            physics: project.physics.kind,
+            case_label: format!("模态 {} ({:.2} Hz)", m_idx + 1, freq_hz),
+        });
+        on_mode(m_idx, n_modes, sol.clone());
+        out.push(sol);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -3364,5 +4156,232 @@ mod tests {
             ns.iter().map(|&n| disp_a[n as usize][0]).sum::<f64>() / ns.len() as f64
         };
         assert!(avg_ux(0) > 1e-6 && avg_ux(1) > avg_ux(0) * 1.5);
+    }
+
+    #[test]
+    fn thermal_stress_free_expansion_and_constrained_bar_match_analytical() {
+        use crate::model::{DerivedValueDef, DerivedValueKind, HeatBc, HeatBcKind, SolidBcKind};
+
+        // Steel bar [0, 0.1] x [0, 0.04] x [0, 0.04], E = 2e11 Pa, nu = 0.30, alpha = 1.2e-5 /K
+        let mut p = solid_steel_box_project("0.1", "0.04", "0.04", ["0.05", "0.02", "0.02"]);
+        p.physics.kind = PhysicsKind::ThermalStress;
+        p.physics.solid.ref_temperature = "293.15".into();
+        p.physics.heat.domain_sources.clear();
+
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let find_b = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+        let (bx0, bx1, by0, bz0) = (find_b("-X"), find_b("+X"), find_b("-Y"), find_b("-Z"));
+
+        // Uniform temperature T = 393.15 K (ΔT = +100 K)
+        p.physics.heat.boundaries = vec![HeatBc {
+            id: 1,
+            boundary: bx0,
+            kind: HeatBcKind::Temperature,
+            value: "393.15".into(),
+            h: "10".into(),
+            t_inf: "293.15".into(),
+            selection: None,
+        }];
+
+        // Part A: Free thermal expansion (rollers on -X, -Y, -Z -> zero stress)
+        p.physics.solid.boundaries = vec![
+            mk_solid_bc(1, bx0, SolidBcKind::Roller, ["0", "0", "0"]),
+            mk_solid_bc(2, by0, SolidBcKind::Roller, ["0", "0", "0"]),
+            mk_solid_bc(3, bz0, SolidBcKind::Roller, ["0", "0", "0"]),
+        ];
+        let (res_free, stats_free, _) =
+            solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
+        assert!(stats_free.converged);
+        let disp_free = res_free.displacement.as_ref().unwrap();
+        let vm_free = res_free.von_mises.as_ref().unwrap();
+        let temp = res_free.temperature.as_ref().unwrap();
+        assert!(temp.iter().all(|&t| (t - 393.15).abs() < 1e-4));
+
+        let alpha_dt = 1.2e-5 * 100.0;
+        let mut max_u_err = 0.0f64;
+        for (i, pos) in mesh.nodes.iter().enumerate() {
+            let ex = alpha_dt * pos[0] as f64;
+            let ey = alpha_dt * pos[1] as f64;
+            let ez = alpha_dt * pos[2] as f64;
+            let err = ((disp_free[i][0] - ex).powi(2)
+                + (disp_free[i][1] - ey).powi(2)
+                + (disp_free[i][2] - ez).powi(2))
+            .sqrt();
+            max_u_err = max_u_err.max(err);
+        }
+        assert!(max_u_err < 1e-9, "free thermal expansion displacement error too large: {max_u_err:.3e}");
+        let max_vm_free = vm_free.iter().copied().fold(0.0f64, f64::max);
+        assert!(max_vm_free < 100.0, "free thermal expansion should be stress-free (<5e-7 rel), got {max_vm_free:.3e} Pa");
+
+        // Part B: Axially constrained bar (rollers on -X, +X, -Y, -Z) -> σ_xx = -E*α*ΔT
+        p.physics.solid.boundaries.push(mk_solid_bc(4, bx1, SolidBcKind::Roller, ["0", "0", "0"]));
+        let (res_c, stats_c, _) =
+            solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
+        assert!(stats_c.converged);
+        let vm_c = res_c.von_mises.as_ref().unwrap();
+        let expected_stress = 2.0e11 * alpha_dt; // 2.4e8 Pa
+        let avg_vm = vm_c.iter().sum::<f64>() / vm_c.len() as f64;
+        assert!(
+            ((avg_vm - expected_stress) / expected_stress).abs() < 1e-4,
+            "constrained thermal stress mismatch: avg_vm={avg_vm:.3e} expected={expected_stress:.3e}"
+        );
+
+        // Verify derived surface normal force integral on +X equals -E*α*ΔT*A (compressive)
+        let case = CaseSolution {
+            mesh: mesh.clone(),
+            features: Arc::new(features.clone()),
+            result: res_c,
+            stats: stats_c,
+            convergence: Vec::new(),
+            param_value: None,
+            physics: PhysicsKind::ThermalStress,
+            case_label: "稳态".into(),
+        };
+        let dv = DerivedValueDef {
+            id: "dv1".into(),
+            name: "端面法向力".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            domain: None,
+            boundary: Some(bx1),
+            point: ["0".into(), "0".into(), "0".into()],
+        };
+        let evals = crate::results::evaluate_derived_values(&[dv], &p, &params, &case);
+        let f_n = evals[0].value.expect("surface force should evaluate");
+        let expected_fn = -expected_stress * (0.04 * 0.04);
+        assert!(
+            ((f_n - expected_fn) / expected_fn.abs()).abs() < 1e-3,
+            "thermal reaction force mismatch: f_n={f_n:.3e} expected={expected_fn:.3e}"
+        );
+    }
+
+    #[test]
+    fn electro_thermal_stress_three_way_coupling_works() {
+        use crate::model::{CurrentBc, CurrentBcKind, HeatBc, HeatBcKind, PlotQuantity, SolidBcKind};
+
+        let mut p = solid_steel_box_project("0.1", "0.02", "0.02", ["0.05", "0.01", "0.01"]);
+        p.physics.kind = PhysicsKind::ElectroThermalStress;
+        p.physics.solid.ref_temperature = "293.15".into();
+        p.physics.heat.domain_sources.clear();
+        p.physics.current.domain_sources.clear();
+
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let find_b = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+        let (bx0, bx1) = (find_b("-X"), find_b("+X"));
+
+        p.physics.current.boundaries = vec![
+            CurrentBc { id: 1, boundary: bx0, kind: CurrentBcKind::Ground, value: "0".into(), selection: None },
+            CurrentBc { id: 2, boundary: bx1, kind: CurrentBcKind::Potential, value: "0.2".into(), selection: None },
+        ];
+        p.physics.heat.boundaries = vec![
+            HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "10".into(), t_inf: "293.15".into(), selection: None },
+            HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "10".into(), t_inf: "293.15".into(), selection: None },
+        ];
+        p.physics.solid.boundaries = vec![mk_solid_bc(1, bx0, SolidBcKind::FixedConstraint, ["0", "0", "0"])];
+
+        let (res, stats, _) =
+            solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
+        assert!(stats.converged);
+        let v = res.secondary_values.as_ref().expect("potential field present");
+        let t = res.temperature.as_ref().expect("temperature field present");
+        let disp = res.displacement.as_ref().expect("displacement field present");
+        let max_t = t.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_t > 293.15 + 1.0, "Joule heating should raise temperature: max_t={max_t}");
+        let max_v = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!((max_v - 0.2).abs() < 1e-4);
+        let max_ux = disp.iter().map(|u| u[0]).fold(0.0f64, f64::max);
+        assert!(max_ux > 1e-7, "bar should expand along +X due to Joule heating: max_ux={max_ux:.3e}");
+
+        // Check PlotQuantity::Temperature & ElectricPotential lookup
+        let case = CaseSolution {
+            mesh: mesh.clone(),
+            features: Arc::new(features),
+            result: res,
+            stats,
+            convergence: Vec::new(),
+            param_value: None,
+            physics: PhysicsKind::ElectroThermalStress,
+            case_label: "稳态".into(),
+        };
+        let (t_vals, _, t_unit) =
+            crate::results::compute_plot_nodal_values(&case, &p, &params, PlotQuantity::Temperature).unwrap();
+        assert_eq!(t_unit, "K");
+        assert_eq!(t_vals.len(), mesh.nodes.len());
+        let (v_vals, _, v_unit) =
+            crate::results::compute_plot_nodal_values(&case, &p, &params, PlotQuantity::ElectricPotential).unwrap();
+        assert_eq!(v_unit, "V");
+        assert_eq!(v_vals.len(), mesh.nodes.len());
+    }
+
+    #[test]
+    fn eigenfrequency_cantilever_beam_matches_euler_bernoulli() {
+        use crate::model::{SolidBcKind, StudyKind};
+
+        // 1D axial vibration of a steel rod [0, 0.5] x [0, 0.08] x [0, 0.08]:
+        // Fixed at -X, laterally guided (rollers on ±Y, ±Z) so longitudinal wave speed is
+        // c_p = sqrt(E*(1-nu) / (rho*(1+nu)*(1-2*nu))) and f_n = (2n-1) * c_p / (4L).
+        let mut p = solid_steel_box_project("0.5", "0.08", "0.08", ["0.25", "0.04", "0.04"]);
+        p.mesh.preset = MeshPreset::Coarser;
+        p.study.kind = StudyKind::Eigenfrequency;
+        p.study.eigen_modes = 3;
+        p.study.eigen_shift_hz = "0.0".into();
+
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let find_b = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+        p.physics.solid.boundaries = vec![
+            mk_solid_bc(1, find_b("-X"), SolidBcKind::FixedConstraint, ["0", "0", "0"]),
+            mk_solid_bc(2, find_b("-Y"), SolidBcKind::Roller, ["0", "0", "0"]),
+            mk_solid_bc(3, find_b("+Y"), SolidBcKind::Roller, ["0", "0", "0"]),
+            mk_solid_bc(4, find_b("-Z"), SolidBcKind::Roller, ["0", "0", "0"]),
+            mk_solid_bc(5, find_b("+Z"), SolidBcKind::Roller, ["0", "0", "0"]),
+        ];
+
+        let modes = solve_eigenfrequency_cases(&p, &params, &mesh, &features, &quiet_cancel(), |_, _, _| {}).unwrap();
+        assert_eq!(modes.len(), 3);
+        let freqs: Vec<f64> = modes.iter().map(|m| m.result.eigenfrequency_hz.unwrap()).collect();
+        assert!(freqs[0] > 100.0 && freqs[0] < freqs[1] && freqs[1] < freqs[2], "freqs={freqs:?}");
+        for m in &modes {
+            assert!(
+                m.stats.final_rel_residual < 1e-2,
+                "mode {} residual too high: {:.3e}",
+                m.case_label,
+                m.stats.final_rel_residual
+            );
+            assert!(m.result.displacement.is_some());
+            assert!(m.result.von_mises.is_some());
+        }
+
+        // Analytical 1st & 2nd longitudinal eigenfrequencies (1:3 ratio, zero shear locking)
+        let (e, nu, rho, l) = (2.0e11f64, 0.30f64, 7850.0f64, 0.5f64);
+        let c_p = (e * (1.0 - nu) / (rho * (1.0 + nu) * (1.0 - 2.0 * nu))).sqrt();
+        let f1_exact = c_p / (4.0 * l);
+        assert!(
+            ((freqs[0] - f1_exact) / f1_exact).abs() < 0.03,
+            "1st axial mode f1={:.2} Hz vs exact {:.2} Hz",
+            freqs[0],
+            f1_exact
+        );
+        let ratio = freqs[1] / freqs[0];
+        assert!(
+            (ratio - 3.0).abs() < 0.15,
+            "2nd/1st axial frequency ratio={ratio:.3} expected ~3.0 (freqs={freqs:?})"
+        );
+
+        // Verify shifted eigenfrequency search (MINRES path with f0 > 0)
+        p.study.eigen_modes = 1;
+        p.study.eigen_shift_hz = format!("{:.2}", freqs[0] * 0.9);
+        let shifted = solve_eigenfrequency_cases(&p, &params, &mesh, &features, &quiet_cancel(), |_, _, _| {}).unwrap();
+        assert_eq!(shifted.len(), 1);
+        let f_sh = shifted[0].result.eigenfrequency_hz.unwrap();
+        assert!(
+            ((f_sh - freqs[0]) / freqs[0]).abs() < 0.05,
+            "shifted mode f_sh={f_sh:.2} Hz should match f1={:.2} Hz",
+            freqs[0]
+        );
     }
 }

@@ -418,6 +418,8 @@ impl WorkbenchApp {
                     btn(ui, Icon::Bolt, "静电流场", true, false, self.project.physics.kind == PhysicsKind::ElectricCurrents, "切换到“静电流场”接口：-∇·(σ∇V) = Qj", RibbonAction::Physics(PhysicsKind::ElectricCurrents));
                     btn(ui, Icon::Heat, "焦耳热", true, false, self.project.physics.kind == PhysicsKind::JouleHeating, "切换到“焦耳热耦合”接口：先求电流场 V，再以 Qj = σ|∇V|² 耦合传热 T", RibbonAction::Physics(PhysicsKind::JouleHeating));
                     btn(ui, Icon::Cube, "固体力学", true, false, self.project.physics.kind == PhysicsKind::SolidMechanics, "切换到“固体力学（线弹性）”接口：-∇·σ(u) = f，支持 3D 变形与 von Mises 应力", RibbonAction::Physics(PhysicsKind::SolidMechanics));
+                    btn(ui, Icon::Heat, "热应力", true, false, self.project.physics.kind == PhysicsKind::ThermalStress, "切换到“热应力（热-力耦合）”接口：传热 T 与热膨胀 α(T-T_ref) 耦合求解位移与应力", RibbonAction::Physics(PhysicsKind::ThermalStress));
+                    btn(ui, Icon::Bolt, "电热力", true, false, self.project.physics.kind == PhysicsKind::ElectroThermalStress, "切换到“焦耳热应力（电-热-力耦合）”接口：V → Q_J → T → 热应力与 3D 变形", RibbonAction::Physics(PhysicsKind::ElectroThermalStress));
                 });
                 group(ui, pal, "设置", |ui| {
                     btn(ui, Icon::Boundary, "物理场设置", true, false, false, "编辑域源项与边界条件", RibbonAction::OpenPhysics);
@@ -440,7 +442,8 @@ impl WorkbenchApp {
                 group(ui, pal, "研究类型", |ui| {
                     btn(ui, Icon::Study, "稳态", true, false, self.project.study.kind == StudyKind::Stationary, "稳态求解（单工况）", RibbonAction::StudyKind(StudyKind::Stationary));
                     btn(ui, Icon::Sweep, "参数扫描", true, false, self.project.study.kind == StudyKind::Parametric, "单参数扫描：对指定参数的一组取值依次求解", RibbonAction::StudyKind(StudyKind::Parametric));
-                    btn(ui, Icon::Study, "瞬态", true, false, self.project.study.kind == StudyKind::Transient, "瞬态时间步进求解（向后欧拉 BDF1，支持固体传热与焦耳热）", RibbonAction::StudyKind(StudyKind::Transient));
+                    btn(ui, Icon::Study, "瞬态", true, false, self.project.study.kind == StudyKind::Transient, "瞬态时间步进求解（向后欧拉 BDF1，支持传热、焦耳热与热应力）", RibbonAction::StudyKind(StudyKind::Transient));
+                    btn(ui, Icon::Study, "特征频率", true, false, self.project.study.kind == StudyKind::Eigenfrequency, "结构模态分析（Ku = ω²Mu），求解前 N 阶固有频率与 3D 振型", RibbonAction::StudyKind(StudyKind::Eigenfrequency));
                 });
                 group(ui, pal, "求解", |ui| {
                     btn(ui, Icon::Solve, "计算", !solving, true, false, "运行内置有限元求解器", RibbonAction::Solve);

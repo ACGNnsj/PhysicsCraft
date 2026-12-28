@@ -430,6 +430,10 @@ fn default_poisson_ratio() -> String {
     "0.33".to_owned()
 }
 
+fn default_thermal_expansion() -> String {
+    "1.2e-5".to_owned()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MaterialDef {
     pub name: String,
@@ -449,6 +453,9 @@ pub struct MaterialDef {
     /// Poisson's ratio ν [-].
     #[serde(default = "default_poisson_ratio")]
     pub poisson_ratio: String,
+    /// Coefficient of thermal expansion α [1/K].
+    #[serde(default = "default_thermal_expansion")]
+    pub thermal_expansion: String,
     #[serde(default)]
     pub note: String,
 }
@@ -472,6 +479,7 @@ impl MaterialDef {
             sigma: sigma.to_owned(),
             youngs_modulus: default_youngs_modulus(),
             poisson_ratio: default_poisson_ratio(),
+            thermal_expansion: default_thermal_expansion(),
             note: note.to_owned(),
         }
     }
@@ -481,23 +489,30 @@ impl MaterialDef {
         self.poisson_ratio = poisson_ratio.to_owned();
         self
     }
+
+    pub fn with_thermal_expansion(mut self, alpha: &str) -> Self {
+        self.thermal_expansion = alpha.to_owned();
+        self
+    }
 }
 
 /// Built-in material library (also copied into new projects).
 pub fn builtin_materials() -> Vec<MaterialDef> {
-    const SPECS: &[(&str, &str, &str, &str, &str, &str, &str, &str, &str)] = &[
-        ("铜", "400", "8960", "385", "1.0", "5.96e7", "1.1e11", "0.34", "高导热、高导电金属，常用于散热与电极"),
-        ("铝", "k_al", "2700", "900", "1.0", "3.77e7", "7.0e10", "0.33", "轻质散热结构常用材料"),
-        ("水", "0.60", "998", "4182", "80.1", "5.5e-6", "2.2e9", "0.49", "高比热、高相对介电常数液体"),
-        ("空气", "0.026", "1.204", "1005", "1.0006", "1e-12", "1.4e5", "0.0", "自然对流与绝缘环境介质"),
-        ("硅", "148", "2330", "712", "11.7", "1e-12", "1.7e11", "0.28", "半导体芯片衬底材料"),
-        ("玻璃", "1.05", "2500", "840", "4.5", "1e-14", "7.0e10", "0.22", "常见绝缘与封装材料"),
-        ("结构钢", "44.5", "7850", "475", "1.0", "4.03e6", "2.0e11", "0.30", "常用承力结构金属材料"),
+    const SPECS: &[(&str, &str, &str, &str, &str, &str, &str, &str, &str, &str)] = &[
+        ("铜", "400", "8960", "385", "1.0", "5.96e7", "1.1e11", "0.34", "1.65e-5", "高导热、高导电金属，常用于散热与电极"),
+        ("铝", "k_al", "2700", "900", "1.0", "3.77e7", "7.0e10", "0.33", "2.31e-5", "轻质散热结构常用材料"),
+        ("水", "0.60", "998", "4182", "80.1", "5.5e-6", "2.2e9", "0.49", "2.07e-4", "高比热、高相对介电常数液体"),
+        ("空气", "0.026", "1.204", "1005", "1.0006", "1e-12", "1.4e5", "0.0", "3.43e-3", "自然对流与绝缘环境介质"),
+        ("硅", "148", "2330", "712", "11.7", "1e-12", "1.7e11", "0.28", "2.6e-6", "半导体芯片衬底材料"),
+        ("玻璃", "1.05", "2500", "840", "4.5", "1e-14", "7.0e10", "0.22", "8.5e-6", "常见绝缘与封装材料"),
+        ("结构钢", "44.5", "7850", "475", "1.0", "4.03e6", "2.0e11", "0.30", "1.2e-5", "常用承力结构金属材料"),
     ];
     SPECS
         .iter()
-        .map(|&(name, k, rho, cp, eps_r, sigma, e, nu, desc)| {
-            MaterialDef::new(name, k, rho, cp, eps_r, sigma, desc).with_elasticity(e, nu)
+        .map(|&(name, k, rho, cp, eps_r, sigma, e, nu, alpha, desc)| {
+            MaterialDef::new(name, k, rho, cp, eps_r, sigma, desc)
+                .with_elasticity(e, nu)
+                .with_thermal_expansion(alpha)
         })
         .collect()
 }
@@ -513,9 +528,35 @@ pub enum PhysicsKind {
     ElectricCurrents,
     JouleHeating,
     SolidMechanics,
+    ThermalStress,
+    ElectroThermalStress,
 }
 
 impl PhysicsKind {
+    pub fn is_structural(self) -> bool {
+        matches!(
+            self,
+            PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress
+        )
+    }
+
+    pub fn uses_heat(self) -> bool {
+        matches!(
+            self,
+            PhysicsKind::HeatTransfer
+                | PhysicsKind::JouleHeating
+                | PhysicsKind::ThermalStress
+                | PhysicsKind::ElectroThermalStress
+        )
+    }
+
+    pub fn uses_current(self) -> bool {
+        matches!(
+            self,
+            PhysicsKind::ElectricCurrents | PhysicsKind::JouleHeating | PhysicsKind::ElectroThermalStress
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             PhysicsKind::HeatTransfer => "固体传热",
@@ -523,6 +564,8 @@ impl PhysicsKind {
             PhysicsKind::ElectricCurrents => "静电流场",
             PhysicsKind::JouleHeating => "焦耳热（电热耦合）",
             PhysicsKind::SolidMechanics => "固体力学（线弹性）",
+            PhysicsKind::ThermalStress => "热应力（热-力耦合）",
+            PhysicsKind::ElectroThermalStress => "焦耳热应力（电-热-力耦合）",
         }
     }
 
@@ -533,6 +576,8 @@ impl PhysicsKind {
             PhysicsKind::ElectricCurrents => "静电流场",
             PhysicsKind::JouleHeating => "焦耳热",
             PhysicsKind::SolidMechanics => "固体力学",
+            PhysicsKind::ThermalStress => "热应力",
+            PhysicsKind::ElectroThermalStress => "电热力",
         }
     }
 
@@ -540,7 +585,7 @@ impl PhysicsKind {
         match self {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "温度",
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "电势",
-            PhysicsKind::SolidMechanics => "位移模长",
+            PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress => "位移模长",
         }
     }
 
@@ -548,7 +593,7 @@ impl PhysicsKind {
         match self {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "T",
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "V",
-            PhysicsKind::SolidMechanics => "|u|",
+            PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress => "|u|",
         }
     }
 
@@ -556,7 +601,7 @@ impl PhysicsKind {
         match self {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "K",
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "V",
-            PhysicsKind::SolidMechanics => "m",
+            PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress => "m",
         }
     }
 
@@ -565,7 +610,7 @@ impl PhysicsKind {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "W",
             PhysicsKind::Electrostatics => "C",
             PhysicsKind::ElectricCurrents => "A",
-            PhysicsKind::SolidMechanics => "N",
+            PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress => "N",
         }
     }
 
@@ -575,7 +620,9 @@ impl PhysicsKind {
             PhysicsKind::Electrostatics => "体电荷密度 ρ [C/m³]",
             PhysicsKind::ElectricCurrents => "体电流源 Qj [A/m³]",
             PhysicsKind::JouleHeating => "附加体热源 Q [W/m³]",
-            PhysicsKind::SolidMechanics => "体积力 f [N/m³] (fx, fy, fz)",
+            PhysicsKind::SolidMechanics
+            | PhysicsKind::ThermalStress
+            | PhysicsKind::ElectroThermalStress => "体积力 f [N/m³] (fx, fy, fz)",
         }
     }
 
@@ -586,6 +633,8 @@ impl PhysicsKind {
             PhysicsKind::ElectricCurrents => "电导率 σ [S/m]",
             PhysicsKind::JouleHeating => "导热系数 k 与电导率 σ",
             PhysicsKind::SolidMechanics => "杨氏模量 E [Pa] 与泊松比 ν [-]",
+            PhysicsKind::ThermalStress => "k、E、ν 与热膨胀系数 α [1/K]",
+            PhysicsKind::ElectroThermalStress => "σ、k、E、ν 与热膨胀系数 α [1/K]",
         }
     }
 }
@@ -763,10 +812,27 @@ pub struct SolidBc {
     pub selection: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+fn default_ref_temperature() -> String {
+    "293.15".to_owned()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SolidPhysics {
     pub domain_sources: Vec<DomainCondition>,
     pub boundaries: Vec<SolidBc>,
+    /// Strain-free reference temperature T_ref [K] for thermal expansion.
+    #[serde(default = "default_ref_temperature")]
+    pub ref_temperature: String,
+}
+
+impl Default for SolidPhysics {
+    fn default() -> Self {
+        Self {
+            domain_sources: Vec::new(),
+            boundaries: Vec::new(),
+            ref_temperature: default_ref_temperature(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -850,6 +916,7 @@ pub enum StudyKind {
     Stationary,
     Parametric,
     Transient,
+    Eigenfrequency,
 }
 
 impl StudyKind {
@@ -858,6 +925,7 @@ impl StudyKind {
             StudyKind::Stationary => "稳态",
             StudyKind::Parametric => "参数扫描",
             StudyKind::Transient => "瞬态",
+            StudyKind::Eigenfrequency => "特征频率",
         }
     }
 }
@@ -874,6 +942,14 @@ fn default_initial_temp() -> String {
     "293.15".into()
 }
 
+fn default_eigen_modes() -> u32 {
+    6
+}
+
+fn default_eigen_shift_hz() -> String {
+    "0.0".into()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StudyConfig {
     pub kind: StudyKind,
@@ -887,6 +963,12 @@ pub struct StudyConfig {
     pub time_steps: u32,
     #[serde(default = "default_initial_temp")]
     pub initial_temp: String,
+    /// Number of eigenmodes to compute in Eigenfrequency study.
+    #[serde(default = "default_eigen_modes")]
+    pub eigen_modes: u32,
+    /// Shift frequency f_0 [Hz] around which eigenmodes are searched (0 = lowest modes).
+    #[serde(default = "default_eigen_shift_hz")]
+    pub eigen_shift_hz: String,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1132,6 +1214,7 @@ fn default_point_expr() -> [String; 3] {
 pub enum PlotQuantity {
     #[default]
     Primary,
+    Temperature,
     ElectricPotential,
     GradientMagnitude,
     FluxMagnitude,
@@ -1146,19 +1229,21 @@ impl PlotQuantity {
         match (self, physics) {
             (PlotQuantity::Primary, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) => "温度 T [K]",
             (PlotQuantity::Primary, PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents) => "电势 V [V]",
-            (PlotQuantity::Primary, PhysicsKind::SolidMechanics) => "位移模长 |u| [m]",
+            (PlotQuantity::Primary, p) if p.is_structural() => "位移模长 |u| [m]",
+            (PlotQuantity::Temperature, _) => "温度 T [K]",
             (PlotQuantity::ElectricPotential, _) => "电势 V [V]",
             (PlotQuantity::GradientMagnitude, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) => "温度梯度模长 |∇T| [K/m]",
             (PlotQuantity::GradientMagnitude, PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents) => "电场强度模长 |E| [V/m]",
-            (PlotQuantity::GradientMagnitude, PhysicsKind::SolidMechanics) => "位移梯度模长 |∇|u|| [-]",
+            (PlotQuantity::GradientMagnitude, p) if p.is_structural() => "位移梯度模长 |∇|u|| [-]",
             (PlotQuantity::FluxMagnitude, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) => "热通量模长 |q| [W/m²]",
             (PlotQuantity::FluxMagnitude, PhysicsKind::Electrostatics) => "电位移模长 |D| [C/m²]",
             (PlotQuantity::FluxMagnitude, PhysicsKind::ElectricCurrents) => "电流密度模长 |J| [A/m²]",
-            (PlotQuantity::FluxMagnitude, PhysicsKind::SolidMechanics) => "位移模长 |u| [m]",
+            (PlotQuantity::FluxMagnitude, p) if p.is_structural() => "位移模长 |u| [m]",
             (PlotQuantity::VonMisesStress, _) => "von Mises 应力 σ_vM [Pa]",
             (PlotQuantity::DisplacementX, _) => "X 向位移 u_x [m]",
             (PlotQuantity::DisplacementY, _) => "Y 向位移 u_y [m]",
             (PlotQuantity::DisplacementZ, _) => "Z 向位移 u_z [m]",
+            _ => "物理场",
         }
     }
 
@@ -1173,6 +1258,23 @@ impl PlotQuantity {
             PhysicsKind::SolidMechanics => &[
                 PlotQuantity::Primary,
                 PlotQuantity::VonMisesStress,
+                PlotQuantity::DisplacementX,
+                PlotQuantity::DisplacementY,
+                PlotQuantity::DisplacementZ,
+            ],
+            PhysicsKind::ThermalStress => &[
+                PlotQuantity::Primary,
+                PlotQuantity::VonMisesStress,
+                PlotQuantity::Temperature,
+                PlotQuantity::DisplacementX,
+                PlotQuantity::DisplacementY,
+                PlotQuantity::DisplacementZ,
+            ],
+            PhysicsKind::ElectroThermalStress => &[
+                PlotQuantity::Primary,
+                PlotQuantity::VonMisesStress,
+                PlotQuantity::Temperature,
+                PlotQuantity::ElectricPotential,
                 PlotQuantity::DisplacementX,
                 PlotQuantity::DisplacementY,
                 PlotQuantity::DisplacementZ,
@@ -1938,6 +2040,7 @@ impl Project {
                 solid: SolidPhysics {
                     domain_sources: vec![DomainCondition { domain: 0, expression: "0, 0, 0".into() }],
                     boundaries: vec![],
+                    ref_temperature: default_ref_temperature(),
                 },
             },
             mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true },
@@ -1950,6 +2053,8 @@ impl Project {
                 time_step: default_time_step(),
                 time_steps: default_time_steps(),
                 initial_temp: default_initial_temp(),
+                eigen_modes: default_eigen_modes(),
+                eigen_shift_hz: default_eigen_shift_hz(),
             },
             results: ResultsConfig {
                 mode: DisplayMode::SurfaceContour,
@@ -2063,6 +2168,7 @@ impl Project {
                 solid: SolidPhysics {
                     domain_sources: vec![DomainCondition { domain: 0, expression: "0, 0, 0".into() }],
                     boundaries: vec![],
+                    ref_temperature: default_ref_temperature(),
                 },
             },
             mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true },
@@ -2075,6 +2181,8 @@ impl Project {
                 time_step: default_time_step(),
                 time_steps: default_time_steps(),
                 initial_temp: default_initial_temp(),
+                eigen_modes: default_eigen_modes(),
+                eigen_shift_hz: default_eigen_shift_hz(),
             },
             results: ResultsConfig {
                 mode: DisplayMode::SurfaceContour,
@@ -2379,12 +2487,14 @@ impl Project {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => &self.physics.heat.domain_sources,
             PhysicsKind::Electrostatics => &self.physics.electro.domain_sources,
             PhysicsKind::ElectricCurrents => &self.physics.current.domain_sources,
-            PhysicsKind::SolidMechanics => &self.physics.solid.domain_sources,
+            PhysicsKind::SolidMechanics
+            | PhysicsKind::ThermalStress
+            | PhysicsKind::ElectroThermalStress => &self.physics.solid.domain_sources,
         };
         list.iter()
             .find(|c| c.domain == domain)
             .map(|c| c.expression.as_str())
-            .unwrap_or(if physics == PhysicsKind::SolidMechanics { "0, 0, 0" } else { "0" })
+            .unwrap_or(if physics.is_structural() { "0, 0, 0" } else { "0" })
     }
 
     pub fn set_domain_condition(&mut self, physics: PhysicsKind, domain: usize, expr: String) {
@@ -2392,7 +2502,9 @@ impl Project {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => &mut self.physics.heat.domain_sources,
             PhysicsKind::Electrostatics => &mut self.physics.electro.domain_sources,
             PhysicsKind::ElectricCurrents => &mut self.physics.current.domain_sources,
-            PhysicsKind::SolidMechanics => &mut self.physics.solid.domain_sources,
+            PhysicsKind::SolidMechanics
+            | PhysicsKind::ThermalStress
+            | PhysicsKind::ElectroThermalStress => &mut self.physics.solid.domain_sources,
         };
         if let Some(c) = list.iter_mut().find(|c| c.domain == domain) {
             c.expression = expr;
