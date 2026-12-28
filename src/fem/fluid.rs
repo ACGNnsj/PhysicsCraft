@@ -241,6 +241,22 @@ pub(super) fn solve_laminar_flow_steady(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    let (res, stats, conv, _) =
+        solve_laminar_flow_impl(project, params, mesh, features, None, 0.0, cancel, on_progress)?;
+    Ok((res, stats, conv))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_laminar_flow_impl(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    prev_state: Option<&[f64]>,
+    inv_dt: f64,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>, Vec<f64>), String> {
     let start = Instant::now();
     let n = mesh.nodes.len();
     let dof = 4 * n;
@@ -481,7 +497,10 @@ pub(super) fn solve_laminar_flow_steady(
     let max_lin_iter = project.study.max_iterations.clamp(200, 20_000);
     let picard_tol = tol.clamp(1e-5, 1e-3);
 
-    let mut state = vec![0.0f64; dof];
+    let mut state = match prev_state {
+        Some(ps) if ps.len() == dof => ps.to_vec(),
+        _ => vec![0.0f64; dof],
+    };
     for i in 0..dof {
         if is_dir[i] {
             state[i] = dir_val[i];
@@ -493,8 +512,9 @@ pub(super) fn solve_laminar_flow_steady(
     let mut final_rel = 1.0;
     let mut converged = false;
     let mut last_nnz = 0usize;
+    let max_picard = if inv_dt > 0.0 { 12 } else { 25 };
 
-    for picard in 1..=25 {
+    for picard in 1..=max_picard {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED_MSG.to_owned());
         }
@@ -530,6 +550,17 @@ pub(super) fn solve_laminar_flow_steady(
                 rhs[na_base + 1] += (qv + vol * supg_a) * tf.bf[1];
                 rhs[na_base + 2] += (qv + vol * supg_a) * tf.bf[2];
                 rhs[na_base + 3] += vol * pspg_factor * (ga.x * tf.bf[0] + ga.y * tf.bf[1] + ga.z * tf.bf[2]);
+
+                // BDF1 lumped velocity mass term (rho / dt) * u^{n+1} = (rho / dt) * u^n
+                if inv_dt > 0.0 {
+                    let m_node = tf.rho * qv * inv_dt;
+                    for c in 0..3 {
+                        triplets.push(((na_base + c) as u32, (na_base + c) as u32, m_node));
+                        if let Some(ps) = prev_state {
+                            rhs[na_base + c] += m_node * ps[na_base + c];
+                        }
+                    }
+                }
 
                 for b in 0..4 {
                     let nb_base = (tf.nodes[b] as usize) * 4;
@@ -581,6 +612,15 @@ pub(super) fn solve_laminar_flow_steady(
                     if v != 0.0 {
                         triplets.push(((base + ci) as u32, (base + cj) as u32, v));
                     }
+                }
+            }
+        }
+        // Ensure pure-solid nodes (not touched by any fluid tet) have unit diagonals before CSR build
+        for i in 0..n {
+            if !node_in_fluid[i] {
+                for c in 0..4 {
+                    let idx = (4 * i + c) as u32;
+                    triplets.push((idx, idx, 1.0));
                 }
             }
         }
@@ -654,10 +694,10 @@ pub(super) fn solve_laminar_flow_steady(
         nnz: last_nnz,
         dirichlet_nodes: dir_count,
         converged,
-        max_iterations: 25,
+        max_iterations: max_picard as u32,
         external: false,
     };
-    Ok((result, stats, conv))
+    Ok((result, stats, conv, state))
 }
 
 /// Solve steady Conjugate Heat Transfer: LaminarFlow velocity -> SUPG Advection-Diffusion Heat.
@@ -670,7 +710,6 @@ pub(super) fn solve_conjugate_heat_steady(
     on_progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let start = Instant::now();
-    // Step 1: Solve laminar velocity field
     let (flow_res, flow_stats, mut conv) =
         solve_laminar_flow_steady(project, params, mesh, features, cancel, &mut |_, _, _| {})?;
     let vel = flow_res
@@ -678,8 +717,35 @@ pub(super) fn solve_conjugate_heat_steady(
         .clone()
         .ok_or_else(|| "层流速度场缺失".to_owned())?;
     let pres = flow_res.pressure.clone();
+    let (result, mut stats) =
+        solve_cht_energy_step(project, params, mesh, features, vel, pres, None, 0.0, cancel)?;
+    on_progress(stats.iterations, stats.final_rel_residual, stats.final_rel_residual);
+    conv.push(ConvergencePoint {
+        iter: conv.len() + 1,
+        residual: stats.final_rel_residual,
+        rel_residual: stats.final_rel_residual,
+    });
+    stats.iterations += flow_stats.iterations;
+    stats.initial_residual = flow_stats.initial_residual;
+    stats.time_ms = start.elapsed().as_secs_f64() * 1000.0;
+    stats.converged = flow_stats.converged && stats.converged;
+    Ok((result, stats, conv))
+}
 
-    // Step 2: Assemble advection-diffusion heat equation with SUPG stabilization
+#[allow(clippy::too_many_arguments)]
+fn solve_cht_energy_step(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    vel: Arc<Vec<[f64; 3]>>,
+    pres: Option<Arc<Vec<f64>>>,
+    prev_temp: Option<&[f64]>,
+    inv_dt: f64,
+    cancel: &AtomicBool,
+) -> Result<(FieldResult, SolveStats), String> {
+    let start = Instant::now();
+    // Assemble advection-diffusion heat equation with SUPG stabilization
     let n = mesh.nodes.len();
     let mut mat_heat: Vec<(Expr, Expr, Expr)> = Vec::with_capacity(project.materials.len());
     for mat in &project.materials {
@@ -745,6 +811,13 @@ pub(super) fn solve_conjugate_heat_steady(
             let ga = gl[a];
             let supg_a = tau_t * ue.dot(ga);
             rhs[t[a] as usize] += vol * (0.25 + supg_a) * q_val;
+            if inv_dt > 0.0 {
+                let m_th = rho_cp * (0.25 * vol) * inv_dt;
+                triplets.push((t[a], t[a], m_th));
+                if let Some(tp) = prev_temp {
+                    rhs[t[a] as usize] += m_th * tp[t[a] as usize];
+                }
+            }
             for b in 0..4 {
                 let gb = gl[b];
                 let adv = if is_fl {
@@ -849,33 +922,27 @@ pub(super) fn solve_conjugate_heat_steady(
             &mut coupled_edges,
         );
     }
-    validate_component_constraints(
-        n,
-        &mesh.tets,
-        &coupled_edges,
-        &constrained,
-        "共轭传热模式存在未施加温度或对流换热约束的孤立区域",
-    )?;
+    if inv_dt <= 0.0 {
+        validate_component_constraints(
+            n,
+            &mesh.tets,
+            &coupled_edges,
+            &constrained,
+            "共轭传热模式存在未施加温度或对流换热约束的孤立区域",
+        )?;
+    }
 
     let mut a_mat = Csr::from_triplets(n, triplets)?;
     apply_dirichlet_nonsym(&mut a_mat, &is_dir, &dir_val, &mut rhs);
-    let diag = a_mat.diag_values();
+    let precond = super::solver::RealPrecond::from_csr(&a_mat);
     let tol = expr::eval(&project.study.tolerance, params)
         .unwrap_or(1e-8)
         .clamp(1e-12, 1e-2);
     let max_iter = project.study.max_iterations.clamp(200, 30_000);
     let (temp, h_iters, h_rel, h_ok) =
-        solve_bicgstab(&a_mat, &rhs, None, tol, max_iter, cancel, |r, z| {
-            for i in 0..n {
-                z[i] = r[i] / diag[i];
-            }
+        solve_bicgstab(&a_mat, &rhs, prev_temp, tol, max_iter, cancel, |r, z| {
+            precond.apply(r, z);
         })?;
-    on_progress(h_iters, h_rel, h_rel);
-    conv.push(ConvergencePoint {
-        iter: conv.len() + 1,
-        residual: h_rel,
-        rel_residual: h_rel,
-    });
 
     let mut result = FieldResult::from_values(temp.clone(), PhysicsKind::ConjugateHeatTransfer)?;
     result.temperature = Some(Arc::new(temp));
@@ -883,16 +950,136 @@ pub(super) fn solve_conjugate_heat_steady(
     result.pressure = pres;
     let dir_count = is_dir.iter().filter(|&&d| d).count();
     let stats = SolveStats {
-        iterations: flow_stats.iterations + h_iters,
+        iterations: h_iters,
         final_rel_residual: h_rel,
-        initial_residual: flow_stats.initial_residual,
+        initial_residual: h_rel,
         time_ms: start.elapsed().as_secs_f64() * 1000.0,
         dof: n,
         nnz: a_mat.values.len(),
         dirichlet_nodes: dir_count,
-        converged: flow_stats.converged && h_ok,
+        converged: h_ok,
         max_iterations: max_iter,
         external: false,
     };
-    Ok((result, stats, conv))
+    Ok((result, stats))
+}
+
+/// Solve transient (BDF1) LaminarFlow or ConjugateHeatTransfer over `steps` time steps.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_fluid_transient_cases(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &Arc<MeshData>,
+    features: &[ResolvedFeature],
+    dt: f64,
+    steps: usize,
+    t0: f64,
+    cancel: &AtomicBool,
+    mut on_step: impl FnMut(usize, usize, Arc<CaseSolution>),
+    mut progress: impl FnMut(usize, usize, usize, f64, f64, f64),
+) -> Result<Vec<Arc<CaseSolution>>, String> {
+    let kind = project.physics.kind;
+    let n = mesh.nodes.len();
+    let inv_dt = 1.0 / dt;
+    let shared_features = Arc::new(features.to_vec());
+    let total_cases = steps + 1;
+    let mut out = Vec::with_capacity(total_cases);
+
+    let mut prev_state = vec![0.0f64; 4 * n];
+    let mut prev_temp = vec![t0; n];
+
+    let mut res0 = if kind == PhysicsKind::ConjugateHeatTransfer {
+        let mut r = FieldResult::from_values(prev_temp.clone(), kind)?;
+        r.temperature = Some(Arc::new(prev_temp.clone()));
+        r
+    } else {
+        FieldResult::from_values(vec![0.0; n], kind)?
+    };
+    res0.velocity = Some(Arc::new(vec![[0.0; 3]; n]));
+    res0.pressure = Some(Arc::new(vec![0.0; n]));
+    let case0 = Arc::new(CaseSolution {
+        param_value: Some(0.0),
+        case_label: "t = 0 s".to_owned(),
+        mesh: Arc::clone(mesh),
+        features: Arc::clone(&shared_features),
+        result: res0,
+        stats: SolveStats {
+            iterations: 0,
+            final_rel_residual: 0.0,
+            initial_residual: 0.0,
+            time_ms: 0.0,
+            dof: if kind == PhysicsKind::ConjugateHeatTransfer { n } else { 4 * n },
+            nnz: 0,
+            dirichlet_nodes: 0,
+            converged: true,
+            max_iterations: 0,
+            external: false,
+        },
+        convergence: Vec::new(),
+        physics: kind,
+    });
+    on_step(0, total_cases, Arc::clone(&case0));
+    out.push(case0);
+
+    for step in 1..=steps {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MSG.to_owned());
+        }
+        let time_s = step as f64 * dt;
+        let (flow_res, flow_stats, mut conv, next_state) = solve_laminar_flow_impl(
+            project,
+            params,
+            mesh,
+            features,
+            Some(&prev_state),
+            inv_dt,
+            cancel,
+            &mut |it, r, rel| progress(step, total_cases, it, r, rel, time_s),
+        )?;
+        prev_state = next_state;
+
+        let (result, stats) = if kind == PhysicsKind::ConjugateHeatTransfer {
+            let vel = flow_res.velocity.clone().ok_or_else(|| "层流速度场缺失".to_owned())?;
+            let pres = flow_res.pressure.clone();
+            let (cht_res, mut cht_stats) = solve_cht_energy_step(
+                project,
+                params,
+                mesh,
+                features,
+                vel,
+                pres,
+                Some(&prev_temp),
+                inv_dt,
+                cancel,
+            )?;
+            if let Some(t_arc) = cht_res.temperature.as_ref() {
+                prev_temp = t_arc.as_ref().clone();
+            }
+            cht_stats.iterations += flow_stats.iterations;
+            cht_stats.converged = flow_stats.converged && cht_stats.converged;
+            conv.push(ConvergencePoint {
+                iter: conv.len() + 1,
+                residual: cht_stats.final_rel_residual,
+                rel_residual: cht_stats.final_rel_residual,
+            });
+            (cht_res, cht_stats)
+        } else {
+            (flow_res, flow_stats)
+        };
+
+        let case = Arc::new(CaseSolution {
+            param_value: Some(time_s),
+            case_label: format!("t = {time_s:.4} s"),
+            mesh: Arc::clone(mesh),
+            features: Arc::clone(&shared_features),
+            result,
+            stats,
+            convergence: conv,
+            physics: kind,
+        });
+        on_step(step, total_cases, Arc::clone(&case));
+        out.push(case);
+    }
+
+    Ok(out)
 }

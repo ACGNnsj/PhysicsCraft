@@ -1013,6 +1013,32 @@ pub struct MeshSettings {
     pub show_wireframe: bool,
     #[serde(default)]
     pub element_order: ElementOrder,
+    /// Per-domain local mesh size multipliers `(domain_index, factor)` (`< 1.0` refines).
+    #[serde(default)]
+    pub domain_size_factors: Vec<(usize, f64)>,
+}
+
+impl MeshSettings {
+    /// Effective mesh size multiplier for `domain` (clamped to `[0.25, 2.0]`, default `1.0`).
+    pub fn domain_factor(&self, domain: usize) -> f64 {
+        self.domain_size_factors
+            .iter()
+            .find(|(d, _)| *d == domain)
+            .map(|(_, f)| if f.is_finite() { f.clamp(0.25, 2.0) } else { 1.0 })
+            .unwrap_or(1.0)
+    }
+
+    pub fn set_domain_factor(&mut self, domain: usize, factor: f64) {
+        let clamped = if factor.is_finite() { factor.clamp(0.25, 2.0) } else { 1.0 };
+        if (clamped - 1.0).abs() < 1e-3 {
+            self.domain_size_factors.retain(|(d, _)| *d != domain);
+        } else if let Some(entry) = self.domain_size_factors.iter_mut().find(|(d, _)| *d == domain) {
+            entry.1 = clamped;
+        } else {
+            self.domain_size_factors.push((domain, clamped));
+            self.domain_size_factors.sort_by_key(|(d, _)| *d);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2119,6 +2145,156 @@ impl Project {
     }
 
     /// Resolve parameter values into a map.
+    /// Built-in engineering template: steel cantilever beam harmonic frequency sweep (FRF).
+    pub fn demo_cantilever_frf() -> Self {
+        let mut p = Self::demo();
+        p.name = "悬臂梁频域谐响应 (FRF)".into();
+        p.physics.kind = PhysicsKind::SolidMechanics;
+        p.study.kind = StudyKind::FrequencyDomain;
+        p.study.freq_start_hz = "30".into();
+        p.study.freq_end_hz = "140".into();
+        p.study.freq_steps = 12;
+        p.study.freq_log_scale = false;
+        p.study.damping_alpha = "2.0".into();
+        p.study.damping_beta = "1e-4".into();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.mesh.element_order = ElementOrder::QuadraticP2;
+        p.geometry = vec![GeometryFeature {
+            name: "悬臂钢梁".into(),
+            kind: GeometryKind::Box {
+                width: "1.0".into(),
+                depth: "0.1".into(),
+                height: "0.1".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 6.min(p.materials.len().saturating_sub(1)),
+        }];
+        p.physics.solid.domain_sources = vec![DomainCondition {
+            domain: 0,
+            expression: "0, 0, 0".into(),
+        }];
+        // Box domain 0 boundary IDs: 1(-X), 2(+X), 3(-Y), 4(+Y), 5(-Z), 6(+Z)
+        p.physics.solid.boundaries = vec![
+            SolidBc {
+                id: 1,
+                boundary: 1,
+                selection: None,
+                kind: SolidBcKind::FixedConstraint,
+                values: ["0".into(), "0".into(), "0".into()],
+                mask: [true; 3],
+            },
+            SolidBc {
+                id: 2,
+                boundary: 2,
+                selection: None,
+                kind: SolidBcKind::BoundaryLoad,
+                values: ["0".into(), "0".into(), "-1e4".into()],
+                mask: [true; 3],
+            },
+        ];
+        p
+    }
+
+    /// Built-in engineering template: 3D microchannel laminar Poiseuille flow.
+    pub fn demo_poiseuille_channel() -> Self {
+        let mut p = Self::demo();
+        p.name = "微流道层流 (Poiseuille)".into();
+        p.physics.kind = PhysicsKind::LaminarFlow;
+        p.study.kind = StudyKind::Stationary;
+        p.mesh.preset = MeshPreset::Normal;
+        p.geometry = vec![GeometryFeature {
+            name: "流体微通道".into(),
+            kind: GeometryKind::Box {
+                width: "0.2".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        if let Some(m) = p.materials.get_mut(0) {
+            m.name = "流体介质".into();
+            m.rho = "1000".into();
+            m.mu = "0.05".into();
+            m.k = "0.6".into();
+            m.cp = "4180".into();
+        }
+        p.physics.fluid.domain_sources = vec![DomainCondition {
+            domain: 0,
+            expression: "0, 0, 0".into(),
+        }];
+        p.physics.fluid.fluid_domains.clear();
+        p.physics.fluid.boundaries = vec![
+            FluidBc { id: 1, boundary: 1, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.02".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 2, boundary: 2, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 3, boundary: 3, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 4, boundary: 4, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 5, boundary: 5, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 6, boundary: 6, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+        ];
+        p
+    }
+
+    /// Built-in engineering template: 2-domain heatsink Conjugate Heat Transfer (solid + fluid).
+    pub fn demo_heatsink_cht() -> Self {
+        let mut p = Self::demo();
+        p.name = "散热基板共轭传热 (CHT)".into();
+        p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
+        p.study.kind = StudyKind::Stationary;
+        p.mesh.preset = MeshPreset::Coarser;
+        p.geometry = vec![
+            GeometryFeature {
+                name: "发热铝基板".into(),
+                kind: GeometryKind::Box {
+                    width: "0.2".into(),
+                    depth: "0.04".into(),
+                    height: "0.02".into(),
+                },
+                position: ["0".into(), "0".into(), "-0.02".into()],
+                material: 0,
+            },
+            GeometryFeature {
+                name: "冷却流道".into(),
+                kind: GeometryKind::Box {
+                    width: "0.2".into(),
+                    depth: "0.04".into(),
+                    height: "0.02".into(),
+                },
+                position: ["0".into(), "0".into(), "0.0".into()],
+                material: 1.min(p.materials.len().saturating_sub(1)),
+            },
+        ];
+        if let Some(m1) = p.materials.get_mut(1) {
+            m1.name = "冷却液".into();
+            m1.rho = "1000".into();
+            m1.mu = "0.05".into();
+            m1.k = "0.6".into();
+            m1.cp = "4180".into();
+        }
+        // Domain 1 is fluid, domain 0 is solid heatsink
+        p.physics.fluid.fluid_domains = vec![1];
+        p.physics.fluid.domain_sources = vec![
+            DomainCondition { domain: 0, expression: "0, 0, 0".into() },
+            DomainCondition { domain: 1, expression: "0, 0, 0".into() },
+        ];
+        // Domain 1 boundaries: 7(-X), 8(+X), 9(-Y), 10(+Y), 11(-Z), 12(+Z)
+        p.physics.fluid.boundaries = vec![
+            FluidBc { id: 1, boundary: 7, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.03".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 2, boundary: 8, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 3, boundary: 9, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 4, boundary: 10, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 5, boundary: 12, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+        ];
+        p.physics.heat.domain_sources = vec![
+            DomainCondition { domain: 0, expression: "5e5".into() },
+            DomainCondition { domain: 1, expression: "0".into() },
+        ];
+        p.physics.heat.boundaries = vec![
+            HeatBc { id: 1, boundary: 7, selection: None, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "10".into(), t_inf: "293.15".into() },
+        ];
+        p
+    }
+
     pub fn param_map(&self) -> HashMap<String, f64> {
         evaluate_parameters(&self.parameters).0
     }
@@ -2204,7 +2380,7 @@ impl Project {
                 },
                 fluid: FluidPhysics::default(),
             },
-            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1 },
+            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1, domain_size_factors: Vec::new() },
             study: StudyConfig {
                 kind: StudyKind::Stationary,
                 sweep_parameter: "h_conv".into(),
@@ -2339,7 +2515,7 @@ impl Project {
                 },
                 fluid: FluidPhysics::default(),
             },
-            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1 },
+            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1, domain_size_factors: Vec::new() },
             study: StudyConfig {
                 kind: StudyKind::Stationary,
                 sweep_parameter: "h_conv".into(),
@@ -2614,6 +2790,12 @@ impl Project {
         }
         self.physics.fluid.fluid_domains.retain(|&d| d != removed);
         for d in &mut self.physics.fluid.fluid_domains {
+            if *d > removed {
+                *d -= 1;
+            }
+        }
+        self.mesh.domain_size_factors.retain(|(d, _)| *d != removed);
+        for (d, _) in &mut self.mesh.domain_size_factors {
             if *d > removed {
                 *d -= 1;
             }

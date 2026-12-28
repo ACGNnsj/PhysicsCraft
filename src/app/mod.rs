@@ -413,6 +413,8 @@ pub struct WorkbenchApp {
     pub transient_playing: bool,
     pub transient_last_tick: Instant,
     pub plot_series_id: Option<String>,
+    pub frf_db_scale: bool,
+    pub frf_show_phase: bool,
     solve_scene_rev: u64,
     pub screenshot: Option<ScreenshotState>,
     pub auto_solve_pending: bool,
@@ -534,6 +536,8 @@ impl WorkbenchApp {
             transient_playing: false,
             transient_last_tick: Instant::now(),
             plot_series_id: None,
+            frf_db_scale: false,
+            frf_show_phase: false,
             solve_scene_rev: 0,
             screenshot: opts.screenshot.clone().map(|path| ScreenshotState {
                 path,
@@ -1549,6 +1553,11 @@ impl WorkbenchApp {
     pub fn action_new_project(&mut self) {
         self.load_project(Project::blank(), None);
         self.push_log(LogLevel::Success, "已新建空白工程（金属块稳态传热）");
+    }
+
+    pub(super) fn action_load_template(&mut self, project: Project, desc: &str) {
+        self.load_project(project, None);
+        self.push_log(LogLevel::Success, format!("已加载工程模板：{desc}"));
     }
 
     pub fn action_load_demo(&mut self) {

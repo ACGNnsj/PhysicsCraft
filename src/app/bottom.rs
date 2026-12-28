@@ -433,7 +433,16 @@ impl WorkbenchApp {
             .and_then(|s| s.sweep_parameter.clone())
             .unwrap_or_else(|| self.project.study.sweep_parameter.clone());
         let has_multi = self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false);
-        let plot_title = if is_transient { "瞬态曲线" } else { "参数扫描" };
+        let is_freq = self.solution.as_ref()
+            .and_then(|s| s.cases.first())
+            .is_some_and(|c| c.result.frequency_hz.is_some());
+        let plot_title = if is_transient {
+            "瞬态曲线"
+        } else if is_freq {
+            "频域响应 (FRF)"
+        } else {
+            "参数扫描"
+        };
         let sweep_label = match (has_multi, is_transient) {
             (true, true) => format!("{series_name} 随时间变化"),
             (true, false) => format!("{series_name} 随 {sweep_param} 变化"),
@@ -455,6 +464,10 @@ impl WorkbenchApp {
             ui.label(RichText::new(plot_title).size(12.5).strong().color(pal.text));
             badge(ui, pal, &sweep_label, badge_color);
             Self::ui_series_selector(ui, &derived_defs, &mut self.plot_series_id);
+            if is_freq {
+                ui.checkbox(&mut self.frf_db_scale, "dB 幅频");
+                ui.checkbox(&mut self.frf_show_phase, "相频 (°)");
+            }
         });
         ui.add_space(2.0);
         if series_pts.len() < 2 {
@@ -463,7 +476,49 @@ impl WorkbenchApp {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, &sweep_note, FontId::proportional(12.5), pal.text_muted);
             return;
         }
-        let x_axis_label = if is_transient { "时间 t [s]".to_owned() } else { format!("参数 {sweep_param}") };
+        let (plot_pts, y_label, line_name) = if is_freq && self.frf_show_phase {
+            let mut ph_pts = Vec::new();
+            if let Some(sol) = self.solution.as_ref() {
+                for c in &sol.cases {
+                    if let (Some(f), Some(re), Some(im)) = (
+                        c.result.frequency_hz,
+                        c.result.displacement.as_deref(),
+                        c.result.displacement_imag.as_deref(),
+                    ) {
+                        let mut best_mag2 = -1.0f64;
+                        let mut best_deg = 0.0f64;
+                        for (r, q) in re.iter().zip(im.iter()) {
+                            let m2 = r[0] * r[0] + q[0] * q[0] + r[1] * r[1] + q[1] * q[1] + r[2] * r[2] + q[2] * q[2];
+                            if m2 > best_mag2 {
+                                best_mag2 = m2;
+                                let (rc, qc) = (0..3)
+                                    .map(|k| (r[k], q[k]))
+                                    .max_by(|a, b| (a.0 * a.0 + a.1 * a.1).total_cmp(&(b.0 * b.0 + b.1 * b.1)))
+                                    .unwrap_or((1.0, 0.0));
+                                best_deg = qc.atan2(rc).to_degrees();
+                            }
+                        }
+                        ph_pts.push([f, best_deg]);
+                    }
+                }
+            }
+            (ph_pts, "相位角 [°]".to_owned(), "相位角".to_owned())
+        } else if is_freq && self.frf_db_scale {
+            let db_pts: Vec<[f64; 2]> = series_pts
+                .iter()
+                .map(|p| [p[0], 20.0 * p[1].abs().max(1e-30).log10()])
+                .collect();
+            (db_pts, format!("{series_name} [dB]"), format!("{series_name} (dB)"))
+        } else {
+            (series_pts, format!("{series_name} [{series_unit}]"), series_name.to_owned())
+        };
+        let x_axis_label = if is_transient {
+            "时间 t [s]".to_owned()
+        } else if is_freq {
+            "频率 f [Hz]".to_owned()
+        } else {
+            format!("参数 {sweep_param}")
+        };
         let accent = pal.accent;
         let highlight = pal.highlight;
         Self::styled_1d_plot(
@@ -471,11 +526,11 @@ impl WorkbenchApp {
             plot_h,
             pal.stroke,
             x_axis_label,
-            format!("{series_name} [{series_unit}]"),
+            y_label,
         )
         .show(ui, |plot_ui| {
-            plot_ui.line(Line::new(series_name.to_owned(), series_pts.clone()).color(accent).width(2.2));
-            plot_ui.points(Points::new(if is_transient { "时间点" } else { "工况点" }, series_pts).radius(3.4).color(highlight));
+            plot_ui.line(Line::new(line_name, plot_pts.clone()).color(accent).width(2.2));
+            plot_ui.points(Points::new(if is_transient { "时间点" } else if is_freq { "频点" } else { "工况点" }, plot_pts).radius(3.4).color(highlight));
         });
         ui.label(RichText::new(&sweep_note).size(11.0).color(pal.text_muted));
     }

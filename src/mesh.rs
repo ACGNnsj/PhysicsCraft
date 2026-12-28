@@ -405,31 +405,35 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
     let preset = project.mesh.preset;
     let h_target = max_extent / preset.factor();
 
+    let min_factor = (0..features.len())
+        .map(|d| project.mesh.domain_factor(d))
+        .fold(1.0f64, f64::min);
     let box_grid = if project.geometry_finalization == GeometryFinalization::FormUnion && features.len() > 1 {
-        build_conforming_box_grid(&features, h_target)
+        build_conforming_box_grid(&features, h_target * min_factor)
     } else {
         None
     };
 
     let mut b = MeshBuilder::new();
-    for feat in &features {
+    for (d, feat) in features.iter().enumerate() {
+        let h_dom = h_target * project.mesh.domain_factor(d);
         match &feat.shape {
-            Shape::Box { half } => mesh_box(&mut b, feat, *half, h_target, box_grid.as_ref()),
+            Shape::Box { half } => mesh_box(&mut b, feat, *half, h_dom, box_grid.as_ref()),
             Shape::Cylinder { radius, half_height } => {
-                mesh_cylinder(&mut b, feat, *radius, *half_height, h_target)
+                mesh_cylinder(&mut b, feat, *radius, *half_height, h_dom)
             }
-            Shape::Sphere { radius } => mesh_sphere(&mut b, feat, *radius, h_target),
+            Shape::Sphere { radius } => mesh_sphere(&mut b, feat, *radius, h_dom),
             Shape::Imported { triangles } => mesh_voxel_predicate(
                 &mut b,
                 feat,
-                h_target,
+                h_dom,
                 |p| point_in_closed_mesh(p, triangles),
                 "无法在导入网格内部生成体素，请确认它是封闭表面或尝试更粗/更细的网格预设",
             )?,
             Shape::Boolean { .. } => mesh_voxel_predicate(
                 &mut b,
                 feat,
-                h_target,
+                h_dom,
                 |p| shape_contains_point(feat, p),
                 "布尔运算结果体积为空，请检查几何体位置与尺寸",
             )?,

@@ -411,7 +411,125 @@ pub fn export_vtk(path: &Path, mesh: &MeshData, result: &FieldResult) -> Result<
     for v in &result.values {
         writeln!(file, "{:.9e}", v).map_err(io_err)?;
     }
+    if let Some(pres) = result.pressure.as_deref() {
+        writeln!(file, "SCALARS pressure double 1").map_err(io_err)?;
+        writeln!(file, "LOOKUP_TABLE default").map_err(io_err)?;
+        for v in pres {
+            writeln!(file, "{:.9e}", v).map_err(io_err)?;
+        }
+    }
+    if let Some(vm) = result.von_mises.as_deref() {
+        writeln!(file, "SCALARS von_mises double 1").map_err(io_err)?;
+        writeln!(file, "LOOKUP_TABLE default").map_err(io_err)?;
+        for v in vm {
+            writeln!(file, "{:.9e}", v).map_err(io_err)?;
+        }
+    }
+    if let Some(vel) = result.velocity.as_deref() {
+        writeln!(file, "VECTORS velocity double").map_err(io_err)?;
+        for v in vel {
+            writeln!(file, "{:.9e} {:.9e} {:.9e}", v[0], v[1], v[2]).map_err(io_err)?;
+        }
+    }
+    if let Some(disp) = result.displacement.as_deref() {
+        writeln!(file, "VECTORS displacement double").map_err(io_err)?;
+        for v in disp {
+            writeln!(file, "{:.9e} {:.9e} {:.9e}", v[0], v[1], v[2]).map_err(io_err)?;
+        }
+    }
     Ok(())
+}
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Export a standalone self-contained HTML simulation report for the active project and solved case.
+pub fn export_html_report(
+    path: &Path,
+    project: &Project,
+    case: &CaseSolution,
+) -> Result<(), String> {
+    ensure_parent(path)?;
+    let mut html = String::with_capacity(4096);
+    html.push_str(r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">"#);
+    html.push_str(&format!("<title>PhysicsCraft 仿真报告 — {}</title>", html_escape(&project.name)));
+    html.push_str(r#"<style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:920px;margin:2rem auto;padding:0 1.25rem;color:#1e293b;line-height:1.6}h1{border-bottom:2px solid #2563eb;padding-bottom:.4rem}h2{margin-top:1.6rem;color:#0f172a}table{border-collapse:collapse;width:100%;margin:.75rem 0}th,td{border:1px solid #cbd5e1;padding:.45rem .7rem;text-align:left}th{background:#f1f5f9}.kpi{display:grid;grid-template-columns:repeat(4,1fr);gap:.75rem;margin:1rem 0}.card{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:.75rem}.card .lbl{font-size:.82rem;color:#64748b}.card .val{font-size:1.25rem;font-weight:700;color:#0f172a}</style></head><body>"#);
+    html.push_str(&format!("<h1>PhysicsCraft 仿真报告：{}</h1>", html_escape(&project.name)));
+    html.push_str(&format!(
+        "<p><strong>物理场</strong>：{} &nbsp;|&nbsp; <strong>研究类型</strong>：{} &nbsp;|&nbsp; <strong>当前工况</strong>：{}</p>",
+        html_escape(case.physics.label()),
+        html_escape(project.study.kind.label()),
+        html_escape(&case.case_label)
+    ));
+    html.push_str(r#"<div class="kpi">"#);
+    for (lbl, val) in [
+        ("网格节点 / 单元", format!("{} / {}", case.mesh.nodes.len(), case.mesh.tets.len())),
+        ("自由度 (DOF)", format!("{}", case.stats.dof)),
+        ("求解状态", if case.stats.converged { format!("已收敛 ({} 步)", case.stats.iterations) } else { "未完全收敛".to_owned() }),
+        ("求解耗时", format!("{:.1} ms", case.stats.time_ms)),
+    ] {
+        html.push_str(&format!(r#"<div class="card"><div class="lbl">{lbl}</div><div class="val">{val}</div></div>"#));
+    }
+    html.push_str("</div>");
+
+    html.push_str("<h2>场量统计</h2><table><tr><th>物理量</th><th>最小值</th><th>最大值</th><th>均值</th><th>单位</th></tr>");
+    let mean = if case.result.values.is_empty() {
+        0.0
+    } else {
+        case.result.values.iter().sum::<f64>() / case.result.values.len() as f64
+    };
+    html.push_str(&format!(
+        "<tr><td>{} ({})</td><td>{:.6e}</td><td>{:.6e}</td><td>{:.6e}</td><td>{}</td></tr>",
+        html_escape(&case.result.field_name),
+        html_escape(&case.result.field),
+        case.result.min,
+        case.result.max,
+        mean,
+        html_escape(&case.result.unit),
+    ));
+    if let Some(pres) = case.result.pressure.as_deref() {
+        let pmin = pres.iter().copied().fold(f64::INFINITY, f64::min);
+        let pmax = pres.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let pavg = pres.iter().sum::<f64>() / pres.len().max(1) as f64;
+        html.push_str(&format!("<tr><td>静压 (p)</td><td>{pmin:.6e}</td><td>{pmax:.6e}</td><td>{pavg:.6e}</td><td>Pa</td></tr>"));
+    }
+    if let Some(vm) = case.result.von_mises.as_deref() {
+        let vmin = vm.iter().copied().fold(f64::INFINITY, f64::min);
+        let vmax = vm.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let vavg = vm.iter().sum::<f64>() / vm.len().max(1) as f64;
+        html.push_str(&format!("<tr><td>von Mises 应力</td><td>{vmin:.6e}</td><td>{vmax:.6e}</td><td>{vavg:.6e}</td><td>Pa</td></tr>"));
+    }
+    html.push_str("</table>");
+
+    html.push_str("<h2>全局参数</h2><table><tr><th>名称</th><th>表达式</th><th>说明</th></tr>");
+    for par in &project.parameters {
+        html.push_str(&format!(
+            "<tr><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+            html_escape(&par.name),
+            html_escape(&par.expression),
+            html_escape(&par.description)
+        ));
+    }
+    html.push_str("</table>");
+
+    html.push_str("<h2>几何域与材料</h2><table><tr><th>域</th><th>名称</th><th>材料</th><th>局部网格倍率</th></tr>");
+    for (i, g) in project.geometry.iter().enumerate() {
+        let mat_name = project.materials.get(g.material).map(|m| m.name.as_str()).unwrap_or("默认");
+        let fac = project.mesh.domain_factor(i);
+        html.push_str(&format!(
+            "<tr><td>域 {}</td><td>{}</td><td>{}</td><td>{:.2}x</td></tr>",
+            i + 1,
+            html_escape(&g.name),
+            html_escape(mat_name),
+            fac
+        ));
+    }
+    html.push_str("</table></body></html>");
+    std::fs::write(path, html).map_err(io_err)
 }
 
 fn io_err(e: std::io::Error) -> String {
