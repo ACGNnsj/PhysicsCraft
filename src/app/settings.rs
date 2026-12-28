@@ -220,6 +220,8 @@ impl WorkbenchApp {
                             PhysicsKind::ElectricCurrents => "ec",
                             PhysicsKind::JouleHeating => "jh",
                             PhysicsKind::SolidMechanics => "solid",
+                            PhysicsKind::ThermalStress => "ts",
+                            PhysicsKind::ElectroThermalStress => "ets",
                         }
                     ),
                     format!("组件 1 · {}", kind.label()),
@@ -694,10 +696,22 @@ impl WorkbenchApp {
                 r"\int_{\Omega} \rho C_p \frac{\partial T}{\partial t} v \,\mathrm{d}\Omega + \int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} (Q + \sigma |\nabla V|^2) v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
             ),
             (PhysicsKind::SolidMechanics, _) => (
-                "固体力学（线弹性 · 稳态）",
+                "固体力学（线弹性）",
                 "−∇·σ(u) = f,  σ = D(E, ν) : ε(u)    in Ω",
                 r"-\nabla \cdot \boldsymbol{\sigma}(\mathbf{u}) = \mathbf{f},\; \boldsymbol{\sigma} = \mathbf{D}(E,\nu):\boldsymbol{\varepsilon}(\mathbf{u})",
                 r"\int_{\Omega} \boldsymbol{\sigma}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \,\mathrm{d}S",
+            ),
+            (PhysicsKind::ThermalStress, _) => (
+                "热应力耦合 (ts · ht + solid)",
+                "−∇·(k∇T) = Q,  −∇·σ(u, T) = f,  σ = D : (ε(u) − α(T − T_ref)I)",
+                r"-\nabla \cdot (k\nabla T) = Q,\; -\nabla \cdot \boldsymbol{\sigma} = \mathbf{f},\; \boldsymbol{\sigma} = \mathbf{D}:(\boldsymbol{\varepsilon}(\mathbf{u}) - \alpha(T - T_{\mathrm{ref}})\mathbf{I})",
+                r"\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}} : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega",
+            ),
+            (PhysicsKind::ElectroThermalStress, _) => (
+                "焦耳热应力耦合 (ets · ec + ht + solid)",
+                "−∇·(σ∇V) = Qj,  −∇·(k∇T) = Q + σ|∇V|²,  −∇·σ(u, T) = f",
+                r"-\nabla \cdot (\sigma \nabla V) = Q_j,\; -\nabla \cdot (k\nabla T) = Q + \sigma|\nabla V|^2,\; -\nabla \cdot \boldsymbol{\sigma}(\mathbf{u}, T) = \mathbf{f}",
+                r"\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}}(T) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega",
             ),
         };
         ui.label(RichText::new(title).size(13.5).strong().color(pal.accent));
@@ -752,6 +766,20 @@ impl WorkbenchApp {
                             val(&m.youngs_modulus, &self.params),
                             val(&m.poisson_ratio, &self.params)
                         ),
+                        PhysicsKind::ThermalStress => format!(
+                            "k = {}, E = {}, ν = {}, α = {}",
+                            val(&m.k, &self.params),
+                            val(&m.youngs_modulus, &self.params),
+                            val(&m.poisson_ratio, &self.params),
+                            val(&m.thermal_expansion, &self.params)
+                        ),
+                        PhysicsKind::ElectroThermalStress => format!(
+                            "σ = {}, k = {}, E = {}, α = {}",
+                            val(&m.sigma, &self.params),
+                            val(&m.k, &self.params),
+                            val(&m.youngs_modulus, &self.params),
+                            val(&m.thermal_expansion, &self.params)
+                        ),
                     };
                     (m.name.clone(), prop)
                 }
@@ -790,7 +818,9 @@ impl WorkbenchApp {
                     .iter()
                     .find(|c| c.domain == i)
                     .map(|c| format!("Q = {} (+ σ|∇V|²)", val(&c.expression, &self.params))),
-                PhysicsKind::SolidMechanics => self
+                PhysicsKind::SolidMechanics
+                | PhysicsKind::ThermalStress
+                | PhysicsKind::ElectroThermalStress => self
                     .project
                     .physics
                     .solid
@@ -832,26 +862,20 @@ impl WorkbenchApp {
                 mono(ui, "    [固体传热 ht]", pal.text_muted);
                 self.render_heat_bc_equations(ui, pal, "      ");
             }
-            PhysicsKind::SolidMechanics => {
-                for b in &self.project.physics.solid.boundaries {
-                    let txt = match b.kind {
-                        SolidBcKind::FixedConstraint => format!("边界 {}: u = (0, 0, 0)（固定约束）", b.boundary),
-                        SolidBcKind::PrescribedDisplacement => format!(
-                            "边界 {}: {}",
-                            b.boundary,
-                            format_prescribed_disp_summary(&b.values, &b.mask)
-                        ),
-                        SolidBcKind::BoundaryLoad => format!(
-                            "边界 {}: t = ({}, {}, {}) N/m²",
-                            b.boundary, b.values[0], b.values[1], b.values[2]
-                        ),
-                        SolidBcKind::Roller => format!("边界 {}: u·n = 0（辊支承）", b.boundary),
-                    };
-                    mono(ui, &format!("    {txt}"), pal.text);
-                }
-                if self.project.physics.solid.boundaries.is_empty() {
-                    mono(ui, "    （未显式设置，其余边界默认自由表面）", pal.text_muted);
-                }
+            PhysicsKind::SolidMechanics => self.render_solid_bc_equations(ui, pal, "    "),
+            PhysicsKind::ThermalStress => {
+                mono(ui, "    [固体传热 ht]", pal.text_muted);
+                self.render_heat_bc_equations(ui, pal, "      ");
+                mono(ui, "    [固体力学 solid]", pal.text_muted);
+                self.render_solid_bc_equations(ui, pal, "      ");
+            }
+            PhysicsKind::ElectroThermalStress => {
+                mono(ui, "    [静电流场 ec]", pal.text_muted);
+                self.render_current_bc_equations(ui, pal, "      ");
+                mono(ui, "    [固体传热 ht]", pal.text_muted);
+                self.render_heat_bc_equations(ui, pal, "      ");
+                mono(ui, "    [固体力学 solid]", pal.text_muted);
+                self.render_solid_bc_equations(ui, pal, "      ");
             }
         }
         ui.add_space(8.0);
@@ -862,6 +886,30 @@ impl WorkbenchApp {
             PhysicsKind::ElectricCurrents => mono(ui, "    σ —— 材料电导率 [S/m]；Qj —— 体电流源 [A/m³]；J_n —— 向内法向电流密度 [A/m²]", pal.text_muted),
             PhysicsKind::JouleHeating => mono(ui, "    σ —— 电导率 [S/m]；k —— 导热系数 [W/(m·K)]；ρ·Cp —— 体积热容 [J/(m³·K)]；焦耳热源 Q_J = σ|∇V|²", pal.text_muted),
             PhysicsKind::SolidMechanics => mono(ui, "    E —— 杨氏模量 [Pa]；ν —— 泊松比 [-]；f —— 体积力 [N/m³]；t —— 表面牵引力 [N/m²]", pal.text_muted),
+            PhysicsKind::ThermalStress => mono(ui, "    k —— 导热系数；E, ν —— 弹性参数；α —— 热膨胀系数 [1/K]；T_ref —— 参考温度 [K]", pal.text_muted),
+            PhysicsKind::ElectroThermalStress => mono(ui, "    σ —— 电导率；k —— 导热系数；E, ν —— 弹性参数；α —— 热膨胀系数 [1/K]；Q_J = σ|∇V|²", pal.text_muted),
+        }
+    }
+
+    fn render_solid_bc_equations(&self, ui: &mut egui::Ui, pal: &Palette, indent: &str) {
+        for b in &self.project.physics.solid.boundaries {
+            let txt = match b.kind {
+                SolidBcKind::FixedConstraint => format!("边界 {}: u = (0, 0, 0)（固定约束）", b.boundary),
+                SolidBcKind::PrescribedDisplacement => format!(
+                    "边界 {}: {}",
+                    b.boundary,
+                    format_prescribed_disp_summary(&b.values, &b.mask)
+                ),
+                SolidBcKind::BoundaryLoad => format!(
+                    "边界 {}: t = ({}, {}, {}) N/m²",
+                    b.boundary, b.values[0], b.values[1], b.values[2]
+                ),
+                SolidBcKind::Roller => format!("边界 {}: u·n = 0（辊支承）", b.boundary),
+            };
+            Self::eq_mono(ui, &format!("{indent}{txt}"), pal.text);
+        }
+        if self.project.physics.solid.boundaries.is_empty() {
+            Self::eq_mono(ui, &format!("{indent}（未显式设置，其余边界默认自由表面）"), pal.text_muted);
         }
     }
 
@@ -1090,12 +1138,15 @@ impl WorkbenchApp {
                 changed |= expr_field(ui, pal, "电导率 σ", ("mat_sigma", i), &mut mat.sigma, &params, Some([0.0, 0.0, 0.0]), "S/m", 1.0, "");
                 changed |= expr_field(ui, pal, "杨氏模量 E", ("mat_e", i), &mut mat.youngs_modulus, &params, Some([0.0, 0.0, 0.0]), "Pa", 1.0, "");
                 changed |= expr_field(ui, pal, "泊松比 ν", ("mat_nu", i), &mut mat.poisson_ratio, &params, Some([0.0, 0.0, 0.0]), "-", 1.0, "");
+                changed |= expr_field(ui, pal, "热膨胀 α", ("mat_alpha", i), &mut mat.thermal_expansion, &params, Some([0.0, 0.0, 0.0]), "1/K", 1.0, "");
                 let active_label = match kind {
                     PhysicsKind::HeatTransfer => "当前接口使用：导热系数 k",
                     PhysicsKind::Electrostatics => "当前接口使用：相对介电常数 εr",
                     PhysicsKind::ElectricCurrents => "当前接口使用：电导率 σ",
                     PhysicsKind::JouleHeating => "当前接口使用：电导率 σ 与导热系数 k",
-                    PhysicsKind::SolidMechanics => "当前接口使用：杨氏模量 E 与泊松比 ν",
+                    PhysicsKind::SolidMechanics => "当前接口使用：杨氏模量 E、泊松比 ν 与密度 ρ",
+                    PhysicsKind::ThermalStress => "当前接口使用：k、E、ν 与热膨胀系数 α",
+                    PhysicsKind::ElectroThermalStress => "当前接口使用：σ、k、E、ν 与热膨胀系数 α",
                 };
                 ui.label(RichText::new(active_label).size(11.0).color(pal.accent));
             });
@@ -1564,6 +1615,8 @@ impl WorkbenchApp {
                     PhysicsKind::ElectricCurrents => format!("σ = {}", m.sigma),
                     PhysicsKind::JouleHeating => format!("σ = {}, k = {}", m.sigma, m.k),
                     PhysicsKind::SolidMechanics => format!("E = {}, ν = {}", m.youngs_modulus, m.poisson_ratio),
+                    PhysicsKind::ThermalStress => format!("k = {}, E = {}, α = {}", m.k, m.youngs_modulus, m.thermal_expansion),
+                    PhysicsKind::ElectroThermalStress => format!("σ = {}, k = {}, E = {}, α = {}", m.sigma, m.k, m.youngs_modulus, m.thermal_expansion),
                 };
                 ui.label(RichText::new(format!("当前物理场使用: {prop}")).size(11.5).color(pal.text_muted));
             }
@@ -1707,6 +1760,9 @@ impl WorkbenchApp {
             if pill_button(ui, pal, "瞬态", self.project.study.kind == StudyKind::Transient, true).clicked() {
                 new_kind = Some(StudyKind::Transient);
             }
+            if pill_button(ui, pal, "特征频率", self.project.study.kind == StudyKind::Eigenfrequency, true).clicked() {
+                new_kind = Some(StudyKind::Eigenfrequency);
+            }
         });
         if let Some(k) = new_kind {
             if self.project.study.kind != k {
@@ -1749,6 +1805,20 @@ impl WorkbenchApp {
                 }
                 ui.label(RichText::new("支持逗号/空格分隔的表达式（如 10, 25, 50）或 range(起点, 步长, 终点)。每个工况都会按覆盖后的参数重新生成几何、网格并求解。").size(11.0).color(pal.text_faint));
             });
+        } else if self.project.study.kind == StudyKind::Eigenfrequency {
+            let params_snap = self.params.clone();
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
+                    ui.painter().text(Pos2::new(r.left(), r.center().y), egui::Align2::LEFT_CENTER, "求解模态阶数", egui::FontId::proportional(12.5), pal.text_muted);
+                    ui.add(egui::DragValue::new(&mut self.project.study.eigen_modes).range(1..=20).speed(1));
+                });
+                expr_field(ui, pal, "移频 f₀", "study_eigen_shift", &mut self.project.study.eigen_shift_hz, &params_snap, None, "Hz", 1.0, "");
+                ui.label(RichText::new("求解广义特征值问题 K·u = ω²·M·u（f = ω/2π）。f₀ = 0 时求最低阶固有频率；f₀ > 0 时搜索最接近 f₀ 的模态（可用于自由-自由模态）。").size(11.0).color(pal.text_faint));
+                if !self.project.physics.kind.is_structural() {
+                    ui.label(RichText::new("⚠ 特征频率分析仅适用于结构力学类物理场（固体力学 / 热应力 / 电热力）。").size(11.5).color(pal.error));
+                }
+            });
         } else if self.project.study.kind == StudyKind::Transient {
             let params_snap = self.params.clone();
             card(ui, pal, |ui| {
@@ -1777,7 +1847,7 @@ impl WorkbenchApp {
                         ui.label(RichText::new("× 时间步长 Δt 必须为正数").size(11.5).color(pal.error));
                     }
                 }
-                if !matches!(self.project.physics.kind, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) {
+                if !self.project.physics.kind.uses_heat() {
                     ui.label(RichText::new("提示：内置瞬态步进目前支持“固体传热”与“焦耳热耦合”接口。").size(11.0).color(pal.warning));
                 }
             });
@@ -2013,8 +2083,29 @@ impl WorkbenchApp {
                     (parts.join(" | "), true)
                 }
             }
-            PhysicsKind::SolidMechanics => {
+            PhysicsKind::SolidMechanics
+            | PhysicsKind::ThermalStress
+            | PhysicsKind::ElectroThermalStress => {
                 let mut parts = Vec::new();
+                let pk = self.project.physics.kind;
+                if pk.uses_current() {
+                    for b in self.project.physics.current.boundaries.iter().filter(|b| b.boundary == bid) {
+                        parts.push(match b.kind {
+                            CurrentBcKind::Ground => "V=0".to_owned(),
+                            CurrentBcKind::Potential => format!("V={}", b.value),
+                            CurrentBcKind::NormalCurrentDensity => format!("Jn={}", b.value),
+                        });
+                    }
+                }
+                if pk.uses_heat() {
+                    for b in self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid) {
+                        parts.push(match b.kind {
+                            HeatBcKind::Temperature => format!("T={}", b.value),
+                            HeatBcKind::HeatFlux => format!("q={}", b.value),
+                            HeatBcKind::Convection => format!("h={}, T∞={}", b.h, b.t_inf),
+                        });
+                    }
+                }
                 for b in self.project.physics.solid.boundaries.iter().filter(|b| b.boundary == bid) {
                     parts.push(match b.kind {
                         SolidBcKind::FixedConstraint => "固定约束 u=0".to_owned(),
@@ -2024,9 +2115,14 @@ impl WorkbenchApp {
                     });
                 }
                 if parts.is_empty() {
-                    ("默认（自由表面）".to_owned(), false)
+                    let def = match pk {
+                        PhysicsKind::ThermalStress => "默认（绝热 + 自由表面）",
+                        PhysicsKind::ElectroThermalStress => "默认（电绝缘 + 绝热 + 自由表面）",
+                        _ => "默认（自由表面）",
+                    };
+                    (def.to_owned(), false)
                 } else {
-                    (parts.join(" + "), true)
+                    (parts.join(" | "), true)
                 }
             }
         }
@@ -2055,6 +2151,12 @@ impl WorkbenchApp {
             if pill_button(ui, pal, "固体力学", kind == PhysicsKind::SolidMechanics, true).clicked() {
                 switch = Some(PhysicsKind::SolidMechanics);
             }
+            if pill_button(ui, pal, "热应力耦合", kind == PhysicsKind::ThermalStress, true).clicked() {
+                switch = Some(PhysicsKind::ThermalStress);
+            }
+            if pill_button(ui, pal, "电热力耦合", kind == PhysicsKind::ElectroThermalStress, true).clicked() {
+                switch = Some(PhysicsKind::ElectroThermalStress);
+            }
         });
         if let Some(k) = switch {
             if k != kind {
@@ -2070,9 +2172,31 @@ impl WorkbenchApp {
                 PhysicsKind::Electrostatics => "控制方程：−∇·(ε0·εr∇V) = ρ。边界：接地、固定电势、表面电荷密度；未设置时默认零电荷（绝缘）。",
                 PhysicsKind::ElectricCurrents => "控制方程：−∇·(σ∇V) = Qj（稳态传导电流）。边界：接地、固定电势、向内法向电流密度；未设置时默认电绝缘。",
                 PhysicsKind::JouleHeating => "多物理场耦合：先求解静电流场 −∇·(σ∇V) = Qj，自动计算单元焦耳热 Q_J = σ|∇V|²，再耦合求解传热方程 −∇·(k∇T) = Q + Q_J（支持稳态与瞬态）。",
-                PhysicsKind::SolidMechanics => "控制方程：−∇·σ(u) = f（3D 线弹性静力学）。边界：固定约束、指定位移、边界载荷、辊支承；未设置时默认自由表面。",
+                PhysicsKind::SolidMechanics => "控制方程：−∇·σ(u) = f（3D 线弹性静力学，亦支持特征频率模态分析）。边界：固定约束、指定位移、边界载荷、辊支承；未设置时默认自由表面。",
+                PhysicsKind::ThermalStress => "热-力顺序耦合：先求解传热温度场 T，再以热应变 ε_th = α(T − T_ref)I 耦合求解 3D 位移与热应力（支持稳态、参数扫描与瞬态）。",
+                PhysicsKind::ElectroThermalStress => "电-热-力三场顺序耦合：先求静电流电势 V 与焦耳热 Q_J = σ|∇V|²，再求温度场 T，最后由热膨胀耦合求解 3D 变形与热应力。",
             },
         );
+        if matches!(kind, PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress) {
+            let params_snap = self.params.clone();
+            card(ui, pal, |ui| {
+                if expr_field(
+                    ui,
+                    pal,
+                    "参考温度 T_ref",
+                    "solid_ref_temp",
+                    &mut self.project.physics.solid.ref_temperature,
+                    &params_snap,
+                    None,
+                    "K",
+                    1.0,
+                    "",
+                ) {
+                    self.invalidate_results();
+                }
+                ui.label(RichText::new("无热应变基准温度 T_ref（热应变 ε_th = α·(T − T_ref)）。").size(11.0).color(pal.text_faint));
+            });
+        }
 
         // Domain sources
         let params = self.params.clone();
@@ -2093,9 +2217,11 @@ impl WorkbenchApp {
                         PhysicsKind::Electrostatics => ("体电荷 ρ", "C/m³"),
                         PhysicsKind::ElectricCurrents => ("体电流源 Qj", "A/m³"),
                         PhysicsKind::JouleHeating => ("附加体热源 Q", "W/m³"),
-                        PhysicsKind::SolidMechanics => ("体积力 (fx,fy,fz)", "N/m³"),
+                        PhysicsKind::SolidMechanics
+                        | PhysicsKind::ThermalStress
+                        | PhysicsKind::ElectroThermalStress => ("体积力 (fx,fy,fz)", "N/m³"),
                     };
-                    if kind == PhysicsKind::SolidMechanics {
+                    if kind.is_structural() {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(label).size(12.0).color(pal.text_muted));
                             if ui.text_edit_singleline(&mut exprs[d]).changed() {
@@ -2109,14 +2235,16 @@ impl WorkbenchApp {
                         ui.label(RichText::new("可使用 x、y、z 与全局参数，例如 Q0*exp(-(x^2+y^2)/(2*Rq^2))。").size(11.0).color(pal.text_faint));
                     }
                     // Live LaTeX preview of the source expression.
-                    if kind != PhysicsKind::SolidMechanics {
+                    if !kind.is_structural() {
                         if let Some(body) = expr::to_latex_opt(&exprs[d]) {
                             let lhs = match kind {
                                 PhysicsKind::HeatTransfer => "Q",
                                 PhysicsKind::Electrostatics => r"\rho",
                                 PhysicsKind::ElectricCurrents => "Q_j",
                                 PhysicsKind::JouleHeating => "Q",
-                                PhysicsKind::SolidMechanics => "f",
+                                PhysicsKind::SolidMechanics
+                                | PhysicsKind::ThermalStress
+                                | PhysicsKind::ElectroThermalStress => "f",
                             };
                             let latex = format!("{lhs} = {body}");
                             crate::math_render::equation_box(
@@ -2226,6 +2354,23 @@ impl WorkbenchApp {
                         self.heat_bc_editor(ui, pal, bid, &params, sample);
                     }
                     PhysicsKind::SolidMechanics => self.solid_bc_editor(ui, pal, bid, &params, sample),
+                    PhysicsKind::ThermalStress => {
+                        ui.label(RichText::new("热学边界条件 (ht)").size(12.0).strong().color(pal.cat_amber));
+                        self.heat_bc_editor(ui, pal, bid, &params, sample);
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("结构边界条件 (solid)").size(12.0).strong().color(pal.cat_green));
+                        self.solid_bc_editor(ui, pal, bid, &params, sample);
+                    }
+                    PhysicsKind::ElectroThermalStress => {
+                        ui.label(RichText::new("电学边界条件 (ec)").size(12.0).strong().color(pal.cat_cyan));
+                        self.current_bc_editor(ui, pal, bid, &params, sample);
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("热学边界条件 (ht)").size(12.0).strong().color(pal.cat_amber));
+                        self.heat_bc_editor(ui, pal, bid, &params, sample);
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("结构边界条件 (solid)").size(12.0).strong().color(pal.cat_green));
+                        self.solid_bc_editor(ui, pal, bid, &params, sample);
+                    }
                 }
             }
         } else {
@@ -3267,8 +3412,12 @@ impl WorkbenchApp {
                     .selected_text(self.project.results.plot_quantity.label(physics))
                     .width(165.0)
                     .show_ui(ui, |ui| {
+                        let has_temp = self
+                            .active_case()
+                            .is_some_and(|c| c.result.temperature.is_some());
                         for &q in PlotQuantity::available_for(physics) {
-                            let enabled = q != PlotQuantity::ElectricPotential || has_secondary;
+                            let enabled = (q != PlotQuantity::ElectricPotential || has_secondary)
+                                && (q != PlotQuantity::Temperature || has_temp);
                             ui.add_enabled_ui(enabled, |ui| {
                                 if ui.selectable_value(&mut self.project.results.plot_quantity, q, q.label(physics)).changed() {
                                     qty_changed = true;
@@ -3278,7 +3427,7 @@ impl WorkbenchApp {
                     });
             });
             let mut vec_changed = false;
-            if has_disp || physics == PhysicsKind::SolidMechanics {
+            if has_disp || physics.is_structural() {
                 ui.add_space(3.0);
                 vec_changed |= ui
                     .checkbox(&mut self.project.results.deform_enabled, "3D 变形云图 (x + s·u)")
@@ -3298,10 +3447,21 @@ impl WorkbenchApp {
                     vec_changed |= ui
                         .checkbox(&mut self.project.results.deform_show_undeformed, "显示未变形轮廓线")
                         .changed();
+                    ui.horizontal(|ui| {
+                        let anim_lbl = if self.deform_anim_playing { "⏸ 暂停动画" } else { "▶ 振型/变形动画" };
+                        if ui.button(anim_lbl).clicked() {
+                            self.deform_anim_playing = !self.deform_anim_playing;
+                            self.deform_anim_last_tick = std::time::Instant::now();
+                            vec_changed = true;
+                        }
+                        if self.deform_anim_playing {
+                            ui.add(egui::Slider::new(&mut self.deform_anim_speed, 0.2..=3.0).fixed_decimals(1).text("倍速"));
+                        }
+                    });
                 }
             }
             ui.add_space(3.0);
-            let arrow_lbl = if physics == PhysicsKind::SolidMechanics {
+            let arrow_lbl = if physics.is_structural() {
                 "叠加 3D 位移矢量箭头 (u)"
             } else {
                 "叠加 3D 通量矢量箭头 (−c∇u)"

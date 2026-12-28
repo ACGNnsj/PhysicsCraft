@@ -832,7 +832,9 @@ fn parse_material_diffusivities(
                 PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => &mat.k,
                 PhysicsKind::Electrostatics => &mat.eps_r,
                 PhysicsKind::ElectricCurrents => &mat.sigma,
-                PhysicsKind::SolidMechanics => &mat.youngs_modulus,
+                PhysicsKind::SolidMechanics
+                | PhysicsKind::ThermalStress
+                | PhysicsKind::ElectroThermalStress => &mat.youngs_modulus,
             };
             expr::parse(expr_str.trim())
                 .map(|ast| (mat.name.clone(), ast))
@@ -869,7 +871,9 @@ fn eval_material_diffusivity_at(
         PhysicsKind::HeatTransfer
         | PhysicsKind::JouleHeating
         | PhysicsKind::ElectricCurrents
-        | PhysicsKind::SolidMechanics => val,
+        | PhysicsKind::SolidMechanics
+        | PhysicsKind::ThermalStress
+        | PhysicsKind::ElectroThermalStress => val,
         PhysicsKind::Electrostatics => EPS0 * val,
     })
 }
@@ -1274,10 +1278,27 @@ fn eval_derived_surface_flux(
     }
     let mesh = case.mesh.as_ref();
     let values = &case.result.values;
-    let solid_mats = if case.physics == PhysicsKind::SolidMechanics {
+    let solid_mats = if case.physics.is_structural() {
         match crate::fem::parse_solid_materials(ctx.project) {
             Ok(m) => Some(m),
             Err(e) => return (None, None, Some(e)),
+        }
+    } else {
+        None
+    };
+    let thermal_ctx = if case.physics.is_structural() {
+        if let Some(temp) = case.result.temperature.as_deref() {
+            let t_ref = match expr::eval(&ctx.project.physics.solid.ref_temperature, params) {
+                Ok(v) if v.is_finite() => v,
+                Ok(v) => return (None, None, Some(format!("参考温度 T_ref 非有限数值 ({v})"))),
+                Err(e) => return (None, None, Some(e)),
+            };
+            match crate::fem::parse_solid_cte(ctx.project) {
+                Ok(a) => Some((temp, t_ref, a)),
+                Err(e) => return (None, None, Some(e)),
+            }
+        } else {
+            None
         }
     } else {
         None
@@ -1335,7 +1356,25 @@ fn eval_derived_surface_flux(
                 Ok((_, d)) => d,
                 Err(e) => return (None, None, Some(e)),
             };
-            let Some((_, s)) = crate::fem::tet_stress_voigt(mesh, disp, tet, &d_mat) else {
+            let eps_th = if let Some((temp, t_ref, ref alpha_exprs)) = thermal_ctx {
+                match crate::fem::eval_tet_thermal_strain(
+                    mesh,
+                    &case.features,
+                    alpha_exprs,
+                    params,
+                    ti,
+                    tet,
+                    centroid,
+                    temp,
+                    t_ref,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return (None, None, Some(e)),
+                }
+            } else {
+                0.0
+            };
+            let Some((_, s)) = crate::fem::tet_stress_voigt(mesh, disp, tet, &d_mat, eps_th) else {
                 continue;
             };
             let (nx, ny, nz) = (outward.x, outward.y, outward.z);
@@ -1628,13 +1667,17 @@ fn derived_quantity_meta(physics: PhysicsKind, needs_flux: bool) -> (&'static st
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => ("热通量模 |q|", "W/m²"),
             PhysicsKind::Electrostatics => ("电位移模 |D|", "C/m²"),
             PhysicsKind::ElectricCurrents => ("电流密度模 |J|", "A/m²"),
-            PhysicsKind::SolidMechanics => ("位移模长 |u|", "m"),
+            PhysicsKind::SolidMechanics
+            | PhysicsKind::ThermalStress
+            | PhysicsKind::ElectroThermalStress => ("位移模长 |u|", "m"),
         }
     } else {
         match physics {
             PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => ("温度梯度模 |∇T|", "K/m"),
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => ("电场强度模 |E|", "V/m"),
-            PhysicsKind::SolidMechanics => ("位移梯度模 |∇|u||", "-"),
+            PhysicsKind::SolidMechanics
+            | PhysicsKind::ThermalStress
+            | PhysicsKind::ElectroThermalStress => ("位移梯度模 |∇|u||", "-"),
         }
     }
 }
@@ -1715,6 +1758,14 @@ pub fn compute_plot_nodal_values(
             format!("{} {}", case.result.field_name, case.result.field),
             case.result.unit.clone(),
         )),
+        PlotQuantity::Temperature => {
+            if let Some(temp) = &case.result.temperature {
+                if temp.len() == mesh.nodes.len() {
+                    return Ok((temp.as_ref().clone(), "温度 T".to_owned(), "K".to_owned()));
+                }
+            }
+            Err("当前工况无温度场（仅热应力/电热力耦合求解包含）".to_owned())
+        }
         PlotQuantity::ElectricPotential => {
             if let Some(sec) = &case.result.secondary_values {
                 if sec.len() == mesh.nodes.len() {
@@ -1784,7 +1835,7 @@ pub fn build_vector_arrows(
     if values.len() != mesh.nodes.len() || mesh.tets.is_empty() {
         return Ok(Vec::new());
     }
-    if case.physics == PhysicsKind::SolidMechanics {
+    if case.physics.is_structural() {
         if let Some(disp) = &case.result.displacement {
             return Ok(build_displacement_arrows(mesh, disp, scale, max_arrows));
         }
@@ -2255,7 +2306,7 @@ pub fn compute_nodal_vector_field(
     params: &HashMap<String, f64>,
 ) -> Result<Vec<[f64; 3]>, String> {
     let mesh = case.mesh.as_ref();
-    if case.physics == PhysicsKind::SolidMechanics {
+    if case.physics.is_structural() {
         if let Some(disp) = &case.result.displacement {
             if disp.len() == mesh.nodes.len() {
                 return Ok(disp.as_ref().clone());

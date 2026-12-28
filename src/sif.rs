@@ -116,16 +116,22 @@ pub enum ElmerPhysicsMode {
     JouleHeating,
     /// Linear elastic solid mechanics (`StressSolve` / `StressSolver`).
     SolidMechanics,
+    /// Coupled thermal stress (`HeatSolve` + `StressSolve`).
+    ThermalStress,
+    /// Coupled electro-thermal stress (`StatCurrentSolve` + `HeatSolve` + `StressSolve`).
+    ElectroThermalStress,
 }
 
 impl ElmerPhysicsMode {
-    pub const ALL: [ElmerPhysicsMode; 6] = [
+    pub const ALL: [ElmerPhysicsMode; 8] = [
         ElmerPhysicsMode::Auto,
         ElmerPhysicsMode::HeatTransfer,
         ElmerPhysicsMode::Electrostatics,
         ElmerPhysicsMode::ElectricCurrents,
         ElmerPhysicsMode::JouleHeating,
         ElmerPhysicsMode::SolidMechanics,
+        ElmerPhysicsMode::ThermalStress,
+        ElmerPhysicsMode::ElectroThermalStress,
     ];
 
     pub fn label(self) -> &'static str {
@@ -136,6 +142,8 @@ impl ElmerPhysicsMode {
             ElmerPhysicsMode::ElectricCurrents => "静电流场 (StatCurrentSolve)",
             ElmerPhysicsMode::JouleHeating => "焦耳热耦合 (StatCurrent + HeatSolve)",
             ElmerPhysicsMode::SolidMechanics => "固体力学 (StressSolve)",
+            ElmerPhysicsMode::ThermalStress => "热应力耦合 (HeatSolve + StressSolve)",
+            ElmerPhysicsMode::ElectroThermalStress => "电热力耦合 (StatCurrent + Heat + Stress)",
         }
     }
 
@@ -147,12 +155,16 @@ impl ElmerPhysicsMode {
                 PhysicsKind::ElectricCurrents => ResolvedElmerPhysics::ElectricCurrents,
                 PhysicsKind::JouleHeating => ResolvedElmerPhysics::JouleHeating,
                 PhysicsKind::SolidMechanics => ResolvedElmerPhysics::SolidMechanics,
+                PhysicsKind::ThermalStress => ResolvedElmerPhysics::ThermalStress,
+                PhysicsKind::ElectroThermalStress => ResolvedElmerPhysics::ElectroThermalStress,
             },
             ElmerPhysicsMode::HeatTransfer => ResolvedElmerPhysics::HeatTransfer,
             ElmerPhysicsMode::Electrostatics => ResolvedElmerPhysics::Electrostatics,
             ElmerPhysicsMode::ElectricCurrents => ResolvedElmerPhysics::ElectricCurrents,
             ElmerPhysicsMode::JouleHeating => ResolvedElmerPhysics::JouleHeating,
             ElmerPhysicsMode::SolidMechanics => ResolvedElmerPhysics::SolidMechanics,
+            ElmerPhysicsMode::ThermalStress => ResolvedElmerPhysics::ThermalStress,
+            ElmerPhysicsMode::ElectroThermalStress => ResolvedElmerPhysics::ElectroThermalStress,
         }
     }
 }
@@ -165,19 +177,37 @@ pub enum ResolvedElmerPhysics {
     ElectricCurrents,
     JouleHeating,
     SolidMechanics,
+    ThermalStress,
+    ElectroThermalStress,
 }
 
 impl ResolvedElmerPhysics {
     pub fn uses_heat(self) -> bool {
-        matches!(self, Self::HeatTransfer | Self::JouleHeating)
+        matches!(
+            self,
+            Self::HeatTransfer | Self::JouleHeating | Self::ThermalStress | Self::ElectroThermalStress
+        )
     }
 
     pub fn uses_electro(self) -> bool {
-        matches!(self, Self::Electrostatics | Self::ElectricCurrents | Self::JouleHeating)
+        matches!(
+            self,
+            Self::Electrostatics | Self::ElectricCurrents | Self::JouleHeating | Self::ElectroThermalStress
+        )
     }
 
     pub fn uses_current(self) -> bool {
-        matches!(self, Self::ElectricCurrents | Self::JouleHeating)
+        matches!(
+            self,
+            Self::ElectricCurrents | Self::JouleHeating | Self::ElectroThermalStress
+        )
+    }
+
+    pub fn uses_solid(self) -> bool {
+        matches!(
+            self,
+            Self::SolidMechanics | Self::ThermalStress | Self::ElectroThermalStress
+        )
     }
 
     pub fn supports_transient(self) -> bool {
@@ -189,7 +219,7 @@ impl ResolvedElmerPhysics {
         match self {
             Self::HeatTransfer | Self::JouleHeating => "temperature",
             Self::Electrostatics | Self::ElectricCurrents => "potential",
-            Self::SolidMechanics => "displacement",
+            Self::SolidMechanics | Self::ThermalStress | Self::ElectroThermalStress => "displacement",
         }
     }
 
@@ -200,6 +230,8 @@ impl ResolvedElmerPhysics {
             Self::Electrostatics => PhysicsKind::Electrostatics,
             Self::ElectricCurrents => PhysicsKind::ElectricCurrents,
             Self::SolidMechanics => PhysicsKind::SolidMechanics,
+            Self::ThermalStress => PhysicsKind::ThermalStress,
+            Self::ElectroThermalStress => PhysicsKind::ElectroThermalStress,
         }
     }
 
@@ -210,6 +242,8 @@ impl ResolvedElmerPhysics {
             Self::ElectricCurrents => "静电流场",
             Self::JouleHeating => "焦耳热耦合",
             Self::SolidMechanics => "固体力学",
+            Self::ThermalStress => "热应力耦合",
+            Self::ElectroThermalStress => "电热力耦合",
         }
     }
 }
@@ -661,7 +695,7 @@ fn plan_elmer_mortar(
     if resolved.uses_current() {
         explicit_bnds.extend(&current_bnds);
     }
-    if resolved == ResolvedElmerPhysics::SolidMechanics {
+    if resolved.uses_solid() {
         for bc in &project.physics.solid.boundaries {
             explicit_bnds.insert(bc.boundary);
         }
@@ -1519,11 +1553,11 @@ fn emit_sif_materials(
             let eps_r = eval_material_prop(name, "相对介电常数 εr", &mat.eps_r, params)?;
             s.push_str(&format!("  Relative Permittivity = Real {}\n", fmt_sif(eps_r)));
         }
-        if matches!(resolved, ResolvedElmerPhysics::ElectricCurrents | ResolvedElmerPhysics::JouleHeating) {
+        if resolved.uses_current() {
             let sigma = eval_material_prop(name, "电导率 σ", &mat.sigma, params)?;
             s.push_str(&format!("  Electric Conductivity = Real {}\n", fmt_sif(sigma)));
         }
-        if resolved == ResolvedElmerPhysics::SolidMechanics {
+        if resolved.uses_solid() {
             let e_val = eval_material_prop(name, "杨氏模量 E", &mat.youngs_modulus, params)?;
             let nu_ast = crate::expr::parse(&mat.poisson_ratio)
                 .map_err(|e| format!("材料 '{name}' 泊松比 ν '{}': {e}", mat.poisson_ratio))?;
@@ -1537,14 +1571,26 @@ fn emit_sif_materials(
                     "材料 '{name}' 泊松比 ν 必须在 (-0.99, 0.4999) 范围内（当前 {nu_val:.4}）"
                 ));
             }
-            let rho = eval_material_prop(name, "密度 ρ", &mat.rho, params)?;
-            mat_rho.insert(mid, rho);
             s.push_str(&format!(
-                "  Youngs modulus = Real {}\n  Poisson ratio = Real {}\n  Density = Real {}\n",
+                "  Youngs modulus = Real {}\n  Poisson ratio = Real {}\n",
                 fmt_sif(e_val),
                 fmt_sif(nu_val),
-                fmt_sif(rho)
             ));
+            if !resolved.uses_heat() {
+                let rho = eval_material_prop(name, "密度 ρ", &mat.rho, params)?;
+                mat_rho.insert(mid, rho);
+                s.push_str(&format!("  Density = Real {}\n", fmt_sif(rho)));
+            } else {
+                let alpha = crate::expr::eval(&mat.thermal_expansion, params)
+                    .map_err(|e| format!("材料 '{name}' 热膨胀系数 α '{}': {e}", mat.thermal_expansion))?;
+                let t_ref = crate::expr::eval(&project.physics.solid.ref_temperature, params)
+                    .map_err(|e| format!("参考温度 T_ref '{}': {e}", project.physics.solid.ref_temperature))?;
+                s.push_str(&format!(
+                    "  Heat Expansion Coefficient = Real {}\n  Reference Temperature = Real {}\n",
+                    fmt_sif(alpha),
+                    fmt_sif(t_ref),
+                ));
+            }
         }
         s.push_str("End\n\n");
     }
@@ -1592,71 +1638,60 @@ fn emit_sif_body_forces(
     for d in 1..=n_domains {
         let mut bf = String::new();
         let rho = mat_rho.get(&domain_material_id(project, mesh, d - 1)).copied().unwrap_or(1.0);
-        match resolved {
-            ResolvedElmerPhysics::HeatTransfer => {
-                match project.physics.heat.domain_sources.iter().find(|c| c.domain == d - 1) {
-                    Some(cond) => bf.push_str(&format_scalar_sif_clause(
+        if resolved == ResolvedElmerPhysics::Electrostatics {
+            match project.physics.electro.domain_sources.iter().find(|c| c.domain == d - 1) {
+                Some(cond) => bf.push_str(&format_scalar_sif_clause(
+                    "Charge Density",
+                    &cond.expression,
+                    params,
+                    None,
+                    &format!("域 {d} 体电荷密度"),
+                )?),
+                None => bf.push_str("  Charge Density = Real 0.0\n"),
+            }
+        }
+        if resolved.uses_current() {
+            if resolved.uses_heat() {
+                bf.push_str("  Joule Heat = Logical True\n");
+            }
+            if let Some(clause) = current_source_clauses.get(d - 1).and_then(|c| c.as_ref()) {
+                bf.push_str(clause);
+            } else if resolved == ResolvedElmerPhysics::ElectricCurrents {
+                bf.push_str("  Current Source = Real 0.0\n");
+            }
+        }
+        if resolved.uses_heat() {
+            match project.physics.heat.domain_sources.iter().find(|c| c.domain == d - 1) {
+                Some(cond) => {
+                    let clause = format_scalar_sif_clause(
                         "Heat Source",
                         &cond.expression,
                         params,
                         Some(rho),
                         &format!("域 {d} 热源"),
-                    )?),
-                    None => bf.push_str("  Heat Source = Real 0.0\n"),
-                }
-            }
-            ResolvedElmerPhysics::Electrostatics => {
-                match project.physics.electro.domain_sources.iter().find(|c| c.domain == d - 1) {
-                    Some(cond) => bf.push_str(&format_scalar_sif_clause(
-                        "Charge Density",
-                        &cond.expression,
-                        params,
-                        None,
-                        &format!("域 {d} 体电荷密度"),
-                    )?),
-                    None => bf.push_str("  Charge Density = Real 0.0\n"),
-                }
-            }
-            ResolvedElmerPhysics::JouleHeating => {
-                bf.push_str("  Joule Heat = Logical True\n");
-                if let Some(clause) = current_source_clauses.get(d - 1).and_then(|c| c.as_ref()) {
-                    bf.push_str(clause);
-                }
-                if let Some(cond) = project.physics.heat.domain_sources.iter().find(|c| c.domain == d - 1) {
-                    let clause = format_scalar_sif_clause(
-                        "Heat Source",
-                        &cond.expression,
-                        params,
-                        Some(rho),
-                        &format!("域 {d} 附加体热源"),
                     )?;
-                    if clause != "  Heat Source = Real 0.0\n" {
+                    if !resolved.uses_current() || clause != "  Heat Source = Real 0.0\n" {
                         bf.push_str(&clause);
                     }
                 }
+                None if !resolved.uses_current() => bf.push_str("  Heat Source = Real 0.0\n"),
+                None => {}
             }
-            ResolvedElmerPhysics::ElectricCurrents => {
-                if let Some(clause) = current_source_clauses.get(d - 1).and_then(|c| c.as_ref()) {
-                    bf.push_str(clause);
-                } else {
-                    bf.push_str("  Current Source = Real 0.0\n");
-                }
-            }
-            ResolvedElmerPhysics::SolidMechanics => {
-                let raw = project.domain_condition_expr(PhysicsKind::SolidMechanics, d - 1);
-                let parts = crate::fem::split_vec3_expr(raw, &format!("域 {d} 体积力"))?;
-                for (axis, part) in parts.iter().enumerate() {
-                    let kw = format!("Stress Bodyforce {}", axis + 1);
-                    let clause = format_scalar_sif_clause(
-                        &kw,
-                        part,
-                        params,
-                        None,
-                        &format!("域 {d} 体积力分量 {}", axis + 1),
-                    )?;
-                    if clause != format!("  {kw} = Real 0.0\n") {
-                        bf.push_str(&clause);
-                    }
+        }
+        if resolved.uses_solid() {
+            let raw = project.domain_condition_expr(PhysicsKind::SolidMechanics, d - 1);
+            let parts = crate::fem::split_vec3_expr(raw, &format!("域 {d} 体积力"))?;
+            for (axis, part) in parts.iter().enumerate() {
+                let kw = format!("Stress Bodyforce {}", axis + 1);
+                let clause = format_scalar_sif_clause(
+                    &kw,
+                    part,
+                    params,
+                    None,
+                    &format!("域 {d} 体积力分量 {}", axis + 1),
+                )?;
+                if clause != format!("  {kw} = Real 0.0\n") {
+                    bf.push_str(&clause);
                 }
             }
         }
@@ -1665,24 +1700,57 @@ fn emit_sif_body_forces(
     Ok(())
 }
 
-fn emit_sif_solvers(s: &mut String, resolved: ResolvedElmerPhysics, has_mortar: bool) {
-    let result_solver_id = if resolved == ResolvedElmerPhysics::JouleHeating { 3 } else { 2 };
+fn emit_sif_solvers(
+    s: &mut String,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    resolved: ResolvedElmerPhysics,
+    has_mortar: bool,
+) {
+    let result_solver_id = match resolved {
+        ResolvedElmerPhysics::JouleHeating | ResolvedElmerPhysics::ThermalStress => 3,
+        ResolvedElmerPhysics::ElectroThermalStress => 4,
+        _ => 2,
+    };
     s.push_str(&format!(
         "Solver {result_solver_id}\n  Exec Solver = After Saving\n  Equation = ResultOutput\n  Procedure = \"ResultOutputSolve\" \"ResultOutputSolver\"\n  Output File Name = case\n  Output Format = Vtu\n  Ascii Output = Logical True\n  Binary Output = Logical False\n  Single Precision = Logical False\nEnd\n\n"
     ));
     let es_extra = "  Calculate Electric Field = Logical True\n  Calculate Electric Flux = Logical True\n  Calculate Electric Energy = Logical True\n";
     let ec_extra = "  Calculate Volume Current = Logical True\n  Calculate Joule Heating = Logical True\n";
-    let specs: &[(u32, &str, &str, &str, &str, u8, &str)] = match resolved {
-        ResolvedElmerPhysics::HeatTransfer => &[(1, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, "")],
-        ResolvedElmerPhysics::Electrostatics => &[(1, "Electrostatics", "StatElecSolve", "StatElecSolver", "Potential", 1, es_extra)],
-        ResolvedElmerPhysics::ElectricCurrents => &[(1, "Static Current", "StatCurrentSolve", "StatCurrentSolver", "Potential", 1, ec_extra)],
-        ResolvedElmerPhysics::JouleHeating => &[
+    let mut stress_extra = "  Calculate Stresses = Logical True\n".to_owned();
+    if project.study.kind == crate::model::StudyKind::Eigenfrequency && resolved.uses_solid() {
+        let n_modes = project.study.eigen_modes.clamp(1, 20);
+        stress_extra.push_str(&format!(
+            "  Eigen Analysis = Logical True\n  Eigen System Values = Integer {n_modes}\n  Eigen System Select = Smallest Magnitude\n"
+        ));
+        if let Ok(shift_hz) = crate::expr::eval(&project.study.eigen_shift_hz, params) {
+            if shift_hz > 0.0 && shift_hz.is_finite() {
+                let sigma = (2.0 * std::f64::consts::PI * shift_hz).powi(2);
+                stress_extra.push_str(&format!("  Eigen System Shift = Real {}\n", fmt_sif(sigma)));
+            }
+        }
+    }
+    let se = stress_extra.as_str();
+    let specs: Vec<(u32, &str, &str, &str, &str, u8, &str)> = match resolved {
+        ResolvedElmerPhysics::HeatTransfer => vec![(1, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, "")],
+        ResolvedElmerPhysics::Electrostatics => vec![(1, "Electrostatics", "StatElecSolve", "StatElecSolver", "Potential", 1, es_extra)],
+        ResolvedElmerPhysics::ElectricCurrents => vec![(1, "Static Current", "StatCurrentSolve", "StatCurrentSolver", "Potential", 1, ec_extra)],
+        ResolvedElmerPhysics::JouleHeating => vec![
             (1, "Static Current", "StatCurrentSolve", "StatCurrentSolver", "Potential", 1, ec_extra),
             (2, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, ""),
         ],
-        ResolvedElmerPhysics::SolidMechanics => &[(1, "Linear elasticity", "StressSolve", "StressSolver", "-dofs 3 Displacement", 3, "  Calculate Stresses = Logical True\n")],
+        ResolvedElmerPhysics::SolidMechanics => vec![(1, "Linear elasticity", "StressSolve", "StressSolver", "-dofs 3 Displacement", 3, se)],
+        ResolvedElmerPhysics::ThermalStress => vec![
+            (1, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, ""),
+            (2, "Linear elasticity", "StressSolve", "StressSolver", "-dofs 3 Displacement", 3, se),
+        ],
+        ResolvedElmerPhysics::ElectroThermalStress => vec![
+            (1, "Static Current", "StatCurrentSolve", "StatCurrentSolver", "Potential", 1, ec_extra),
+            (2, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, ""),
+            (3, "Linear elasticity", "StressSolve", "StressSolver", "-dofs 3 Displacement", 3, se),
+        ],
     };
-    for &(id, eq, module, proc_name, var, dofs, extra) in specs {
+    for (id, eq, module, proc_name, var, dofs, extra) in specs {
         emit_linear_solver_block(s, id, eq, module, proc_name, var, dofs, extra, has_mortar);
     }
 }
@@ -1831,7 +1899,7 @@ fn emit_sif_boundaries_and_mortar(
         mortar_plan.face_boundary_ids.iter().copied().collect();
     let mut has_electro_dirichlet = false;
     let mut bc_no = 1u32;
-    let face_normals = if resolved == ResolvedElmerPhysics::SolidMechanics {
+    let face_normals = if resolved.uses_solid() {
         boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces)
     } else {
         Vec::new()
@@ -1855,7 +1923,7 @@ fn emit_sif_boundaries_and_mortar(
         if resolved.uses_heat() {
             clauses.push_str(&format_heat_bc_clauses(project, params, mesh, b.id)?);
         }
-        if resolved == ResolvedElmerPhysics::SolidMechanics {
+        if resolved.uses_solid() {
             let (s_clauses, _) = format_solid_bc_clauses(project, params, mesh, &face_normals, b.id)?;
             clauses.push_str(&s_clauses);
         }
@@ -1922,6 +1990,8 @@ fn build_sif_with_plan(
         ResolvedElmerPhysics::ElectricCurrents => "Equation 1\n  Name = \"Static Current\"\n  Active Solvers(1) = 1\nEnd\n\n",
         ResolvedElmerPhysics::JouleHeating => "Equation 1\n  Name = \"Joule Heating\"\n  Active Solvers(2) = 1 2\nEnd\n\n",
         ResolvedElmerPhysics::SolidMechanics => "Equation 1\n  Name = \"Linear Elasticity\"\n  Active Solvers(1) = 1\nEnd\n\n",
+        ResolvedElmerPhysics::ThermalStress => "Equation 1\n  Name = \"Thermal Stress\"\n  Active Solvers(2) = 1 2\nEnd\n\n",
+        ResolvedElmerPhysics::ElectroThermalStress => "Equation 1\n  Name = \"Electro-Thermal Stress\"\n  Active Solvers(3) = 1 2 3\nEnd\n\n",
     };
     s.push_str(eq_block);
 
@@ -1940,7 +2010,7 @@ fn build_sif_with_plan(
         s.push_str("End\n\n");
     }
 
-    emit_sif_solvers(&mut s, resolved, !mortar_plan.pairs.is_empty());
+    emit_sif_solvers(&mut s, project, params, resolved, !mortar_plan.pairs.is_empty());
     emit_sif_boundaries_and_mortar(&mut s, project, params, mesh, mortar_plan, options, resolved)?;
     Ok(s)
 }
@@ -2130,7 +2200,7 @@ fn load_elmer_vtu_result(
     resolved: ResolvedElmerPhysics,
     display_physics: PhysicsKind,
 ) -> Result<FieldResult, String> {
-    if resolved == ResolvedElmerPhysics::SolidMechanics {
+    if resolved.uses_solid() {
         let disp = read_vtu_vector3(vtu, vtu_field, expected_nodes)?;
         let mag: Vec<f64> = disp
             .iter()
@@ -2140,6 +2210,16 @@ fn load_elmer_vtu_result(
         r.displacement = Some(Arc::new(disp));
         if let Ok(vm) = read_vtu_scalar(vtu, "vonmises", expected_nodes) {
             r.von_mises = Some(Arc::new(vm));
+        }
+        if resolved.uses_heat() {
+            if let Ok(t) = read_vtu_scalar(vtu, "temperature", expected_nodes) {
+                r.temperature = Some(Arc::new(t));
+            }
+        }
+        if resolved.uses_current() {
+            if let Ok(v) = read_vtu_scalar(vtu, "potential", expected_nodes) {
+                r.secondary_values = Some(Arc::new(v));
+            }
         }
         return Ok(r);
     }
@@ -3466,5 +3546,67 @@ End
         let deck_a = build_sif(&pa, &params_a, mesh_a.as_ref()).unwrap();
         assert!(deck_a.contains("Apply Mortar BCs = Logical True"));
         assert!(deck_a.contains("Mortar BC = Integer "));
+    }
+
+    #[test]
+    fn elmer_export_thermal_stress_electro_thermal_and_eigenfrequency() {
+        use crate::model::{CurrentBc, CurrentBcKind, HeatBc, HeatBcKind, SolidBc, SolidBcKind, StudyKind};
+
+        let mut p = Project::demo();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.physics.kind = PhysicsKind::ThermalStress;
+        p.physics.solid.ref_temperature = "293.15".into();
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let bx0 = mesh.boundaries.iter().find(|b| b.name.contains("-X")).unwrap().id;
+        let bx1 = mesh.boundaries.iter().find(|b| b.name.contains("+X")).unwrap().id;
+
+        p.physics.heat.boundaries = vec![HeatBc {
+            id: 1,
+            boundary: bx0,
+            kind: HeatBcKind::Temperature,
+            value: "350".into(),
+            h: "10".into(),
+            t_inf: "293.15".into(),
+            selection: None,
+        }];
+        p.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: bx0,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        }];
+        let deck_ts = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(deck_ts.contains("Active Solvers(2) = 1 2"));
+        assert!(deck_ts.contains("Procedure = \"HeatSolve\" \"HeatSolver\""));
+        assert!(deck_ts.contains("Procedure = \"StressSolve\" \"StressSolver\""));
+        assert!(deck_ts.contains("Heat Expansion Coefficient = Real "));
+        assert!(deck_ts.contains("Reference Temperature = Real 293.15"));
+        assert!(deck_ts.contains("Displacement 1 = Real 0.0"));
+        assert!(deck_ts.contains("Temperature = Real 350"));
+
+        // ElectroThermalStress (3-way coupling)
+        p.physics.kind = PhysicsKind::ElectroThermalStress;
+        p.physics.current.boundaries = vec![
+            CurrentBc { id: 1, boundary: bx0, kind: CurrentBcKind::Ground, value: "0".into(), selection: None },
+            CurrentBc { id: 2, boundary: bx1, kind: CurrentBcKind::Potential, value: "1.0".into(), selection: None },
+        ];
+        let deck_ets = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(deck_ets.contains("Active Solvers(3) = 1 2 3"));
+        assert!(deck_ets.contains("Procedure = \"StatCurrentSolve\" \"StatCurrentSolver\""));
+        assert!(deck_ets.contains("Joule Heat = Logical True"));
+
+        // Eigenfrequency study
+        p.physics.kind = PhysicsKind::SolidMechanics;
+        p.study.kind = StudyKind::Eigenfrequency;
+        p.study.eigen_modes = 5;
+        p.study.eigen_shift_hz = "50.0".into();
+        let deck_eig = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(deck_eig.contains("Eigen Analysis = Logical True"));
+        assert!(deck_eig.contains("Eigen System Values = Integer 5"));
+        assert!(deck_eig.contains("Eigen System Select = Smallest Magnitude"));
+        assert!(deck_eig.contains("Eigen System Shift = Real "));
     }
 }

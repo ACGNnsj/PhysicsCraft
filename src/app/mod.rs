@@ -403,6 +403,10 @@ pub struct WorkbenchApp {
     pub plot_eval_error: Option<String>,
     pub active_solve_sweep_param: Option<String>,
     pub active_solve_is_transient: bool,
+    pub deform_anim_playing: bool,
+    pub deform_anim_phase: f32,
+    pub deform_anim_speed: f32,
+    pub deform_anim_last_tick: Instant,
     pub transient_playing: bool,
     pub transient_last_tick: Instant,
     pub plot_series_id: Option<String>,
@@ -517,6 +521,10 @@ impl WorkbenchApp {
             plot_eval_error: None,
             active_solve_sweep_param: None,
             active_solve_is_transient: false,
+            deform_anim_playing: false,
+            deform_anim_phase: 0.0,
+            deform_anim_speed: 1.0,
+            deform_anim_last_tick: Instant::now(),
             transient_playing: false,
             transient_last_tick: Instant::now(),
             plot_series_id: None,
@@ -1196,7 +1204,17 @@ impl WorkbenchApp {
                 let deform_active = results.deform_enabled
                     && disp_ref.is_some_and(|d| d.len() == mesh.nodes.len());
                 let eff_deform_scale = if deform_active {
-                    resolve_deform_scale(mesh, disp_ref.unwrap(), results.deform_scale)
+                    let base = resolve_deform_scale(mesh, disp_ref.unwrap(), results.deform_scale);
+                    if self.deform_anim_playing {
+                        let factor = if result.eigenfrequency_hz.is_some() {
+                            self.deform_anim_phase.cos()
+                        } else {
+                            0.5 * (1.0 - self.deform_anim_phase.cos())
+                        };
+                        base * factor
+                    } else {
+                        base
+                    }
                 } else {
                     0.0
                 };
@@ -2738,6 +2756,24 @@ impl eframe::App for WorkbenchApp {
             if let Some(idx) = stepped {
                 self.project.results.set_legacy_case(idx);
                 self.invalidate_results();
+            }
+        }
+        if self.deform_anim_playing {
+            let can_anim = self.project.results.deform_enabled
+                && self
+                    .active_case()
+                    .is_some_and(|c| c.result.displacement.is_some());
+            if can_anim {
+                let dt = self.deform_anim_last_tick.elapsed().as_secs_f32().min(0.1);
+                if dt >= 0.03 {
+                    self.deform_anim_phase =
+                        (self.deform_anim_phase + dt * 2.6 * self.deform_anim_speed) % std::f32::consts::TAU;
+                    self.deform_anim_last_tick = Instant::now();
+                    self.invalidate_results();
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            } else {
+                self.deform_anim_playing = false;
             }
         }
         if self.auto_solve_pending {
