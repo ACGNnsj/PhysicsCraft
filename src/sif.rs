@@ -335,6 +335,9 @@ impl ElmerExportOptions {
         project_kind: PhysicsKind,
         study_kind: crate::model::StudyKind,
     ) -> Result<ResolvedElmerPhysics, String> {
+        if study_kind == crate::model::StudyKind::LinearBuckling {
+            return Err("Elmer SIF 导出暂不支持线性屈曲特征值研究，请使用内置求解器".to_owned());
+        }
         if matches!(
             study_kind,
             crate::model::StudyKind::Eigenfrequency | crate::model::StudyKind::FrequencyDomain
@@ -419,6 +422,15 @@ pub fn write_elmer_case_with_options(
             if has_ak || has_as || has_bmu {
                 return Err(format!(
                     "Elmer SIF 导出暂不支持材料 '{}' 的温度相关非线性物性（α_k/α_σ/β_μ），请改用内置求解器或清空温度系数",
+                    mat.name
+                ));
+            }
+            let has_plast = project.physics.kind.is_structural()
+                && !mat.yield_stress.trim().is_empty()
+                && crate::expr::eval(&mat.yield_stress, params).map(|v| v > 0.0).unwrap_or(true);
+            if has_plast {
+                return Err(format!(
+                    "Elmer SIF 导出暂不支持材料 '{}' 的 J2 弹塑性屈服模型（σ_y），请改用内置求解器或清空屈服应力",
                     mat.name
                 ));
             }

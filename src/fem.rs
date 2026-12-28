@@ -16,9 +16,11 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Instant;
 
+pub mod buckling;
 mod fluid;
 mod freq;
 mod p2;
+pub mod plasticity;
 mod solver;
 
 
@@ -45,6 +47,10 @@ pub struct FieldResult {
     pub displacement_imag: Option<Arc<Vec<[f64; 3]>>>,
     /// Driving frequency f [Hz] in FrequencyDomain studies.
     pub frequency_hz: Option<f64>,
+    /// Nodal volume-averaged equivalent plastic strain ε̄_p [-] in J2 elastoplastic solves.
+    pub plastic_strain: Option<Arc<Vec<f64>>>,
+    /// Critical buckling load factor λ_cr [-] when produced by a LinearBuckling study.
+    pub buckling_factor: Option<f64>,
     pub field: String,
     pub field_name: String,
     pub unit: String,
@@ -88,6 +94,8 @@ impl FieldResult {
             pressure: None,
             displacement_imag: None,
             frequency_hz: None,
+            plastic_strain: None,
+            buckling_factor: None,
             field: physics.field_symbol().to_owned(),
             field_name: physics.field_name().to_owned(),
             unit: physics.unit().to_owned(),
@@ -1656,6 +1664,114 @@ fn build_transient_step_solution(
     build_transient_case(mesh, shared_features, temp, v_values, kind, stats, conv, t_now, case_label)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn solve_transient_thermal_step(
+    dof: usize,
+    k_triplets: &[(u32, u32, f64)],
+    k_csr: &Csr,
+    mass_triplets: &[(u32, u32, f64)],
+    mass_csr: &Csr,
+    raw_rhs: &[f64],
+    is_dirichlet: &[bool],
+    dir_value: &[f64],
+    stepper: crate::model::TimeStepperKind,
+    dt: f64,
+    prev_dt: Option<f64>,
+    t_prev: &[f64],
+    t_prev2: Option<&[f64]>,
+    tol: f64,
+    max_iter: u32,
+    cancel: &AtomicBool,
+    progress_cb: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(Vec<f64>, Vec<ConvergencePoint>, bool, usize), String> {
+    let inv_dt = 1.0 / dt;
+    let mut m_prev = vec![0.0f64; dof];
+    mass_csr.matvec(t_prev, &mut m_prev);
+
+    let (k_scale, m_scale, rhs_vec) = match stepper {
+        crate::model::TimeStepperKind::Bdf1 => {
+            let mut rhs = raw_rhs.to_vec();
+            for i in 0..dof {
+                rhs[i] += m_prev[i] * inv_dt;
+            }
+            (1.0, inv_dt, rhs)
+        }
+        crate::model::TimeStepperKind::CrankNicolson => {
+            if t_prev2.is_none() {
+                // Rannacher startup: two half-steps of BDF1 damp initial discontinuity oscillations.
+                let half_dt = 0.5 * dt;
+                let (t_mid, _, _, _) = solve_transient_thermal_step(
+                    dof, k_triplets, k_csr, mass_triplets, mass_csr, raw_rhs,
+                    is_dirichlet, dir_value, crate::model::TimeStepperKind::Bdf1,
+                    half_dt, None, t_prev, None, tol, max_iter, cancel, &mut |_, _, _| {},
+                )?;
+                return solve_transient_thermal_step(
+                    dof, k_triplets, k_csr, mass_triplets, mass_csr, raw_rhs,
+                    is_dirichlet, dir_value, crate::model::TimeStepperKind::Bdf1,
+                    half_dt, None, &t_mid, None, tol, max_iter, cancel, progress_cb,
+                );
+            }
+            let mut k_prev = vec![0.0f64; dof];
+            k_csr.matvec(t_prev, &mut k_prev);
+            let mut rhs = raw_rhs.to_vec();
+            for i in 0..dof {
+                rhs[i] += m_prev[i] * inv_dt - 0.5 * k_prev[i];
+            }
+            (0.5, inv_dt, rhs)
+        }
+        crate::model::TimeStepperKind::Bdf2 => {
+            if let (Some(dt_old), Some(tp2)) = (prev_dt, t_prev2) {
+                // Exact variable-step BDF2:
+                //   r = dt / dt_old
+                //   a0 = (1 + 2r)/(1 + r), a1 = -(1 + r), a2 = r^2 / (1 + r)
+                //   ((a0 / dt) M + K) T^{n+1} = f - (a1 / dt) M T^n - (a2 / dt) M T^{n-1}
+                let r = (dt / dt_old).clamp(0.1, 10.0);
+                let a0 = (1.0 + 2.0 * r) / (1.0 + r);
+                let a1 = -(1.0 + r);
+                let a2 = (r * r) / (1.0 + r);
+                let mut m_prev2 = vec![0.0f64; dof];
+                mass_csr.matvec(tp2, &mut m_prev2);
+                let mut rhs = raw_rhs.to_vec();
+                for i in 0..dof {
+                    rhs[i] += (-a1 * m_prev[i] - a2 * m_prev2[i]) * inv_dt;
+                }
+                (1.0, a0 * inv_dt, rhs)
+            } else {
+                // First step startup using BDF1.
+                let mut rhs = raw_rhs.to_vec();
+                for i in 0..dof {
+                    rhs[i] += m_prev[i] * inv_dt;
+                }
+                (1.0, inv_dt, rhs)
+            }
+        }
+    };
+
+    let mut a_trip = Vec::with_capacity(k_triplets.len() + mass_triplets.len());
+    for &(r, c, v) in k_triplets {
+        a_trip.push((r, c, v * k_scale));
+    }
+    for &(r, c, v) in mass_triplets {
+        a_trip.push((r, c, v * m_scale));
+    }
+    let mut a_mat = Csr::from_triplets(dof, a_trip)?;
+    let nnz = a_mat.values.len();
+    let mut step_rhs = rhs_vec;
+    a_mat.apply_dirichlet(is_dirichlet, dir_value, &mut step_rhs);
+
+    let (t_next, conv, ok) = solve_cg(
+        &a_mat,
+        &step_rhs,
+        is_dirichlet,
+        dir_value,
+        tol,
+        max_iter,
+        cancel,
+        progress_cb,
+    )?;
+    Ok((t_next, conv, ok, nnz))
+}
+
 pub fn solve_transient_cases(
     project: &Project,
     params: &HashMap<String, f64>,
@@ -1680,6 +1796,19 @@ pub fn solve_transient_cases(
             progress,
         );
     }
+    let stepper = project.study.time_stepper;
+    let adaptive = project.study.adaptive_time_step;
+    let time_tol = if adaptive {
+        let v = expr::eval(&project.study.time_tol, params)
+            .map_err(|e| format!("时间步误差容差 '{}': {e}", project.study.time_tol))?;
+        if !(v > 0.0 && v <= 0.5) {
+            return Err(format!("时间步误差容差必须在 (0, 0.5] 范围内（当前 {v}）"));
+        }
+        v
+    } else {
+        1e-3
+    };
+
     let nl_coeffs = parse_temp_coeffs_for_kind(project, params, cfg.kind)?;
     let is_nl_transient = has_nonlinear_coeffs(&nl_coeffs, cfg.kind);
     let (mut v_values, q_joule, ec_converged, ec_rel_res) =
@@ -1695,34 +1824,28 @@ pub fn solve_transient_cases(
         None,
         cancel,
     )?;
-
     let mass_triplets = assemble_thermal_mass_triplets(project, params, mesh, features)?;
     let mass_csr = Csr::from_triplets(cfg.dof, mass_triplets.clone())?;
-    let inv_dt = 1.0 / cfg.dt;
-    let mut a_triplets = sys.triplets;
-    a_triplets.reserve(mass_triplets.len());
-    for &(r, c, v) in &mass_triplets {
-        a_triplets.push((r, c, v * inv_dt));
-    }
-    let mut a_mat = Csr::from_triplets(cfg.dof, a_triplets)?;
-    let mut nnz = a_mat.values.len();
+    let mut k_triplets = sys.triplets;
+    let mut k_csr = Csr::from_triplets(cfg.dof, k_triplets.clone())?;
+    let mut raw_rhs = sys.rhs;
     let dirichlet_nodes = sys.is_dirichlet.iter().filter(|b| **b).count();
-
-    let mut base_rhs = sys.rhs;
-    a_mat.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut base_rhs);
 
     let shared_features = Arc::new(features.to_vec());
     let total_cases = cfg.steps + 1;
     let mut out = Vec::with_capacity(total_cases);
 
     let mut t_prev = vec![cfg.t0; cfg.dof];
+    let mut t_prev2: Option<Vec<f64>> = None;
+    let mut prev_dt: Option<f64> = None;
+
     let stats0 = SolveStats {
         iterations: 0,
         final_rel_residual: if ec_converged { 0.0 } else { ec_rel_res },
         initial_residual: 0.0,
         time_ms: 0.0,
         dof: cfg.dof,
-        nnz,
+        nnz: k_csr.values.len(),
         dirichlet_nodes,
         converged: ec_converged,
         max_iterations: cfg.max_iter,
@@ -1746,14 +1869,35 @@ pub fn solve_transient_cases(
     on_step(0, total_cases, case0.clone());
     out.push(case0);
 
-    let mut m_prev = vec![0.0f64; cfg.dof];
-    let mut step_rhs = vec![0.0f64; cfg.dof];
-    for step in 1..=cfg.steps {
+    let t_end = cfg.steps as f64 * cfg.dt;
+    let dt_min = (cfg.dt * 0.05).max(1e-9);
+    let dt_max = cfg.dt * 4.0;
+    let max_adaptive_steps = (cfg.steps * 4).clamp(cfg.steps, 400);
+
+    let mut t_cur = 0.0f64;
+    let mut dt_cur = cfg.dt;
+    let mut step_idx = 0usize;
+
+    while if adaptive {
+        t_cur < t_end - 1e-12 * t_end.max(1.0) && step_idx < max_adaptive_steps
+    } else {
+        step_idx < cfg.steps
+    } {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED_MSG.to_owned());
         }
         let step_start = Instant::now();
-        let t_now = step as f64 * cfg.dt;
+        let dt_try = if adaptive {
+            dt_cur.min(t_end - t_cur).max(dt_min.min(t_end - t_cur))
+        } else {
+            cfg.dt
+        };
+        let t_next_time = if adaptive {
+            (t_cur + dt_try).min(t_end)
+        } else {
+            (step_idx + 1) as f64 * cfg.dt
+        };
+
         if is_nl_transient {
             let step_q = if matches!(cfg.kind, PhysicsKind::JouleHeating | PhysicsKind::ElectroThermalStress) {
                 let (vr, _, _) = solve_single_steady(
@@ -1790,37 +1934,78 @@ pub fn solve_transient_cases(
                 Some((&nl_coeffs, &t_prev)),
                 cancel,
             )?;
-            let mut nl_trip = nl_sys.triplets;
-            nl_trip.reserve(mass_triplets.len());
-            for &(r, c, v) in &mass_triplets {
-                nl_trip.push((r, c, v * inv_dt));
-            }
-            a_mat = Csr::from_triplets(cfg.dof, nl_trip)?;
-            nnz = a_mat.values.len();
-            base_rhs = nl_sys.rhs;
-            a_mat.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut base_rhs);
+            k_triplets = nl_sys.triplets;
+            k_csr = Csr::from_triplets(cfg.dof, k_triplets.clone())?;
+            raw_rhs = nl_sys.rhs;
         }
-        mass_csr.matvec(&t_prev, &mut m_prev);
-        for i in 0..cfg.dof {
-            step_rhs[i] = if sys.is_dirichlet[i] {
-                sys.dir_value[i]
-            } else {
-                base_rhs[i] + m_prev[i] * inv_dt
-            };
-        }
+
         let mut step_cb = |iter: usize, residual: f64, rel: f64| {
-            progress(step, total_cases, iter, residual, rel, t_now);
+            progress(step_idx + 1, total_cases, iter, residual, rel, t_next_time);
         };
-        let (t_next, conv, step_converged) = solve_cg(
-            &a_mat,
-            &step_rhs,
+        let (t_next, conv, step_converged, nnz) = solve_transient_thermal_step(
+            cfg.dof,
+            &k_triplets,
+            &k_csr,
+            &mass_triplets,
+            &mass_csr,
+            &raw_rhs,
             &sys.is_dirichlet,
             &sys.dir_value,
+            stepper,
+            dt_try,
+            prev_dt,
+            &t_prev,
+            t_prev2.as_deref(),
             cfg.tol,
             cfg.max_iter,
             cancel,
             &mut step_cb,
         )?;
+
+        if adaptive {
+            // Embedded error estimate: compare against BDF1 (for BDF2/CN) or two half-steps (for BDF1).
+            let err_ref = match stepper {
+                crate::model::TimeStepperKind::Bdf1 => {
+                    let half = 0.5 * dt_try;
+                    let (t_mid, _, _, _) = solve_transient_thermal_step(
+                        cfg.dof, &k_triplets, &k_csr, &mass_triplets, &mass_csr, &raw_rhs,
+                        &sys.is_dirichlet, &sys.dir_value, crate::model::TimeStepperKind::Bdf1,
+                        half, None, &t_prev, None, cfg.tol, cfg.max_iter, cancel, &mut |_, _, _| {},
+                    )?;
+                    let (t_fine, _, _, _) = solve_transient_thermal_step(
+                        cfg.dof, &k_triplets, &k_csr, &mass_triplets, &mass_csr, &raw_rhs,
+                        &sys.is_dirichlet, &sys.dir_value, crate::model::TimeStepperKind::Bdf1,
+                        half, None, &t_mid, None, cfg.tol, cfg.max_iter, cancel, &mut |_, _, _| {},
+                    )?;
+                    t_fine
+                }
+                crate::model::TimeStepperKind::Bdf2 | crate::model::TimeStepperKind::CrankNicolson => {
+                    let (t_low, _, _, _) = solve_transient_thermal_step(
+                        cfg.dof, &k_triplets, &k_csr, &mass_triplets, &mass_csr, &raw_rhs,
+                        &sys.is_dirichlet, &sys.dir_value, crate::model::TimeStepperKind::Bdf1,
+                        dt_try, None, &t_prev, None, cfg.tol, cfg.max_iter, cancel, &mut |_, _, _| {},
+                    )?;
+                    t_low
+                }
+            };
+            let diff_sq: f64 = t_next.iter().zip(err_ref.iter()).map(|(a, b)| (a - b).powi(2)).sum();
+            let norm_sq: f64 = t_next.iter().map(|a| a * a).sum();
+            let rel_err = diff_sq.sqrt() / norm_sq.sqrt().max(1.0);
+            if rel_err > time_tol && dt_try > dt_min * 1.05 {
+                let factor = (0.85 * (time_tol / rel_err).sqrt()).clamp(0.25, 0.5);
+                dt_cur = (dt_try * factor).max(dt_min);
+                continue;
+            }
+            let grow = if rel_err <= 1e-14 {
+                2.0
+            } else {
+                (0.9 * (time_tol / rel_err).sqrt()).clamp(0.5, 2.0)
+            };
+            dt_cur = (dt_try * grow).clamp(dt_min, dt_max);
+        }
+
+        step_idx += 1;
+        t_cur = t_next_time;
         let stats = SolveStats {
             iterations: conv.last().map(|c| c.iter).unwrap_or(0),
             final_rel_residual: conv.last().map(|c| c.rel_residual).unwrap_or(0.0),
@@ -1844,12 +2029,14 @@ pub fn solve_transient_cases(
             cfg.kind,
             stats,
             conv,
-            t_now,
-            format!("t = {} s", fmt_num(t_now)),
+            t_cur,
+            format!("t = {} s", fmt_num(t_cur)),
             cancel,
         )?;
-        on_step(step, total_cases, case.clone());
+        on_step(step_idx, total_cases.max(step_idx + 1), case.clone());
         out.push(case);
+        t_prev2 = Some(t_prev);
+        prev_dt = Some(dt_try);
         t_prev = t_next;
     }
 
@@ -2307,13 +2494,42 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
         }
         return;
     }
+    if project.study.kind == crate::model::StudyKind::LinearBuckling {
+        let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "线性屈曲网格", &tx) else {
+            return;
+        };
+        match buckling::solve_linear_buckling_cases(&project, &params, &mesh, &features, &cancel, |idx, total, sol| {
+            let lam = sol.result.buckling_factor.unwrap_or(0.0);
+            let _ = tx.send(SolverMsg::Log(format!(
+                "屈曲模态 {}/{}：λ = {:.4}（相对残差 {:.2e}，{}）",
+                idx + 1,
+                total,
+                lam,
+                sol.stats.final_rel_residual,
+                if sol.stats.converged { "已收敛" } else { "未完全收敛" }
+            )));
+            let _ = tx.send(SolverMsg::CaseDone { index: idx, solution: sol });
+        }) {
+            Ok(modes) => {
+                let _ = tx.send(SolverMsg::Finished { cases: modes.len() });
+            }
+            Err(e) if e == CANCELLED_MSG => {
+                let _ = tx.send(SolverMsg::Cancelled);
+            }
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+            }
+        }
+        return;
+    }
     match project.study.kind {
         crate::model::StudyKind::Stationary => {
             cases.push((None, params.clone(), "稳态".to_owned()));
         }
         crate::model::StudyKind::Transient
         | crate::model::StudyKind::Eigenfrequency
-        | crate::model::StudyKind::FrequencyDomain => unreachable!(),
+        | crate::model::StudyKind::FrequencyDomain
+        | crate::model::StudyKind::LinearBuckling => unreachable!(),
         crate::model::StudyKind::Parametric => {
             let pname = project.study.sweep_parameter.trim().to_owned();
             if pname.is_empty() {
@@ -2367,11 +2583,44 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
                 param_value,
             });
         };
-        let solved = solve_case(&project, &case_params, &mesh, &features, &cancel, &mut progress_cb);
+        let mut cur_mesh = mesh;
+        let mut solved = solve_case(&project, &case_params, &cur_mesh, &features, &cancel, &mut progress_cb);
+        if project.mesh.amr_enabled {
+            let max_passes = project.mesh.amr_max_passes.clamp(1, 3);
+            for pass in 1..=max_passes {
+                let Ok((ref cur_res, _, _)) = solved else { break };
+                let indicators = crate::amr::compute_element_error_indicators(&cur_mesh, cur_res);
+                match crate::amr::refine_mesh_adaptive(
+                    &cur_mesh,
+                    &indicators,
+                    project.mesh.amr_refine_fraction,
+                    100_000,
+                ) {
+                    Ok((refined_mesh, amr_stats)) => {
+                        let _ = tx.send(SolverMsg::Log(format!(
+                            "AMR 第 {}/{} 轮：单元 {} → {}，节点 {} → {}，最大误差指示子 {:.3e}",
+                            pass,
+                            max_passes,
+                            amr_stats.tets_before,
+                            amr_stats.tets_after,
+                            amr_stats.nodes_before,
+                            amr_stats.nodes_after,
+                            amr_stats.max_indicator
+                        )));
+                        cur_mesh = refined_mesh;
+                        solved = solve_case(&project, &case_params, &cur_mesh, &features, &cancel, &mut progress_cb);
+                    }
+                    Err(msg) => {
+                        let _ = tx.send(SolverMsg::Log(format!("AMR 第 {pass} 轮停止：{msg}")));
+                        break;
+                    }
+                }
+            }
+        }
         match solved {
             Ok((result, stats, convergence)) => {
                 let _ = tx.send(SolverMsg::Log(format!(
-                    "求解完成：{} 次 CG 迭代，相对残差 {:.3e}，{}，自由度 {}，非零元 {}，耗时 {:.1} ms",
+                    "求解完成：{} 次迭代，相对残差 {:.3e}，{}，自由度 {}，非零元 {}，耗时 {:.1} ms",
                     stats.iterations,
                     stats.final_rel_residual,
                     if stats.converged { "已收敛" } else { "达到最大迭代次数" },
@@ -2384,7 +2633,7 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
                     result.field_name, result.min, fmt_num(result.max), result.unit, result.avg
                 )));
                 let solution = CaseSolution {
-                    mesh,
+                    mesh: cur_mesh,
                     features: Arc::new(features),
                     result,
                     stats,
@@ -3306,6 +3555,21 @@ fn solve_solid_steady(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    if plasticity::has_plasticity(project, features, params)? {
+        if p2::uses_p2(project) {
+            return Err("J2 弹塑性非线性求解当前仅支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
+        }
+        return plasticity::solve_solid_elastoplastic(
+            project,
+            params,
+            mesh,
+            features,
+            temperature,
+            potential,
+            cancel,
+            progress,
+        );
+    }
     if p2::uses_p2(project) {
         return p2::solve_solid_p2_steady(
             project,
@@ -5409,5 +5673,180 @@ mod tests {
         let disp = sres.displacement.as_ref().unwrap();
         let u_right = mesh.interpolate_vec3(disp, glam::DVec3::new(0.10, 0.0, 0.025)).unwrap();
         assert!(u_right.x < 0.0, "axial compression should transmit across normal contact interface");
+    }
+
+    #[test]
+    fn linear_buckling_cantilever_column_yields_positive_critical_factor() {
+        let mut p = Project::demo_cantilever_frf();
+        p.physics.kind = PhysicsKind::SolidMechanics;
+        p.study.kind = crate::model::StudyKind::LinearBuckling;
+        p.study.buckling_modes = 2;
+        p.mesh.preset = crate::model::MeshPreset::Coarser;
+        p.geometry = vec![crate::model::GeometryFeature {
+            name: "压杆".into(),
+            kind: crate::model::GeometryKind::Box {
+                width: "0.4".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.2".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        p.materials[0].youngs_modulus = "200e9".into();
+        p.materials[0].poisson_ratio = "0.3".into();
+        p.physics.solid.boundaries = vec![
+            crate::model::SolidBc {
+                id: 1,
+                boundary: 1,
+                kind: SolidBcKind::FixedConstraint,
+                values: ["0".into(), "0".into(), "0".into()],
+                mask: [true, true, true],
+                selection: None,
+            },
+            crate::model::SolidBc {
+                id: 2,
+                boundary: 2,
+                kind: SolidBcKind::BoundaryLoad,
+                values: ["-1e6".into(), "0".into(), "0".into()],
+                mask: [true, true, true],
+                selection: None,
+            },
+        ];
+        let params = evaluate_project_parameters(&p).0;
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let cancel = AtomicBool::new(false);
+        let modes = buckling::solve_linear_buckling_cases(
+            &p,
+            &params,
+            &mesh,
+            &features,
+            &cancel,
+            |_, _, _| {},
+        )
+        .unwrap();
+        assert!(!modes.is_empty(), "should compute at least 1 buckling mode");
+        let lam1 = modes[0].result.buckling_factor.unwrap();
+        assert!(
+            lam1 > 0.0 && lam1.is_finite(),
+            "compressive column must yield positive critical buckling factor, got {lam1}"
+        );
+        assert!(
+            lam1 > 100.0 && lam1 < 3000.0,
+            "critical buckling factor λ₁ = {lam1} out of expected Euler range"
+        );
+    }
+
+    #[test]
+    fn elastoplastic_3d_bar_yields_and_produces_plastic_strain() {
+        let mut p = Project::demo_cantilever_frf();
+        p.mesh.element_order = crate::model::ElementOrder::LinearP1;
+        p.physics.kind = PhysicsKind::SolidMechanics;
+        p.study.kind = crate::model::StudyKind::Stationary;
+        p.mesh.preset = crate::model::MeshPreset::Coarser;
+        p.geometry = vec![crate::model::GeometryFeature {
+            name: "拉杆".into(),
+            kind: crate::model::GeometryKind::Box {
+                width: "0.1".into(),
+                depth: "0.02".into(),
+                height: "0.02".into(),
+            },
+            position: ["0.05".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        p.materials[0].youngs_modulus = "200e9".into();
+        p.materials[0].poisson_ratio = "0.3".into();
+        p.materials[0].yield_stress = "250e6".into();
+        p.materials[0].hardening_modulus = "10e9".into();
+        p.physics.solid.boundaries = vec![
+            crate::model::SolidBc {
+                id: 1,
+                boundary: 1,
+                kind: SolidBcKind::FixedConstraint,
+                values: ["0".into(), "0".into(), "0".into()],
+                mask: [true, true, true],
+                selection: None,
+            },
+            crate::model::SolidBc {
+                id: 2,
+                boundary: 2,
+                kind: SolidBcKind::BoundaryLoad,
+                values: ["300e6".into(), "0".into(), "0".into()],
+                mask: [true, true, true],
+                selection: None,
+            },
+        ];
+        let params = evaluate_project_parameters(&p).0;
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (res, stats, _) = solve_case(&p, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(stats.converged, "J2 elastoplastic Newton-Raphson should converge");
+        let ep = res.plastic_strain.as_ref().expect("plastic_strain field should be populated");
+        let max_ep = ep.iter().copied().fold(0.0f64, f64::max);
+        assert!(
+            max_ep > 1e-3,
+            "bar loaded at 300 MPa > 250 MPa yield should develop significant plastic strain, got {max_ep}"
+        );
+        let vm = res.von_mises.as_ref().unwrap();
+        let max_vm = vm.iter().copied().fold(0.0f64, f64::max);
+        assert!(
+            max_vm > 250e6 && max_vm < 400e6,
+            "hardened von Mises stress should exceed 250 MPa yield, got {max_vm}"
+        );
+    }
+
+    #[test]
+    fn transient_bdf2_crank_nicolson_and_adaptive_stepping() {
+        let mut p = Project::demo_heatsink_cht();
+        p.physics.kind = PhysicsKind::HeatTransfer;
+        p.study.kind = crate::model::StudyKind::Transient;
+        p.study.time_step = "2.0".into();
+        p.study.time_steps = 5;
+        p.study.initial_temp = "400.0".into();
+        p.mesh.preset = crate::model::MeshPreset::Coarser;
+        let params = evaluate_project_parameters(&p).0;
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let mut p_ref = p.clone();
+        p_ref.study.time_step = "0.1".into();
+        p_ref.study.time_steps = 100;
+        let ref_cases = solve_transient_cases(&p_ref, &params, &mesh, &features, &cancel, |_, _, _| {}, |_, _, _, _, _, _| {}).unwrap();
+        let t_ref = ref_cases.last().unwrap().result.avg;
+
+        let mut p_bdf1 = p.clone();
+        p_bdf1.study.time_stepper = crate::model::TimeStepperKind::Bdf1;
+        let c_bdf1 = solve_transient_cases(&p_bdf1, &params, &mesh, &features, &cancel, |_, _, _| {}, |_, _, _, _, _, _| {}).unwrap();
+        let err_bdf1 = (c_bdf1.last().unwrap().result.avg - t_ref).abs();
+
+        let mut p_bdf2 = p.clone();
+        p_bdf2.study.time_stepper = crate::model::TimeStepperKind::Bdf2;
+        let c_bdf2 = solve_transient_cases(&p_bdf2, &params, &mesh, &features, &cancel, |_, _, _| {}, |_, _, _, _, _, _| {}).unwrap();
+        let err_bdf2 = (c_bdf2.last().unwrap().result.avg - t_ref).abs();
+
+        let mut p_cn = p.clone();
+        p_cn.study.time_stepper = crate::model::TimeStepperKind::CrankNicolson;
+        let c_cn = solve_transient_cases(&p_cn, &params, &mesh, &features, &cancel, |_, _, _| {}, |_, _, _, _, _, _| {}).unwrap();
+        let err_cn = (c_cn.last().unwrap().result.avg - t_ref).abs();
+
+        assert!(
+            err_bdf2 < err_bdf1,
+            "BDF2 error ({err_bdf2}) should be smaller than BDF1 error ({err_bdf1})"
+        );
+        assert!(
+            err_cn < err_bdf1,
+            "Crank-Nicolson error ({err_cn}) should be smaller than BDF1 error ({err_bdf1})"
+        );
+
+        let mut p_adapt = p_bdf2.clone();
+        p_adapt.study.adaptive_time_step = true;
+        p_adapt.study.time_tol = "1e-3".into();
+        let c_adapt = solve_transient_cases(&p_adapt, &params, &mesh, &features, &cancel, |_, _, _| {}, |_, _, _, _, _, _| {}).unwrap();
+        let last_t = c_adapt.last().unwrap().param_value.unwrap_or(0.0);
+        assert!((last_t - 10.0).abs() < 1e-6, "adaptive solver should reach t_end = 10 s, got {last_t}");
+        let err_adapt = (c_adapt.last().unwrap().result.avg - t_ref).abs();
+        assert!(err_adapt < err_bdf1, "adaptive BDF2 error ({err_adapt}) should beat coarse BDF1 ({err_bdf1})");
     }
 }

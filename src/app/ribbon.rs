@@ -456,6 +456,7 @@ impl WorkbenchApp {
                     btn(ui, Icon::Study, "瞬态", true, false, self.project.study.kind == StudyKind::Transient, "瞬态时间步进求解（向后欧拉 BDF1，支持传热、焦耳热与热应力）", RibbonAction::StudyKind(StudyKind::Transient));
                     btn(ui, Icon::Study, "特征频率", true, false, self.project.study.kind == StudyKind::Eigenfrequency, "结构模态分析（Ku = ω²Mu），求解前 N 阶固有频率与 3D 振型", RibbonAction::StudyKind(StudyKind::Eigenfrequency));
                     btn(ui, Icon::Sweep, "频域", true, false, self.project.study.kind == StudyKind::FrequencyDomain, "频域谐响应扫频分析：(K - ω²M + iωC)û = f̂，求解幅频响应与复相位动画", RibbonAction::StudyKind(StudyKind::FrequencyDomain));
+                    btn(ui, Icon::Study, "线性屈曲", true, false, self.project.study.kind == StudyKind::LinearBuckling, "结构线性屈曲特征值分析：(K₀ + λ K_G)φ = 0，求解临界屈曲载荷因子 λ 与屈曲模态", RibbonAction::StudyKind(StudyKind::LinearBuckling));
                 });
                 group(ui, pal, "求解", |ui| {
                     btn(ui, Icon::Solve, "计算", !solving, true, false, "运行内置有限元求解器", RibbonAction::Solve);
