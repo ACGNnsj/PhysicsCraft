@@ -1210,6 +1210,19 @@ impl WorkbenchApp {
                 changed |= expr_field(ui, pal, "泊松比 ν", ("mat_nu", i), &mut mat.poisson_ratio, &params, Some([0.0, 0.0, 0.0]), "-", 1.0, "");
                 changed |= expr_field(ui, pal, "热膨胀 α", ("mat_alpha", i), &mut mat.thermal_expansion, &params, Some([0.0, 0.0, 0.0]), "1/K", 1.0, "");
                 changed |= expr_field(ui, pal, "动力粘度 μ", ("mat_mu", i), &mut mat.mu, &params, Some([0.0, 0.0, 0.0]), "Pa·s", 1.0, "");
+                egui::CollapsingHeader::new(RichText::new("非线性温度相关物性 (Picard 迭代)").size(11.5).color(pal.text_muted))
+                    .id_salt(("mat_nl", i))
+                    .default_open(
+                        !mat.k_temp_coeff.trim().is_empty()
+                            || !mat.sigma_temp_coeff.trim().is_empty()
+                            || !mat.mu_temp_coeff.trim().is_empty(),
+                    )
+                    .show(ui, |ui| {
+                        changed |= expr_field(ui, pal, "导热温度系数 αk", ("mat_ak", i), &mut mat.k_temp_coeff, &params, None, "1/K", 0.0, "0 (线性)");
+                        changed |= expr_field(ui, pal, "电阻温度系数 ασ", ("mat_asig", i), &mut mat.sigma_temp_coeff, &params, None, "1/K", 0.0, "0 (线性)");
+                        changed |= expr_field(ui, pal, "粘度温度系数 βμ", ("mat_bmu", i), &mut mat.mu_temp_coeff, &params, None, "1/K", 0.0, "0 (线性)");
+                        changed |= expr_field(ui, pal, "参考温度 T_ref", ("mat_tref", i), &mut mat.ref_temp, &params, None, "K", 293.15, "293.15");
+                    });
                 let active_label = match kind {
                     PhysicsKind::HeatTransfer => "当前接口使用：导热系数 k",
                     PhysicsKind::Electrostatics => "当前接口使用：相对介电常数 εr",
@@ -1387,6 +1400,37 @@ impl WorkbenchApp {
                         .size(11.5)
                         .color(pal.text_muted),
                 );
+                if pair.enabled {
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("热接触导率 hc [W/(m²·K)]:").size(11.0).color(pal.text_muted));
+                        if ui
+                            .add_enabled(
+                                !solving,
+                                egui::TextEdit::singleline(&mut pair.thermal_conductance)
+                                    .desired_width(90.0)
+                                    .hint_text("留空=理想连续"),
+                            )
+                            .changed()
+                        {
+                            toggled = Some((idx, true));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("法向接触刚度 kn [N/m³]:").size(11.0).color(pal.text_muted));
+                        if ui
+                            .add_enabled(
+                                !solving,
+                                egui::TextEdit::singleline(&mut pair.contact_stiffness)
+                                    .desired_width(90.0)
+                                    .hint_text("留空=绑定连续"),
+                            )
+                            .changed()
+                        {
+                            toggled = Some((idx, true));
+                        }
+                    });
+                }
             });
         }
         if let Some((idx, en)) = toggled {
@@ -1801,6 +1845,44 @@ impl WorkbenchApp {
                 self.invalidate_results();
             }
             hint_card(ui, pal, "倍率 < 1.0 表示对该域局部加密（如 0.50x 为双倍细化），修改后请重新点击「生成网格」。");
+        }
+
+        ui.add_space(6.0);
+        section_title(ui, pal, "外部网格 / CAD 导入 (.msh / .stl)");
+        let mut import_clicked = false;
+        let mut clear_clicked = false;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!self.solving, egui::Button::new("导入外部网格…")).clicked() {
+                import_clicked = true;
+            }
+            if !self.project.mesh.imported_mesh_path.is_empty()
+                && ui.add_enabled(!self.solving, egui::Button::new("恢复内置网格")).clicked()
+            {
+                clear_clicked = true;
+            }
+        });
+        if !self.project.mesh.imported_mesh_path.is_empty() {
+            ui.label(
+                RichText::new(format!("当前导入: {}", self.project.mesh.imported_mesh_path))
+                    .size(11.0)
+                    .color(pal.accent),
+            );
+        }
+        let mut ang = self.project.mesh.feature_angle_deg;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("自动分组特征角").size(11.5).color(pal.text_muted));
+            if ui.add(egui::Slider::new(&mut ang, 5.0..=85.0).fixed_decimals(0).suffix("°")).changed() {
+                self.project.mesh.feature_angle_deg = ang;
+                if !self.project.mesh.imported_mesh_path.is_empty() {
+                    self.mesh_stale = true;
+                }
+            }
+        });
+        if import_clicked {
+            self.action_import_mesh();
+        }
+        if clear_clicked {
+            self.action_clear_imported_mesh();
         }
 
         let mut gen = false;

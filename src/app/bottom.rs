@@ -212,8 +212,46 @@ impl WorkbenchApp {
                         });
                         let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                         ui.painter().rect_filled(sep, 0.0, pal.stroke);
+                        let mut extra_h = 0.0f32;
+                        if self.solving {
+                            extra_h = 26.0;
+                            ui.add_space(3.0);
+                            let elapsed = self
+                                .solve_started_at
+                                .map(|t| t.elapsed().as_secs_f32())
+                                .unwrap_or(0.0);
+                            let frac = if self.live_case.1 > 1 {
+                                (self.live_case.0 as f32 + 0.5) / self.live_case.1 as f32
+                            } else if self.live_max_iter > 0 {
+                                (self.live_iter as f32 / self.live_max_iter as f32).clamp(0.05, 0.98)
+                            } else {
+                                0.5
+                            };
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .desired_width((ui.available_width() - 180.0).max(80.0))
+                                        .text(format!(
+                                            "工况 {}/{} · 迭代 {} · {:.1}s",
+                                            self.live_case.0 + 1,
+                                            self.live_case.1.max(1),
+                                            self.live_iter,
+                                            elapsed
+                                        )),
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new("取消求解").size(11.5).color(egui::Color32::WHITE))
+                                            .fill(pal.error),
+                                    )
+                                    .clicked()
+                                {
+                                    self.action_cancel_solve();
+                                }
+                            });
+                        }
                         ui.add_space(2.0);
-                        let plot_h = (avail.y - 42.0).max(80.0);
+                        let plot_h = (avail.y - 42.0 - extra_h).max(80.0);
                         if conv_points.is_empty() {
                             let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), plot_h), Sense::hover());
                             ui.painter().rect_filled(r, egui::CornerRadius::same(8), pal.panel_alt);

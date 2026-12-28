@@ -1534,7 +1534,7 @@ fn eval_derived_surface_flux(
         let Some((centroid, _vol, grad_u)) = tet_grad_vol_centroid(mesh, values, mesh.tets[ti]) else {
             continue;
         };
-        match tet_diffusivity(case, ctx.parsed_materials, params, ti, centroid) {
+        match tet_diffusivity(ctx.project, case, ctx.parsed_materials, params, ti, centroid) {
             Ok(coeff) => {
                 flux_sum += -coeff * grad_u.dot(outward) * area;
                 area_sum += area;
@@ -1789,6 +1789,7 @@ fn tet_grad_vol_centroid(
 }
 
 fn tet_diffusivity(
+    project: &Project,
     case: &CaseSolution,
     parsed_materials: &[Result<(String, expr::Expr), String>],
     params: &HashMap<String, f64>,
@@ -1803,7 +1804,25 @@ fn tet_diffusivity(
         .map(|f| f.material)
         .or_else(|| mesh.domains.get(dom).map(|d| d.material))
         .unwrap_or(0);
-    eval_material_diffusivity_at(parsed_materials, case.physics, mat_idx, params, centroid)
+    let mut k = eval_material_diffusivity_at(parsed_materials, case.physics, mat_idx, params, centroid)?;
+    if case.physics.uses_heat() {
+        if let Some(mat) = project.materials.get(mat_idx) {
+            if !mat.k_temp_coeff.trim().is_empty() {
+                if let Ok(ak) = expr::eval(&mat.k_temp_coeff, params) {
+                    if ak.abs() > 0.0 && case.result.values.len() == mesh.nodes.len() {
+                        let t_ref = expr::eval(&mat.ref_temp, params).unwrap_or(293.15);
+                        let t = mesh.tets[ti];
+                        let te = 0.25 * (case.result.values[t[0] as usize]
+                            + case.result.values[t[1] as usize]
+                            + case.result.values[t[2] as usize]
+                            + case.result.values[t[3] as usize]);
+                        k = crate::model::MaterialDef::eval_k(k, ak, te, t_ref);
+                    }
+                }
+            }
+        }
+    }
+    Ok(k)
 }
 
 fn derived_quantity_meta(physics: PhysicsKind, needs_flux: bool) -> (&'static str, &'static str) {
@@ -1868,7 +1887,7 @@ fn compute_gradient_or_flux_nodal(
             continue;
         };
         let mag = if needs_flux {
-            let coeff = tet_diffusivity(case, &parsed_materials, params, ti, centroid)?;
+            let coeff = tet_diffusivity(project, case, &parsed_materials, params, ti, centroid)?;
             (coeff * grad_u).length()
         } else {
             grad_u.length()
@@ -2033,7 +2052,7 @@ pub fn build_vector_arrows(
         let Some((centroid, _vol, grad_u)) = tet_grad_vol_centroid(mesh, values, tet) else {
             continue;
         };
-        let coeff = tet_diffusivity(case, &parsed_materials, params, ti, centroid)?;
+        let coeff = tet_diffusivity(project, case, &parsed_materials, params, ti, centroid)?;
         let flux = -coeff * grad_u;
         let mag = flux.length();
         if !mag.is_finite() || mag <= 1e-30 {
@@ -2514,7 +2533,7 @@ pub fn compute_nodal_vector_field(
         let Some((centroid, vol, grad_u)) = tet_grad_vol_centroid(mesh, values, tet) else {
             continue;
         };
-        let coeff = tet_diffusivity(case, &parsed_materials, params, ti, centroid)?;
+        let coeff = tet_diffusivity(project, case, &parsed_materials, params, ti, centroid)?;
         let flux = -coeff * grad_u;
         if !flux.is_finite() {
             continue;

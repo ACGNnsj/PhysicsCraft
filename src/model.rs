@@ -353,6 +353,12 @@ pub struct IdentityPair {
     /// Stable key identifying the contacting domain pair (e.g. "0|1") so user overrides survive rebuilds.
     #[serde(default)]
     pub key: String,
+    /// Optional finite thermal contact conductance h_c [W/(m^2*K)]. Empty/0 = ideal continuity penalty.
+    #[serde(default)]
+    pub thermal_conductance: String,
+    /// Optional mechanical normal penalty contact stiffness k_n [N/m^3]. Empty/0 = bonded 3D continuity.
+    #[serde(default)]
+    pub contact_stiffness: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -463,8 +469,28 @@ pub struct MaterialDef {
     /// Dynamic viscosity μ [Pa·s] for laminar flow / conjugate heat transfer.
     #[serde(default = "default_viscosity")]
     pub mu: String,
+    /// Linear temperature coefficient for thermal conductivity α_k [1/K]: k(T) = k0 * (1 + α_k*(T - T_ref)).
+    #[serde(default)]
+    pub k_temp_coeff: String,
+    /// Linear resistivity temperature coefficient α_σ [1/K]: σ(T) = σ0 / (1 + α_σ*(T - T_ref)).
+    #[serde(default)]
+    pub sigma_temp_coeff: String,
+    /// Exponential temperature coefficient for viscosity β_μ [1/K]: μ(T) = μ0 * exp(-β_μ*(T - T_ref)).
+    #[serde(default)]
+    pub mu_temp_coeff: String,
+    /// Reference temperature T_ref [K] for temperature-dependent properties.
+    #[serde(default = "default_ref_temp")]
+    pub ref_temp: String,
     #[serde(default)]
     pub note: String,
+}
+
+fn default_ref_temp() -> String {
+    "293.15".to_owned()
+}
+
+fn default_feature_angle_deg() -> f64 {
+    35.0
 }
 
 impl MaterialDef {
@@ -488,8 +514,44 @@ impl MaterialDef {
             poisson_ratio: default_poisson_ratio(),
             thermal_expansion: default_thermal_expansion(),
             mu: default_viscosity(),
+            k_temp_coeff: String::new(),
+            sigma_temp_coeff: String::new(),
+            mu_temp_coeff: String::new(),
+            ref_temp: default_ref_temp(),
             note: note.to_owned(),
         }
+    }
+
+    pub fn with_temp_coeffs(
+        mut self,
+        k_alpha: &str,
+        sigma_alpha: &str,
+        mu_beta: &str,
+        ref_temp: &str,
+    ) -> Self {
+        self.k_temp_coeff = k_alpha.to_owned();
+        self.sigma_temp_coeff = sigma_alpha.to_owned();
+        self.mu_temp_coeff = mu_beta.to_owned();
+        self.ref_temp = ref_temp.to_owned();
+        self
+    }
+
+    /// Evaluate temperature-dependent thermal conductivity k(T) [W/(m*K)].
+    pub fn eval_k(k0: f64, alpha_k: f64, temp: f64, t_ref: f64) -> f64 {
+        let factor = (1.0 + alpha_k * (temp - t_ref)).clamp(0.05, 20.0);
+        (k0 * factor).max(1e-9)
+    }
+
+    /// Evaluate temperature-dependent electrical conductivity σ(T) [S/m].
+    pub fn eval_sigma(sigma0: f64, alpha_sigma: f64, temp: f64, t_ref: f64) -> f64 {
+        let denom = (1.0 + alpha_sigma * (temp - t_ref)).clamp(0.05, 50.0);
+        (sigma0 / denom).max(1e-18)
+    }
+
+    /// Evaluate temperature-dependent dynamic viscosity μ(T) [Pa*s].
+    pub fn eval_mu(mu0: f64, beta_mu: f64, temp: f64, t_ref: f64) -> f64 {
+        let exponent = (-beta_mu * (temp - t_ref)).clamp(-3.0, 3.0);
+        (mu0 * exponent.exp()).max(1e-9)
     }
 
     pub fn with_elasticity(mut self, youngs_modulus: &str, poisson_ratio: &str) -> Self {
@@ -1016,6 +1078,12 @@ pub struct MeshSettings {
     /// Per-domain local mesh size multipliers `(domain_index, factor)` (`< 1.0` refines).
     #[serde(default)]
     pub domain_size_factors: Vec<(usize, f64)>,
+    /// Optional path to an imported external mesh (.msh or .stl). Empty = built-in geometry mesher.
+    #[serde(default)]
+    pub imported_mesh_path: String,
+    /// Feature angle threshold [deg] used to auto-group boundary faces on imported meshes.
+    #[serde(default = "default_feature_angle_deg")]
+    pub feature_angle_deg: f64,
 }
 
 impl MeshSettings {
@@ -2383,7 +2451,7 @@ impl Project {
                 },
                 fluid: FluidPhysics::default(),
             },
-            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1, domain_size_factors: Vec::new() },
+            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1, domain_size_factors: Vec::new(), imported_mesh_path: String::new(), feature_angle_deg: default_feature_angle_deg() },
             study: StudyConfig {
                 kind: StudyKind::Stationary,
                 sweep_parameter: "h_conv".into(),
@@ -2518,7 +2586,7 @@ impl Project {
                 },
                 fluid: FluidPhysics::default(),
             },
-            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1, domain_size_factors: Vec::new() },
+            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1, domain_size_factors: Vec::new(), imported_mesh_path: String::new(), feature_angle_deg: default_feature_angle_deg() },
             study: StudyConfig {
                 kind: StudyKind::Stationary,
                 sweep_parameter: "h_conv".into(),
@@ -2844,6 +2912,8 @@ impl Project {
                     if !old.name.trim().is_empty() {
                         p.name = old.name.clone();
                     }
+                    p.thermal_conductance = old.thermal_conductance.clone();
+                    p.contact_stiffness = old.contact_stiffness.clone();
                 }
                 p
             })
@@ -2860,18 +2930,20 @@ impl Project {
         mesh_pairs
             .iter()
             .filter_map(|mp| {
-                let enabled = self
-                    .identity_pairs
-                    .iter()
-                    .find(|pp| {
-                        (!pp.key.is_empty() && pp.key == mp.key)
-                            || (pp.domain_a == mp.domain_a && pp.domain_b == mp.domain_b)
-                    })
+                let matched = self.identity_pairs.iter().find(|pp| {
+                    (!pp.key.is_empty() && pp.key == mp.key)
+                        || (pp.domain_a == mp.domain_a && pp.domain_b == mp.domain_b)
+                });
+                let enabled = matched
                     .map(|pp| pp.enabled)
                     .unwrap_or(default_en && mp.enabled);
                 if enabled && !mp.source_boundaries.is_empty() && !mp.destination_boundaries.is_empty() {
                     let mut p = mp.clone();
                     p.enabled = true;
+                    if let Some(pp) = matched {
+                        p.thermal_conductance = pp.thermal_conductance.clone();
+                        p.contact_stiffness = pp.contact_stiffness.clone();
+                    }
                     Some(p)
                 } else {
                     None

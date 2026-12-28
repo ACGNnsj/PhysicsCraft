@@ -403,6 +403,41 @@ pub fn write_elmer_case_with_options(
     if mesh.nodes.is_empty() || mesh.tets.is_empty() {
         return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
     }
+    for dom in &mesh.domains {
+        if let Some(mat) = project.materials.get(dom.material) {
+            let has_ak = project.physics.kind.uses_heat()
+                && !mat.k_temp_coeff.trim().is_empty()
+                && crate::expr::eval(&mat.k_temp_coeff, params).map(|v| v.abs() > 0.0).unwrap_or(true);
+            let has_as = matches!(
+                project.physics.kind,
+                PhysicsKind::JouleHeating | PhysicsKind::ElectroThermalStress
+            ) && !mat.sigma_temp_coeff.trim().is_empty()
+                && crate::expr::eval(&mat.sigma_temp_coeff, params).map(|v| v.abs() > 0.0).unwrap_or(true);
+            let has_bmu = project.physics.kind == PhysicsKind::ConjugateHeatTransfer
+                && !mat.mu_temp_coeff.trim().is_empty()
+                && crate::expr::eval(&mat.mu_temp_coeff, params).map(|v| v.abs() > 0.0).unwrap_or(true);
+            if has_ak || has_as || has_bmu {
+                return Err(format!(
+                    "Elmer SIF 导出暂不支持材料 '{}' 的温度相关非线性物性（α_k/α_σ/β_μ），请改用内置求解器或清空温度系数",
+                    mat.name
+                ));
+            }
+        }
+    }
+    for pair in project.active_identity_pairs(&mesh.identity_pairs) {
+        if project.physics.kind.uses_heat() && !pair.thermal_conductance.trim().is_empty() {
+            return Err(format!(
+                "Elmer SIF 导出暂不支持一致对 '{}' 的有限热接触导率 hc（当前仅导出理想连续 Mortar BC），请改用内置求解器",
+                pair.name
+            ));
+        }
+        if project.physics.kind.is_structural() && !pair.contact_stiffness.trim().is_empty() {
+            return Err(format!(
+                "Elmer SIF 导出暂不支持一致对 '{}' 的法向罚接触刚度 kn（当前仅导出绑定连续 Mortar BC），请改用内置求解器",
+                pair.name
+            ));
+        }
+    }
     let mortar_plan = plan_elmer_mortar(project, mesh, resolved)?;
     let sif = build_sif_with_plan(project, params, mesh, &mortar_plan, options, resolved)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("无法创建导出目录: {e}"))?;
