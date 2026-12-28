@@ -2,7 +2,7 @@
 //! STL/OBJ import.
 
 use crate::expr;
-use crate::model::{GeometryKind, Project};
+use crate::model::{BooleanOp, GeometryFeature, GeometryKind, Project};
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -89,6 +89,12 @@ pub enum Shape {
     Sphere { radius: f64 },
     /// World-space triangles (position offset already applied).
     Imported { triangles: Vec<[[f32; 3]; 3]> },
+    /// Constructive solid geometry (CSG) boolean combination of two resolved features.
+    Boolean {
+        op: BooleanOp,
+        a: Box<ResolvedFeature>,
+        b: Box<ResolvedFeature>,
+    },
 }
 
 impl Shape {
@@ -98,6 +104,7 @@ impl Shape {
             Shape::Cylinder { .. } => "圆柱体",
             Shape::Sphere { .. } => "球体",
             Shape::Imported { .. } => "导入网格",
+            Shape::Boolean { op, .. } => op.label(),
         }
     }
 }
@@ -279,6 +286,9 @@ pub fn boundary_name(shape: &Shape, domain: usize, bin: usize) -> String {
         Shape::Imported { .. } => {
             ["外表面 -X 区", "外表面 +X 区", "外表面 -Y 区", "外表面 +Y 区", "外表面 -Z 区", "外表面 +Z 区"][bin.min(5)]
         }
+        Shape::Boolean { .. } => {
+            ["布尔表面 -X 区", "布尔表面 +X 区", "布尔表面 -Y 区", "布尔表面 +Y 区", "布尔表面 -Z 区", "布尔表面 +Z 区"][bin.min(5)]
+        }
     };
     format!("域{} · {}", domain + 1, local)
 }
@@ -291,6 +301,124 @@ fn eval_geom(expr_text: &str, params: &HashMap<String, f64>, what: &str) -> Resu
     expr::eval(expr_text, params).map_err(|e| format!("{what} '{}': {e}", expr_text.trim()))
 }
 
+fn resolve_single_feature(
+    feat: &GeometryFeature,
+    idx: usize,
+    offset: DVec3,
+    params: &HashMap<String, f64>,
+    material_count: usize,
+) -> Result<ResolvedFeature, String> {
+    let label = if feat.name.trim().is_empty() {
+        format!("图元 {}", idx + 1)
+    } else {
+        feat.name.trim().to_owned()
+    };
+    let pos = [
+        eval_geom(&feat.position[0], params, "位置 X").map_err(|e| format!("[{label}] {e}"))?,
+        eval_geom(&feat.position[1], params, "位置 Y").map_err(|e| format!("[{label}] {e}"))?,
+        eval_geom(&feat.position[2], params, "位置 Z").map_err(|e| format!("[{label}] {e}"))?,
+    ];
+    let center = DVec3::new(pos[0], pos[1], pos[2]) + offset;
+    let (shape, bbox) = match &feat.kind {
+        GeometryKind::Box { width, depth, height } => {
+            let w = eval_geom(width, params, "长度 width").map_err(|e| format!("[{label}] {e}"))?;
+            let d = eval_geom(depth, params, "宽度 depth").map_err(|e| format!("[{label}] {e}"))?;
+            let h = eval_geom(height, params, "高度 height").map_err(|e| format!("[{label}] {e}"))?;
+            if w <= 0.0 || d <= 0.0 || h <= 0.0 {
+                return Err(format!("[{label}] 长方体尺寸必须为正数（当前 {w:.4} × {d:.4} × {h:.4}）"));
+            }
+            let half = DVec3::new(w * 0.5, d * 0.5, h * 0.5);
+            (
+                Shape::Box { half },
+                Bounds::from_min_max(center - half, center + half),
+            )
+        }
+        GeometryKind::Cylinder { radius, height } => {
+            let r = eval_geom(radius, params, "半径 radius").map_err(|e| format!("[{label}] {e}"))?;
+            let h = eval_geom(height, params, "高度 height").map_err(|e| format!("[{label}] {e}"))?;
+            if r <= 0.0 || h <= 0.0 {
+                return Err(format!("[{label}] 圆柱体半径和高度必须为正数"));
+            }
+            let half_height = h * 0.5;
+            let ext = DVec3::new(r, r, half_height);
+            (
+                Shape::Cylinder { radius: r, half_height },
+                Bounds::from_min_max(center - ext, center + ext),
+            )
+        }
+        GeometryKind::Sphere { radius } => {
+            let r = eval_geom(radius, params, "半径 radius").map_err(|e| format!("[{label}] {e}"))?;
+            if r <= 0.0 {
+                return Err(format!("[{label}] 球体半径必须为正数"));
+            }
+            let ext = DVec3::splat(r);
+            (
+                Shape::Sphere { radius: r },
+                Bounds::from_min_max(center - ext, center + ext),
+            )
+        }
+        GeometryKind::Imported { triangles, .. } => {
+            if triangles.is_empty() {
+                return Err(format!("[{label}] 导入的网格不包含任何三角形"));
+            }
+            let mut bbox = Bounds::empty();
+            let mut world = Vec::with_capacity(triangles.len());
+            for tri in triangles {
+                let mut t = [[0.0f32; 3]; 3];
+                for k in 0..3 {
+                    let p = DVec3::new(tri[k][0] as f64, tri[k][1] as f64, tri[k][2] as f64) + center;
+                    t[k] = [p.x as f32, p.y as f32, p.z as f32];
+                    bbox.union_point(p);
+                }
+                world.push(t);
+            }
+            (Shape::Imported { triangles: world }, bbox)
+        }
+        GeometryKind::Boolean { op, a, b } => {
+            let ra = resolve_single_feature(a, idx, center, params, material_count)?;
+            let rb = resolve_single_feature(b, idx, center, params, material_count)?;
+            let bbox = match op {
+                BooleanOp::Union => {
+                    let mut u = ra.bbox;
+                    u.union(&rb.bbox);
+                    u
+                }
+                BooleanOp::Difference => ra.bbox,
+                BooleanOp::Intersection => {
+                    let min = ra.bbox.min.max(rb.bbox.min);
+                    let max = ra.bbox.max.min(rb.bbox.max);
+                    if min.x >= max.x || min.y >= max.y || min.z >= max.z {
+                        return Err(format!("[{label}] 交集为空：两个几何体包围盒不相交"));
+                    }
+                    Bounds::from_min_max(min, max)
+                }
+            };
+            (
+                Shape::Boolean {
+                    op: *op,
+                    a: Box::new(ra),
+                    b: Box::new(rb),
+                },
+                bbox,
+            )
+        }
+    };
+    let material = if material_count == 0 {
+        0
+    } else {
+        feat.material.min(material_count - 1)
+    };
+    Ok(ResolvedFeature {
+        index: idx,
+        name: label,
+        center,
+        shape,
+        material,
+        color: DOMAIN_COLORS[idx % DOMAIN_COLORS.len()],
+        bbox,
+    })
+}
+
 /// Evaluate and validate all geometry features against the current parameters.
 pub fn resolve_features(
     project: &Project,
@@ -301,89 +429,40 @@ pub fn resolve_features(
     }
     let mut out = Vec::with_capacity(project.geometry.len());
     for (idx, feat) in project.geometry.iter().enumerate() {
-        let label = if feat.name.trim().is_empty() {
-            format!("图元 {}", idx + 1)
-        } else {
-            feat.name.trim().to_owned()
-        };
-        let pos = [
-            eval_geom(&feat.position[0], params, "位置 X").map_err(|e| format!("[{label}] {e}"))?,
-            eval_geom(&feat.position[1], params, "位置 Y").map_err(|e| format!("[{label}] {e}"))?,
-            eval_geom(&feat.position[2], params, "位置 Z").map_err(|e| format!("[{label}] {e}"))?,
-        ];
-        let center = DVec3::new(pos[0], pos[1], pos[2]);
-        let (shape, bbox) = match &feat.kind {
-            GeometryKind::Box { width, depth, height } => {
-                let w = eval_geom(width, params, "长度 width").map_err(|e| format!("[{label}] {e}"))?;
-                let d = eval_geom(depth, params, "宽度 depth").map_err(|e| format!("[{label}] {e}"))?;
-                let h = eval_geom(height, params, "高度 height").map_err(|e| format!("[{label}] {e}"))?;
-                if w <= 0.0 || d <= 0.0 || h <= 0.0 {
-                    return Err(format!("[{label}] 长方体尺寸必须为正数（当前 {w:.4} × {d:.4} × {h:.4}）"));
-                }
-                let half = DVec3::new(w * 0.5, d * 0.5, h * 0.5);
-                (
-                    Shape::Box { half },
-                    Bounds::from_min_max(center - half, center + half),
-                )
-            }
-            GeometryKind::Cylinder { radius, height } => {
-                let r = eval_geom(radius, params, "半径 radius").map_err(|e| format!("[{label}] {e}"))?;
-                let h = eval_geom(height, params, "高度 height").map_err(|e| format!("[{label}] {e}"))?;
-                if r <= 0.0 || h <= 0.0 {
-                    return Err(format!("[{label}] 圆柱体半径和高度必须为正数"));
-                }
-                let half_height = h * 0.5;
-                let ext = DVec3::new(r, r, half_height);
-                (
-                    Shape::Cylinder { radius: r, half_height },
-                    Bounds::from_min_max(center - ext, center + ext),
-                )
-            }
-            GeometryKind::Sphere { radius } => {
-                let r = eval_geom(radius, params, "半径 radius").map_err(|e| format!("[{label}] {e}"))?;
-                if r <= 0.0 {
-                    return Err(format!("[{label}] 球体半径必须为正数"));
-                }
-                let ext = DVec3::splat(r);
-                (
-                    Shape::Sphere { radius: r },
-                    Bounds::from_min_max(center - ext, center + ext),
-                )
-            }
-            GeometryKind::Imported { triangles, .. } => {
-                if triangles.is_empty() {
-                    return Err(format!("[{label}] 导入的网格不包含任何三角形"));
-                }
-                let mut bbox = Bounds::empty();
-                let mut world = Vec::with_capacity(triangles.len());
-                for tri in triangles {
-                    let mut t = [[0.0f32; 3]; 3];
-                    for k in 0..3 {
-                        let p = DVec3::new(tri[k][0] as f64, tri[k][1] as f64, tri[k][2] as f64) + center;
-                        t[k] = [p.x as f32, p.y as f32, p.z as f32];
-                        bbox.union_point(p);
-                    }
-                    world.push(t);
-                }
-                (Shape::Imported { triangles: world }, bbox)
-            }
-        };
-        let material = if project.materials.is_empty() {
-            0
-        } else {
-            feat.material.min(project.materials.len() - 1)
-        };
-        out.push(ResolvedFeature {
-            index: idx,
-            name: label,
-            center,
-            shape,
-            material,
-            color: DOMAIN_COLORS[idx % DOMAIN_COLORS.len()],
-            bbox,
-        });
+        out.push(resolve_single_feature(feat, idx, DVec3::ZERO, params, project.materials.len())?);
     }
     Ok(out)
+}
+
+/// Exact/CSG point-membership predicate for any resolved feature.
+pub fn shape_contains_point(feat: &ResolvedFeature, p: DVec3) -> bool {
+    const EPS: f64 = 1e-12;
+    if p.x < feat.bbox.min.x - EPS
+        || p.x > feat.bbox.max.x + EPS
+        || p.y < feat.bbox.min.y - EPS
+        || p.y > feat.bbox.max.y + EPS
+        || p.z < feat.bbox.min.z - EPS
+        || p.z > feat.bbox.max.z + EPS
+    {
+        return false;
+    }
+    match &feat.shape {
+        Shape::Box { half } => {
+            let d = (p - feat.center).abs();
+            d.x <= half.x + EPS && d.y <= half.y + EPS && d.z <= half.z + EPS
+        }
+        Shape::Cylinder { radius, half_height } => {
+            let d = p - feat.center;
+            (d.x * d.x + d.y * d.y) <= (radius + EPS) * (radius + EPS) && d.z.abs() <= half_height + EPS
+        }
+        Shape::Sphere { radius } => (p - feat.center).length_squared() <= (radius + EPS) * (radius + EPS),
+        Shape::Imported { triangles } => point_in_closed_mesh(p, triangles),
+        Shape::Boolean { op, a, b } => match op {
+            BooleanOp::Union => shape_contains_point(a, p) || shape_contains_point(b, p),
+            BooleanOp::Difference => shape_contains_point(a, p) && !shape_contains_point(b, p),
+            BooleanOp::Intersection => shape_contains_point(a, p) && shape_contains_point(b, p),
+        },
+    }
 }
 
 pub fn features_bbox(features: &[ResolvedFeature]) -> Bounds {
@@ -394,42 +473,52 @@ pub fn features_bbox(features: &[ResolvedFeature]) -> Bounds {
     b
 }
 
-/// A quick signature used to detect whether geometry changed after a parameter edit.
-pub fn geometry_signature(features: &[ResolvedFeature]) -> Vec<u64> {
-    let mut sig = Vec::new();
-    for f in features {
-        let c = f.center;
-        sig.push(c.x.to_bits());
-        sig.push(c.y.to_bits());
-        sig.push(c.z.to_bits());
-        match &f.shape {
-            Shape::Box { half } => {
-                sig.push(1);
-                sig.push(half.x.to_bits());
-                sig.push(half.y.to_bits());
-                sig.push(half.z.to_bits());
-            }
-            Shape::Cylinder { radius, half_height } => {
-                sig.push(2);
-                sig.push(radius.to_bits());
-                sig.push(half_height.to_bits());
-            }
-            Shape::Sphere { radius } => {
-                sig.push(3);
-                sig.push(radius.to_bits());
-            }
-            Shape::Imported { triangles } => {
-                sig.push(4);
-                sig.push(triangles.len() as u64);
-                for t in triangles {
-                    for p in t {
-                        for v in p {
-                            sig.push(v.to_bits() as u64);
-                        }
+fn push_feature_signature(sig: &mut Vec<u64>, f: &ResolvedFeature) {
+    let c = f.center;
+    sig.push(c.x.to_bits());
+    sig.push(c.y.to_bits());
+    sig.push(c.z.to_bits());
+    match &f.shape {
+        Shape::Box { half } => {
+            sig.push(1);
+            sig.push(half.x.to_bits());
+            sig.push(half.y.to_bits());
+            sig.push(half.z.to_bits());
+        }
+        Shape::Cylinder { radius, half_height } => {
+            sig.push(2);
+            sig.push(radius.to_bits());
+            sig.push(half_height.to_bits());
+        }
+        Shape::Sphere { radius } => {
+            sig.push(3);
+            sig.push(radius.to_bits());
+        }
+        Shape::Imported { triangles } => {
+            sig.push(4);
+            sig.push(triangles.len() as u64);
+            for t in triangles {
+                for p in t {
+                    for v in p {
+                        sig.push(v.to_bits() as u64);
                     }
                 }
             }
         }
+        Shape::Boolean { op, a, b } => {
+            sig.push(5);
+            sig.push(*op as u64);
+            push_feature_signature(sig, a);
+            push_feature_signature(sig, b);
+        }
+    }
+}
+
+/// A quick signature used to detect whether geometry changed after a parameter edit.
+pub fn geometry_signature(features: &[ResolvedFeature]) -> Vec<u64> {
+    let mut sig = Vec::new();
+    for f in features {
+        push_feature_signature(&mut sig, f);
     }
     sig
 }
@@ -464,6 +553,7 @@ pub fn build_preview(features: &[ResolvedFeature]) -> PreviewScene {
             }
             Shape::Sphere { radius } => preview_sphere(feat, *radius, &mut tris, &mut wire),
             Shape::Imported { triangles } => preview_imported(feat, triangles, &mut tris, &mut wire),
+            Shape::Boolean { .. } => preview_boolean(feat, &mut tris, &mut wire),
         }
     }
     let bbox = features_bbox(features);
@@ -818,6 +908,107 @@ fn parse_obj(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>, String> {
 }
 
 /// Point inside a closed triangle mesh using +X ray parity.
+fn preview_boolean(
+    feat: &ResolvedFeature,
+    tris: &mut Vec<SurfaceTri>,
+    wire: &mut Vec<([f32; 3], [f32; 3])>,
+) {
+    let bbox = feat.bbox;
+    let ext = bbox.extents();
+    let max_ext = ext.max_element();
+    if !max_ext.is_finite() || max_ext <= 1e-12 {
+        return;
+    }
+    let h = max_ext / 18.0;
+    let mut nx = ((ext.x / h).ceil() as usize).clamp(4, 24);
+    let mut ny = ((ext.y / h).ceil() as usize).clamp(4, 24);
+    let mut nz = ((ext.z / h).ceil() as usize).clamp(4, 24);
+    while nx * ny * nz > 4096 {
+        if nx >= ny && nx >= nz && nx > 4 {
+            nx -= 1;
+        } else if ny >= nz && ny > 4 {
+            ny -= 1;
+        } else if nz > 4 {
+            nz -= 1;
+        } else {
+            break;
+        }
+    }
+    let cell = DVec3::new(ext.x / nx as f64, ext.y / ny as f64, ext.z / nz as f64);
+    let mut active = vec![false; nx * ny * nz];
+    let idx = |i: usize, j: usize, k: usize| (k * ny + j) * nx + i;
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = bbox.min
+                    + DVec3::new((i as f64 + 0.5) * cell.x, (j as f64 + 0.5) * cell.y, (k as f64 + 0.5) * cell.z);
+                if shape_contains_point(feat, c) {
+                    active[idx(i, j, k)] = true;
+                }
+            }
+        }
+    }
+    let pt = |i: usize, j: usize, k: usize| -> [f32; 3] {
+        let p = bbox.min + DVec3::new(cell.x * i as f64, cell.y * j as f64, cell.z * k as f64);
+        [p.x as f32, p.y as f32, p.z as f32]
+    };
+    let dirs: [(i32, i32, i32); 6] = [(-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)];
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                if !active[idx(i, j, k)] {
+                    continue;
+                }
+                for (bin, (di, dj, dk)) in dirs.iter().enumerate() {
+                    let ni = i as i32 + di;
+                    let nj = j as i32 + dj;
+                    let nk = k as i32 + dk;
+                    if ni >= 0
+                        && nj >= 0
+                        && nk >= 0
+                        && (ni as usize) < nx
+                        && (nj as usize) < ny
+                        && (nk as usize) < nz
+                        && active[idx(ni as usize, nj as usize, nk as usize)]
+                    {
+                        continue;
+                    }
+                    let (q0, q1, q2, q3) = match bin {
+                        0 => (pt(i, j, k), pt(i, j + 1, k), pt(i, j + 1, k + 1), pt(i, j, k + 1)),
+                        1 => (pt(i + 1, j, k), pt(i + 1, j, k + 1), pt(i + 1, j + 1, k + 1), pt(i + 1, j + 1, k)),
+                        2 => (pt(i, j, k), pt(i, j, k + 1), pt(i + 1, j, k + 1), pt(i + 1, j, k)),
+                        3 => (pt(i, j + 1, k), pt(i + 1, j + 1, k), pt(i + 1, j + 1, k + 1), pt(i, j + 1, k + 1)),
+                        4 => (pt(i, j, k), pt(i + 1, j, k), pt(i + 1, j + 1, k), pt(i, j + 1, k)),
+                        _ => (pt(i, j, k + 1), pt(i, j + 1, k + 1), pt(i + 1, j + 1, k + 1), pt(i + 1, j, k + 1)),
+                    };
+                    let n = bin_normal(bin);
+                    let nf = [n.x as f32, n.y as f32, n.z as f32];
+                    let bid = boundary_id(feat.index, bin);
+                    push_tri(tris, [q0, q1, q2], [nf; 3], bid, feat.index, feat.color);
+                    push_tri(tris, [q0, q2, q3], [nf; 3], bid, feat.index, feat.color);
+                }
+            }
+        }
+    }
+    let c = [
+        [bbox.min.x as f32, bbox.min.y as f32, bbox.min.z as f32],
+        [bbox.max.x as f32, bbox.min.y as f32, bbox.min.z as f32],
+        [bbox.min.x as f32, bbox.max.y as f32, bbox.min.z as f32],
+        [bbox.max.x as f32, bbox.max.y as f32, bbox.min.z as f32],
+        [bbox.min.x as f32, bbox.min.y as f32, bbox.max.z as f32],
+        [bbox.max.x as f32, bbox.min.y as f32, bbox.max.z as f32],
+        [bbox.min.x as f32, bbox.max.y as f32, bbox.max.z as f32],
+        [bbox.max.x as f32, bbox.max.y as f32, bbox.max.z as f32],
+    ];
+    for (a, b) in [
+        (0, 1), (2, 3), (4, 5), (6, 7),
+        (0, 2), (1, 3), (4, 6), (5, 7),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ] {
+        wire.push((c[a], c[b]));
+    }
+}
+
 pub fn point_in_closed_mesh(p: DVec3, triangles: &[[[f32; 3]; 3]]) -> bool {
     let mut crossings = 0usize;
     // Tiny offsets avoid exact edge/vertex hits for axis-aligned meshes.

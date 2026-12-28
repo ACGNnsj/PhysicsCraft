@@ -385,6 +385,14 @@ pub struct WorkbenchApp {
     pub mirror_axis: usize,
     pub show_scale: bool,
     pub scale_factor: String,
+    pub show_boolean: bool,
+    pub boolean_op: crate::model::BooleanOp,
+    pub boolean_a: usize,
+    pub boolean_b: usize,
+    pub boolean_keep_inputs: bool,
+    pub show_combine: bool,
+    pub combine_selected: Vec<bool>,
+    pub combine_keep_inputs: bool,
     pub math_cache: MathCache,
     pub show_box_selection: bool,
     pub sel_name: String,
@@ -485,6 +493,14 @@ impl WorkbenchApp {
             mirror_axis: 0,
             show_scale: false,
             scale_factor: "0.5".into(),
+            show_boolean: false,
+            boolean_op: crate::model::BooleanOp::Union,
+            boolean_a: 0,
+            boolean_b: 1,
+            boolean_keep_inputs: false,
+            show_combine: false,
+            combine_selected: Vec::new(),
+            combine_keep_inputs: false,
             math_cache: MathCache::default(),
             show_box_selection: false,
             sel_name: "sel1".into(),
@@ -1830,8 +1846,8 @@ impl WorkbenchApp {
             GeometryKind::Sphere { radius } => {
                 *radius = format!("({radius})*({f})");
             }
-            GeometryKind::Imported { .. } => {
-                self.push_log(LogLevel::Warn, "缩放: 目前只支持长方体、圆柱体与球体（导入网格暂不支持缩放）。".to_owned());
+            GeometryKind::Imported { .. } | GeometryKind::Boolean { .. } => {
+                self.push_log(LogLevel::Warn, "缩放: 目前只支持长方体、圆柱体与球体（导入网格与布尔复合体暂不支持直接缩放）。".to_owned());
                 return;
             }
         }
@@ -2473,6 +2489,8 @@ impl eframe::App for WorkbenchApp {
         self.ui_split_window(&ctx);
         self.ui_mirror_window(&ctx);
         self.ui_scale_window(&ctx);
+        self.ui_boolean_window(&ctx);
+        self.ui_combine_window(&ctx);
         self.ui_box_selection_window(&ctx);
         self.ui_export_window(&ctx);
 
@@ -2484,6 +2502,241 @@ impl eframe::App for WorkbenchApp {
 }
 
 impl WorkbenchApp {
+    pub(super) fn action_set_finalization(&mut self, mode: crate::model::GeometryFinalization) {
+        if self.project.geometry_finalization != mode {
+            self.project.geometry_finalization = mode;
+            if self.mesh.is_some() {
+                self.mesh_stale = true;
+            }
+            self.invalidate_results();
+            self.push_log(
+                LogLevel::Info,
+                format!("几何完成方式已切换为“{}”：{}。请重新生成网格以生效。", mode.label(), mode.short_desc()),
+            );
+        }
+    }
+
+    fn action_apply_boolean(&mut self) {
+        let n = self.project.geometry.len();
+        let a = self.boolean_a;
+        let b = self.boolean_b;
+        if a >= n || b >= n || a == b {
+            self.push_log(LogLevel::Warn, "布尔运算: 请选择两个不同的几何对象。".to_owned());
+            return;
+        }
+        let op = self.boolean_op;
+        let fa = self.project.geometry[a].clone();
+        let fb = self.project.geometry[b].clone();
+        let composite = GeometryFeature {
+            name: format!("{} {} {}", fa.name, op.symbol(), fb.name),
+            material: fa.material,
+            kind: GeometryKind::Boolean {
+                op,
+                a: Box::new(fa),
+                b: Box::new(fb),
+            },
+            position: ["0".to_owned(), "0".to_owned(), "0".to_owned()],
+        };
+        if !self.boolean_keep_inputs {
+            let hi = a.max(b);
+            let lo = a.min(b);
+            self.project.remove_domain(hi);
+            self.project.remove_domain(lo);
+        }
+        let idx = self.project.geometry.len();
+        let name = composite.name.clone();
+        self.project.geometry.push(composite);
+        self.project.add_domain_defaults(idx);
+        self.selected_domain = Some(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Info, format!("布尔{}: 已生成复合几何体“{name}”。", op.label()));
+    }
+
+    fn action_apply_combine(&mut self) {
+        let n = self.project.geometry.len();
+        let mut indices: Vec<usize> = self
+            .combine_selected
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &sel)| (sel && i < n).then_some(i))
+            .collect();
+        if indices.len() < 2 {
+            self.push_log(LogLevel::Warn, "组合: 请至少勾选 2 个几何对象。".to_owned());
+            return;
+        }
+        let first = self.project.geometry[indices[0]].clone();
+        let material = first.material;
+        let count = indices.len();
+        let mut acc = first;
+        for &idx in &indices[1..] {
+            let rhs = self.project.geometry[idx].clone();
+            acc = GeometryFeature {
+                name: format!("{} ∪ {}", acc.name, rhs.name),
+                material,
+                kind: GeometryKind::Boolean {
+                    op: crate::model::BooleanOp::Union,
+                    a: Box::new(acc),
+                    b: Box::new(rhs),
+                },
+                position: ["0".to_owned(), "0".to_owned(), "0".to_owned()],
+            };
+        }
+        acc.name = format!("组合 ({count} 个对象)");
+        if !self.combine_keep_inputs {
+            indices.sort_unstable();
+            for idx in indices.into_iter().rev() {
+                self.project.remove_domain(idx);
+            }
+        }
+        let new_idx = self.project.geometry.len();
+        let name = acc.name.clone();
+        self.project.geometry.push(acc);
+        self.project.add_domain_defaults(new_idx);
+        self.selected_domain = Some(new_idx);
+        self.selection = Selection::GeometryFeature(new_idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Info, format!("组合: 已将 {count} 个对象合并为“{name}”。"));
+    }
+
+    fn ui_boolean_window(&mut self, ctx: &egui::Context) {
+        if !self.show_boolean {
+            return;
+        }
+        let n = self.project.geometry.len();
+        if n < 2 {
+            self.show_boolean = false;
+            return;
+        }
+        self.boolean_a = self.boolean_a.min(n - 1);
+        self.boolean_b = self.boolean_b.min(n - 1);
+        if self.boolean_a == self.boolean_b {
+            self.boolean_b = (self.boolean_a + 1) % n;
+        }
+        let names: Vec<String> = self
+            .project
+            .geometry
+            .iter()
+            .enumerate()
+            .map(|(i, g)| format!("{}（域 {}）", g.name, i + 1))
+            .collect();
+        let mut open = self.show_boolean;
+        let mut apply = false;
+        egui::Window::new(format!("几何布尔运算 — {}", self.boolean_op.label()))
+            .open(&mut open)
+            .resizable(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("运算类型:");
+                    for op in [
+                        crate::model::BooleanOp::Union,
+                        crate::model::BooleanOp::Difference,
+                        crate::model::BooleanOp::Intersection,
+                    ] {
+                        ui.selectable_value(&mut self.boolean_op, op, format!("{} ({})", op.label(), op.symbol()));
+                    }
+                });
+                ui.add_space(4.0);
+                egui::Grid::new("boolean_grid").num_columns(2).spacing(Vec2::new(8.0, 6.0)).show(ui, |ui| {
+                    ui.label(if self.boolean_op == crate::model::BooleanOp::Difference { "目标对象 A（被减）:" } else { "对象 A:" });
+                    egui::ComboBox::from_id_salt("boolean_a_combo")
+                        .selected_text(&names[self.boolean_a])
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            for (i, label) in names.iter().enumerate() {
+                                ui.selectable_value(&mut self.boolean_a, i, label);
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label(if self.boolean_op == crate::model::BooleanOp::Difference { "工具对象 B（减去）:" } else { "对象 B:" });
+                    egui::ComboBox::from_id_salt("boolean_b_combo")
+                        .selected_text(&names[self.boolean_b])
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            for (i, label) in names.iter().enumerate() {
+                                ui.selectable_value(&mut self.boolean_b, i, label);
+                            }
+                        });
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.boolean_keep_inputs, "保留输入对象（不删除原图元）");
+                if self.boolean_a == self.boolean_b {
+                    ui.colored_label(egui::Color32::from_rgb(200, 90, 40), "对象 A 与对象 B 不能相同。");
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let valid = self.boolean_a != self.boolean_b;
+                    if ui.add_enabled(valid, egui::Button::new("执行布尔运算")).clicked() {
+                        apply = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        self.show_boolean = false;
+                    }
+                });
+            });
+        self.show_boolean = open && !apply;
+        if apply {
+            self.action_apply_boolean();
+        }
+    }
+
+    fn ui_combine_window(&mut self, ctx: &egui::Context) {
+        if !self.show_combine {
+            return;
+        }
+        let n = self.project.geometry.len();
+        if n < 2 {
+            self.show_combine = false;
+            return;
+        }
+        if self.combine_selected.len() != n {
+            self.combine_selected = vec![true; n];
+        }
+        let labels: Vec<String> = self
+            .project
+            .geometry
+            .iter()
+            .enumerate()
+            .map(|(i, g)| format!("{}（域 {} · {}）", g.name, i + 1, g.kind.kind_label()))
+            .collect();
+        let mut open = self.show_combine;
+        let mut apply = false;
+        egui::Window::new("组合几何对象")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                ui.label("勾选要合并为单一复合体的几何对象（至少 2 个）：");
+                ui.add_space(4.0);
+                for (i, label) in labels.iter().enumerate() {
+                    ui.checkbox(&mut self.combine_selected[i], label);
+                }
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.combine_keep_inputs, "保留输入对象（不删除原图元）");
+                let count = self.combine_selected.iter().filter(|&&b| b).count();
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(count >= 2, egui::Button::new(format!("组合选中的 {count} 个对象"))).clicked() {
+                        apply = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        self.show_combine = false;
+                    }
+                });
+            });
+        self.show_combine = open && !apply;
+        if apply {
+            self.action_apply_combine();
+        }
+    }
+
     fn ui_mirror_window(&mut self, ctx: &egui::Context) {
         if !self.show_mirror {
             return;

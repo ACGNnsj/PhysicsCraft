@@ -1085,6 +1085,7 @@ impl WorkbenchApp {
                 GeometryKind::Cylinder { .. } => Icon::Cylinder,
                 GeometryKind::Sphere { .. } => Icon::Sphere,
                 GeometryKind::Imported { .. } => Icon::Import,
+                GeometryKind::Boolean { .. } => Icon::Layout,
             };
             let mat_name = self.project.materials.get(feat.material).map(|m| m.name.clone()).unwrap_or_default();
             card(ui, pal, |ui| {
@@ -1118,6 +1119,10 @@ impl WorkbenchApp {
                         rows.push(("来源".into(), source.clone()));
                         rows.push(("三角形数".into(), format!("{}", triangles.len())));
                     }
+                    GeometryKind::Boolean { op, a, b } => {
+                        rows.push(("布尔运算".into(), format!("{} ({})", op.label(), op.symbol())));
+                        rows.push(("输入对象".into(), format!("{} {} {}", a.name, op.symbol(), b.name)));
+                    }
                 }
                 rows.push(("中心位置".into(), format!("({}, {}, {}) m", show_eval(&feat.position[0], &params), show_eval(&feat.position[1], &params), show_eval(&feat.position[2], &params))));
                 egui::Grid::new(("geom_card", i)).num_columns(2).spacing(Vec2::new(8.0, 2.0)).show(ui, |ui| {
@@ -1146,6 +1151,26 @@ impl WorkbenchApp {
                     ext.x * 1e3, ext.y * 1e3, ext.z * 1e3, c.x * 1e3, c.y * 1e3, c.z * 1e3
                 ),
             );
+        }
+        section_title(ui, pal, "几何完成方式 (Finalize)");
+        let mut next_fin = None;
+        card(ui, pal, |ui| {
+            let cur = self.project.geometry_finalization;
+            ui.horizontal(|ui| {
+                for mode in [
+                    crate::model::GeometryFinalization::FormUnion,
+                    crate::model::GeometryFinalization::FormAssembly,
+                ] {
+                    if ui.selectable_label(cur == mode, mode.label()).clicked() && cur != mode {
+                        next_fin = Some(mode);
+                    }
+                }
+            });
+            ui.add_space(2.0);
+            ui.label(RichText::new(cur.short_desc()).size(11.5).color(pal.text_muted));
+        });
+        if let Some(mode) = next_fin {
+            self.action_set_finalization(mode);
         }
         ui.add_space(4.0);
         if ui.button("生成网格").clicked() {
@@ -1212,6 +1237,28 @@ impl WorkbenchApp {
                     ui.label(RichText::new(format!("来源文件: {source}")).size(12.0).color(pal.text));
                     ui.label(RichText::new(format!("三角形数量: {}", triangles.len())).size(12.0).color(pal.text_muted));
                     hint_card(ui, pal, "导入网格在预览中按原始三角面片显示；生成体积网格时采用封闭表面体素化 + 四面体剖分。若提示无法生成体素，请确认网格是封闭的并尝试不同预设。");
+                }
+                GeometryKind::Boolean { op, a, b } => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("运算类型").size(12.5).color(pal.text_muted));
+                        egui::ComboBox::from_id_salt("geom_bool_op")
+                            .selected_text(format!("{} ({})", op.label(), op.symbol()))
+                            .width(140.0)
+                            .show_ui(ui, |ui| {
+                                for cand in [
+                                    crate::model::BooleanOp::Union,
+                                    crate::model::BooleanOp::Difference,
+                                    crate::model::BooleanOp::Intersection,
+                                ] {
+                                    if ui.selectable_value(op, cand, format!("{} ({})", cand.label(), cand.symbol())).changed() {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    ui.label(RichText::new(format!("对象 A: {} ({})", a.name, a.kind.kind_label())).size(12.0).color(pal.text));
+                    ui.label(RichText::new(format!("对象 B: {} ({})", b.name, b.kind.kind_label())).size(12.0).color(pal.text));
+                    hint_card(ui, pal, "布尔复合体按 CSG 集合运算求值并采用体素四面体剖分；下方“位置”将对整个复合体施加整体平移偏移。");
                 }
             }
         });

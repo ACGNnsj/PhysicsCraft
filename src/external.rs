@@ -74,6 +74,12 @@ pub fn write_job_file(
                     shape.insert("type".into(), json!("imported"));
                     shape.insert("triangle_count".into(), json!(triangles.len()));
                 }
+                crate::geometry::Shape::Boolean { op, a, b } => {
+                    shape.insert("type".into(), json!("boolean"));
+                    shape.insert("op".into(), json!(op.code()));
+                    shape.insert("a".into(), json!(a.name));
+                    shape.insert("b".into(), json!(b.name));
+                }
             }
             json!({
                 "index": f.index,

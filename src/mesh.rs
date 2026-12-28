@@ -2,10 +2,10 @@
 
 use crate::geometry::{
     bin_normal, bin_of_boundary, boundary_id, boundary_name, classify_normal, features_bbox,
-    point_in_closed_mesh, resolve_features, Bounds, BoundaryInfo, ResolvedFeature,
-    Shape, SurfaceTri,
+    point_in_closed_mesh, resolve_features, shape_contains_point, Bounds, BoundaryInfo,
+    ResolvedFeature, Shape, SurfaceTri,
 };
-use crate::model::{MeshPreset, Project};
+use crate::model::{GeometryFinalization, MeshPreset, Project};
 use glam::{DMat3, DVec3};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -209,7 +209,7 @@ impl MeshData {
                             }
                         }
                     }
-                    Shape::Imported { .. } => {}
+                    Shape::Imported { .. } | Shape::Boolean { .. } => {}
                 }
             }
             let scalar = match values {
@@ -389,11 +389,28 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
                 mesh_cylinder(&mut b, feat, *radius, *half_height, h_target)
             }
             Shape::Sphere { radius } => mesh_sphere(&mut b, feat, *radius, h_target),
-            Shape::Imported { triangles } => mesh_imported(&mut b, feat, triangles, h_target)?,
+            Shape::Imported { triangles } => mesh_voxel_predicate(
+                &mut b,
+                feat,
+                h_target,
+                |p| point_in_closed_mesh(p, triangles),
+                "无法在导入网格内部生成体素，请确认它是封闭表面或尝试更粗/更细的网格预设",
+            )?,
+            Shape::Boolean { .. } => mesh_voxel_predicate(
+                &mut b,
+                feat,
+                h_target,
+                |p| shape_contains_point(feat, p),
+                "布尔运算结果体积为空，请检查几何体位置与尺寸",
+            )?,
         }
     }
     if b.tets.is_empty() {
         return Err("网格生成失败：没有得到有效的四面体单元".to_owned());
+    }
+    if project.geometry_finalization == GeometryFinalization::FormUnion && features.len() > 1 {
+        let weld_tol = (h_target * 1e-4).max(1e-9);
+        weld_shared_nodes_and_interfaces(&mut b, weld_tol);
     }
 
     // Boundary info with areas.
@@ -741,11 +758,12 @@ fn mesh_sphere(b: &mut MeshBuilder, feat: &ResolvedFeature, radius: f64, h: f64)
     });
 }
 
-fn mesh_imported(
+fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
     b: &mut MeshBuilder,
     feat: &ResolvedFeature,
-    triangles: &[[[f32; 3]; 3]],
     h: f64,
+    inside: F,
+    err_hint: &str,
 ) -> Result<(), String> {
     let domain = feat.index;
     let bbox = feat.bbox;
@@ -771,17 +789,14 @@ fn mesh_imported(
             for i in 0..nx {
                 let c = bbox.min
                     + DVec3::new((i as f64 + 0.5) * cell.x, (j as f64 + 0.5) * cell.y, (k as f64 + 0.5) * cell.z);
-                if point_in_closed_mesh(c, triangles) {
+                if inside(c) {
                     active.insert((i, j, k));
                 }
             }
         }
     }
     if active.is_empty() {
-        return Err(format!(
-            "[{}] 无法在导入网格内部生成体素，请确认它是封闭表面或尝试更粗/更细的网格预设",
-            feat.name
-        ));
+        return Err(format!("[{}] {err_hint}", feat.name));
     }
     let base = b.nodes.len() as u32;
     let mut corner_map: HashMap<(usize, usize, usize), u32> = HashMap::new();
@@ -857,6 +872,88 @@ fn mesh_imported(
         bbox,
     });
     Ok(())
+}
+
+/// COMSOL "形成联合体" finalization: weld coincident nodes across domains within `tol`
+/// and remove coincident internal interface triangles shared by touching domains.
+fn weld_shared_nodes_and_interfaces(b: &mut MeshBuilder, tol: f64) {
+    let inv = 1.0 / tol.max(1e-12);
+    let tol_sq = tol * tol;
+    let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+    let mut new_nodes: Vec<[f64; 3]> = Vec::with_capacity(b.nodes.len());
+    let mut remap: Vec<u32> = Vec::with_capacity(b.nodes.len());
+
+    for &p in &b.nodes {
+        let gx = (p[0] * inv).floor() as i64;
+        let gy = (p[1] * inv).floor() as i64;
+        let gz = (p[2] * inv).floor() as i64;
+        let mut found = None;
+        'search: for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                        for &cand in bucket {
+                            let q = new_nodes[cand as usize];
+                            let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2);
+                            if d2 <= tol_sq {
+                                found = Some(cand);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let id = match found {
+            Some(existing) => existing,
+            None => {
+                let id = new_nodes.len() as u32;
+                new_nodes.push(p);
+                grid.entry((gx, gy, gz)).or_default().push(id);
+                id
+            }
+        };
+        remap.push(id);
+    }
+
+    if new_nodes.len() == b.nodes.len() {
+        return;
+    }
+
+    b.nodes = new_nodes;
+    for tet in &mut b.tets {
+        for v in tet.iter_mut() {
+            *v = remap[*v as usize];
+        }
+    }
+    let mut face_counts: HashMap<[u32; 3], usize> = HashMap::with_capacity(b.boundary_faces.len());
+    for face in &mut b.boundary_faces {
+        for v in face.tri.iter_mut() {
+            *v = remap[*v as usize];
+        }
+        let mut key = face.tri;
+        key.sort_unstable();
+        *face_counts.entry(key).or_insert(0) += 1;
+    }
+    b.boundary_faces.retain(|face| {
+        let mut key = face.tri;
+        key.sort_unstable();
+        face_counts.get(&key).copied().unwrap_or(0) == 1
+    });
+
+    // Refresh per-domain node statistics after node welding.
+    let mut dom_nodes: Vec<HashSet<u32>> = vec![HashSet::new(); b.domains.len()];
+    for (tet, &dom) in b.tets.iter().zip(&b.tet_domain) {
+        if let Some(set) = dom_nodes.get_mut(dom as usize) {
+            for &v in tet {
+                set.insert(v);
+            }
+        }
+    }
+    for (d, set) in b.domains.iter_mut().zip(dom_nodes) {
+        d.node_offset = set.iter().copied().min().unwrap_or(0);
+        d.node_count = set.len() as u32;
+    }
 }
 
 #[cfg(test)]
@@ -967,5 +1064,104 @@ mod tests {
         }
         let expected = cyl_vol + sph_vol;
         assert!((vol - expected).abs() / expected < 0.06, "volume {vol} vs {expected}");
+    }
+
+    #[test]
+    fn boolean_union_difference_intersection_volumes() {
+        use crate::model::{BooleanOp, GeometryFeature, GeometryKind};
+
+        let box_a = GeometryFeature {
+            name: "A".into(),
+            kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 1,
+        };
+        let box_b = GeometryFeature {
+            name: "B".into(),
+            kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0.02".into(), "0".into(), "0".into()],
+            material: 1,
+        };
+        let mesh_vol = |op: BooleanOp| -> f64 {
+            let mut project = Project::demo();
+            project.mesh.preset = MeshPreset::Coarser;
+            project.geometry = vec![GeometryFeature {
+                name: format!("bool_{}", op.code()),
+                kind: GeometryKind::Boolean {
+                    op,
+                    a: Box::new(box_a.clone()),
+                    b: Box::new(box_b.clone()),
+                },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 1,
+            }];
+            let params = project.param_map();
+            let mesh = generate_mesh(&project, &params).unwrap();
+            assert!(!mesh.tets.is_empty());
+            mesh.tets
+                .iter()
+                .map(|tet| {
+                    let p0 = mesh.node_vec(tet[0]);
+                    let p1 = mesh.node_vec(tet[1]);
+                    let p2 = mesh.node_vec(tet[2]);
+                    let p3 = mesh.node_vec(tet[3]);
+                    (p1 - p0).dot((p2 - p0).cross(p3 - p0)).abs() / 6.0
+                })
+                .sum()
+        };
+
+        let v_box = 0.04 * 0.04 * 0.04;
+        let v_union = mesh_vol(BooleanOp::Union);
+        let v_diff = mesh_vol(BooleanOp::Difference);
+        let v_inter = mesh_vol(BooleanOp::Intersection);
+        // Overlapping 50% along X: Union = 1.5*V, Difference = 0.5*V, Intersection = 0.5*V.
+        assert!((v_union - 1.5 * v_box).abs() / (1.5 * v_box) < 0.08, "union vol {v_union}");
+        assert!((v_diff - 0.5 * v_box).abs() / (0.5 * v_box) < 0.12, "diff vol {v_diff}");
+        assert!((v_inter - 0.5 * v_box).abs() / (0.5 * v_box) < 0.08, "inter vol {v_inter}");
+    }
+
+    #[test]
+    fn form_union_welds_nodes_and_interfaces_vs_form_assembly() {
+        use crate::model::{GeometryFeature, GeometryFinalization, GeometryKind};
+
+        let make_project = |fin: GeometryFinalization| {
+            let mut project = Project::demo();
+            project.mesh.preset = MeshPreset::Coarser;
+            project.geometry_finalization = fin;
+            project.geometry = vec![
+                GeometryFeature {
+                    name: "左块".into(),
+                    kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "0.04".into() },
+                    position: ["-0.02".into(), "0".into(), "0".into()],
+                    material: 1,
+                },
+                GeometryFeature {
+                    name: "右块".into(),
+                    kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "0.04".into() },
+                    position: ["0.02".into(), "0".into(), "0".into()],
+                    material: 0,
+                },
+            ];
+            project
+        };
+
+        let p_union = make_project(GeometryFinalization::FormUnion);
+        let p_asm = make_project(GeometryFinalization::FormAssembly);
+        let m_union = generate_mesh(&p_union, &p_union.param_map()).unwrap();
+        let m_asm = generate_mesh(&p_asm, &p_asm.param_map()).unwrap();
+
+        assert_eq!(m_union.tets.len(), m_asm.tets.len());
+        assert!(
+            m_union.nodes.len() < m_asm.nodes.len(),
+            "FormUnion should weld shared interface nodes: {} vs {}",
+            m_union.nodes.len(),
+            m_asm.nodes.len()
+        );
+        assert!(
+            m_union.boundary_faces.len() < m_asm.boundary_faces.len(),
+            "FormUnion should drop internal shared interface faces: {} vs {}",
+            m_union.boundary_faces.len(),
+            m_asm.boundary_faces.len()
+        );
     }
 }
