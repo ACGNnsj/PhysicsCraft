@@ -25,7 +25,7 @@ use crate::external::{
 use crate::fem::{CaseSolution, ConvergencePoint, FieldResult, SolveStats, SolverMsg};
 use crate::geometry::ResolvedFeature;
 use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, MeshData, UniformGrid3D};
-use crate::model::{ElectroBcKind, HeatBcKind, PhysicsKind, Project};
+use crate::model::{CurrentBcKind, ElectroBcKind, HeatBcKind, PhysicsKind, Project};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -140,6 +140,7 @@ impl ElmerPhysicsMode {
             ElmerPhysicsMode::Auto => match project_kind {
                 PhysicsKind::HeatTransfer => ResolvedElmerPhysics::HeatTransfer,
                 PhysicsKind::Electrostatics => ResolvedElmerPhysics::Electrostatics,
+                PhysicsKind::ElectricCurrents => ResolvedElmerPhysics::ElectricCurrents,
             },
             ElmerPhysicsMode::HeatTransfer => ResolvedElmerPhysics::HeatTransfer,
             ElmerPhysicsMode::Electrostatics => ResolvedElmerPhysics::Electrostatics,
@@ -167,6 +168,10 @@ impl ResolvedElmerPhysics {
         matches!(self, Self::Electrostatics | Self::ElectricCurrents | Self::JouleHeating)
     }
 
+    pub fn uses_current(self) -> bool {
+        matches!(self, Self::ElectricCurrents | Self::JouleHeating)
+    }
+
     pub fn supports_transient(self) -> bool {
         self.uses_heat()
     }
@@ -183,7 +188,8 @@ impl ResolvedElmerPhysics {
     pub fn display_physics(self) -> PhysicsKind {
         match self {
             Self::HeatTransfer | Self::JouleHeating => PhysicsKind::HeatTransfer,
-            Self::Electrostatics | Self::ElectricCurrents => PhysicsKind::Electrostatics,
+            Self::Electrostatics => PhysicsKind::Electrostatics,
+            Self::ElectricCurrents => PhysicsKind::ElectricCurrents,
         }
     }
 
@@ -605,6 +611,13 @@ fn plan_elmer_mortar(
         .iter()
         .map(|bc| bc.boundary)
         .collect();
+    let current_bnds: std::collections::HashSet<u32> = project
+        .physics
+        .current
+        .boundaries
+        .iter()
+        .map(|bc| bc.boundary)
+        .collect();
     if resolved == ResolvedElmerPhysics::JouleHeating {
         for pair in &active {
             for &bid in pair
@@ -613,8 +626,8 @@ fn plan_elmer_mortar(
                 .chain(pair.destination_boundaries.iter())
             {
                 let has_h = heat_bnds.contains(&bid);
-                let has_e = electro_bnds.contains(&bid);
-                if has_h != has_e {
+                let has_c = current_bnds.contains(&bid);
+                if has_h != has_c {
                     let field_name = if has_h { "热学" } else { "电学" };
                     return Err(format!(
                         "焦耳热耦合模式下，一致对 ap{} 的接触边界 {bid} 仅设置了{field_name}边界条件；Elmer 的共享 Mortar BC 无法在单一接触面上仅断开一个物理场而保持另一物理场连续，请移除该接触面上的显式边界条件或禁用此一致对。",
@@ -628,8 +641,11 @@ fn plan_elmer_mortar(
     if resolved.uses_heat() {
         explicit_bnds.extend(&heat_bnds);
     }
-    if resolved.uses_electro() {
+    if resolved == ResolvedElmerPhysics::Electrostatics {
         explicit_bnds.extend(&electro_bnds);
+    }
+    if resolved.uses_current() {
+        explicit_bnds.extend(&current_bnds);
     }
     let normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
     let tol = mesh.contact_tol;
@@ -985,74 +1001,119 @@ fn format_heat_bc_clauses(
     Ok(out)
 }
 
-fn format_electro_bc_clauses(
-    project: &Project,
+enum PotentialBcItem<'a> {
+    Ground,
+    Potential(&'a str),
+    Neumann(&'a str),
+}
+
+fn format_potential_bc_clauses(
+    items: &[PotentialBcItem<'_>],
     params: &HashMap<String, f64>,
     bid: u32,
-    is_current_mode: bool,
+    default_comment: &str,
+    neumann_keyword: &str,
+    neumann_label: &str,
 ) -> Result<(String, bool), String> {
-    let applied: Vec<&crate::model::ElectroBc> = project
-        .physics
-        .electro
-        .boundaries
-        .iter()
-        .filter(|bc| bc.boundary == bid)
-        .collect();
-    if applied.is_empty() {
-        let comment = if is_current_mode {
-            "  ! Default electric insulation\n"
-        } else {
-            "  ! Default zero charge\n"
-        };
-        return Ok((comment.to_owned(), false));
+    if items.is_empty() {
+        return Ok((default_comment.to_owned(), false));
     }
-    let dirichlets: Vec<&crate::model::ElectroBc> = applied
+    let dirichlets: Vec<&PotentialBcItem<'_>> = items
         .iter()
-        .copied()
-        .filter(|bc| matches!(bc.kind, ElectroBcKind::Ground | ElectroBcKind::Potential))
+        .filter(|b| matches!(b, PotentialBcItem::Ground | PotentialBcItem::Potential(_)))
         .collect();
-    let charges: Vec<&crate::model::ElectroBc> = applied
+    let neumanns: Vec<&str> = items
         .iter()
-        .copied()
-        .filter(|bc| matches!(bc.kind, ElectroBcKind::SurfaceCharge))
+        .filter_map(|b| match b {
+            PotentialBcItem::Neumann(v) => Some(*v),
+            _ => None,
+        })
         .collect();
-    if is_current_mode && !charges.is_empty() {
-        return Err(format!(
-            "边界 {bid} 设置了表面电荷密度（C/m²），不能直接作为静电流场/焦耳热模式的法向电流密度（A/m²）导出；请改用接地或固定电势边界。"
-        ));
-    }
     if dirichlets.len() > 1 {
         return Err(format!(
             "边界 {bid} 设置了多个接地/固定电势条件，Elmer 无法在同一边界上同时施加多个电势 Dirichlet 条件"
         ));
     }
     if let Some(bc) = dirichlets.first() {
-        if !charges.is_empty() {
+        if !neumanns.is_empty() {
             return Err(format!(
-                "边界 {bid} 同时设置了接地/固定电势与表面电荷密度条件，Elmer 无法在同一边界合并这些条件，请只保留一种"
+                "边界 {bid} 同时设置了接地/固定电势与{neumann_label}条件，Elmer 无法在同一边界合并这些条件，请只保留一种"
             ));
         }
-        let clause = match bc.kind {
-            ElectroBcKind::Ground => "  Potential = Real 0.0\n".to_owned(),
-            ElectroBcKind::Potential => format_scalar_sif_clause(
+        let clause = match bc {
+            PotentialBcItem::Ground => "  Potential = Real 0.0\n".to_owned(),
+            PotentialBcItem::Potential(val) => format_scalar_sif_clause(
                 "Potential",
-                &bc.value,
+                val,
                 params,
                 None,
                 &format!("边界 {bid} 电势"),
             )?,
-            ElectroBcKind::SurfaceCharge => unreachable!(),
+            PotentialBcItem::Neumann(_) => unreachable!(),
         };
         return Ok((clause, true));
     }
-    let parts: Vec<&str> = charges.iter().map(|bc| bc.value.as_str()).collect();
     let clause = format_summed_scalar_sif_clause(
-        "Surface Charge Density",
-        &parts,
+        neumann_keyword,
+        &neumanns,
         params,
-        &format!("边界 {bid} 表面电荷密度"),
+        &format!("边界 {bid} {neumann_label}"),
     )?;
     Ok((clause, false))
+}
+
+fn format_electro_bc_clauses(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    bid: u32,
+) -> Result<(String, bool), String> {
+    let items: Vec<PotentialBcItem<'_>> = project
+        .physics
+        .electro
+        .boundaries
+        .iter()
+        .filter(|bc| bc.boundary == bid)
+        .map(|bc| match bc.kind {
+            ElectroBcKind::Ground => PotentialBcItem::Ground,
+            ElectroBcKind::Potential => PotentialBcItem::Potential(bc.value.as_str()),
+            ElectroBcKind::SurfaceCharge => PotentialBcItem::Neumann(bc.value.as_str()),
+        })
+        .collect();
+    format_potential_bc_clauses(
+        &items,
+        params,
+        bid,
+        "  ! Default zero charge\n",
+        "Surface Charge Density",
+        "表面电荷密度",
+    )
+}
+
+fn format_current_bc_clauses(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    bid: u32,
+) -> Result<(String, bool), String> {
+    let items: Vec<PotentialBcItem<'_>> = project
+        .physics
+        .current
+        .boundaries
+        .iter()
+        .filter(|bc| bc.boundary == bid)
+        .map(|bc| match bc.kind {
+            CurrentBcKind::Ground => PotentialBcItem::Ground,
+            CurrentBcKind::Potential => PotentialBcItem::Potential(bc.value.as_str()),
+            CurrentBcKind::NormalCurrentDensity => PotentialBcItem::Neumann(bc.value.as_str()),
+        })
+        .collect();
+    format_potential_bc_clauses(
+        &items,
+        params,
+        bid,
+        "  ! Default electric insulation\n",
+        "Current Density",
+        "法向电流密度",
+    )
 }
 
 fn build_sif_with_plan(
@@ -1085,13 +1146,30 @@ fn build_sif_with_plan(
     } else {
         String::new()
     };
-    let init_pot_clause = if resolved.uses_electro() {
+    let init_pot_clause = if resolved == ResolvedElmerPhysics::Electrostatics {
         match project
             .physics
             .electro
             .boundaries
             .iter()
             .find(|b| matches!(b.kind, ElectroBcKind::Potential))
+        {
+            Some(bc) => format_scalar_sif_clause(
+                "Potential",
+                &bc.value,
+                params,
+                None,
+                &format!("初始电势（来自边界 {}）", bc.boundary),
+            )?,
+            None => "  Potential = Real 0.0\n".to_owned(),
+        }
+    } else if resolved.uses_current() {
+        match project
+            .physics
+            .current
+            .boundaries
+            .iter()
+            .find(|b| matches!(b.kind, CurrentBcKind::Potential))
         {
             Some(bc) => format_scalar_sif_clause(
                 "Potential",
@@ -1204,7 +1282,33 @@ fn build_sif_with_plan(
     }
     s.push_str(&mats);
 
-    let has_body_force = resolved != ResolvedElmerPhysics::ElectricCurrents;
+    let mut current_source_clauses: Vec<Option<String>> = vec![None; n_domains];
+    if resolved.uses_current() {
+        for (idx, slot) in current_source_clauses.iter_mut().enumerate() {
+            if let Some(cond) = project
+                .physics
+                .current
+                .domain_sources
+                .iter()
+                .find(|c| c.domain == idx)
+            {
+                if !cond.expression.trim().is_empty() {
+                    let clause = format_scalar_sif_clause(
+                        "Current Source",
+                        &cond.expression,
+                        params,
+                        None,
+                        &format!("域 {} 体电流源", idx + 1),
+                    )?;
+                    if clause != "  Current Source = Real 0.0\n" {
+                        *slot = Some(clause);
+                    }
+                }
+            }
+        }
+    }
+    let has_body_force = resolved != ResolvedElmerPhysics::ElectricCurrents
+        || current_source_clauses.iter().any(|c| c.is_some());
     for d in 1..=n_domains {
         let name = mesh.domains.get(d - 1).map(|x| x.name.as_str()).unwrap_or("body");
         let bf_line = if has_body_force {
@@ -1287,6 +1391,9 @@ fn build_sif_with_plan(
                 }
                 ResolvedElmerPhysics::JouleHeating => {
                     bf.push_str("  Joule Heat = Logical True\n");
+                    if let Some(clause) = current_source_clauses.get(d - 1).and_then(|c| c.as_ref()) {
+                        bf.push_str(clause);
+                    }
                     if let Some(cond) = project
                         .physics
                         .heat
@@ -1309,7 +1416,13 @@ fn build_sif_with_plan(
                         }
                     }
                 }
-                ResolvedElmerPhysics::ElectricCurrents => {}
+                ResolvedElmerPhysics::ElectricCurrents => {
+                    if let Some(clause) = current_source_clauses.get(d - 1).and_then(|c| c.as_ref()) {
+                        bf.push_str(clause);
+                    } else {
+                        bf.push_str("  Current Source = Real 0.0\n");
+                    }
+                }
             }
             s.push_str(&format!("Body Force {d}\n{bf}End\n\n"));
         }
@@ -1401,10 +1514,6 @@ fn build_sif_with_plan(
 
     let remaining_bnds: std::collections::HashSet<u32> =
         mortar_plan.face_boundary_ids.iter().copied().collect();
-    let is_current_mode = matches!(
-        resolved,
-        ResolvedElmerPhysics::ElectricCurrents | ResolvedElmerPhysics::JouleHeating
-    );
     let mut has_electro_dirichlet = false;
     let mut bc_no = 1u32;
     let mut seen: Vec<u32> = Vec::new();
@@ -1414,13 +1523,18 @@ fn build_sif_with_plan(
         }
         seen.push(b.id);
         let mut clauses = String::new();
-        if resolved.uses_electro() {
-            let (e_clauses, is_dirichlet) =
-                format_electro_bc_clauses(project, params, b.id, is_current_mode)?;
+        if resolved == ResolvedElmerPhysics::Electrostatics {
+            let (e_clauses, is_dirichlet) = format_electro_bc_clauses(project, params, b.id)?;
             if is_dirichlet {
                 has_electro_dirichlet = true;
             }
             clauses.push_str(&e_clauses);
+        } else if resolved.uses_current() {
+            let (c_clauses, is_dirichlet) = format_current_bc_clauses(project, params, b.id)?;
+            if is_dirichlet {
+                has_electro_dirichlet = true;
+            }
+            clauses.push_str(&c_clauses);
         }
         if resolved.uses_heat() {
             clauses.push_str(&format_heat_bc_clauses(project, params, mesh, b.id)?);
@@ -1935,68 +2049,83 @@ mod tests {
 
     #[test]
     fn elmer_export_electric_currents_generates_statcurrent_sif() {
-        use crate::model::{ElectroBc, ElectroBcKind};
+        use crate::model::{CurrentBc, CurrentBcKind, DomainCondition};
         let (mut project, params, mesh) = demo_case();
-        project.physics.electro.boundaries = vec![
-            ElectroBc {
+        project.physics.kind = PhysicsKind::ElectricCurrents;
+        project.physics.current.boundaries = vec![
+            CurrentBc {
                 id: 1,
                 boundary: 1,
-                kind: ElectroBcKind::Ground,
+                kind: CurrentBcKind::Ground,
                 value: "0".into(),
                 selection: None,
             },
-            ElectroBc {
+            CurrentBc {
                 id: 2,
                 boundary: 2,
-                kind: ElectroBcKind::Potential,
+                kind: CurrentBcKind::Potential,
                 value: "3.3".into(),
                 selection: None,
             },
+            CurrentBc {
+                id: 3,
+                boundary: 3,
+                kind: CurrentBcKind::NormalCurrentDensity,
+                value: "1.5e4".into(),
+                selection: None,
+            },
         ];
-        let opts = ElmerExportOptions {
-            mode: ElmerPhysicsMode::ElectricCurrents,
-            time: ElmerTimeMode::SteadyState,
-        };
-        let deck = build_sif_with_options(&project, &params, &mesh, &opts).unwrap();
+        // Auto mode with PhysicsKind::ElectricCurrents resolves directly to StatCurrentSolve.
+        let deck = build_sif(&project, &params, &mesh).unwrap();
         assert!(deck.contains("Procedure = \"StatCurrentSolve\" \"StatCurrentSolver\""));
         assert!(deck.contains("Electric Conductivity = Real "));
         assert!(deck.contains("Calculate Volume Current = Logical True"));
         assert!(deck.contains("Calculate Joule Heating = Logical True"));
         assert!(deck.contains("Potential = Real 3.300000000"));
+        assert!(deck.contains("Current Density = Real 15000.000000000"));
         assert!(!deck.contains("Body Force 1"));
 
-        // SurfaceCharge (C/m²) must be rejected in current-based modes instead of reinterpreted as A/m².
-        project.physics.electro.boundaries.push(ElectroBc {
-            id: 3,
-            boundary: 3,
-            kind: ElectroBcKind::SurfaceCharge,
-            value: "1e-6".into(),
+        // Non-zero volumetric current source emits Body Force with Current Source.
+        project.physics.current.domain_sources = vec![DomainCondition {
+            domain: 0,
+            expression: "2500".into(),
+        }];
+        let deck_src = build_sif(&project, &params, &mesh).unwrap();
+        assert!(deck_src.contains("Body Force 1"));
+        assert!(deck_src.contains("Current Source = Real 2500.000000000"));
+
+        // Conflicting Dirichlet + NormalCurrentDensity on same boundary must be rejected.
+        project.physics.current.boundaries.push(CurrentBc {
+            id: 4,
+            boundary: 2,
+            kind: CurrentBcKind::NormalCurrentDensity,
+            value: "100".into(),
             selection: None,
         });
-        assert!(build_sif_with_options(&project, &params, &mesh, &opts).is_err());
+        assert!(build_sif(&project, &params, &mesh).is_err());
 
         // Electrical export with no Ground/Potential Dirichlet BC must be rejected.
-        project.physics.electro.boundaries.clear();
-        assert!(build_sif_with_options(&project, &params, &mesh, &opts).is_err());
+        project.physics.current.boundaries.clear();
+        assert!(build_sif(&project, &params, &mesh).is_err());
     }
 
     #[test]
     fn elmer_export_joule_heating_couples_solvers_and_merges_bcs() {
-        use crate::model::{ElectroBc, ElectroBcKind, HeatBc, HeatBcKind};
+        use crate::model::{CurrentBc, CurrentBcKind, HeatBc, HeatBcKind};
         let (mut project, params, mesh) = demo_case();
         // Boundary 1 carries BOTH electrical ground and thermal convection.
-        project.physics.electro.boundaries = vec![
-            ElectroBc {
+        project.physics.current.boundaries = vec![
+            CurrentBc {
                 id: 1,
                 boundary: 1,
-                kind: ElectroBcKind::Ground,
+                kind: CurrentBcKind::Ground,
                 value: "0".into(),
                 selection: None,
             },
-            ElectroBc {
+            CurrentBc {
                 id: 2,
                 boundary: 2,
-                kind: ElectroBcKind::Potential,
+                kind: CurrentBcKind::Potential,
                 value: "5.0".into(),
                 selection: None,
             },
@@ -2125,6 +2254,22 @@ mod tests {
                 id: 2,
                 boundary: 8,
                 kind: ElectroBcKind::Potential,
+                value: "10".into(),
+                selection: None,
+            },
+        ];
+        p.physics.current.boundaries = vec![
+            crate::model::CurrentBc {
+                id: 1,
+                boundary: 1,
+                kind: CurrentBcKind::Ground,
+                value: "0".into(),
+                selection: None,
+            },
+            crate::model::CurrentBc {
+                id: 2,
+                boundary: 8,
+                kind: CurrentBcKind::Potential,
                 value: "10".into(),
                 selection: None,
             },

@@ -415,6 +415,7 @@ impl WorkbenchApp {
                 group(ui, pal, "物理场接口", |ui| {
                     btn(ui, Icon::Heat, "固体传热", true, false, self.project.physics.kind == PhysicsKind::HeatTransfer, "切换到“固体传热（稳态）”接口：-∇·(k∇T) = Q", RibbonAction::Physics(PhysicsKind::HeatTransfer));
                     btn(ui, Icon::Bolt, "静电场", true, false, self.project.physics.kind == PhysicsKind::Electrostatics, "切换到“静电场”接口：-∇·(ε∇V) = ρ", RibbonAction::Physics(PhysicsKind::Electrostatics));
+                    btn(ui, Icon::Bolt, "静电流场", true, false, self.project.physics.kind == PhysicsKind::ElectricCurrents, "切换到“静电流场”接口：-∇·(σ∇V) = Qj", RibbonAction::Physics(PhysicsKind::ElectricCurrents));
                 });
                 group(ui, pal, "设置", |ui| {
                     btn(ui, Icon::Boundary, "物理场设置", true, false, false, "编辑域源项与边界条件", RibbonAction::OpenPhysics);
@@ -456,6 +457,7 @@ impl WorkbenchApp {
                     btn(ui, Icon::Cube, "几何视图", true, false, self.project.results.mode == DisplayMode::Geometry, "显示几何 / 网格，不显示云图", RibbonAction::Display(DisplayMode::Geometry));
                     btn(ui, Icon::Probe, "点探针", true, false, false, "管理探针点并查看插值结果", RibbonAction::OpenResults(ResultView::Probes));
                     btn(ui, Icon::Curve, "剖线图", true, false, false, "编辑 1D 剖线并查看曲线", RibbonAction::OpenResults(ResultView::CutLine));
+                    btn(ui, Icon::Sigma, "衍生值", true, false, false, "域体积/边界面积分、平均值、最值、法向通量积分与 CSV 导出", RibbonAction::OpenResults(ResultView::DerivedValues));
                 });
                 group(ui, pal, "色带", |ui| {
                     for cm in ColormapKind::ALL {

@@ -87,6 +87,7 @@ pub enum ResultView {
     Slice,
     Probes,
     CutLine,
+    DerivedValues,
     Dataset(usize),
     PlotGroup(usize),
 }
@@ -129,6 +130,7 @@ impl Selection {
             Selection::Results(ResultView::Slice) => "剖切面云图",
             Selection::Results(ResultView::Probes) => "点探针",
             Selection::Results(ResultView::CutLine) => "1D 剖线图",
+            Selection::Results(ResultView::DerivedValues) => "衍生值",
             Selection::Results(ResultView::Dataset(_)) => "数据集",
             Selection::Results(ResultView::PlotGroup(_)) => "绘图组",
         }
@@ -977,7 +979,7 @@ impl WorkbenchApp {
         };
         let in_legacy_sampling = matches!(
             self.selection,
-            Selection::Results(ResultView::CutLine | ResultView::Probes)
+            Selection::Results(ResultView::CutLine | ResultView::Probes | ResultView::DerivedValues)
         );
         if !in_legacy_sampling {
             if let Some(pg_id) = self.project.results.active_plot_group.clone() {
@@ -3077,7 +3079,7 @@ impl WorkbenchApp {
                 let resolved_mode = self.elmer_mode.resolve(self.project.physics.kind);
                 if resolved_mode == crate::sif::ResolvedElmerPhysics::JouleHeating {
                     ui.label(
-                        RichText::new("焦耳热耦合：同时导出电学边界（接地/固定电势）与热学边界（温度/热通量/对流），使用材料电导率 σ 与热物性。")
+                        RichText::new("焦耳热耦合：同时导出静电流场边界（接地/固定电势/法向电流密度）与热学边界（温度/热通量/对流），使用材料电导率 σ 与热物性。")
                             .size(11.0)
                             .color(pal.text_muted),
                     );

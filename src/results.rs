@@ -4,10 +4,11 @@
 use crate::expr;
 use crate::fem::{CaseSolution, FieldResult};
 use crate::geometry::{Bounds, ResolvedFeature, SurfaceTri};
-use crate::mesh::MeshData;
+use crate::mesh::{boundary_face_outward_normals, MeshData};
 use crate::model::{
-    ClipAxis, ColormapKind, CutLineDef, DatasetDef, DatasetKind, DisplayMode, PlotGroupKind,
-    ProbeDef, ResultsConfig,
+    ClipAxis, ColormapKind, CutLineDef, DatasetDef, DatasetKind, DerivedValueDef,
+    DerivedValueKind, DisplayMode, PhysicsKind, PlotGroupKind, ProbeDef, Project, ResultsConfig,
+    EPS0,
 };
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
@@ -750,6 +751,451 @@ pub fn export_resolved_dataset_csv(path: &Path, resolved: &ResolvedDataset) -> R
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Derived Values (Volume / Surface / Outward Normal Flux / Point Probe) & CSV
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct DerivedValueEval {
+    pub id: String,
+    pub name: String,
+    pub kind: DerivedValueKind,
+    pub scope_label: String,
+    pub value: Option<f64>,
+    pub unit: String,
+    /// Total integrated volume [m³] or surface area [m²], when applicable.
+    pub measure: Option<f64>,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DerivedSweepRow {
+    pub case_label: String,
+    pub param_value: Option<f64>,
+    pub evals: Vec<DerivedValueEval>,
+}
+
+fn derived_unit(kind: DerivedValueKind, physics: PhysicsKind) -> String {
+    match kind {
+        DerivedValueKind::VolumeIntegral => format!("{}·m³", physics.unit()),
+        DerivedValueKind::SurfaceIntegral => format!("{}·m²", physics.unit()),
+        DerivedValueKind::SurfaceFluxIntegral => physics.flux_unit().to_owned(),
+        _ => physics.unit().to_owned(),
+    }
+}
+
+fn derived_scope_label(def: &DerivedValueDef, mesh: &MeshData) -> String {
+    if def.kind.is_volume() {
+        match def.domain {
+            None => "全部域".to_owned(),
+            Some(d) => mesh
+                .domains
+                .get(d)
+                .map(|dom| format!("域 {} ({})", d + 1, dom.name))
+                .unwrap_or_else(|| format!("域 {}", d + 1)),
+        }
+    } else if def.kind.is_surface() {
+        match def.boundary {
+            None => "全部外边界".to_owned(),
+            Some(bid) => mesh
+                .boundaries
+                .iter()
+                .find(|b| b.id == bid)
+                .map(|b| format!("边界 {bid} ({})", b.name))
+                .unwrap_or_else(|| format!("边界 {bid}")),
+        }
+    } else {
+        format!("({}, {}, {})", def.point[0], def.point[1], def.point[2])
+    }
+}
+
+fn eval_material_diffusivity_at(
+    project: &Project,
+    physics: PhysicsKind,
+    material_idx: usize,
+    params: &HashMap<String, f64>,
+    p: DVec3,
+) -> Result<f64, String> {
+    let mat = project
+        .materials
+        .get(material_idx)
+        .ok_or_else(|| format!("缺少材料索引 {material_idx}"))?;
+    let expr_str = match physics {
+        PhysicsKind::HeatTransfer => &mat.k,
+        PhysicsKind::Electrostatics => &mat.eps_r,
+        PhysicsKind::ElectricCurrents => &mat.sigma,
+    };
+    let ast = expr::parse(expr_str.trim())
+        .map_err(|e| format!("材料 '{}' 物性表达式解析失败: {e}", mat.name))?;
+    let val = expr::eval_ast(&ast, &mut |name| match name {
+        "x" => Some(p.x),
+        "y" => Some(p.y),
+        "z" => Some(p.z),
+        other => params
+            .get(other)
+            .copied()
+            .or_else(|| expr::builtin_constant(other)),
+    })
+    .map_err(|e| format!("材料 '{}' 物性求值失败: {e}", mat.name))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!("材料 '{}' 物性必须为正有限数值（当前 {val}）", mat.name));
+    }
+    Ok(match physics {
+        PhysicsKind::HeatTransfer | PhysicsKind::ElectricCurrents => val,
+        PhysicsKind::Electrostatics => EPS0 * val,
+    })
+}
+
+/// Evaluate all configured derived values for a single solved case.
+pub fn evaluate_derived_values(
+    defs: &[DerivedValueDef],
+    project: &Project,
+    params: &HashMap<String, f64>,
+    case: &CaseSolution,
+) -> Vec<DerivedValueEval> {
+    let mesh = case.mesh.as_ref();
+    let values = &case.result.values;
+    let physics = case.physics;
+
+    let needs_flux = defs
+        .iter()
+        .any(|d| d.kind == DerivedValueKind::SurfaceFluxIntegral);
+    let mut face_parent: HashMap<[u32; 3], usize> = HashMap::new();
+    let mut face_normals: Vec<Option<DVec3>> = Vec::new();
+    if needs_flux {
+        face_normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
+        let tet_faces = [[0usize, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
+        for (ti, t) in mesh.tets.iter().enumerate() {
+            for f in &tet_faces {
+                let mut key = [t[f[0]], t[f[1]], t[f[2]]];
+                key.sort_unstable();
+                face_parent.entry(key).or_insert(ti);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(defs.len());
+    for def in defs {
+        let unit = derived_unit(def.kind, physics);
+        let scope_label = derived_scope_label(def, mesh);
+        let name = if def.name.trim().is_empty() {
+            def.kind.label().to_owned()
+        } else {
+            def.name.trim().to_owned()
+        };
+        if values.len() != mesh.nodes.len() {
+            out.push(DerivedValueEval {
+                id: def.id.clone(),
+                name,
+                kind: def.kind,
+                scope_label,
+                value: None,
+                unit,
+                measure: None,
+                message: Some("结果数组长度与网格节点数不匹配".to_owned()),
+            });
+            continue;
+        }
+        let eval = match def.kind {
+            DerivedValueKind::VolumeAverage
+            | DerivedValueKind::VolumeIntegral
+            | DerivedValueKind::VolumeMax
+            | DerivedValueKind::VolumeMin => {
+                let mut vol_sum = 0.0f64;
+                let mut int_sum = 0.0f64;
+                let mut vmin = f64::INFINITY;
+                let mut vmax = f64::NEG_INFINITY;
+                let mut count = 0usize;
+                for (ti, tet) in mesh.tets.iter().enumerate() {
+                    let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+                    if let Some(target_dom) = def.domain {
+                        if dom != target_dom {
+                            continue;
+                        }
+                    }
+                    let p0 = mesh.node_vec(tet[0]);
+                    let p1 = mesh.node_vec(tet[1]);
+                    let p2 = mesh.node_vec(tet[2]);
+                    let p3 = mesh.node_vec(tet[3]);
+                    let vol = (p1 - p0).dot((p2 - p0).cross(p3 - p0)).abs() / 6.0;
+                    if vol < 1e-26 || !vol.is_finite() {
+                        continue;
+                    }
+                    let u = [
+                        values[tet[0] as usize],
+                        values[tet[1] as usize],
+                        values[tet[2] as usize],
+                        values[tet[3] as usize],
+                    ];
+                    let u_avg = 0.25 * (u[0] + u[1] + u[2] + u[3]);
+                    vol_sum += vol;
+                    int_sum += u_avg * vol;
+                    for &uv in &u {
+                        vmin = vmin.min(uv);
+                        vmax = vmax.max(uv);
+                    }
+                    count += 1;
+                }
+                if count == 0 || vol_sum <= 0.0 {
+                    (None, None, Some("选定域内没有有效单元".to_owned()))
+                } else {
+                    let v = match def.kind {
+                        DerivedValueKind::VolumeAverage => int_sum / vol_sum,
+                        DerivedValueKind::VolumeIntegral => int_sum,
+                        DerivedValueKind::VolumeMax => vmax,
+                        DerivedValueKind::VolumeMin => vmin,
+                        _ => unreachable!(),
+                    };
+                    if v.is_finite() {
+                        (Some(v), Some(vol_sum), None)
+                    } else {
+                        (None, Some(vol_sum), Some("积分结果非有限数值".to_owned()))
+                    }
+                }
+            }
+            DerivedValueKind::SurfaceAverage
+            | DerivedValueKind::SurfaceIntegral
+            | DerivedValueKind::SurfaceMax
+            | DerivedValueKind::SurfaceMin => {
+                let mut area_sum = 0.0f64;
+                let mut int_sum = 0.0f64;
+                let mut smin = f64::INFINITY;
+                let mut smax = f64::NEG_INFINITY;
+                let mut count = 0usize;
+                for face in &mesh.boundary_faces {
+                    if let Some(target_bid) = def.boundary {
+                        if face.boundary_id != target_bid {
+                            continue;
+                        }
+                    }
+                    let p0 = mesh.node_vec(face.tri[0]);
+                    let p1 = mesh.node_vec(face.tri[1]);
+                    let p2 = mesh.node_vec(face.tri[2]);
+                    let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+                    if area < 1e-26 || !area.is_finite() {
+                        continue;
+                    }
+                    let u = [
+                        values[face.tri[0] as usize],
+                        values[face.tri[1] as usize],
+                        values[face.tri[2] as usize],
+                    ];
+                    area_sum += area;
+                    int_sum += ((u[0] + u[1] + u[2]) / 3.0) * area;
+                    for &uv in &u {
+                        smin = smin.min(uv);
+                        smax = smax.max(uv);
+                    }
+                    count += 1;
+                }
+                if count == 0 || area_sum <= 0.0 {
+                    (None, None, Some("选定边界内没有有效面片".to_owned()))
+                } else {
+                    let v = match def.kind {
+                        DerivedValueKind::SurfaceAverage => int_sum / area_sum,
+                        DerivedValueKind::SurfaceIntegral => int_sum,
+                        DerivedValueKind::SurfaceMax => smax,
+                        DerivedValueKind::SurfaceMin => smin,
+                        _ => unreachable!(),
+                    };
+                    if v.is_finite() {
+                        (Some(v), Some(area_sum), None)
+                    } else {
+                        (None, Some(area_sum), Some("面积分结果非有限数值".to_owned()))
+                    }
+                }
+            }
+            DerivedValueKind::SurfaceFluxIntegral => {
+                let mut area_sum = 0.0f64;
+                let mut flux_sum = 0.0f64;
+                let mut count = 0usize;
+                let mut err: Option<String> = None;
+                for (fi, face) in mesh.boundary_faces.iter().enumerate() {
+                    if let Some(target_bid) = def.boundary {
+                        if face.boundary_id != target_bid {
+                            continue;
+                        }
+                    }
+                    let Some(outward) = face_normals.get(fi).copied().flatten() else {
+                        continue;
+                    };
+                    let mut key = face.tri;
+                    key.sort_unstable();
+                    let Some(&ti) = face_parent.get(&key) else {
+                        continue;
+                    };
+                    let p0 = mesh.node_vec(face.tri[0]);
+                    let p1 = mesh.node_vec(face.tri[1]);
+                    let p2 = mesh.node_vec(face.tri[2]);
+                    let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+                    if area < 1e-26 || !area.is_finite() {
+                        continue;
+                    }
+                    let tet = mesh.tets[ti];
+                    let tp = [
+                        mesh.node_vec(tet[0]),
+                        mesh.node_vec(tet[1]),
+                        mesh.node_vec(tet[2]),
+                        mesh.node_vec(tet[3]),
+                    ];
+                    let j = glam::DMat3::from_cols(tp[1] - tp[0], tp[2] - tp[0], tp[3] - tp[0]);
+                    let det = j.determinant();
+                    if det.abs() < 1e-26 || !det.is_finite() {
+                        continue;
+                    }
+                    let inv_t = j.inverse().transpose();
+                    let g1 = inv_t.x_axis;
+                    let g2 = inv_t.y_axis;
+                    let g3 = inv_t.z_axis;
+                    let g0 = -(g1 + g2 + g3);
+                    let grad_u = g0 * values[tet[0] as usize]
+                        + g1 * values[tet[1] as usize]
+                        + g2 * values[tet[2] as usize]
+                        + g3 * values[tet[3] as usize];
+                    let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+                    let mat_idx = case
+                        .features
+                        .get(dom)
+                        .map(|f| f.material)
+                        .or_else(|| mesh.domains.get(dom).map(|d| d.material))
+                        .unwrap_or(0);
+                    let centroid = (tp[0] + tp[1] + tp[2] + tp[3]) * 0.25;
+                    match eval_material_diffusivity_at(project, physics, mat_idx, params, centroid) {
+                        Ok(coeff) => {
+                            let outward_flux = -coeff * grad_u.dot(outward);
+                            flux_sum += outward_flux * area;
+                            area_sum += area;
+                            count += 1;
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = err {
+                    (None, None, Some(e))
+                } else if count == 0 || area_sum <= 0.0 {
+                    (None, None, Some("选定边界内没有有效面片".to_owned()))
+                } else if flux_sum.is_finite() {
+                    (Some(flux_sum), Some(area_sum), None)
+                } else {
+                    (None, Some(area_sum), Some("通量积分结果非有限数值".to_owned()))
+                }
+            }
+            DerivedValueKind::PointProbe => {
+                let mut xyz = [0.0f64; 3];
+                let mut err: Option<String> = None;
+                for k in 0..3 {
+                    match expr::eval(&def.point[k], params) {
+                        Ok(v) => xyz[k] = v,
+                        Err(e) => {
+                            err = Some(format!("坐标 {}: {e}", ["x", "y", "z"][k]));
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = err {
+                    (None, None, Some(e))
+                } else {
+                    let pt = DVec3::new(xyz[0], xyz[1], xyz[2]);
+                    match mesh.interpolate(values, pt) {
+                        Some(v) => (Some(v), None, None),
+                        None => (None, None, Some("探针点位于几何域之外".to_owned())),
+                    }
+                }
+            }
+        };
+        out.push(DerivedValueEval {
+            id: def.id.clone(),
+            name,
+            kind: def.kind,
+            scope_label,
+            value: eval.0,
+            unit,
+            measure: eval.1,
+            message: eval.2,
+        });
+    }
+    out
+}
+
+/// Evaluate all derived values across all solved cases (stationary or parametric sweep).
+pub fn evaluate_derived_values_sweep(
+    defs: &[DerivedValueDef],
+    project: &Project,
+    base_params: &HashMap<String, f64>,
+    cases: &[Arc<CaseSolution>],
+    sweep_param: Option<&str>,
+) -> Vec<DerivedSweepRow> {
+    let mut rows = Vec::with_capacity(cases.len());
+    for case in cases {
+        let mut eff_params = base_params.clone();
+        if let (Some(pname), Some(pval)) = (sweep_param, case.param_value) {
+            if !pname.is_empty() {
+                eff_params.insert(pname.to_owned(), pval);
+            }
+        }
+        let evals = evaluate_derived_values(defs, project, &eff_params, case);
+        rows.push(DerivedSweepRow {
+            case_label: case.case_label.clone(),
+            param_value: case.param_value,
+            evals,
+        });
+    }
+    rows
+}
+
+/// Export evaluated derived values (single case or parametric sweep table) to UTF-8 CSV.
+pub fn export_derived_values_csv(
+    path: &Path,
+    rows: &[DerivedSweepRow],
+) -> Result<(), String> {
+    ensure_parent(path)?;
+    let mut file = std::fs::File::create(path).map_err(|e| format!("无法创建 CSV 文件: {e}"))?;
+    if rows.len() <= 1 {
+        writeln!(file, "id,name,kind,scope,value,unit,measure").map_err(io_err)?;
+        if let Some(row) = rows.first() {
+            for ev in &row.evals {
+                let val_str = ev.value.map(|v| format!("{v:.9e}")).unwrap_or_default();
+                let meas_str = ev.measure.map(|m| format!("{m:.9e}")).unwrap_or_default();
+                writeln!(
+                    file,
+                    "{},{},{},{},{val_str},{},{meas_str}",
+                    csv_escape(&ev.id),
+                    csv_escape(&ev.name),
+                    csv_escape(ev.kind.label()),
+                    csv_escape(&ev.scope_label),
+                    csv_escape(&ev.unit),
+                )
+                .map_err(io_err)?;
+            }
+        }
+        return Ok(());
+    }
+    let mut header = vec!["case".to_owned(), "param_value".to_owned()];
+    if let Some(first) = rows.first() {
+        for ev in &first.evals {
+            header.push(csv_escape(&format!("{} [{}]", ev.name, ev.unit)));
+        }
+    }
+    writeln!(file, "{}", header.join(",")).map_err(io_err)?;
+    for row in rows {
+        let mut cols = vec![
+            csv_escape(&row.case_label),
+            row.param_value
+                .map(|v| format!("{v:.9e}"))
+                .unwrap_or_default(),
+        ];
+        for ev in &row.evals {
+            cols.push(ev.value.map(|v| format!("{v:.9e}")).unwrap_or_default());
+        }
+        writeln!(file, "{}", cols.join(",")).map_err(io_err)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,5 +1391,133 @@ mod tests {
         });
         assert!(evaluate_plot_group("pg_bad", &project.results, &source, &params).is_err());
         assert_eq!(csv_escape("probe,1"), "\"probe,1\"");
+    }
+
+    #[test]
+    fn derived_values_volume_surface_flux_and_csv_match_analytical() {
+        use crate::fem::CaseSolution;
+        use crate::model::{
+            CurrentBc, CurrentBcKind, DerivedValueDef, DerivedValueKind, GeometryFeature,
+            GeometryKind, PhysicsKind,
+        };
+
+        // 1. Electric Currents: 0.1 x 0.04 x 0.04 m copper block (sigma = 5.96e7 S/m)
+        // V(0) = 0, V(0.1) = 10 V -> V(x) = 100*x, E_x = -100 V/m, J_x = -5.96e9 A/m^2.
+        // Cross-section A = 0.04 * 0.04 = 1.6e-3 m^2, Volume = 1.6e-4 m^3.
+        // Total current exiting x = 0 (-X face, bid 1, outward n = -x) = +J_x * (-1) * A = +9.536e6 A.
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::ElectricCurrents;
+        p.mesh.preset = MeshPreset::Coarser;
+        p.geometry = vec![GeometryFeature {
+            name: "铜块".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.1".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.05".into(), "0.0".into(), "0.0".into()],
+        }];
+        p.physics.current.domain_sources.clear();
+        p.physics.current.boundaries = vec![
+            CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+            CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+        ];
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (res, stats, conv) =
+            solve_case(&p, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+        let case = Arc::new(CaseSolution {
+            mesh: mesh.clone(),
+            features,
+            result: res,
+            stats,
+            convergence: conv,
+            param_value: None,
+            physics: PhysicsKind::ElectricCurrents,
+            case_label: "稳态".into(),
+        });
+
+        let defs = vec![
+            DerivedValueDef {
+                id: "dv1".into(),
+                name: "体平均电势".into(),
+                kind: DerivedValueKind::VolumeAverage,
+                domain: Some(0),
+                boundary: None,
+                point: ["0".into(), "0".into(), "0".into()],
+            },
+            DerivedValueDef {
+                id: "dv2".into(),
+                name: "体电势积分".into(),
+                kind: DerivedValueKind::VolumeIntegral,
+                domain: None,
+                boundary: None,
+                point: ["0".into(), "0".into(), "0".into()],
+            },
+            DerivedValueDef {
+                id: "dv3".into(),
+                name: "右端面平均电势".into(),
+                kind: DerivedValueKind::SurfaceAverage,
+                domain: None,
+                boundary: Some(2),
+                point: ["0".into(), "0".into(), "0".into()],
+            },
+            DerivedValueDef {
+                id: "dv4".into(),
+                name: "左端面流出电流".into(),
+                kind: DerivedValueKind::SurfaceFluxIntegral,
+                domain: None,
+                boundary: Some(1),
+                point: ["0".into(), "0".into(), "0".into()],
+            },
+            DerivedValueDef {
+                id: "dv5".into(),
+                name: "中心点电势".into(),
+                kind: DerivedValueKind::PointProbe,
+                domain: None,
+                boundary: None,
+                point: ["0.05".into(), "0".into(), "0".into()],
+            },
+        ];
+
+        let evals = evaluate_derived_values(&defs, &p, &params, &case);
+        assert_eq!(evals.len(), 5);
+        // Volume average of V(x) = 100*x on [0, 0.1] is 5.0 V.
+        assert!((evals[0].value.unwrap() - 5.0).abs() < 1e-3, "vol avg = {:?}", evals[0]);
+        assert!((evals[0].measure.unwrap() - 1.6e-4).abs() < 1e-7);
+        // Volume integral = 5.0 * 1.6e-4 = 8.0e-4 V*m^3.
+        assert!((evals[1].value.unwrap() - 8.0e-4).abs() < 1e-6, "vol int = {:?}", evals[1]);
+        assert_eq!(evals[1].unit, "V·m³");
+        // Surface average on x = 0.1 (bid 2) is 10.0 V.
+        assert!((evals[2].value.unwrap() - 10.0).abs() < 1e-3, "surf avg = {:?}", evals[2]);
+        assert!((evals[2].measure.unwrap() - 1.6e-3).abs() < 1e-6);
+        // Outward current at x = 0 (bid 1): I = sigma * (10 / 0.1) * 1.6e-3 = 9.536e6 A.
+        let exact_i = 5.96e7 * 100.0 * 1.6e-3;
+        let rel_err = (evals[3].value.unwrap() - exact_i).abs() / exact_i;
+        assert!(rel_err < 1e-3, "flux I = {:?}, exact = {exact_i}", evals[3]);
+        assert_eq!(evals[3].unit, "A");
+        // Point probe at x = 0.05 is 5.0 V.
+        assert!((evals[4].value.unwrap() - 5.0).abs() < 1e-3, "probe = {:?}", evals[4]);
+
+        // CSV export (single-case and multi-case sweep).
+        let dir = std::env::temp_dir().join("comsolui_derived_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let single_rows = evaluate_derived_values_sweep(&defs, &p, &params, &[case.clone()], None);
+        let single_csv = dir.join("derived_single.csv");
+        export_derived_values_csv(&single_csv, &single_rows).unwrap();
+        let single_text = std::fs::read_to_string(&single_csv).unwrap();
+        assert!(single_text.contains("id,name,kind,scope,value,unit,measure"));
+        assert!(single_text.contains("左端面流出电流"));
+
+        let sweep_rows =
+            evaluate_derived_values_sweep(&defs, &p, &params, &[case.clone(), case], Some("V0"));
+        let sweep_csv = dir.join("derived_sweep.csv");
+        export_derived_values_csv(&sweep_csv, &sweep_rows).unwrap();
+        let sweep_text = std::fs::read_to_string(&sweep_csv).unwrap();
+        assert!(sweep_text.starts_with("case,param_value,"));
+        assert_eq!(sweep_text.lines().count(), 3);
     }
 }

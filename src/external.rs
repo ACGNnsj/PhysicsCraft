@@ -120,13 +120,18 @@ pub fn write_job_file(
         },
         "result_file": result_path.to_string_lossy().replace('\\', "/"),
         "physics": {
-            "kind": match kind { PhysicsKind::HeatTransfer => "heat_transfer", PhysicsKind::Electrostatics => "electrostatics" },
+            "kind": match kind {
+                PhysicsKind::HeatTransfer => "heat_transfer",
+                PhysicsKind::Electrostatics => "electrostatics",
+                PhysicsKind::ElectricCurrents => "electric_currents",
+            },
             "field": kind.field_symbol(),
             "field_name": kind.field_name(),
             "unit": kind.unit(),
             "equation": match kind {
                 PhysicsKind::HeatTransfer => "-div(k grad T) = Q; Dirichlet T, Neumann inward flux q, Robin q_out = h(T - T_inf)",
                 PhysicsKind::Electrostatics => "-div(eps0*eps_r grad V) = rho; Dirichlet V, Neumann surface charge sigma",
+                PhysicsKind::ElectricCurrents => "-div(sigma grad V) = Qj; Dirichlet V, Neumann inward current density Jn",
             },
         },
         "parameters": params_sorted,

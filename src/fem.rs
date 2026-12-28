@@ -6,7 +6,8 @@ use crate::expr::{self, Expr};
 use crate::geometry::{resolve_features, ResolvedFeature};
 use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, generate_mesh, triangle_barycentric, MeshData, UniformGrid3D};
 use crate::model::{
-    evaluate_project_parameters, parse_sweep_values, ElectroBcKind, HeatBcKind, PhysicsKind, Project, EPS0,
+    evaluate_project_parameters, parse_sweep_values, CurrentBcKind, ElectroBcKind, HeatBcKind,
+    PhysicsKind, Project, EPS0,
 };
 use glam::DVec3;
 use std::collections::HashMap;
@@ -329,6 +330,12 @@ enum ParsedElectroBc {
     SurfaceCharge { boundary: u32, value: Expr },
 }
 
+enum ParsedCurrentBc {
+    Ground { boundary: u32 },
+    Potential { boundary: u32, value: Expr },
+    NormalCurrentDensity { boundary: u32, value: Expr },
+}
+
 fn parse_ctx(text: &str, ctx: &str) -> Result<Expr, String> {
     if text.trim().is_empty() {
         return Err(format!("{ctx} 的表达式为空"));
@@ -391,6 +398,7 @@ pub fn solve_case(
         let (text, what) = match kind {
             PhysicsKind::HeatTransfer => (&mat.k, "导热系数 k"),
             PhysicsKind::Electrostatics => (&mat.eps_r, "相对介电常数 εr"),
+            PhysicsKind::ElectricCurrents => (&mat.sigma, "电导率 σ"),
         };
         let ast = parse_ctx(text, &format!("材料 '{}' 的{what}", mat.name))?;
         mat_asts.insert(mi, ast);
@@ -399,6 +407,7 @@ pub fn solve_case(
     // Parse boundary conditions.
     let mut heat_bcs: Vec<ParsedHeatBc> = Vec::new();
     let mut electro_bcs: Vec<ParsedElectroBc> = Vec::new();
+    let mut current_bcs: Vec<ParsedCurrentBc> = Vec::new();
     match kind {
         PhysicsKind::HeatTransfer => {
             for bc in &project.physics.heat.boundaries {
@@ -433,6 +442,24 @@ pub fn solve_case(
                         boundary: bc.boundary,
                         value: parse_ctx(&bc.value, &format!("{ctx} 表面电荷密度"))?,
                     }),
+                }
+            }
+        }
+        PhysicsKind::ElectricCurrents => {
+            for bc in &project.physics.current.boundaries {
+                let ctx = format!("静电流边界条件 #{} (边界 {})", bc.id, bc.boundary);
+                match bc.kind {
+                    CurrentBcKind::Ground => current_bcs.push(ParsedCurrentBc::Ground { boundary: bc.boundary }),
+                    CurrentBcKind::Potential => current_bcs.push(ParsedCurrentBc::Potential {
+                        boundary: bc.boundary,
+                        value: parse_ctx(&bc.value, &format!("{ctx} 电势"))?,
+                    }),
+                    CurrentBcKind::NormalCurrentDensity => {
+                        current_bcs.push(ParsedCurrentBc::NormalCurrentDensity {
+                            boundary: bc.boundary,
+                            value: parse_ctx(&bc.value, &format!("{ctx} 法向电流密度"))?,
+                        })
+                    }
                 }
             }
         }
@@ -524,7 +551,7 @@ pub fn solve_case(
                 .map_err(|e| format!("域 {} 的{}求值失败: {e}", domain + 1, kind.source_label()))?;
             if q != 0.0 {
                 let q_scaled = match kind {
-                    PhysicsKind::HeatTransfer => q,
+                    PhysicsKind::HeatTransfer | PhysicsKind::ElectricCurrents => q,
                     PhysicsKind::Electrostatics => q / EPS0,
                 };
                 let w = vol * 0.25 * q_scaled;
@@ -619,6 +646,34 @@ pub fn solve_case(
                     }
                 }
             }
+            PhysicsKind::ElectricCurrents => {
+                for bc in &current_bcs {
+                    match bc {
+                        ParsedCurrentBc::Ground { boundary } if *boundary == bid => {
+                            for node in [ia, ib, ic] {
+                                is_dirichlet[node as usize] = true;
+                                dir_value[node as usize] = 0.0;
+                            }
+                        }
+                        ParsedCurrentBc::Potential { boundary, value } if *boundary == bid => {
+                            for (node, pos) in [(ia, pa), (ib, pb), (ic, pc)] {
+                                let v = eval_spatial(value, params, pos)
+                                    .map_err(|e| format!("固定电势边界 {bid} 求值失败: {e}"))?;
+                                is_dirichlet[node as usize] = true;
+                                dir_value[node as usize] = v;
+                            }
+                        }
+                        ParsedCurrentBc::NormalCurrentDensity { boundary, value } if *boundary == bid => {
+                            let jn = eval_spatial(value, params, centroid)
+                                .map_err(|e| format!("法向电流密度边界 {bid} 求值失败: {e}"))?;
+                            for node in [ia, ib, ic] {
+                                rhs[node as usize] += jn * area / 3.0;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 
@@ -635,6 +690,11 @@ pub fn solve_case(
             }
             PhysicsKind::Electrostatics => {
                 for bc in &project.physics.electro.boundaries {
+                    explicit_bcs.insert(bc.boundary);
+                }
+            }
+            PhysicsKind::ElectricCurrents => {
+                for bc in &project.physics.current.boundaries {
                     explicit_bcs.insert(bc.boundary);
                 }
             }
@@ -660,6 +720,11 @@ pub fn solve_case(
         PhysicsKind::Electrostatics => {
             if dirichlet_nodes == 0 {
                 return Err("静电场问题需要至少一个接地或固定电势边界条件。".to_owned());
+            }
+        }
+        PhysicsKind::ElectricCurrents => {
+            if dirichlet_nodes == 0 {
+                return Err("静电流场问题需要至少一个接地或固定电势边界条件。".to_owned());
             }
         }
     }
@@ -1226,5 +1291,110 @@ mod tests {
             max_err < 0.05,
             "expected continuous linear electrostatic potential V(x) = 100*x, max error = {max_err:.5} V"
         );
+    }
+
+    #[test]
+    fn electric_currents_solve_dirichlet_and_neumann() {
+        use crate::model::{CurrentBc, CurrentBcKind, GeometryFeature, GeometryKind};
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::ElectricCurrents;
+        p.mesh.preset = MeshPreset::Coarser;
+        // Single copper block [0, 0.1] x [-0.02, 0.02] x [-0.02, 0.02], sigma = 5.96e7 S/m.
+        p.geometry = vec![GeometryFeature {
+            name: "铜导体".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.1".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.05".into(), "0.0".into(), "0.0".into()],
+        }];
+        p.physics.current.domain_sources.clear();
+        // 1. Dirichlet V(0) = 0, V(0.1) = 10 V -> linear V(x) = 100 * x.
+        p.physics.current.boundaries = vec![
+            CurrentBc {
+                id: 1,
+                boundary: 1,
+                selection: None,
+                kind: CurrentBcKind::Ground,
+                value: "0".into(),
+            },
+            CurrentBc {
+                id: 2,
+                boundary: 2,
+                selection: None,
+                kind: CurrentBcKind::Potential,
+                value: "10".into(),
+            },
+        ];
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let (res, stats, _) = solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
+        assert!(stats.converged, "electric currents Dirichlet solve failed: {stats:?}");
+        for (i, &pt) in mesh.nodes.iter().enumerate() {
+            let exact = 100.0 * pt[0];
+            assert!((res.values[i] - exact).abs() < 1e-3, "x={} got {} exact {}", pt[0], res.values[i], exact);
+        }
+
+        // 2. Neumann inward current density J_n = 5.96e7 A/m^2 at x = 0.1 -> dV/dx = J_n / sigma = 1 V/m, V(0.1) = 0.1 V.
+        p.physics.current.boundaries[1] = CurrentBc {
+            id: 2,
+            boundary: 2,
+            selection: None,
+            kind: CurrentBcKind::NormalCurrentDensity,
+            value: "5.96e7".into(),
+        };
+        let (res2, stats2, _) = solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
+        assert!(stats2.converged, "electric currents Neumann solve failed: {stats2:?}");
+        for (i, &pt) in mesh.nodes.iter().enumerate() {
+            let exact = pt[0];
+            assert!((res2.values[i] - exact).abs() < 1e-3, "Neumann x={} got {} exact {}", pt[0], res2.values[i], exact);
+        }
+    }
+
+    #[test]
+    fn form_assembly_electric_currents_identity_pair_continuity() {
+        use crate::model::{
+            CurrentBc, CurrentBcKind, GeometryFeature, GeometryFinalization, GeometryKind,
+        };
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::ElectricCurrents;
+        p.geometry_finalization = GeometryFinalization::FormAssembly;
+        p.geometry = vec![
+            GeometryFeature {
+                name: "左导体".into(),
+                material: 0,
+                kind: GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+                position: ["0.025".into(), "0.0".into(), "0.0".into()],
+            },
+            GeometryFeature {
+                name: "右导体".into(),
+                material: 0,
+                kind: GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+                position: ["0.075".into(), "0.0".into(), "0.0".into()],
+            },
+        ];
+        p.physics.current.domain_sources.clear();
+        p.physics.current.boundaries = vec![
+            CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+            CurrentBc { id: 2, boundary: 8, selection: None, kind: CurrentBcKind::Potential, value: "12".into() },
+        ];
+        p.mesh.preset = MeshPreset::Coarser;
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        assert_eq!(mesh.identity_pairs.len(), 1);
+        p.sync_identity_pairs(mesh.identity_pairs.clone());
+
+        let (res, stats, _) = solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
+        assert!(stats.converged, "electric currents identity-pair solve must converge");
+        let mut max_err = 0.0f64;
+        for (i, &pt) in mesh.nodes.iter().enumerate() {
+            let exact = 12.0 * (pt[0] / 0.10);
+            max_err = max_err.max((res.values[i] - exact).abs());
+        }
+        assert!(max_err < 0.05, "expected continuous linear V(x) = 120*x, max error = {max_err:.5} V");
     }
 }
