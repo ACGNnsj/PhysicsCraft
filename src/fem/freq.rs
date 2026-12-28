@@ -201,7 +201,9 @@ fn solve_complex_bicgstab(
     let mut omega = C64::ONE;
     let mut rel = 1.0;
 
+    let mut last_iter = 0usize;
     for iter in 1..=(max_iter as usize) {
+        last_iter = iter;
         if iter % 32 == 0 && cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED_MSG.to_owned());
         }
@@ -258,7 +260,7 @@ fn solve_complex_bicgstab(
         }
         rho_prev = rho;
     }
-    Ok((x, max_iter as usize, rel, rel <= tol))
+    Ok((x, last_iter, rel, rel <= tol))
 }
 
 /// Build frequency sweep samples [Hz] from `StudyConfig`.
@@ -311,16 +313,16 @@ pub fn solve_frequency_domain_cases(
     cancel: &AtomicBool,
     mut on_step: impl FnMut(usize, usize, Arc<CaseSolution>),
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
-    if !project.physics.kind.is_structural() {
-        return Err("频域谐响应分析目前仅支持结构物理场（固体力学 / 热应力 / 电热力）".to_owned());
+    if project.physics.kind != PhysicsKind::SolidMechanics {
+        return Err("频域谐响应分析目前仅支持固体力学（SolidMechanics）；热应力/电热力谐波耦合尚未支持".to_owned());
     }
     let (freqs, alpha_d, beta_d) = parse_frequency_sweep(project, params)?;
     let mat_exprs = parse_solid_materials(project)?;
 
     let p2_mode = uses_p2(project);
     let (p2_opt, k_triplets, m_triplets, rhs_base, is_dir, dir_val, n_nodes_sys) = if p2_mode {
-        let (p2, sys) = assemble_solid_p2_system(project, params, mesh, features, &mat_exprs, None, None)?;
-        let m_trips = assemble_solid_p2_mass_triplets(project, params, mesh, features, &p2)?;
+        let (p2, sys) = assemble_solid_p2_system(project, params, mesh, features, &mat_exprs, None, None, cancel)?;
+        let m_trips = assemble_solid_p2_mass_triplets(project, params, mesh, features, &p2, cancel)?;
         let nn = p2.nodes.len();
         (Some(p2), sys.triplets, m_trips, sys.rhs, sys.is_dirichlet, sys.dir_value, nn)
     } else {

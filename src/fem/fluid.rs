@@ -200,6 +200,38 @@ fn apply_dirichlet_nonsym(a: &mut Csr, is_dir: &[bool], g: &[f64], rhs: &mut [f6
     }
 }
 
+#[inline]
+fn is_fluid_domain(project: &Project, dom: usize) -> bool {
+    project.physics.fluid.fluid_domains.is_empty()
+        || project.physics.fluid.fluid_domains.contains(&dom)
+}
+
+fn tet_geom_and_mat(
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    ti: usize,
+    t: &[u32; 4],
+    n_mats: usize,
+) -> Option<([DVec3; 4], f64, [DVec3; 4], DVec3, usize, usize)> {
+    let pts = [
+        DVec3::from_array(mesh.nodes[t[0] as usize]),
+        DVec3::from_array(mesh.nodes[t[1] as usize]),
+        DVec3::from_array(mesh.nodes[t[2] as usize]),
+        DVec3::from_array(mesh.nodes[t[3] as usize]),
+    ];
+    let (vol, gl) = tet_shape_grads(pts)?;
+    let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
+    let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+    let mid = mesh
+        .domains
+        .get(dom)
+        .map(|d| d.material)
+        .or_else(|| features.get(dom).map(|f| f.material))
+        .unwrap_or(0)
+        .min(n_mats.saturating_sub(1));
+    Some((pts, vol, gl, centroid, dom, mid))
+}
+
 /// Solve 3D incompressible laminar Navier-Stokes using stabilized P1-P1 PSPG+SUPG Picard iteration.
 pub(super) fn solve_laminar_flow_steady(
     project: &Project,
@@ -262,7 +294,38 @@ pub(super) fn solve_laminar_flow_steady(
         }
     }
 
-    // 2) Explicit Wall & Symmetry
+    // Track active fluid vs solid nodes for CHT solid-fluid separation
+    let mut node_in_fluid = vec![false; n];
+    let mut node_in_solid = vec![false; n];
+    for (ti, tet) in mesh.tets.iter().enumerate() {
+        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+        let is_fl = is_fluid_domain(project, dom);
+        for &nid in tet {
+            if is_fl {
+                node_in_fluid[nid as usize] = true;
+            } else {
+                node_in_solid[nid as usize] = true;
+            }
+        }
+    }
+    for i in 0..n {
+        if !node_in_fluid[i] {
+            let base = 4 * i;
+            for c in 0..4 {
+                is_dir[base + c] = true;
+                dir_val[base + c] = 0.0;
+            }
+        } else if node_in_solid[i] {
+            let base = 4 * i;
+            for c in 0..3 {
+                is_dir[base + c] = true;
+                dir_val[base + c] = 0.0;
+            }
+        }
+    }
+
+    // 2) Explicit Wall & Symmetry (per-node area-weighted normal; oblique uses penalty u·n = 0)
+    let mut oblique_symmetry: Vec<(u32, DVec3)> = Vec::new();
     for bc in &project.physics.fluid.boundaries {
         let Some(faces) = bnd_faces.get(&bc.boundary) else { continue };
         match bc.kind {
@@ -278,18 +341,32 @@ pub(super) fn solve_laminar_flow_steady(
                 }
             }
             FluidBcKind::Symmetry => {
-                let mut sum_n = DVec3::ZERO;
+                let mut node_nrm: HashMap<u32, DVec3> = HashMap::new();
                 for &fi in faces {
-                    if let Some(nrm) = face_normals[fi] {
-                        sum_n += nrm;
+                    let Some(nrm) = face_normals[fi] else { continue };
+                    let tri = mesh.boundary_faces[fi].tri;
+                    let p0 = DVec3::from_array(mesh.nodes[tri[0] as usize]);
+                    let p1 = DVec3::from_array(mesh.nodes[tri[1] as usize]);
+                    let p2 = DVec3::from_array(mesh.nodes[tri[2] as usize]);
+                    let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+                    for &nid in &tri {
+                        *node_nrm.entry(nid).or_insert(DVec3::ZERO) += nrm * area.max(1e-30);
                     }
                 }
-                let axis = dominant_axis_index(sum_n);
-                for &fi in faces {
-                    for &nid in &mesh.boundary_faces[fi].tri {
+                for (nid, acc) in node_nrm {
+                    let len = acc.length();
+                    if len <= 1e-30 {
+                        continue;
+                    }
+                    let u_n = acc / len;
+                    let axis = dominant_axis_index(u_n);
+                    let comp = [u_n.x, u_n.y, u_n.z][axis].abs();
+                    if comp >= 0.999 {
                         let idx = 4 * (nid as usize) + axis;
                         is_dir[idx] = true;
                         dir_val[idx] = 0.0;
+                    } else {
+                        oblique_symmetry.push((nid, u_n));
                     }
                 }
             }
@@ -362,23 +439,17 @@ pub(super) fn solve_laminar_flow_steady(
         bf: [f64; 3],
     }
     let mut tets_f = Vec::with_capacity(mesh.tets.len());
+    let mut max_mu = 0.0f64;
+    let mut avg_h = 0.0f64;
     for (ti, t) in mesh.tets.iter().enumerate() {
-        let pts = [
-            DVec3::from_array(mesh.nodes[(*t)[0] as usize]),
-            DVec3::from_array(mesh.nodes[(*t)[1] as usize]),
-            DVec3::from_array(mesh.nodes[(*t)[2] as usize]),
-            DVec3::from_array(mesh.nodes[(*t)[3] as usize]),
-        ];
-        let Some((vol, gl)) = tet_shape_grads(pts) else { continue };
-        let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
-        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
-        let mid = mesh
-            .domains
-            .get(dom)
-            .map(|d| d.material)
-            .or_else(|| features.get(dom).map(|f| f.material))
-            .unwrap_or(0)
-            .min(mat_props.len().saturating_sub(1));
+        let Some((_pts, vol, gl, centroid, dom, mid)) =
+            tet_geom_and_mat(mesh, features, ti, t, mat_props.len())
+        else {
+            continue;
+        };
+        if !is_fluid_domain(project, dom) {
+            continue;
+        }
         let rho = eval_spatial(&mat_props[mid].0, params, centroid)?;
         let mu = eval_spatial(&mat_props[mid].1, params, centroid)?;
         if !(rho > 0.0 && rho.is_finite()) {
@@ -394,8 +465,14 @@ pub(super) fn solve_laminar_flow_steady(
             eval_spatial(&bf_e[2], params, centroid)?,
         ];
         let h_e = (6.0 * vol / std::f64::consts::PI).cbrt().max(1e-9);
-        tets_f.push(TetFluid { nodes: (*t), vol, h_e, gl, rho, mu, bf });
+        max_mu = max_mu.max(mu);
+        avg_h += h_e;
+        tets_f.push(TetFluid { nodes: *t, vol, h_e, gl, rho, mu, bf });
     }
+    if tets_f.is_empty() {
+        return Err("流体域中不包含有效四面体单元，请检查流体域选择".to_owned());
+    }
+    let sym_penalty = 1e6 * max_mu.max(1e-6) * (avg_h / tets_f.len() as f64).max(1e-6);
 
     let tol = expr::eval(&project.study.tolerance, params)
         .unwrap_or(1e-6)
@@ -460,10 +537,20 @@ pub(super) fn solve_laminar_flow_steady(
                     let g_dot = ga.dot(gb);
                     let u_dot_gb = ue.dot(gb);
 
-                    // Momentum: viscous + Picard convection + SUPG convection
-                    let k_uu = vol * (tf.mu * g_dot + tf.rho * (0.25 + supg_a) * u_dot_gb);
-                    for c in 0..3 {
-                        triplets.push(((na_base + c) as u32, (nb_base + c) as u32, k_uu));
+                    // Momentum: symmetric viscous μ(∇u + ∇uᵀ) + Picard convection + SUPG convection
+                    let ga_a = [ga.x, ga.y, ga.z];
+                    let gb_a = [gb.x, gb.y, gb.z];
+                    let k_conv = vol * tf.rho * (0.25 + supg_a) * u_dot_gb;
+                    for ci in 0..3 {
+                        for cj in 0..3 {
+                            let mut val = vol * tf.mu * ga_a[cj] * gb_a[ci];
+                            if ci == cj {
+                                val += vol * tf.mu * g_dot + k_conv;
+                            }
+                            if val != 0.0 {
+                                triplets.push(((na_base + ci) as u32, (nb_base + cj) as u32, val));
+                            }
+                        }
                     }
                     // Momentum pressure gradient (-int p div(v)) + SUPG pressure
                     let p_col = (nb_base + 3) as u32;
@@ -485,11 +572,23 @@ pub(super) fn solve_laminar_flow_steady(
             }
         }
 
+        for &(nid, u_n) in &oblique_symmetry {
+            let base = 4 * (nid as usize);
+            let n_arr = [u_n.x, u_n.y, u_n.z];
+            for ci in 0..3 {
+                for cj in 0..3 {
+                    let v = sym_penalty * n_arr[ci] * n_arr[cj];
+                    if v != 0.0 {
+                        triplets.push(((base + ci) as u32, (base + cj) as u32, v));
+                    }
+                }
+            }
+        }
         let mut a_mat = Csr::from_triplets(dof, triplets)?;
         apply_dirichlet_nonsym(&mut a_mat, &is_dir, &dir_val, &mut rhs);
         last_nnz = a_mat.values.len();
         let blocks = extract_block4_precond(&a_mat, n);
-        let (next, iters, _lin_rel, _lin_ok) = solve_bicgstab(
+        let (next, iters, lin_rel, lin_ok) = solve_bicgstab(
             &a_mat,
             &rhs,
             Some(&state),
@@ -499,6 +598,11 @@ pub(super) fn solve_laminar_flow_steady(
             |r, z| apply_block4_precond(&blocks, r, z),
         )?;
         total_iters += iters;
+        if !lin_ok && lin_rel > 1e-2 {
+            return Err(format!(
+                "层流线性子问题未收敛（Picard {picard}，相对残差 {lin_rel:.3e}）"
+            ));
+        }
 
         let relax = if picard == 1 { 1.0 } else { 0.75 };
         let mut diff2 = 0.0;
@@ -522,7 +626,7 @@ pub(super) fn solve_laminar_flow_steady(
             rel_residual: final_rel,
         });
         on_progress(picard, diff2.sqrt(), final_rel);
-        if final_rel <= picard_tol {
+        if final_rel <= picard_tol && lin_ok {
             converged = true;
             break;
         }
@@ -594,58 +698,61 @@ pub(super) fn solve_conjugate_heat_steady(
 
     let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(mesh.tets.len() * 16);
     let mut rhs = vec![0.0f64; n];
+    let mut dom_k = vec![1.0f64; n_domains];
 
     for (ti, t) in mesh.tets.iter().enumerate() {
-        let pts = [
-            DVec3::from_array(mesh.nodes[(*t)[0] as usize]),
-            DVec3::from_array(mesh.nodes[(*t)[1] as usize]),
-            DVec3::from_array(mesh.nodes[(*t)[2] as usize]),
-            DVec3::from_array(mesh.nodes[(*t)[3] as usize]),
-        ];
-        let Some((vol, gl)) = tet_shape_grads(pts) else { continue };
-        let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
-        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
-        let mid = mesh
-            .domains
-            .get(dom)
-            .map(|d| d.material)
-            .or_else(|| features.get(dom).map(|f| f.material))
-            .unwrap_or(0)
-            .min(mat_heat.len().saturating_sub(1));
+        let Some((_pts, vol, gl, centroid, dom, mid)) =
+            tet_geom_and_mat(mesh, features, ti, t, mat_heat.len())
+        else {
+            continue;
+        };
         let k_val = eval_spatial(&mat_heat[mid].0, params, centroid)?;
         let rho = eval_spatial(&mat_heat[mid].1, params, centroid)?;
         let cp = eval_spatial(&mat_heat[mid].2, params, centroid)?;
         if !(k_val > 0.0 && rho > 0.0 && cp > 0.0) {
             return Err("共轭传热材料参数 k、ρ、Cp 必须为正数".to_owned());
         }
+        if dom < dom_k.len() {
+            dom_k[dom] = k_val;
+        }
         let q_val = eval_spatial(&q_exprs[dom.min(q_exprs.len() - 1)], params, centroid)?;
 
-        let mut ue = DVec3::ZERO;
-        for &nid in &(*t) {
-            let u = vel[nid as usize];
-            ue += DVec3::new(u[0], u[1], u[2]);
-        }
-        ue *= 0.25;
-        let u_mag = ue.length();
-        let h_e = (6.0 * vol / std::f64::consts::PI).cbrt().max(1e-9);
-        let alpha_t = k_val / (rho * cp);
-        let t_conv = 2.0 * u_mag / h_e;
-        let t_diff = 4.0 * alpha_t / (h_e * h_e);
-        let tau_t = if u_mag > 1e-15 {
-            1.0 / (t_conv * t_conv + t_diff * t_diff).sqrt().max(1e-30)
+        let is_fl = is_fluid_domain(project, dom);
+        let (ue, tau_t) = if is_fl {
+            let mut u_avg = DVec3::ZERO;
+            for &nid in t {
+                let u = vel[nid as usize];
+                u_avg += DVec3::new(u[0], u[1], u[2]);
+            }
+            u_avg *= 0.25;
+            let u_mag = u_avg.length();
+            let h_e = (6.0 * vol / std::f64::consts::PI).cbrt().max(1e-9);
+            let alpha_t = k_val / (rho * cp);
+            let t_conv = 2.0 * u_mag / h_e;
+            let t_diff = 4.0 * alpha_t / (h_e * h_e);
+            let tau = if u_mag > 1e-15 {
+                1.0 / (t_conv * t_conv + t_diff * t_diff).sqrt().max(1e-30)
+            } else {
+                0.0
+            };
+            (u_avg, tau)
         } else {
-            0.0
+            (DVec3::ZERO, 0.0)
         };
         let rho_cp = rho * cp;
 
         for a in 0..4 {
             let ga = gl[a];
             let supg_a = tau_t * ue.dot(ga);
-            rhs[(*t)[a] as usize] += vol * (0.25 + supg_a) * q_val;
+            rhs[t[a] as usize] += vol * (0.25 + supg_a) * q_val;
             for b in 0..4 {
                 let gb = gl[b];
-                let val = vol * (k_val * ga.dot(gb) + rho_cp * (0.25 + supg_a) * ue.dot(gb));
-                triplets.push(((*t)[a], (*t)[b], val));
+                let adv = if is_fl {
+                    rho_cp * (0.25 + supg_a) * ue.dot(gb)
+                } else {
+                    0.0
+                };
+                triplets.push((t[a], t[b], vol * (k_val * ga.dot(gb) + adv)));
             }
         }
     }
@@ -653,12 +760,14 @@ pub(super) fn solve_conjugate_heat_steady(
     // Apply Heat boundary conditions (Temperature, HeatFlux, Convection)
     let mut is_dir = vec![false; n];
     let mut dir_val = vec![0.0f64; n];
+    let mut constrained = vec![false; n];
     let mut bnd_faces: HashMap<u32, Vec<usize>> = HashMap::new();
     for (fi, f) in mesh.boundary_faces.iter().enumerate() {
         bnd_faces.entry(f.boundary_id).or_default().push(fi);
     }
-    let mut has_constraint = false;
+    let mut explicit_heat_bnds: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for bc in &project.physics.heat.boundaries {
+        explicit_heat_bnds.insert(bc.boundary);
         let Some(faces) = bnd_faces.get(&bc.boundary) else { continue };
         match bc.kind {
             HeatBcKind::Temperature => {
@@ -667,9 +776,15 @@ pub(super) fn solve_conjugate_heat_steady(
                 for &fi in faces {
                     for &nid in &mesh.boundary_faces[fi].tri {
                         let pt = DVec3::from_array(mesh.nodes[nid as usize]);
-                        is_dir[nid as usize] = true;
-                        dir_val[nid as usize] = eval_spatial(&ex, params, pt)?;
-                        has_constraint = true;
+                        let tv = eval_spatial(&ex, params, pt)?;
+                        assign_dirichlet(
+                            &mut is_dir,
+                            &mut dir_val,
+                            nid,
+                            tv,
+                            &format!("边界 {} 温度", bc.boundary),
+                        )?;
+                        constrained[nid as usize] = true;
                     }
                 }
             }
@@ -701,11 +816,14 @@ pub(super) fn solve_conjugate_heat_steady(
                     let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
                     let c = (p0 + p1 + p2) / 3.0;
                     let hv = eval_spatial(&eh, params, c)?;
-                    let tv = eval_spatial(&et, params, c)?;
-                    if hv > 0.0 {
-                        has_constraint = true;
+                    if !hv.is_finite() || hv < 0.0 {
+                        return Err(format!("边界 {} 对流系数 h 必须为非负有限数值（当前 {hv}）", bc.boundary));
                     }
+                    let tv = eval_spatial(&et, params, c)?;
                     for a in 0..3 {
+                        if hv > 0.0 {
+                            constrained[f.tri[a] as usize] = true;
+                        }
                         rhs[f.tri[a] as usize] += (area / 3.0) * hv * tv;
                         for b in 0..3 {
                             let w = if a == b { area / 6.0 } else { area / 12.0 };
@@ -716,9 +834,28 @@ pub(super) fn solve_conjugate_heat_steady(
             }
         }
     }
-    if !has_constraint {
-        return Err("共轭传热模式至少需要一个定温或对流换热边界条件".to_owned());
+
+    // Apply enabled identity-pair thermal continuity across FormAssembly interfaces
+    let mut coupled_edges: Vec<(u32, u32)> = Vec::new();
+    let active_pairs = project.active_identity_pairs(&mesh.identity_pairs);
+    if !active_pairs.is_empty() {
+        assemble_identity_pairs(
+            mesh,
+            &active_pairs,
+            &explicit_heat_bnds,
+            &dom_k,
+            1,
+            &mut triplets,
+            &mut coupled_edges,
+        );
     }
+    validate_component_constraints(
+        n,
+        &mesh.tets,
+        &coupled_edges,
+        &constrained,
+        "共轭传热模式存在未施加温度或对流换热约束的孤立区域",
+    )?;
 
     let mut a_mat = Csr::from_triplets(n, triplets)?;
     apply_dirichlet_nonsym(&mut a_mat, &is_dir, &dir_val, &mut rhs);

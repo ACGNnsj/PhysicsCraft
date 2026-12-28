@@ -910,6 +910,9 @@ pub struct FluidBc {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FluidPhysics {
+    /// Active fluid domain indices (empty = all domains are fluid; non-empty separates fluid/solid in CHT).
+    #[serde(default)]
+    pub fluid_domains: Vec<usize>,
     pub domain_sources: Vec<DomainCondition>,
     pub boundaries: Vec<FluidBc>,
 }

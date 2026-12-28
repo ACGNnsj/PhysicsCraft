@@ -732,9 +732,17 @@ fn plan_elmer_mortar(
         .iter()
         .map(|bc| bc.boundary)
         .collect();
+    let fluid_bnds: std::collections::HashSet<u32> = project
+        .physics
+        .fluid
+        .boundaries
+        .iter()
+        .map(|bc| bc.boundary)
+        .collect();
     let active_fields_count = usize::from(resolved.uses_heat())
         + usize::from(resolved.uses_current())
-        + usize::from(resolved.uses_solid());
+        + usize::from(resolved.uses_solid())
+        + usize::from(resolved.uses_fluid());
     if active_fields_count >= 2 {
         for pair in &active {
             for &bid in pair
@@ -752,6 +760,9 @@ fn plan_elmer_mortar(
                 }
                 if resolved.uses_solid() {
                     if solid_bnds.contains(&bid) { present.push("结构"); } else { absent.push("结构"); }
+                }
+                if resolved.uses_fluid() {
+                    if fluid_bnds.contains(&bid) { present.push("流体"); } else { absent.push("流体"); }
                 }
                 if !present.is_empty() && !absent.is_empty() {
                     return Err(format!(
@@ -777,6 +788,9 @@ fn plan_elmer_mortar(
     }
     if resolved.uses_solid() {
         explicit_bnds.extend(&solid_bnds);
+    }
+    if resolved.uses_fluid() {
+        explicit_bnds.extend(&fluid_bnds);
     }
     let normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
     let tol = mesh.contact_tol;
@@ -1683,6 +1697,25 @@ fn emit_sif_materials(
                     "无应力参考温度 T_ref",
                 )?);
             }
+            if project.study.kind == crate::model::StudyKind::FrequencyDomain {
+                let alpha_d = crate::expr::eval(&project.study.damping_alpha, params)
+                    .map_err(|e| format!("Rayleigh 阻尼 α '{}': {e}", project.study.damping_alpha))?;
+                let beta_d = crate::expr::eval(&project.study.damping_beta, params)
+                    .map_err(|e| format!("Rayleigh 阻尼 β '{}': {e}", project.study.damping_beta))?;
+                if !alpha_d.is_finite() || alpha_d < 0.0 {
+                    return Err(format!("Rayleigh 阻尼 α 必须为非负有限数值（当前 {alpha_d}）"));
+                }
+                if !beta_d.is_finite() || beta_d < 0.0 {
+                    return Err(format!("Rayleigh 阻尼 β 必须为非负有限数值（当前 {beta_d}）"));
+                }
+                if alpha_d > 0.0 || beta_d > 0.0 {
+                    s.push_str(&format!(
+                        "  Rayleigh Damping = Logical True\n  Rayleigh Damping Alpha = Real {}\n  Rayleigh Damping Beta = Real {}\n",
+                        fmt_sif(alpha_d),
+                        fmt_sif(beta_d)
+                    ));
+                }
+            }
         }
         s.push_str("End\n\n");
     }
@@ -1779,7 +1812,7 @@ fn emit_sif_body_forces(
                     &kw,
                     part,
                     params,
-                    None,
+                    Some(rho),
                     &format!("域 {d} 流体体积力分量 {}", axis + 1),
                 )?;
                 if clause != format!("  {kw} = Real 0.0\n") {
@@ -1855,26 +1888,21 @@ fn emit_sif_solvers(
             stress_extra.push_str(&format!("  Eigen System Shift = Real {}\n", fmt_sif(sigma)));
         }
     } else if project.study.kind == crate::model::StudyKind::FrequencyDomain && resolved.uses_solid() {
+        if project.study.freq_steps > 1 {
+            return Err(format!(
+                "Elmer 外部导出当前仅支持单频点谐响应（当前设置了 {} 个频点）；请将频点数设为 1 或改用内置频域求解器执行扫频。",
+                project.study.freq_steps
+            ));
+        }
         let f_hz = crate::expr::eval(&project.study.freq_start_hz, params)
             .map_err(|e| format!("频域起始频率 '{}': {e}", project.study.freq_start_hz))?;
         if !(f_hz > 0.0 && f_hz.is_finite()) {
             return Err(format!("频域起始频率必须为正有限数值（当前 {f_hz}）"));
         }
-        let alpha_d = crate::expr::eval(&project.study.damping_alpha, params)
-            .map_err(|e| format!("Rayleigh 阻尼 α '{}': {e}", project.study.damping_alpha))?;
-        let beta_d = crate::expr::eval(&project.study.damping_beta, params)
-            .map_err(|e| format!("Rayleigh 阻尼 β '{}': {e}", project.study.damping_beta))?;
         stress_extra.push_str(&format!(
             "  Harmonic Analysis = Logical True\n  Frequency = Real {}\n",
             fmt_sif(f_hz)
         ));
-        if alpha_d > 0.0 || beta_d > 0.0 {
-            stress_extra.push_str(&format!(
-                "  Rayleigh Damping = Logical True\n  Rayleigh Alpha = Real {}\n  Rayleigh Beta = Real {}\n",
-                fmt_sif(alpha_d.max(0.0)),
-                fmt_sif(beta_d.max(0.0))
-            ));
-        }
     } else if matches!(time, ElmerTimeMode::Transient { .. }) && resolved.uses_solid() {
         stress_extra.push_str("  Quasi Stationary = Logical True\n");
     }
@@ -2072,7 +2100,7 @@ fn format_fluid_bc_clauses(
             }
             FluidBcKind::Outlet => {
                 clauses.push_str(&format_scalar_sif_clause(
-                    "External Pressure",
+                    "Pressure",
                     &bc.pressure,
                     params,
                     None,
@@ -2087,6 +2115,9 @@ fn format_fluid_bc_clauses(
                 }
             }
         }
+    }
+    if clauses.is_empty() {
+        clauses.push_str("  Noslip wall BC = Logical True\n");
     }
     Ok(clauses)
 }
@@ -2172,6 +2203,9 @@ fn build_sif_with_plan(
     options: &ElmerExportOptions,
     resolved: ResolvedElmerPhysics,
 ) -> Result<String, String> {
+    if project.mesh.element_order == crate::model::ElementOrder::QuadraticP2 && resolved.uses_solid() {
+        return Err("Elmer 外部导出当前仅支持一阶 P1 四面体（504 单元）；请先将网格单元阶次切换为「一阶 P1」或改用内置求解器计算二阶 P2。".to_owned());
+    }
     let (init_temp_clause, init_pot_clause) =
         build_sif_initial_clauses(project, params, options, resolved)?;
 
@@ -3926,7 +3960,8 @@ End
         assert!(deck_flow.contains("Procedure = \"FlowSolve\" \"FlowSolver\""));
         assert!(deck_flow.contains("Viscosity = Real "));
         assert!(deck_flow.contains("Velocity 1 = Real 0.05"));
-        assert!(deck_flow.contains("External Pressure = Real 0"));
+        assert!(deck_flow.contains("Pressure = Real 0"));
+        assert!(deck_flow.contains("Noslip wall BC = Logical True"));
 
         // 2. ConjugateHeatTransfer SIF
         p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
@@ -3939,22 +3974,33 @@ End
         assert!(deck_cht.contains("Procedure = \"HeatSolve\" \"HeatSolver\""));
         assert!(deck_cht.contains("Convection = Computed"));
 
-        // 3. FrequencyDomain SIF
+        // 3. FrequencyDomain SIF (single-frequency supported; multi-frequency rejected; negative damping rejected)
         p.physics.kind = PhysicsKind::SolidMechanics;
         p.study.kind = StudyKind::FrequencyDomain;
         p.study.freq_start_hz = "120".into();
         p.study.freq_end_hz = "500".into();
+        p.study.freq_steps = 5;
         p.study.damping_alpha = "0.5".into();
         p.study.damping_beta = "1e-5".into();
         p.physics.solid.boundaries = vec![
             SolidBc { id: 1, boundary: bx0, selection: None, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
             SolidBc { id: 2, boundary: bx1, selection: None, kind: SolidBcKind::BoundaryLoad, values: ["1e5".into(), "0".into(), "0".into()], mask: [true; 3] },
         ];
+        assert!(build_sif(&p, &params, mesh.as_ref()).is_err(), "multi-point freq sweep should error on Elmer export");
+        p.study.freq_steps = 1;
         let deck_freq = build_sif(&p, &params, mesh.as_ref()).unwrap();
         assert!(deck_freq.contains("Harmonic Analysis = Logical True"));
         assert!(deck_freq.contains("Frequency = Real 120"));
         assert!(deck_freq.contains("Rayleigh Damping = Logical True"));
-        assert!(deck_freq.contains("Rayleigh Alpha = Real 0.5"));
-        assert!(deck_freq.contains("Rayleigh Beta = Real 1.0000000000e-5"));
+        assert!(deck_freq.contains("Rayleigh Damping Alpha = Real 0.5"));
+        assert!(deck_freq.contains("Rayleigh Damping Beta = Real 1.0000000000e-5"));
+
+        p.study.damping_alpha = "-0.1".into();
+        assert!(build_sif(&p, &params, mesh.as_ref()).is_err(), "negative damping should error");
+        p.study.damping_alpha = "0.5".into();
+
+        // 4. QuadraticP2 solid export rejected
+        p.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        assert!(build_sif(&p, &params, mesh.as_ref()).is_err(), "QuadraticP2 should error on Elmer export");
     }
 }

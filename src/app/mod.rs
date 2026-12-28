@@ -1242,10 +1242,21 @@ impl WorkbenchApp {
                 let deform_active = results.deform_enabled
                     && disp_ref.is_some_and(|d| d.len() == mesh.nodes.len());
                 let eff_deform_scale = if deform_active {
-                    let scale_ref: &[[f64; 3]] = result
-                        .displacement
+                    let complex_amp_owned: Option<Vec<[f64; 3]>> = match (
+                        result.displacement.as_deref(),
+                        result.displacement_imag.as_deref(),
+                    ) {
+                        (Some(re), Some(im)) if re.len() == im.len() => Some(
+                            re.iter()
+                                .zip(im.iter())
+                                .map(|(r, q)| [r[0].hypot(q[0]), r[1].hypot(q[1]), r[2].hypot(q[2])])
+                                .collect(),
+                        ),
+                        _ => None,
+                    };
+                    let scale_ref: &[[f64; 3]] = complex_amp_owned
                         .as_deref()
-                        .map(|v| v.as_slice())
+                        .or_else(|| result.displacement.as_deref().map(|v| v.as_slice()))
                         .unwrap_or_else(|| disp_ref.unwrap());
                     let base = resolve_deform_scale(mesh, scale_ref, results.deform_scale);
                     if anim_for_case && harmonic_disp_owned.is_none() {
@@ -2273,6 +2284,8 @@ impl WorkbenchApp {
         self.active_solve_sweep_param = if self.project.study.kind == StudyKind::Parametric {
             let trimmed = self.project.study.sweep_parameter.trim();
             if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
+        } else if self.project.study.kind == StudyKind::FrequencyDomain {
+            Some("频率 f [Hz]".to_owned())
         } else {
             None
         };

@@ -219,15 +219,20 @@ impl Csr {
     }
 
     fn matvec(&self, x: &[f64], y: &mut [f64]) {
-        let n_threads = if self.n >= 4000 || self.values.len() >= 60_000 {
+        // Only parallelize very large matrices so per-call thread overhead is amortized.
+        let n_threads = if self.values.len() >= 1_000_000 {
             std::thread::available_parallelism()
                 .map(|p| p.get())
                 .unwrap_or(1)
                 .min(8)
-                .min((self.n / 512).max(1))
+                .min((self.n / 2048).max(1))
         } else {
             1
         };
+        self.matvec_with_threads(x, y, n_threads);
+    }
+
+    fn matvec_with_threads(&self, x: &[f64], y: &mut [f64], n_threads: usize) {
         if n_threads <= 1 {
             for i in 0..self.n {
                 let mut sum = 0.0;
@@ -1283,8 +1288,8 @@ fn parse_transient_config(
     mesh: &MeshData,
 ) -> Result<TransientConfig, String> {
     let kind = project.physics.kind;
-    if !kind.uses_heat() {
-        return Err("瞬态求解仅支持含传热的物理场（固体传热、焦耳热、热应力、焦耳热应力）。".to_owned());
+    if !kind.uses_heat() || kind == PhysicsKind::ConjugateHeatTransfer {
+        return Err("瞬态求解仅支持固体传热、焦耳热、热应力与电热力耦合（共轭传热暂仅支持稳态）。".to_owned());
     }
     let dt = expr::eval(&project.study.time_step, params)
         .map_err(|e| format!("时间步长 '{}': {e}", project.study.time_step))?;
@@ -3392,9 +3397,13 @@ pub fn solve_eigenfrequency_cases(
     let use_p2 = p2::uses_p2(project);
     let (p2_mesh_opt, sys, mass_triplets) = if use_p2 {
         let (p2_mesh, p2_sys) = p2::assemble_solid_p2_system(
-            project, params, mesh, features, &mat_exprs, None, None,
+            project, params, mesh, features, &mat_exprs, None, None, cancel,
         )?;
-        let p2_mass = p2::assemble_solid_p2_mass_triplets(project, params, mesh, features, &p2_mesh)?;
+        if sigma == 0.0 {
+            p2::validate_p2_rigid_body_constraints(mesh, &p2_sys)
+                .map_err(|e| format!("{e}（也可设置正移频 f₀ > 0 进行自由模态分析）"))?;
+        }
+        let p2_mass = p2::assemble_solid_p2_mass_triplets(project, params, mesh, features, &p2_mesh, cancel)?;
         (Some(p2_mesh), p2_sys, p2_mass)
     } else {
         let p1_sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, None, cancel)?;
@@ -4186,6 +4195,35 @@ mod tests {
         }
     }
 
+    fn make_box_project(
+        name: &str,
+        w: &str,
+        d: &str,
+        h: &str,
+        kind: PhysicsKind,
+        preset: MeshPreset,
+    ) -> Project {
+        use crate::model::{ElementOrder, GeometryFeature, GeometryKind, StudyKind};
+        let mut p = Project::demo();
+        p.physics.kind = kind;
+        p.study.kind = StudyKind::Stationary;
+        p.mesh.preset = preset;
+        p.mesh.element_order = ElementOrder::LinearP1;
+        p.geometry = vec![GeometryFeature {
+            name: name.into(),
+            kind: GeometryKind::Box { width: w.into(), depth: d.into(), height: h.into() },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        p.materials[0].youngs_modulus = "2e11".into();
+        p.materials[0].poisson_ratio = "0.0".into();
+        p.materials[0].rho = "7850".into();
+        p.materials[0].thermal_expansion = "1e-5".into();
+        p.physics.solid.domain_sources.clear();
+        p.physics.fluid.domain_sources.clear();
+        p
+    }
+
     fn solid_steel_box_project(w: &str, d: &str, h: &str, pos: [&str; 3]) -> Project {
         use crate::model::{GeometryFeature, GeometryKind};
         let mut p = Project::demo();
@@ -4546,27 +4584,9 @@ mod tests {
 
     #[test]
     fn p2_cantilever_bending_and_eigenfrequency_beat_p1_shear_locking() {
-        use crate::model::{ElementOrder, GeometryFeature, GeometryKind, MeshPreset, SolidBcKind, StudyKind};
+        use crate::model::{ElementOrder, MeshPreset, SolidBcKind, StudyKind};
 
-        let mut p = Project::demo();
-        p.physics.kind = PhysicsKind::SolidMechanics;
-        p.study.kind = StudyKind::Stationary;
-        p.mesh.preset = MeshPreset::Coarser;
-        p.geometry = vec![GeometryFeature {
-            name: "Beam".into(),
-            kind: GeometryKind::Box {
-                width: "1.0".into(),
-                depth: "0.1".into(),
-                height: "0.1".into(),
-            },
-            position: ["0".into(), "0".into(), "0".into()],
-            material: 0,
-        }];
-        p.materials[0].youngs_modulus = "2e11".into();
-        p.materials[0].poisson_ratio = "0.0".into();
-        p.materials[0].rho = "7850".into();
-        p.materials[0].thermal_expansion = "1e-5".into();
-        p.physics.solid.domain_sources.clear();
+        let mut p = make_box_project("Beam", "1.0", "0.1", "0.1", PhysicsKind::SolidMechanics, MeshPreset::Coarser);
 
         let params = p.param_map();
         let features = resolve_features(&p, &params).unwrap();
@@ -4627,26 +4647,9 @@ mod tests {
 
     #[test]
     fn frequency_domain_static_limit_and_damped_resonance() {
-        use crate::model::{ElementOrder, GeometryFeature, GeometryKind, MeshPreset, SolidBcKind, StudyKind};
+        use crate::model::{MeshPreset, SolidBcKind, StudyKind};
 
-        let mut p = Project::demo();
-        p.physics.kind = PhysicsKind::SolidMechanics;
-        p.mesh.preset = MeshPreset::Coarser;
-        p.mesh.element_order = ElementOrder::LinearP1;
-        p.geometry = vec![GeometryFeature {
-            name: "Rod".into(),
-            kind: GeometryKind::Box {
-                width: "0.5".into(),
-                depth: "0.08".into(),
-                height: "0.08".into(),
-            },
-            position: ["0".into(), "0".into(), "0".into()],
-            material: 0,
-        }];
-        p.materials[0].youngs_modulus = "2e11".into();
-        p.materials[0].poisson_ratio = "0.0".into();
-        p.materials[0].rho = "7850".into();
-        p.physics.solid.domain_sources.clear();
+        let mut p = make_box_project("Rod", "0.5", "0.08", "0.08", PhysicsKind::SolidMechanics, MeshPreset::Coarser);
 
         let params = p.param_map();
         let features = resolve_features(&p, &params).unwrap();
@@ -4704,28 +4707,14 @@ mod tests {
 
     #[test]
     fn laminar_flow_channel_poiseuille_and_conjugate_heat_transfer() {
-        use crate::model::{FluidBc, FluidBcKind, GeometryFeature, GeometryKind, HeatBc, HeatBcKind, MeshPreset, StudyKind};
+        use crate::model::{FluidBc, FluidBcKind, HeatBc, HeatBcKind, MeshPreset};
 
-        let mut p = Project::demo();
-        p.physics.kind = PhysicsKind::LaminarFlow;
-        p.study.kind = StudyKind::Stationary;
-        p.mesh.preset = MeshPreset::Normal;
-        p.geometry = vec![GeometryFeature {
-            name: "Channel".into(),
-            kind: GeometryKind::Box {
-                width: "0.2".into(),
-                depth: "0.04".into(),
-                height: "0.04".into(),
-            },
-            position: ["0".into(), "0".into(), "0".into()],
-            material: 0,
-        }];
+        let mut p = make_box_project("Channel", "0.2", "0.04", "0.04", PhysicsKind::LaminarFlow, MeshPreset::Normal);
         // Laminar fluid (Re = rho * U * D / mu = 1000 * 0.02 * 0.04 / 0.1 = 8)
         p.materials[0].rho = "1000".into();
         p.materials[0].mu = "0.1".into();
         p.materials[0].k = "0.6".into();
         p.materials[0].cp = "4180".into();
-        p.physics.fluid.domain_sources.clear();
 
         let params = p.param_map();
         let features = resolve_features(&p, &params).unwrap();
@@ -4806,7 +4795,7 @@ mod tests {
         let csr = Csr::from_triplets(n, triplets).unwrap();
         let x: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.13).sin()).collect();
         let mut y_par = vec![0.0; n];
-        csr.matvec(&x, &mut y_par);
+        csr.matvec_with_threads(&x, &mut y_par, 4);
         for i in 0..n {
             let mut expected = (4.0 + (i % 7) as f64) * x[i];
             if i > 0 {

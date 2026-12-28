@@ -161,6 +161,52 @@ pub(super) fn p2_tet_ref_mass_matrix() -> [[f64; 10]; 10] {
     m
 }
 
+fn p2_tet_geom_and_mat(
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    ti: usize,
+    vnodes: [u32; 4],
+    n_mats: usize,
+) -> Option<([DVec3; 4], f64, [DVec3; 4], DVec3, usize, usize)> {
+    let pts = [
+        DVec3::from_array(mesh.nodes[vnodes[0] as usize]),
+        DVec3::from_array(mesh.nodes[vnodes[1] as usize]),
+        DVec3::from_array(mesh.nodes[vnodes[2] as usize]),
+        DVec3::from_array(mesh.nodes[vnodes[3] as usize]),
+    ];
+    let (vol, gl) = tet_shape_grads(pts)?;
+    let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
+    let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+    let mid = mesh
+        .domains
+        .get(dom)
+        .map(|d| d.material)
+        .or_else(|| features.get(dom).map(|f| f.material))
+        .unwrap_or(0)
+        .min(n_mats.saturating_sub(1));
+    Some((pts, vol, gl, centroid, dom, mid))
+}
+
+/// Validate rigid-body constraints on the P2 assembly's vertex DOFs + coupled interfaces.
+pub(super) fn validate_p2_rigid_body_constraints(
+    mesh: &MeshData,
+    sys: &SolidAssembly,
+) -> Result<(), String> {
+    let n_v = mesh.nodes.len();
+    let v_oblique: Vec<(u32, DVec3)> = sys
+        .oblique_rollers
+        .iter()
+        .copied()
+        .filter(|&(nid, _)| (nid as usize) < n_v)
+        .collect();
+    validate_solid_rigid_body_constraints(
+        mesh,
+        &sys.coupled_edges,
+        &sys.is_dirichlet[..3 * n_v],
+        &v_oblique,
+    )
+}
+
 /// Assemble P2 quadratic tetrahedral structural system `(triplets, rhs, is_dir, dir_val, p2_mesh)`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn assemble_solid_p2_system(
@@ -171,6 +217,7 @@ pub(super) fn assemble_solid_p2_system(
     mat_exprs: &[(Expr, Expr)],
     temperature: Option<&[f64]>,
     thermal_ctx: Option<&(&[Expr], f64)>,
+    cancel: &AtomicBool,
 ) -> Result<(P2Mesh, SolidAssembly), String> {
     let p2 = P2Mesh::from_mesh(mesh);
     let n_p2 = p2.nodes.len();
@@ -189,25 +236,22 @@ pub(super) fn assemble_solid_p2_system(
 
     let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(mesh.tets.len() * 10 * 10 * 9);
     let mut rhs = vec![0.0f64; dof];
+    let mut dom_e = vec![1.0e11f64; n_domains];
+    let mut avg_h = 0.0f64;
+    let mut tet_cnt = 0usize;
 
     for (ti, t) in mesh.tets.iter().enumerate() {
+        if ti % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MSG.to_owned());
+        }
         let vnodes = *t;
-        let pts = [
-            DVec3::from_array(mesh.nodes[vnodes[0] as usize]),
-            DVec3::from_array(mesh.nodes[vnodes[1] as usize]),
-            DVec3::from_array(mesh.nodes[vnodes[2] as usize]),
-            DVec3::from_array(mesh.nodes[vnodes[3] as usize]),
-        ];
-        let Some((vol, gl)) = tet_shape_grads(pts) else { continue };
-        let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
-        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
-        let mid = mesh
-            .domains
-            .get(dom)
-            .map(|d| d.material)
-            .or_else(|| features.get(dom).map(|f| f.material))
-            .unwrap_or(0)
-            .min(mat_exprs.len().saturating_sub(1));
+        let Some((_pts, vol, gl, centroid, dom, mid)) =
+            p2_tet_geom_and_mat(mesh, features, ti, vnodes, mat_exprs.len())
+        else {
+            continue;
+        };
+        avg_h += (6.0 * vol / std::f64::consts::PI).cbrt().max(1e-9);
+        tet_cnt += 1;
         let (e_expr, nu_expr) = &mat_exprs[mid];
         let e_val = eval_spatial(e_expr, params, centroid)?;
         let nu_val = eval_spatial(nu_expr, params, centroid)?;
@@ -216,6 +260,9 @@ pub(super) fn assemble_solid_p2_system(
         }
         if !(nu_val > -0.99 && nu_val < 0.4999 && nu_val.is_finite()) {
             return Err(format!("泊松比 ν 必须在 (-0.99, 0.4999) 范围内（当前 {nu_val:.4}）"));
+        }
+        if dom < dom_e.len() {
+            dom_e[dom] = e_val;
         }
         let dmat = lame_elasticity_matrix(e_val, nu_val)?;
         let d_th = dmat[0][0] + dmat[0][1] + dmat[0][2];
@@ -324,56 +371,87 @@ pub(super) fn assemble_solid_p2_system(
     // 3-point mid-edge quadrature on triangle (exact for degree 2).
     const TRI_Q3: [[f64; 3]; 3] = [[0.5, 0.5, 0.0], [0.0, 0.5, 0.5], [0.5, 0.0, 0.5]];
 
+    let max_e = dom_e.iter().copied().fold(1.0e9f64, f64::max);
+    let h_ref = if tet_cnt > 0 { avg_h / tet_cnt as f64 } else { 0.05 };
+    let roller_penalty = 1e6 * max_e * h_ref.max(1e-6);
+    let mut oblique_rollers: Vec<(u32, DVec3)> = Vec::new();
+
     for bc in &project.physics.solid.boundaries {
         let Some(faces) = bnd_faces.get(&bc.boundary) else { continue };
         match bc.kind {
             SolidBcKind::FixedConstraint => {
+                let lbl = format!("边界 {} 固定约束", bc.boundary);
                 for &fi in faces {
                     let t6 = p2.tri6(mesh.boundary_faces[fi].tri);
                     for &nid in &t6 {
                         for c in 0..3 {
-                            let idx = 3 * (nid as usize) + c;
-                            is_dirichlet[idx] = true;
-                            dir_value[idx] = 0.0;
+                            assign_solid_dirichlet(&mut is_dirichlet, &mut dir_value, nid, c, 0.0, &lbl)?;
                         }
                     }
                 }
             }
             SolidBcKind::PrescribedDisplacement => {
-                let ex = [
-                    expr::parse(&bc.values[0]).map_err(|e| format!("边界 {} 位移 ux: {e}", bc.boundary))?,
-                    expr::parse(&bc.values[1]).map_err(|e| format!("边界 {} 位移 uy: {e}", bc.boundary))?,
-                    expr::parse(&bc.values[2]).map_err(|e| format!("边界 {} 位移 uz: {e}", bc.boundary))?,
-                ];
+                let comp_names = ["ux", "uy", "uz"];
+                let mut ex: [Option<Expr>; 3] = [None, None, None];
+                for c in 0..3 {
+                    if bc.mask[c] {
+                        ex[c] = Some(
+                            expr::parse(&bc.values[c])
+                                .map_err(|e| format!("边界 {} 位移 {}: {e}", bc.boundary, comp_names[c]))?,
+                        );
+                    }
+                }
+                let lbl = format!("边界 {} 指定位移", bc.boundary);
                 for &fi in faces {
                     let t6 = p2.tri6(mesh.boundary_faces[fi].tri);
                     for &nid in &t6 {
                         let pt = DVec3::from_array(p2.nodes[nid as usize]);
                         for c in 0..3 {
-                            if bc.mask[c] {
-                                let val = eval_spatial(&ex[c], params, pt)?;
-                                let idx = 3 * (nid as usize) + c;
-                                is_dirichlet[idx] = true;
-                                dir_value[idx] = val;
+                            if let Some(ref ec) = ex[c] {
+                                let val = eval_spatial(ec, params, pt)?;
+                                assign_solid_dirichlet(&mut is_dirichlet, &mut dir_value, nid, c, val, &lbl)?;
                             }
                         }
                     }
                 }
             }
             SolidBcKind::Roller => {
-                let mut sum_n = DVec3::ZERO;
+                let lbl = format!("边界 {} 辊支承", bc.boundary);
+                let mut node_nrm: HashMap<u32, DVec3> = HashMap::new();
                 for &fi in faces {
-                    if let Some(nrm) = face_normals[fi] {
-                        sum_n += nrm;
+                    let Some(nrm) = face_normals[fi] else { continue };
+                    let tri = mesh.boundary_faces[fi].tri;
+                    let p0 = DVec3::from_array(mesh.nodes[tri[0] as usize]);
+                    let p1 = DVec3::from_array(mesh.nodes[tri[1] as usize]);
+                    let p2v = DVec3::from_array(mesh.nodes[tri[2] as usize]);
+                    let area = 0.5 * (p1 - p0).cross(p2v - p0).length();
+                    let t6 = p2.tri6(tri);
+                    for &nid in &t6 {
+                        *node_nrm.entry(nid).or_insert(DVec3::ZERO) += nrm * area.max(1e-30);
                     }
                 }
-                let axis = dominant_axis_index(sum_n);
-                for &fi in faces {
-                    let t6 = p2.tri6(mesh.boundary_faces[fi].tri);
-                    for &nid in &t6 {
-                        let idx = 3 * (nid as usize) + axis;
-                        is_dirichlet[idx] = true;
-                        dir_value[idx] = 0.0;
+                for (nid, acc) in node_nrm {
+                    let len = acc.length();
+                    if len <= 1e-30 {
+                        continue;
+                    }
+                    let u_n = acc / len;
+                    let axis = dominant_axis_index(u_n);
+                    let comp = [u_n.x, u_n.y, u_n.z][axis].abs();
+                    if comp >= 0.999 {
+                        assign_solid_dirichlet(&mut is_dirichlet, &mut dir_value, nid, axis, 0.0, &lbl)?;
+                    } else {
+                        let base = 3 * (nid as usize);
+                        let n_arr = [u_n.x, u_n.y, u_n.z];
+                        for ci in 0..3 {
+                            for cj in 0..3 {
+                                let v = roller_penalty * n_arr[ci] * n_arr[cj];
+                                if v != 0.0 {
+                                    triplets.push(((base + ci) as u32, (base + cj) as u32, v));
+                                }
+                            }
+                        }
+                        oblique_rollers.push((nid, u_n));
                     }
                 }
             }
@@ -421,8 +499,58 @@ pub(super) fn assemble_solid_p2_system(
         }
     }
 
-    if !is_dirichlet.iter().any(|&d| d) {
-        return Err("固体力学 (P2) 缺少位移约束（请至少添加一个固定约束、指定位移或辊支承）".to_owned());
+    // Couple enabled FormAssembly identity pairs (vertices + coincident P2 edge midpoints)
+    let mut coupled_edges = Vec::new();
+    let active_pairs = project.active_identity_pairs(&mesh.identity_pairs);
+    if !active_pairs.is_empty() {
+        let explicit_bcs = collect_explicit_bc_boundaries(project, PhysicsKind::SolidMechanics);
+        assemble_identity_pairs(
+            mesh,
+            &active_pairs,
+            &explicit_bcs,
+            &dom_e,
+            3,
+            &mut triplets,
+            &mut coupled_edges,
+        );
+        let tol2 = (mesh.contact_tol.max(1e-7)).powi(2);
+        let pair_pen = 1e6 * max_e * h_ref.max(1e-6);
+        for pair in &active_pairs {
+            let src_mids: Vec<u32> = pair
+                .source_boundaries
+                .iter()
+                .filter(|b| !explicit_bcs.contains(b))
+                .filter_map(|b| bnd_faces.get(b))
+                .flat_map(|fs| fs.iter().flat_map(|&fi| p2.tri6(mesh.boundary_faces[fi].tri)[3..6].to_vec()))
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect();
+            let dst_mids: Vec<u32> = pair
+                .destination_boundaries
+                .iter()
+                .filter(|b| !explicit_bcs.contains(b))
+                .filter_map(|b| bnd_faces.get(b))
+                .flat_map(|fs| fs.iter().flat_map(|&fi| p2.tri6(mesh.boundary_faces[fi].tri)[3..6].to_vec()))
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect();
+            for &sm in &src_mids {
+                let ps = DVec3::from_array(p2.nodes[sm as usize]);
+                if let Some(&dm) = dst_mids
+                    .iter()
+                    .find(|&&d| ps.distance_squared(DVec3::from_array(p2.nodes[d as usize])) <= tol2)
+                {
+                    let bs = 3 * (sm as usize);
+                    let bd = 3 * (dm as usize);
+                    for c in 0..3 {
+                        triplets.push(((bs + c) as u32, (bs + c) as u32, pair_pen));
+                        triplets.push(((bd + c) as u32, (bd + c) as u32, pair_pen));
+                        triplets.push(((bs + c) as u32, (bd + c) as u32, -pair_pen));
+                        triplets.push(((bd + c) as u32, (bs + c) as u32, -pair_pen));
+                    }
+                }
+            }
+        }
     }
 
     Ok((
@@ -432,8 +560,8 @@ pub(super) fn assemble_solid_p2_system(
             rhs,
             is_dirichlet,
             dir_value,
-            coupled_edges: Vec::new(),
-            oblique_rollers: Vec::new(),
+            coupled_edges,
+            oblique_rollers,
         },
     ))
 }
@@ -445,6 +573,7 @@ pub(super) fn assemble_solid_p2_mass_triplets(
     mesh: &MeshData,
     features: &[ResolvedFeature],
     p2: &P2Mesh,
+    cancel: &AtomicBool,
 ) -> Result<Vec<(u32, u32, f64)>, String> {
     let mut rho_exprs = Vec::with_capacity(project.materials.len());
     for mat in &project.materials {
@@ -455,23 +584,14 @@ pub(super) fn assemble_solid_p2_mass_triplets(
     let m_ref = p2_tet_ref_mass_matrix();
     let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(mesh.tets.len() * 10 * 10 * 3);
     for (ti, t) in mesh.tets.iter().enumerate() {
-        let vnodes = *t;
-        let pts = [
-            DVec3::from_array(mesh.nodes[vnodes[0] as usize]),
-            DVec3::from_array(mesh.nodes[vnodes[1] as usize]),
-            DVec3::from_array(mesh.nodes[vnodes[2] as usize]),
-            DVec3::from_array(mesh.nodes[vnodes[3] as usize]),
-        ];
-        let Some((vol, _)) = tet_shape_grads(pts) else { continue };
-        let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
-        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
-        let mid = mesh
-            .domains
-            .get(dom)
-            .map(|d| d.material)
-            .or_else(|| features.get(dom).map(|f| f.material))
-            .unwrap_or(0)
-            .min(rho_exprs.len().saturating_sub(1));
+        if ti % 1024 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MSG.to_owned());
+        }
+        let Some((_pts, vol, _, centroid, _dom, mid)) =
+            p2_tet_geom_and_mat(mesh, features, ti, *t, rho_exprs.len())
+        else {
+            continue;
+        };
         let rho = eval_spatial(&rho_exprs[mid], params, centroid)?;
         if !(rho > 0.0 && rho.is_finite()) {
             return Err(format!("材料密度 ρ 必须为正数（当前 {rho:.3e}）"));
@@ -516,22 +636,11 @@ pub(super) fn compute_solid_p2_von_mises(
 
     for (ti, t) in mesh.tets.iter().enumerate() {
         let vnodes = *t;
-        let pts = [
-            DVec3::from_array(mesh.nodes[vnodes[0] as usize]),
-            DVec3::from_array(mesh.nodes[vnodes[1] as usize]),
-            DVec3::from_array(mesh.nodes[vnodes[2] as usize]),
-            DVec3::from_array(mesh.nodes[vnodes[3] as usize]),
-        ];
-        let Some((vol, gl)) = tet_shape_grads(pts) else { continue };
-        let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
-        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
-        let mid = mesh
-            .domains
-            .get(dom)
-            .map(|d| d.material)
-            .or_else(|| features.get(dom).map(|f| f.material))
-            .unwrap_or(0)
-            .min(mat_exprs.len().saturating_sub(1));
+        let Some((_pts, vol, gl, centroid, _dom, mid)) =
+            p2_tet_geom_and_mat(mesh, features, ti, vnodes, mat_exprs.len())
+        else {
+            continue;
+        };
         let e_val = eval_spatial(&mat_exprs[mid].0, params, centroid)?;
         let nu_val = eval_spatial(&mat_exprs[mid].1, params, centroid)?;
         let dmat = lame_elasticity_matrix(e_val, nu_val)?;
@@ -625,7 +734,9 @@ pub(super) fn solve_solid_p2_steady(
         &mat_exprs,
         temperature,
         thermal_ctx.as_ref(),
+        cancel,
     )?;
+    validate_p2_rigid_body_constraints(mesh, &sys)?;
     let dof = 3 * p2.nodes.len();
     let mut k_mat = Csr::from_triplets(dof, sys.triplets)?;
     k_mat.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut sys.rhs);

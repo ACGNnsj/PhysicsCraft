@@ -1772,6 +1772,7 @@ impl WorkbenchApp {
         if let Some(o) = new_order {
             if o != self.project.mesh.element_order {
                 self.project.mesh.element_order = o;
+                self.solution = None;
                 self.invalidate_results();
             }
         }
@@ -2380,7 +2381,7 @@ impl WorkbenchApp {
                         PhysicsKind::LaminarFlow => ("流体体积力 (fx,fy,fz)", "N/m³"),
                         PhysicsKind::ConjugateHeatTransfer => ("体热源 Q", "W/m³"),
                     };
-                    if kind.is_structural() {
+                    if kind.is_structural() || kind == PhysicsKind::LaminarFlow {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(label).size(12.0).color(pal.text_muted));
                             if ui.text_edit_singleline(&mut exprs[d]).changed() {
@@ -2394,7 +2395,7 @@ impl WorkbenchApp {
                         ui.label(RichText::new("可使用 x、y、z 与全局参数，例如 Q0*exp(-(x^2+y^2)/(2*Rq^2))。").size(11.0).color(pal.text_faint));
                     }
                     // Live LaTeX preview of the source expression.
-                    if !kind.is_structural() {
+                    if !kind.is_structural() && kind != PhysicsKind::LaminarFlow {
                         if let Some(body) = expr::to_latex_opt(&exprs[d]) {
                             let lhs = match kind {
                                 PhysicsKind::HeatTransfer => "Q",
@@ -2958,6 +2959,7 @@ impl WorkbenchApp {
         if changed {
             self.project.physics.fluid.boundaries.retain(|b| b.boundary != bid);
             self.project.physics.fluid.boundaries.extend(drafts);
+            self.solution = None;
             self.invalidate_results();
         }
     }
@@ -3761,6 +3763,8 @@ impl WorkbenchApp {
             ui.add_space(3.0);
             let arrow_lbl = if physics.is_structural() {
                 "叠加 3D 位移矢量箭头 (u)"
+            } else if physics.uses_fluid() {
+                "叠加 3D 流速矢量箭头 (u)"
             } else {
                 "叠加 3D 通量矢量箭头 (−c∇u)"
             };

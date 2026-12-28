@@ -1391,6 +1391,18 @@ fn eval_derived_surface_flux(
             count += 1;
             continue;
         }
+        if case.physics == PhysicsKind::LaminarFlow {
+            if let Some(vel) = case.result.velocity.as_deref() {
+                let u_avg = (DVec3::from_array(vel[face.tri[0] as usize])
+                    + DVec3::from_array(vel[face.tri[1] as usize])
+                    + DVec3::from_array(vel[face.tri[2] as usize]))
+                    / 3.0;
+                flux_sum += u_avg.dot(outward) * area;
+                area_sum += area;
+                count += 1;
+                continue;
+            }
+        }
         let Some((centroid, _vol, grad_u)) = tet_grad_vol_centroid(mesh, values, mesh.tets[ti]) else {
             continue;
         };
