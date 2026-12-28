@@ -2241,7 +2241,17 @@ impl Project {
         p.name = "散热基板共轭传热 (CHT)".into();
         p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
         p.study.kind = StudyKind::Stationary;
-        p.mesh.preset = MeshPreset::Coarser;
+        p.mesh.preset = MeshPreset::Normal;
+        // Keep builtin Aluminum (index 1) intact for the substrate and append a dedicated coolant material.
+        let al_idx = 1.min(p.materials.len().saturating_sub(1));
+        let mut coolant = p.materials[0].clone();
+        coolant.name = "冷却液 (水)".into();
+        coolant.rho = "1000".into();
+        coolant.mu = "0.05".into();
+        coolant.k = "0.6".into();
+        coolant.cp = "4180".into();
+        let coolant_idx = p.materials.len();
+        p.materials.push(coolant);
         p.geometry = vec![
             GeometryFeature {
                 name: "发热铝基板".into(),
@@ -2251,26 +2261,19 @@ impl Project {
                     height: "0.02".into(),
                 },
                 position: ["0".into(), "0".into(), "-0.02".into()],
-                material: 0,
+                material: al_idx,
             },
             GeometryFeature {
                 name: "冷却流道".into(),
                 kind: GeometryKind::Box {
                     width: "0.2".into(),
                     depth: "0.04".into(),
-                    height: "0.02".into(),
+                    height: "0.04".into(),
                 },
-                position: ["0".into(), "0".into(), "0.0".into()],
-                material: 1.min(p.materials.len().saturating_sub(1)),
+                position: ["0".into(), "0".into(), "0.01".into()],
+                material: coolant_idx,
             },
         ];
-        if let Some(m1) = p.materials.get_mut(1) {
-            m1.name = "冷却液".into();
-            m1.rho = "1000".into();
-            m1.mu = "0.05".into();
-            m1.k = "0.6".into();
-            m1.cp = "4180".into();
-        }
         // Domain 1 is fluid, domain 0 is solid heatsink
         p.physics.fluid.fluid_domains = vec![1];
         p.physics.fluid.domain_sources = vec![

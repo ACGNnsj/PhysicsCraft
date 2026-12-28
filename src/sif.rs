@@ -2214,6 +2214,14 @@ fn build_sif_with_plan(
     let (mat_ids, mat_rho) = emit_sif_materials(&mut s, project, params, mesh, resolved)?;
 
     let n_domains = mesh.domains.len().max(1);
+    let fd = &project.physics.fluid.fluid_domains;
+    let domain_is_fluid = |dom_idx: usize| fd.is_empty() || fd.contains(&dom_idx);
+    let has_mixed_fluid_solid = resolved.uses_fluid()
+        && !fd.is_empty()
+        && (0..n_domains).any(|d| !domain_is_fluid(d));
+    if resolved == ResolvedElmerPhysics::LaminarFlow && has_mixed_fluid_solid {
+        return Err("Elmer 外部层流导出不支持包含非流体域（请清空流体域过滤、改用共轭传热模式或使用内置求解器）。".to_owned());
+    }
     let current_source_clauses = collect_current_source_clauses(project, params, n_domains, resolved)?;
     let has_body_force = resolved != ResolvedElmerPhysics::ElectricCurrents
         || current_source_clauses.iter().any(|c| c.is_some());
@@ -2222,8 +2230,13 @@ fn build_sif_with_plan(
         let bf_line = if has_body_force { format!("  Body Force = {d}\n") } else { String::new() };
         let mid = domain_material_id(project, mesh, d - 1);
         let mat_no = mat_ids.iter().position(|m| *m == mid).unwrap_or(0) + 1;
+        let eq_no = if resolved == ResolvedElmerPhysics::ConjugateHeatTransfer && has_mixed_fluid_solid && !domain_is_fluid(d - 1) {
+            2
+        } else {
+            1
+        };
         s.push_str(&format!(
-            "Body {d}\n  Name = \"{name}\"\n  Target Bodies(1) = {d}\n  Equation = 1\n{bf_line}  Initial Condition = {d}\n  Material = {mat_no}\nEnd\n\n"
+            "Body {d}\n  Name = \"{name}\"\n  Target Bodies(1) = {d}\n  Equation = {eq_no}\n{bf_line}  Initial Condition = {d}\n  Material = {mat_no}\nEnd\n\n"
         ));
     }
 
@@ -2236,6 +2249,9 @@ fn build_sif_with_plan(
         ResolvedElmerPhysics::ThermalStress => "Equation 1\n  Name = \"Thermal Stress\"\n  Active Solvers(2) = 1 2\nEnd\n\n",
         ResolvedElmerPhysics::ElectroThermalStress => "Equation 1\n  Name = \"Electro-Thermal Stress\"\n  Active Solvers(3) = 1 2 3\nEnd\n\n",
         ResolvedElmerPhysics::LaminarFlow => "Equation 1\n  Name = \"Navier-Stokes\"\n  Active Solvers(1) = 1\nEnd\n\n",
+        ResolvedElmerPhysics::ConjugateHeatTransfer if has_mixed_fluid_solid => {
+            "Equation 1\n  Name = \"Conjugate Heat Transfer (Fluid)\"\n  Active Solvers(2) = 1 2\n  Convection = Computed\nEnd\n\nEquation 2\n  Name = \"Solid Heat Conduction\"\n  Active Solvers(1) = 2\nEnd\n\n"
+        }
         ResolvedElmerPhysics::ConjugateHeatTransfer => "Equation 1\n  Name = \"Conjugate Heat Transfer\"\n  Active Solvers(2) = 1 2\n  Convection = Computed\nEnd\n\n",
     };
     s.push_str(eq_block);

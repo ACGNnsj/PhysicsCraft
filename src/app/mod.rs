@@ -415,6 +415,8 @@ pub struct WorkbenchApp {
     pub plot_series_id: Option<String>,
     pub frf_db_scale: bool,
     pub frf_show_phase: bool,
+    pub frf_phase_cache_gen: Option<u64>,
+    pub frf_phase_cache: Vec<[f64; 2]>,
     solve_scene_rev: u64,
     pub screenshot: Option<ScreenshotState>,
     pub auto_solve_pending: bool,
@@ -538,6 +540,8 @@ impl WorkbenchApp {
             plot_series_id: None,
             frf_db_scale: false,
             frf_show_phase: false,
+            frf_phase_cache_gen: None,
+            frf_phase_cache: Vec::new(),
             solve_scene_rev: 0,
             screenshot: opts.screenshot.clone().map(|path| ScreenshotState {
                 path,

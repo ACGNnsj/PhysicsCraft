@@ -811,13 +811,6 @@ fn solve_cht_energy_step(
             let ga = gl[a];
             let supg_a = tau_t * ue.dot(ga);
             rhs[t[a] as usize] += vol * (0.25 + supg_a) * q_val;
-            if inv_dt > 0.0 {
-                let m_th = rho_cp * (0.25 * vol) * inv_dt;
-                triplets.push((t[a], t[a], m_th));
-                if let Some(tp) = prev_temp {
-                    rhs[t[a] as usize] += m_th * tp[t[a] as usize];
-                }
-            }
             for b in 0..4 {
                 let gb = gl[b];
                 let adv = if is_fl {
@@ -825,7 +818,17 @@ fn solve_cht_energy_step(
                 } else {
                     0.0
                 };
-                triplets.push((t[a], t[b], vol * (k_val * ga.dot(gb) + adv)));
+                let mut k_ab = vol * (k_val * ga.dot(gb) + adv);
+                if inv_dt > 0.0 {
+                    // Consistent Galerkin + SUPG mass so row sum = rho*Cp*vol*(0.25 + supg_a)/dt
+                    let m_w = if a == b { 0.1 } else { 0.05 };
+                    let m_ab = rho_cp * inv_dt * vol * (m_w + 0.25 * supg_a);
+                    k_ab += m_ab;
+                    if let Some(tp) = prev_temp {
+                        rhs[t[a] as usize] += m_ab * tp[t[b] as usize];
+                    }
+                }
+                triplets.push((t[a], t[b], k_ab));
             }
         }
     }
@@ -939,10 +942,24 @@ fn solve_cht_energy_step(
         .unwrap_or(1e-8)
         .clamp(1e-12, 1e-2);
     let max_iter = project.study.max_iterations.clamp(200, 30_000);
-    let (temp, h_iters, h_rel, h_ok) =
-        solve_bicgstab(&a_mat, &rhs, prev_temp, tol, max_iter, cancel, |r, z| {
-            precond.apply(r, z);
-        })?;
+    let x_init_owned: Option<Vec<f64>> = prev_temp.map(|tp| {
+        let mut g = tp.to_vec();
+        for i in 0..n {
+            if is_dir[i] {
+                g[i] = dir_val[i];
+            }
+        }
+        g
+    });
+    let (temp, h_iters, h_rel, h_ok) = solve_bicgstab(
+        &a_mat,
+        &rhs,
+        x_init_owned.as_deref(),
+        tol,
+        max_iter,
+        cancel,
+        |r, z| precond.apply(r, z),
+    )?;
 
     let mut result = FieldResult::from_values(temp.clone(), PhysicsKind::ConjugateHeatTransfer)?;
     result.temperature = Some(Arc::new(temp));
@@ -1056,6 +1073,7 @@ pub(super) fn solve_fluid_transient_cases(
                 prev_temp = t_arc.as_ref().clone();
             }
             cht_stats.iterations += flow_stats.iterations;
+            cht_stats.time_ms += flow_stats.time_ms;
             cht_stats.converged = flow_stats.converged && cht_stats.converged;
             conv.push(ConvergencePoint {
                 iter: conv.len() + 1,
@@ -1069,7 +1087,7 @@ pub(super) fn solve_fluid_transient_cases(
 
         let case = Arc::new(CaseSolution {
             param_value: Some(time_s),
-            case_label: format!("t = {time_s:.4} s"),
+            case_label: format!("t = {} s", fmt_num(time_s)),
             mesh: Arc::clone(mesh),
             features: Arc::clone(&shared_features),
             result,

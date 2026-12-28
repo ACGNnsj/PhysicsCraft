@@ -1,183 +1,38 @@
-//! Persistent worker thread pool for parallel sparse matrix-vector products
-//! and CSR ILU(0) preconditioner (zero external dependencies).
-
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+//! Safe parallel CSR SpMV and CSR ILU(0) preconditioner (zero external dependencies, zero unsafe).
 
 use super::Csr;
 
-// ---------------------------------------------------------------------------
-// Persistent Worker Thread Pool for Parallel SpMV
-// ---------------------------------------------------------------------------
-
-struct SpMvJob {
-    row_ptr: usize, // *const usize as usize (Send + Sync safe across scoped barrier)
-    col_idx: usize, // *const u32 as usize
-    values: usize,  // *const f64 as usize
-    x: usize,       // *const f64 as usize
-    y: usize,       // *mut f64 as usize
-    n_rows: usize,
-    n_workers: usize,
-    generation: u64,
-}
-
-struct PoolState {
-    job: Option<SpMvJob>,
-    generation: u64,
-    remaining: usize,
-}
-
-pub(super) struct SpMvPool {
-    n_workers: usize,
-    state: Arc<(Mutex<PoolState>, Condvar, Condvar)>,
-}
-
-impl SpMvPool {
-    fn new(n_workers: usize) -> Self {
-        let state = Arc::new((
-            Mutex::new(PoolState {
-                job: None,
-                generation: 0,
-                remaining: 0,
-            }),
-            Condvar::new(), // work_cv: wake workers
-            Condvar::new(), // done_cv: wake caller
-        ));
-
-        for worker_id in 0..n_workers {
-            let st = Arc::clone(&state);
-            let _ = std::thread::Builder::new()
-                .name(format!("physiccraft-spmv-{worker_id}"))
-                .spawn(move || {
-                    let mut last_gen = 0u64;
-                    loop {
-                        let job_slice = {
-                            let mut guard = match st.0.lock() {
-                                Ok(g) => g,
-                                Err(_) => return,
-                            };
-                            while guard.generation == last_gen {
-                                guard = match st.1.wait(guard) {
-                                    Ok(g) => g,
-                                    Err(_) => return,
-                                };
-                            }
-                            last_gen = guard.generation;
-                            guard.job.as_ref().map(|j| {
-                                (
-                                    j.row_ptr,
-                                    j.col_idx,
-                                    j.values,
-                                    j.x,
-                                    j.y,
-                                    j.n_rows,
-                                    j.n_workers,
-                                )
-                            })
-                        };
-
-                        if let Some((rp, ci, va, xp, yp, n_rows, active_workers)) = job_slice {
-                            if worker_id < active_workers {
-                                let chunk = n_rows.div_ceil(active_workers);
-                                let start = worker_id * chunk;
-                                let end = (start + chunk).min(n_rows);
-                                if start < end {
-                                    // SAFETY: `execute_spmv` guarantees all backing slices live
-                                    // until `remaining == 0`, and each worker writes strictly to
-                                    // its own disjoint `[start..end)` range of `y`.
-                                    unsafe {
-                                        let row_ptr = rp as *const usize;
-                                        let col_idx = ci as *const u32;
-                                        let values = va as *const f64;
-                                        let x = xp as *const f64;
-                                        let y = yp as *mut f64;
-                                        for i in start..end {
-                                            let r0 = *row_ptr.add(i);
-                                            let r1 = *row_ptr.add(i + 1);
-                                            let mut sum = 0.0f64;
-                                            for k in r0..r1 {
-                                                let col = *col_idx.add(k) as usize;
-                                                sum += *values.add(k) * *x.add(col);
-                                            }
-                                            *y.add(i) = sum;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Ok(mut guard) = st.0.lock() {
-                            if guard.remaining > 0 {
-                                guard.remaining -= 1;
-                                if guard.remaining == 0 {
-                                    st.2.notify_one();
-                                }
-                            }
-                        }
-                    }
-                });
-        }
-
-        Self { n_workers, state }
-    }
-
-    pub(super) fn global() -> &'static Self {
-        static POOL: OnceLock<SpMvPool> = OnceLock::new();
-        POOL.get_or_init(|| {
-            let n = std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(1)
-                .clamp(1, 8);
-            Self::new(n)
-        })
-    }
-
-    pub(super) fn max_workers(&self) -> usize {
-        self.n_workers
-    }
-
-    /// Execute parallel CSR SpMV `y = A * x` using `n_threads` workers from the
-    /// persistent pool. Serializes concurrent callers via the pool mutex.
-    pub(super) fn execute_spmv(&self, a: &Csr, x: &[f64], y: &mut [f64], n_threads: usize) {
-        let active = n_threads.clamp(1, self.n_workers);
-        if active <= 1 || a.n == 0 {
-            for i in 0..a.n {
-                let mut sum = 0.0;
-                for k in a.row_ptr[i]..a.row_ptr[i + 1] {
-                    sum += a.values[k] * x[a.col_idx[k] as usize];
-                }
-                y[i] = sum;
+/// Execute `y = A * x` in parallel using `std::thread::scope` when `n_threads > 1`.
+pub(super) fn parallel_spmv(a: &Csr, x: &[f64], y: &mut [f64], n_threads: usize) {
+    if n_threads <= 1 || a.n == 0 {
+        for i in 0..a.n {
+            let mut sum = 0.0;
+            for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+                sum += a.values[k] * x[a.col_idx[k] as usize];
             }
-            return;
+            y[i] = sum;
         }
-        assert!(x.len() >= a.n && y.len() >= a.n);
-
-        // Serialize pool dispatch so `job` is never overwritten while workers run.
-        static DISPATCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _dispatch_guard = DISPATCH_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-
-        let mut guard = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-        let next_gen = guard.generation.wrapping_add(1).max(1);
-        guard.generation = next_gen;
-        guard.remaining = self.n_workers;
-        guard.job = Some(SpMvJob {
-            row_ptr: a.row_ptr.as_ptr() as usize,
-            col_idx: a.col_idx.as_ptr() as usize,
-            values: a.values.as_ptr() as usize,
-            x: x.as_ptr() as usize,
-            y: y.as_mut_ptr() as usize,
-            n_rows: a.n,
-            n_workers: active,
-            generation: next_gen,
-        });
-        self.state.1.notify_all();
-        while guard.remaining > 0 {
-            guard = self.state.2.wait(guard).unwrap_or_else(|e| e.into_inner());
-        }
-        guard.job = None;
+        return;
     }
+    let chunk = a.n.div_ceil(n_threads);
+    let row_ptr = &a.row_ptr;
+    let col_idx = &a.col_idx;
+    let values = &a.values;
+    std::thread::scope(|s| {
+        for (t, y_chunk) in y[..a.n].chunks_mut(chunk).enumerate() {
+            let row_start = t * chunk;
+            s.spawn(move || {
+                for (local_i, yi) in y_chunk.iter_mut().enumerate() {
+                    let i = row_start + local_i;
+                    let mut sum = 0.0;
+                    for k in row_ptr[i]..row_ptr[i + 1] {
+                        sum += values[k] * x[col_idx[k] as usize];
+                    }
+                    *yi = sum;
+                }
+            });
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -201,7 +56,6 @@ impl Ilu0Precond {
     pub(super) fn factorize(a: &Csr) -> Option<Self> {
         let n = a.n;
         let mut lu = a.values.clone();
-        // Workspace mapping column -> index in `lu` for the current row.
         let mut col_pos = vec![usize::MAX; n];
 
         for i in 0..n {
@@ -255,7 +109,6 @@ impl Ilu0Precond {
 
     /// Solve `(L * U) z = r` via forward and backward substitution.
     pub(super) fn apply(&self, r: &[f64], z: &mut [f64]) {
-        // Forward solve: L y = r (L has unit diagonal)
         for i in 0..self.n {
             let mut sum = r[i];
             for k in self.row_ptr[i]..self.diag[i] {
@@ -263,7 +116,6 @@ impl Ilu0Precond {
             }
             z[i] = sum;
         }
-        // Backward solve: U z = y
         for i in (0..self.n).rev() {
             let mut sum = z[i];
             for k in (self.diag[i] + 1)..self.row_ptr[i + 1] {
@@ -275,8 +127,7 @@ impl Ilu0Precond {
 }
 
 /// Real sparse preconditioner: prefers ILU(0) and automatically falls back to
-/// diagonal Jacobi when a matrix has zero/near-zero pivots (e.g., saddle-point
-/// systems without sufficient pressure stabilization).
+/// diagonal Jacobi when a matrix has zero/near-zero pivots.
 pub(super) enum RealPrecond {
     Ilu0(Ilu0Precond),
     Jacobi(Vec<f64>),

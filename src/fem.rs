@@ -220,10 +220,12 @@ impl Csr {
     }
 
     fn matvec(&self, x: &[f64], y: &mut [f64]) {
-        // Persistent worker pool eliminates per-call OS thread creation cost.
-        let pool = solver::SpMvPool::global();
-        let n_threads = if self.values.len() >= 100_000 {
-            pool.max_workers().min((self.n / 1024).max(1))
+        let n_threads = if self.values.len() >= 1_000_000 {
+            std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+                .min(8)
+                .min((self.n / 2048).max(1))
         } else {
             1
         };
@@ -231,7 +233,7 @@ impl Csr {
     }
 
     fn matvec_with_threads(&self, x: &[f64], y: &mut [f64], n_threads: usize) {
-        solver::SpMvPool::global().execute_spmv(self, x, y, n_threads);
+        solver::parallel_spmv(self, x, y, n_threads);
     }
 
     fn diag_values(&self) -> Vec<f64> {

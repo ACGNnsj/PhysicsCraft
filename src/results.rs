@@ -459,10 +459,21 @@ pub fn export_html_report(
     html.push_str(&format!("<title>PhysicsCraft 仿真报告 — {}</title>", html_escape(&project.name)));
     html.push_str(r#"<style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:920px;margin:2rem auto;padding:0 1.25rem;color:#1e293b;line-height:1.6}h1{border-bottom:2px solid #2563eb;padding-bottom:.4rem}h2{margin-top:1.6rem;color:#0f172a}table{border-collapse:collapse;width:100%;margin:.75rem 0}th,td{border:1px solid #cbd5e1;padding:.45rem .7rem;text-align:left}th{background:#f1f5f9}.kpi{display:grid;grid-template-columns:repeat(4,1fr);gap:.75rem;margin:1rem 0}.card{background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:.75rem}.card .lbl{font-size:.82rem;color:#64748b}.card .val{font-size:1.25rem;font-weight:700;color:#0f172a}</style></head><body>"#);
     html.push_str(&format!("<h1>PhysicsCraft 仿真报告：{}</h1>", html_escape(&project.name)));
+    let solved_study_label = if case.result.eigenfrequency_hz.is_some() {
+        "特征频率"
+    } else if case.result.frequency_hz.is_some() {
+        "频域"
+    } else if case.case_label.starts_with("t =") {
+        "瞬态"
+    } else if case.param_value.is_some() {
+        "参数扫描"
+    } else {
+        "稳态"
+    };
     html.push_str(&format!(
         "<p><strong>物理场</strong>：{} &nbsp;|&nbsp; <strong>研究类型</strong>：{} &nbsp;|&nbsp; <strong>当前工况</strong>：{}</p>",
         html_escape(case.physics.label()),
-        html_escape(project.study.kind.label()),
+        solved_study_label,
         html_escape(&case.case_label)
     ));
     html.push_str(r#"<div class="kpi">"#);
@@ -491,17 +502,16 @@ pub fn export_html_report(
         mean,
         html_escape(&case.result.unit),
     ));
-    if let Some(pres) = case.result.pressure.as_deref() {
-        let pmin = pres.iter().copied().fold(f64::INFINITY, f64::min);
-        let pmax = pres.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let pavg = pres.iter().sum::<f64>() / pres.len().max(1) as f64;
-        html.push_str(&format!("<tr><td>静压 (p)</td><td>{pmin:.6e}</td><td>{pmax:.6e}</td><td>{pavg:.6e}</td><td>Pa</td></tr>"));
-    }
-    if let Some(vm) = case.result.von_mises.as_deref() {
-        let vmin = vm.iter().copied().fold(f64::INFINITY, f64::min);
-        let vmax = vm.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let vavg = vm.iter().sum::<f64>() / vm.len().max(1) as f64;
-        html.push_str(&format!("<tr><td>von Mises 应力</td><td>{vmin:.6e}</td><td>{vmax:.6e}</td><td>{vavg:.6e}</td><td>Pa</td></tr>"));
+    for (label, opt_vals, unit) in [
+        ("静压 (p)", case.result.pressure.as_deref(), "Pa"),
+        ("von Mises 应力", case.result.von_mises.as_deref(), "Pa"),
+    ] {
+        if let Some(vals) = opt_vals {
+            let vmin = vals.iter().copied().fold(f64::INFINITY, f64::min);
+            let vmax = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let vavg = vals.iter().sum::<f64>() / vals.len().max(1) as f64;
+            html.push_str(&format!("<tr><td>{label}</td><td>{vmin:.6e}</td><td>{vmax:.6e}</td><td>{vavg:.6e}</td><td>{unit}</td></tr>"));
+        }
     }
     html.push_str("</table>");
 

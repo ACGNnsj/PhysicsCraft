@@ -466,7 +466,12 @@ impl WorkbenchApp {
             Self::ui_series_selector(ui, &derived_defs, &mut self.plot_series_id);
             if is_freq {
                 ui.checkbox(&mut self.frf_db_scale, "dB 幅频");
-                ui.checkbox(&mut self.frf_show_phase, "相频 (°)");
+                let phase_ok = self.plot_series_id.is_none();
+                if !phase_ok {
+                    self.frf_show_phase = false;
+                }
+                ui.add_enabled(phase_ok, egui::Checkbox::new(&mut self.frf_show_phase, "相频 (°)"))
+                    .on_disabled_hover_text("仅主场复位移响应支持相频曲线，请将纵轴切换回默认主场");
             }
         });
         ui.add_space(2.0);
@@ -476,33 +481,14 @@ impl WorkbenchApp {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, &sweep_note, FontId::proportional(12.5), pal.text_muted);
             return;
         }
-        let (plot_pts, y_label, line_name) = if is_freq && self.frf_show_phase {
-            let mut ph_pts = Vec::new();
+        let (plot_pts, y_label, line_name) = if is_freq && self.frf_show_phase && self.plot_series_id.is_none() {
             if let Some(sol) = self.solution.as_ref() {
-                for c in &sol.cases {
-                    if let (Some(f), Some(re), Some(im)) = (
-                        c.result.frequency_hz,
-                        c.result.displacement.as_deref(),
-                        c.result.displacement_imag.as_deref(),
-                    ) {
-                        let mut best_mag2 = -1.0f64;
-                        let mut best_deg = 0.0f64;
-                        for (r, q) in re.iter().zip(im.iter()) {
-                            let m2 = r[0] * r[0] + q[0] * q[0] + r[1] * r[1] + q[1] * q[1] + r[2] * r[2] + q[2] * q[2];
-                            if m2 > best_mag2 {
-                                best_mag2 = m2;
-                                let (rc, qc) = (0..3)
-                                    .map(|k| (r[k], q[k]))
-                                    .max_by(|a, b| (a.0 * a.0 + a.1 * a.1).total_cmp(&(b.0 * b.0 + b.1 * b.1)))
-                                    .unwrap_or((1.0, 0.0));
-                                best_deg = qc.atan2(rc).to_degrees();
-                            }
-                        }
-                        ph_pts.push([f, best_deg]);
-                    }
+                if self.frf_phase_cache_gen != Some(sol.generation) {
+                    self.frf_phase_cache = compute_frf_phase_points(&sol.cases);
+                    self.frf_phase_cache_gen = Some(sol.generation);
                 }
             }
-            (ph_pts, "相位角 [°]".to_owned(), "相位角".to_owned())
+            (self.frf_phase_cache.clone(), "峰值位移相位角 [°]".to_owned(), "峰值位移相位角".to_owned())
         } else if is_freq && self.frf_db_scale {
             let db_pts: Vec<[f64; 2]> = series_pts
                 .iter()
@@ -532,7 +518,8 @@ impl WorkbenchApp {
             plot_ui.line(Line::new(line_name, plot_pts.clone()).color(accent).width(2.2));
             plot_ui.points(Points::new(if is_transient { "时间点" } else if is_freq { "频点" } else { "工况点" }, plot_pts).radius(3.4).color(highlight));
         });
-        ui.label(RichText::new(&sweep_note).size(11.0).color(pal.text_muted));
+        let eff_note = if is_freq && self.frf_show_phase { format!("{} 个频点 · 纵轴为 峰值位移相位角 [°]", self.frf_phase_cache.len()) } else { sweep_note };
+        ui.label(RichText::new(&eff_note).size(11.0).color(pal.text_muted));
     }
 
     pub(super) fn ui_plots(&mut self, ui: &mut egui::Ui) {
@@ -560,4 +547,41 @@ impl WorkbenchApp {
                 });
             });
     }
+}
+
+/// Compute FRF phase angle (°) at the single global peak-amplitude node and
+/// dominant displacement component across the entire frequency sweep.
+fn compute_frf_phase_points(cases: &[std::sync::Arc<crate::fem::CaseSolution>]) -> Vec<[f64; 2]> {
+    let mut best_mag2 = -1.0f64;
+    let mut ref_node = 0usize;
+    let mut ref_comp = 0usize;
+    for c in cases {
+        if let (Some(re), Some(im)) = (
+            c.result.displacement.as_deref(),
+            c.result.displacement_imag.as_deref(),
+        ) {
+            for (ni, (r, q)) in re.iter().zip(im.iter()).enumerate() {
+                for comp in 0..3 {
+                    let m2 = r[comp] * r[comp] + q[comp] * q[comp];
+                    if m2 > best_mag2 {
+                        best_mag2 = m2;
+                        ref_node = ni;
+                        ref_comp = comp;
+                    }
+                }
+            }
+        }
+    }
+    if best_mag2 < 0.0 {
+        return Vec::new();
+    }
+    cases
+        .iter()
+        .filter_map(|c| {
+            let f = c.result.frequency_hz?;
+            let re = c.result.displacement.as_deref()?.get(ref_node)?[ref_comp];
+            let im = c.result.displacement_imag.as_deref()?.get(ref_node)?[ref_comp];
+            Some([f, im.atan2(re).to_degrees()])
+        })
+        .collect()
 }

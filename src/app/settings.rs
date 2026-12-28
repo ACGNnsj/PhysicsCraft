@@ -1794,6 +1794,9 @@ impl WorkbenchApp {
                 });
             }
             if dom_changed {
+                if self.mesh.is_some() {
+                    self.mesh_stale = true;
+                }
                 self.solution = None;
                 self.invalidate_results();
             }
@@ -1984,8 +1987,8 @@ impl WorkbenchApp {
                         ui.label(RichText::new("× 时间步长 Δt 必须为正数").size(11.5).color(pal.error));
                     }
                 }
-                if !self.project.physics.kind.uses_heat() {
-                    ui.label(RichText::new("提示：内置瞬态步进目前支持“固体传热”与“焦耳热耦合”接口。").size(11.0).color(pal.warning));
+                if !self.project.physics.kind.uses_heat() && !self.project.physics.kind.uses_fluid() {
+                    ui.label(RichText::new("提示：内置瞬态步进支持固体传热、焦耳热、热应力、电热力、层流与共轭传热接口。").size(11.0).color(pal.warning));
                 }
             });
         } else {
