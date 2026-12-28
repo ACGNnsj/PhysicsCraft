@@ -1007,6 +1007,216 @@ enum PotentialBcItem<'a> {
     Neumann(&'a str),
 }
 
+fn eval_expr_on_node(
+    ast: &crate::expr::Expr,
+    params: &HashMap<String, f64>,
+    node: [f64; 3],
+    label: &str,
+) -> Result<f64, String> {
+    let mut lookup = |name: &str| -> Option<f64> {
+        match name {
+            "x" => Some(node[0]),
+            "y" => Some(node[1]),
+            "z" => Some(node[2]),
+            _ => params
+                .get(name)
+                .copied()
+                .or_else(|| crate::expr::builtin_constant(name)),
+        }
+    };
+    let val = crate::expr::eval_ast(ast, &mut lookup)
+        .map_err(|e| format!("{label} 表达式求值失败: {e}"))?;
+    if !val.is_finite() {
+        return Err(format!("{label} 在节点处得到非有限值 ({val})"));
+    }
+    Ok(val)
+}
+
+/// Mirror the internal FEM solver's shared-node Dirichlet conflict and
+/// per-component constraint checks before emitting an Elmer SIF deck.
+fn validate_elmer_export_constraints(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    resolved: ResolvedElmerPhysics,
+    mortar_plan: &ElmerMortarPlan,
+    remaining_bnds: &std::collections::HashSet<u32>,
+    time: ElmerTimeMode,
+) -> Result<(), String> {
+    let n = mesh.nodes.len();
+    if n == 0 || mesh.tets.is_empty() {
+        return Ok(());
+    }
+
+    let mut bnd_nodes: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (fi, face) in mesh.boundary_faces.iter().enumerate() {
+        let bid = mortar_plan
+            .face_boundary_ids
+            .get(fi)
+            .copied()
+            .unwrap_or(face.boundary_id);
+        let entry = bnd_nodes.entry(bid).or_default();
+        entry.extend_from_slice(&face.tri);
+    }
+    for nodes in bnd_nodes.values_mut() {
+        nodes.sort_unstable();
+        nodes.dedup();
+    }
+
+    let mut coupled_edges: Vec<(u32, u32)> = Vec::new();
+    for &(_, src_bid, dst_bid) in &mortar_plan.pairs {
+        if let (Some(src_n), Some(dst_n)) = (bnd_nodes.get(&src_bid), bnd_nodes.get(&dst_bid)) {
+            if let (Some(&u), Some(&v)) = (src_n.first(), dst_n.first()) {
+                coupled_edges.push((u, v));
+            }
+        }
+    }
+
+    if resolved.uses_electro() {
+        let mut is_dir = vec![false; n];
+        let mut dir_val = vec![0.0f64; n];
+        if resolved == ResolvedElmerPhysics::Electrostatics {
+            for bc in &project.physics.electro.boundaries {
+                if !remaining_bnds.contains(&bc.boundary) {
+                    continue;
+                }
+                let Some(nodes) = bnd_nodes.get(&bc.boundary) else {
+                    continue;
+                };
+                match bc.kind {
+                    ElectroBcKind::Ground => {
+                        for &node in nodes {
+                            crate::fem::assign_dirichlet(
+                                &mut is_dir,
+                                &mut dir_val,
+                                node,
+                                0.0,
+                                "Elmer 静电场导出",
+                            )?;
+                        }
+                    }
+                    ElectroBcKind::Potential => {
+                        let ast = crate::expr::parse(bc.value.trim())
+                            .map_err(|e| format!("边界 {} 电势表达式解析失败: {e}", bc.boundary))?;
+                        let label = format!("边界 {} 电势", bc.boundary);
+                        for &node in nodes {
+                            let val = eval_expr_on_node(&ast, params, mesh.nodes[node as usize], &label)?;
+                            crate::fem::assign_dirichlet(
+                                &mut is_dir,
+                                &mut dir_val,
+                                node,
+                                val,
+                                "Elmer 静电场导出",
+                            )?;
+                        }
+                    }
+                    ElectroBcKind::SurfaceCharge => {}
+                }
+            }
+        } else {
+            for bc in &project.physics.current.boundaries {
+                if !remaining_bnds.contains(&bc.boundary) {
+                    continue;
+                }
+                let Some(nodes) = bnd_nodes.get(&bc.boundary) else {
+                    continue;
+                };
+                match bc.kind {
+                    CurrentBcKind::Ground => {
+                        for &node in nodes {
+                            crate::fem::assign_dirichlet(
+                                &mut is_dir,
+                                &mut dir_val,
+                                node,
+                                0.0,
+                                "Elmer 静电流场导出",
+                            )?;
+                        }
+                    }
+                    CurrentBcKind::Potential => {
+                        let ast = crate::expr::parse(bc.value.trim())
+                            .map_err(|e| format!("边界 {} 电势表达式解析失败: {e}", bc.boundary))?;
+                        let label = format!("边界 {} 电势", bc.boundary);
+                        for &node in nodes {
+                            let val = eval_expr_on_node(&ast, params, mesh.nodes[node as usize], &label)?;
+                            crate::fem::assign_dirichlet(
+                                &mut is_dir,
+                                &mut dir_val,
+                                node,
+                                val,
+                                "Elmer 静电流场导出",
+                            )?;
+                        }
+                    }
+                    CurrentBcKind::NormalCurrentDensity => {}
+                }
+            }
+        }
+        crate::fem::validate_component_constraints(
+            n,
+            &mesh.tets,
+            &coupled_edges,
+            &is_dir,
+            "静电场/静电流场/焦耳热模式下每个连通域至少需要在一个有效边界上设置接地或固定电势条件，否则电势无唯一解",
+        )?;
+    }
+
+    if resolved.uses_heat() {
+        let mut is_dir = vec![false; n];
+        let mut dir_val = vec![0.0f64; n];
+        let mut constrained = vec![false; n];
+        for bc in &project.physics.heat.boundaries {
+            if !remaining_bnds.contains(&bc.boundary) {
+                continue;
+            }
+            let Some(nodes) = bnd_nodes.get(&bc.boundary) else {
+                continue;
+            };
+            match bc.kind {
+                HeatBcKind::Temperature => {
+                    let ast = crate::expr::parse(bc.value.trim())
+                        .map_err(|e| format!("边界 {} 温度表达式解析失败: {e}", bc.boundary))?;
+                    let label = format!("边界 {} 温度", bc.boundary);
+                    for &node in nodes {
+                        let val = eval_expr_on_node(&ast, params, mesh.nodes[node as usize], &label)?;
+                        crate::fem::assign_dirichlet(
+                            &mut is_dir,
+                            &mut dir_val,
+                            node,
+                            val,
+                            "Elmer 传热导出",
+                        )?;
+                        constrained[node as usize] = true;
+                    }
+                }
+                HeatBcKind::Convection => {
+                    let ast = crate::expr::parse(bc.h.trim())
+                        .map_err(|e| format!("边界 {} 对流系数表达式解析失败: {e}", bc.boundary))?;
+                    let label = format!("边界 {} 对流系数", bc.boundary);
+                    for &node in nodes {
+                        let h = eval_expr_on_node(&ast, params, mesh.nodes[node as usize], &label)?;
+                        if h > 0.0 {
+                            constrained[node as usize] = true;
+                        }
+                    }
+                }
+                HeatBcKind::HeatFlux => {}
+            }
+        }
+        if matches!(time, ElmerTimeMode::SteadyState) {
+            crate::fem::validate_component_constraints(
+                n,
+                &mesh.tets,
+                &coupled_edges,
+                &constrained,
+                "稳态传热模式下每个连通域至少需要一个定温或正对流边界条件，否则温度场无唯一解",
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
 fn format_potential_bc_clauses(
     items: &[PotentialBcItem<'_>],
     params: &HashMap<String, f64>,
@@ -1561,6 +1771,15 @@ fn build_sif_with_plan(
                 .to_owned(),
         );
     }
+    validate_elmer_export_constraints(
+        project,
+        params,
+        mesh,
+        resolved,
+        mortar_plan,
+        &remaining_bnds,
+        options.time,
+    )?;
     for &(pair_id, src_bid, dst_bid) in &mortar_plan.pairs {
         let dest_bc_no = bc_no;
         s.push_str(&format!(
@@ -2051,7 +2270,15 @@ mod tests {
         assert!(deck.contains("Variable = Potential"));
         assert!(deck.contains("Calculate Electric Field = Logical True"));
         assert!(deck.contains("Charge Density = Variable Coordinate"));
-        assert!(deck.contains("Potential = Real 0.0"));
+        let ic_start = deck.find("Initial Condition 1").expect("Initial Condition 1 missing");
+        let ic_end = deck[ic_start..].find("
+End
+").expect("IC End missing") + ic_start;
+        let ic_block = &deck[ic_start..ic_end];
+        assert!(
+            ic_block.contains("Potential = Real 0.0") && !ic_block.contains("Variable Coordinate"),
+            "body-wide Initial Condition must use Real 0.0 instead of spatial BC expression: {ic_block}"
+        );
         assert!(deck.contains("Potential = Variable Coordinate"));
         assert!(deck.contains("Surface Charge Density = Real 1.0000000000e-9"));
         assert!(deck.contains("! Default zero charge"));
@@ -2114,9 +2341,84 @@ mod tests {
         });
         assert!(build_sif(&project, &params, &mesh).is_err());
 
+        // Blank configured volumetric current source must fail loudly.
+        project.physics.current.boundaries.pop();
+        project.physics.current.domain_sources = vec![DomainCondition {
+            domain: 0,
+            expression: "   ".into(),
+        }];
+        let blank_err = build_sif(&project, &params, &mesh).unwrap_err();
+        assert!(blank_err.contains("体电流源"), "unexpected err: {blank_err}");
+        project.physics.current.domain_sources.clear();
+
+        // Conflicting Dirichlet values on adjacent boundaries sharing an edge must be rejected.
+        project.physics.current.boundaries = vec![
+            CurrentBc {
+                id: 1,
+                boundary: 1,
+                kind: CurrentBcKind::Ground,
+                value: "0".into(),
+                selection: None,
+            },
+            CurrentBc {
+                id: 2,
+                boundary: 3,
+                kind: CurrentBcKind::Potential,
+                value: "5.0".into(),
+                selection: None,
+            },
+        ];
+        let conflict_err = build_sif(&project, &params, &mesh).unwrap_err();
+        assert!(conflict_err.contains("冲突"), "unexpected err: {conflict_err}");
+
         // Electrical export with no Ground/Potential Dirichlet BC must be rejected.
         project.physics.current.boundaries.clear();
         assert!(build_sif(&project, &params, &mesh).is_err());
+
+        // Disconnected two-block model with only one block grounded must be rejected.
+        let mut p_disc = Project::demo();
+        p_disc.physics.kind = PhysicsKind::ElectricCurrents;
+        p_disc.mesh.preset = MeshPreset::Coarser;
+        p_disc.geometry = vec![
+            crate::model::GeometryFeature {
+                name: "块1".into(),
+                material: 0,
+                kind: crate::model::GeometryKind::Box {
+                    width: "0.04".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.0".into(), "0.0".into(), "0.0".into()],
+            },
+            crate::model::GeometryFeature {
+                name: "块2".into(),
+                material: 0,
+                kind: crate::model::GeometryKind::Box {
+                    width: "0.04".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.12".into(), "0.0".into(), "0.0".into()],
+            },
+        ];
+        p_disc.physics.current.domain_sources.clear();
+        let params_disc = p_disc.param_map();
+        let mesh_disc = generate_mesh(&p_disc, &params_disc).unwrap();
+        let b1 = mesh_disc
+            .boundaries
+            .iter()
+            .find(|b| b.domain == 0)
+            .unwrap()
+            .id;
+        p_disc.physics.current.boundaries = vec![CurrentBc {
+            id: 1,
+            boundary: b1,
+            kind: CurrentBcKind::Ground,
+            value: "0".into(),
+            selection: None,
+        }];
+        let float_err = build_sif(&p_disc, &params_disc, &mesh_disc).unwrap_err();
+        assert!(float_err.contains("连通域"), "unexpected err: {float_err}");
     }
 
     #[test]

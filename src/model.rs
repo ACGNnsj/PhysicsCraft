@@ -1614,7 +1614,14 @@ impl Project {
     }
 
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let mut p: Project = serde_json::from_str(text).map_err(|e| format!("解析工程文件失败: {e}"))?;
+        let raw: serde_json::Value =
+            serde_json::from_str(text).map_err(|e| format!("解析工程文件失败: {e}"))?;
+        let has_current_section = raw
+            .get("physics")
+            .and_then(|ph| ph.get("current"))
+            .is_some();
+        let mut p: Project =
+            serde_json::from_value(raw).map_err(|e| format!("解析工程文件失败: {e}"))?;
         if p.format != PROJECT_FORMAT {
             return Err(format!(
                 "不是受支持的工程文件格式（format = {}）",
@@ -1625,7 +1632,7 @@ impl Project {
             return Err("工程文件缺少材料定义".to_owned());
         }
         p.ensure_domain_conditions(p.geometry.len().max(1));
-        if p.physics.current.boundaries.is_empty() && !p.geometry.is_empty() {
+        if !has_current_section && p.physics.current.boundaries.is_empty() && !p.geometry.is_empty() {
             let mut next_id = p.next_bc_id();
             for eb in &p.physics.electro.boundaries {
                 match eb.kind {
@@ -2322,5 +2329,25 @@ mod tests {
         p.remove_domain(0);
         assert!(p.physics.heat.boundaries.iter().all(|b| b.boundary <= 6));
         assert!(p.physics.heat.domain_sources.iter().all(|c| c.domain == 0));
+    }
+
+    #[test]
+    fn from_json_migrates_legacy_current_but_preserves_explicit_empty() {
+        let mut p = Project::demo();
+        // Explicitly cleared current BCs must stay empty after save + reload.
+        p.physics.current.boundaries.clear();
+        let saved = p.to_json().unwrap();
+        let reloaded = Project::from_json(&saved).unwrap();
+        assert!(reloaded.physics.current.boundaries.is_empty());
+
+        // Legacy JSON missing physics.current must migrate from electro.boundaries.
+        let mut raw: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        raw.get_mut("physics")
+            .and_then(|ph| ph.as_object_mut())
+            .unwrap()
+            .remove("current");
+        let legacy_text = serde_json::to_string(&raw).unwrap();
+        let migrated = Project::from_json(&legacy_text).unwrap();
+        assert!(!migrated.physics.current.boundaries.is_empty());
     }
 }

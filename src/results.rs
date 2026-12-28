@@ -4,7 +4,7 @@
 use crate::expr;
 use crate::fem::{CaseSolution, FieldResult};
 use crate::geometry::{Bounds, ResolvedFeature, SurfaceTri};
-use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, MeshData, UniformGrid3D};
+use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, triangle_barycentric, MeshData, UniformGrid3D};
 use crate::model::{
     ClipAxis, ColormapKind, CutLineDef, DatasetDef, DatasetKind, DerivedValueDef,
     DerivedValueKind, DisplayMode, PhysicsKind, PlotGroupKind, ProbeDef, Project, ResultsConfig,
@@ -860,16 +860,17 @@ fn eval_material_diffusivity_at(
     })
 }
 
-/// Identify boundary faces that lie on matched active FormAssembly contact
-/// interfaces so "全部外边界" derived-value queries exclude internal seams.
-fn internal_interface_face_mask(
+/// For each boundary face that overlaps an active FormAssembly contact pair,
+/// collect the coplanar overlap polygons so "全部外边界" queries subtract only
+/// the covered contact area while keeping exposed portions of partial contacts.
+fn internal_interface_overlaps(
     active_pairs: &[crate::model::IdentityPair],
     mesh: &MeshData,
     normals: &[Option<DVec3>],
-) -> Vec<bool> {
-    let mut mask = vec![false; mesh.boundary_faces.len()];
+) -> Vec<Vec<Vec<DVec3>>> {
+    let mut overlaps: Vec<Vec<Vec<DVec3>>> = vec![Vec::new(); mesh.boundary_faces.len()];
     if active_pairs.is_empty() {
-        return mask;
+        return overlaps;
     }
     struct FaceItem {
         face_idx: usize,
@@ -926,15 +927,112 @@ fn internal_interface_face_mask(
                 if s.outward.dot(d.outward) > -0.7 {
                     return false;
                 }
-                if coplanar_triangle_overlap(s.pts, d.pts, tol).is_some() {
-                    mask[s.face_idx] = true;
-                    mask[d.face_idx] = true;
+                if let Some(poly) = coplanar_triangle_overlap(s.pts, d.pts, tol) {
+                    overlaps[s.face_idx].push(poly.clone());
+                    overlaps[d.face_idx].push(poly);
                 }
                 false
             });
         }
     }
-    mask
+    overlaps
+}
+
+fn point_in_convex_poly_3d(p: DVec3, poly: &[DVec3], normal: DVec3, tol: f64) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut neg = 0usize;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        let s = (b - a).cross(p - a).dot(normal);
+        if s > tol {
+            pos += 1;
+        } else if s < -tol {
+            neg += 1;
+        }
+        if pos > 0 && neg > 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Subtract contact overlap polygons from a boundary triangle, returning
+/// `(exposed_area, exposed_u_integral, exposed_u_min, exposed_u_max)`.
+fn exposed_triangle_contribution(
+    tri: [DVec3; 3],
+    u: [f64; 3],
+    area: f64,
+    polys: &[Vec<DVec3>],
+    tol: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let full_int = ((u[0] + u[1] + u[2]) / 3.0) * area;
+    if polys.is_empty() {
+        let mn = u[0].min(u[1]).min(u[2]);
+        let mx = u[0].max(u[1]).max(u[2]);
+        return Some((area, full_int, mn, mx));
+    }
+    let eval_u = |p: DVec3| -> f64 {
+        triangle_barycentric(p, tri[0], tri[1], tri[2])
+            .map(|w| w[0] * u[0] + w[1] * u[1] + w[2] * u[2])
+            .unwrap_or((u[0] + u[1] + u[2]) / 3.0)
+    };
+    let mut ov_area = 0.0f64;
+    let mut ov_int = 0.0f64;
+    for poly in polys {
+        if poly.len() < 3 {
+            continue;
+        }
+        let q0 = poly[0];
+        let u0 = eval_u(q0);
+        for k in 1..poly.len() - 1 {
+            let q1 = poly[k];
+            let q2 = poly[k + 1];
+            let da = 0.5 * (q1 - q0).cross(q2 - q0).length();
+            if da < 1e-26 || !da.is_finite() {
+                continue;
+            }
+            let u1 = eval_u(q1);
+            let u2 = eval_u(q2);
+            ov_area += da;
+            ov_int += ((u0 + u1 + u2) / 3.0) * da;
+        }
+    }
+    let exposed_area = (area - ov_area).max(0.0);
+    if exposed_area <= 1e-10 * area {
+        return None;
+    }
+    let exposed_int = full_int - ov_int;
+    let normal = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
+    let n_len = normal.length();
+    let unit_n = if n_len > 1e-26 { normal / n_len } else { DVec3::Z };
+    let edge_tol = tol * area.sqrt().max(1e-12);
+    let mut smin = f64::INFINITY;
+    let mut smax = f64::NEG_INFINITY;
+    for (vi, &vp) in tri.iter().enumerate() {
+        let covered = polys
+            .iter()
+            .any(|poly| point_in_convex_poly_3d(vp, poly, unit_n, edge_tol));
+        if !covered {
+            smin = smin.min(u[vi]);
+            smax = smax.max(u[vi]);
+        }
+    }
+    for poly in polys {
+        for &qp in poly {
+            let uq = eval_u(qp);
+            smin = smin.min(uq);
+            smax = smax.max(uq);
+        }
+    }
+    if !smin.is_finite() || !smax.is_finite() {
+        smin = u[0].min(u[1]).min(u[2]);
+        smax = u[0].max(u[1]).max(u[2]);
+    }
+    Some((exposed_area, exposed_int, smin, smax))
 }
 
 /// Evaluate all configured derived values for a single solved case.
@@ -968,8 +1066,8 @@ pub fn evaluate_derived_values(
     if needs_flux || !active_pairs.is_empty() {
         face_normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
     }
-    let internal_face_mask = if !active_pairs.is_empty() {
-        internal_interface_face_mask(&active_pairs, mesh, &face_normals)
+    let internal_overlaps = if !active_pairs.is_empty() {
+        internal_interface_overlaps(&active_pairs, mesh, &face_normals)
     } else {
         Vec::new()
     };
@@ -1086,8 +1184,6 @@ pub fn evaluate_derived_values(
                         if face.boundary_id != target_bid {
                             continue;
                         }
-                    } else if internal_face_mask.get(fi).copied().unwrap_or(false) {
-                        continue;
                     }
                     let p0 = mesh.node_vec(face.tri[0]);
                     let p1 = mesh.node_vec(face.tri[1]);
@@ -1101,12 +1197,20 @@ pub fn evaluate_derived_values(
                         values[face.tri[1] as usize],
                         values[face.tri[2] as usize],
                     ];
-                    area_sum += area;
-                    int_sum += ((u[0] + u[1] + u[2]) / 3.0) * area;
-                    for &uv in &u {
-                        smin = smin.min(uv);
-                        smax = smax.max(uv);
-                    }
+                    let polys: &[Vec<DVec3>] = if def.boundary.is_none() {
+                        internal_overlaps.get(fi).map(Vec::as_slice).unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    let Some((exp_area, exp_int, fmin, fmax)) =
+                        exposed_triangle_contribution([p0, p1, p2], u, area, polys, mesh.contact_tol)
+                    else {
+                        continue;
+                    };
+                    area_sum += exp_area;
+                    int_sum += exp_int;
+                    smin = smin.min(fmin);
+                    smax = smax.max(fmax);
                     count += 1;
                 }
                 if count == 0 || area_sum <= 0.0 {
@@ -1143,8 +1247,6 @@ pub fn evaluate_derived_values(
                         if face.boundary_id != target_bid {
                             continue;
                         }
-                    } else if internal_face_mask.get(fi).copied().unwrap_or(false) {
-                        continue;
                     }
                     let Some(outward) = face_normals.get(fi).copied().flatten() else {
                         continue;
@@ -1157,10 +1259,24 @@ pub fn evaluate_derived_values(
                     let p0 = mesh.node_vec(face.tri[0]);
                     let p1 = mesh.node_vec(face.tri[1]);
                     let p2 = mesh.node_vec(face.tri[2]);
-                    let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
-                    if area < 1e-26 || !area.is_finite() {
+                    let raw_area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+                    if raw_area < 1e-26 || !raw_area.is_finite() {
                         continue;
                     }
+                    let polys: &[Vec<DVec3>] = if def.boundary.is_none() {
+                        internal_overlaps.get(fi).map(Vec::as_slice).unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    let Some((area, _, _, _)) = exposed_triangle_contribution(
+                        [p0, p1, p2],
+                        [0.0; 3],
+                        raw_area,
+                        polys,
+                        mesh.contact_tol,
+                    ) else {
+                        continue;
+                    };
                     let tet = mesh.tets[ti];
                     let tp = [
                         mesh.node_vec(tet[0]),
@@ -1744,6 +1860,77 @@ mod tests {
         assert!(
             (area - 0.0192).abs() < 1e-5,
             "expected exterior area ~0.0192 m^2 (excluding internal contact seam), got {area}"
+        );
+
+        // Partial contact: small 0.02 x 0.02 x 0.02 m block touching part of a 0.05 x 0.04 x 0.04 m block.
+        // Total surface area of big block = 2*(0.05*0.04 + 0.05*0.04 + 0.04*0.04) = 0.0112 m^2.
+        // Total surface area of small block = 6*(0.02*0.02) = 0.0024 m^2.
+        // Contact area = 0.02*0.02 = 0.0004 m^2 (removed from BOTH sides -> 2*0.0004 = 0.0008 m^2).
+        // True exterior area = 0.0112 + 0.0024 - 0.0008 = 0.0128 m^2.
+        let mut p2 = Project::demo();
+        p2.physics.kind = PhysicsKind::ElectricCurrents;
+        p2.mesh.preset = MeshPreset::Coarser;
+        p2.geometry_finalization = GeometryFinalization::FormAssembly;
+        p2.geometry = vec![
+            GeometryFeature {
+                name: "大块".into(),
+                material: 0,
+                kind: GeometryKind::Box {
+                    width: "0.05".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.025".into(), "0.0".into(), "0.0".into()],
+            },
+            GeometryFeature {
+                name: "小块".into(),
+                material: 0,
+                kind: GeometryKind::Box {
+                    width: "0.02".into(),
+                    depth: "0.02".into(),
+                    height: "0.02".into(),
+                },
+                position: ["0.06".into(), "0.0".into(), "0.0".into()],
+            },
+        ];
+        p2.physics.current.domain_sources.clear();
+        let params2 = p2.param_map();
+        let features2 = resolve_features(&p2, &params2).unwrap();
+        let mesh2 = generate_mesh(&p2, &params2).unwrap();
+        p2.sync_identity_pairs(mesh2.identity_pairs.clone());
+        let left_bid2 = mesh2
+            .boundaries
+            .iter()
+            .find(|b| b.domain == 0 && b.name.contains("-X"))
+            .unwrap()
+            .id;
+        let right_bid2 = mesh2
+            .boundaries
+            .iter()
+            .find(|b| b.domain == 1 && b.name.contains("+X"))
+            .unwrap()
+            .id;
+        p2.physics.current.boundaries = vec![
+            CurrentBc { id: 1, boundary: left_bid2, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+            CurrentBc { id: 2, boundary: right_bid2, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+        ];
+        let (res2, stats2, conv2) =
+            solve_case(&p2, &params2, &mesh2, &features2, &cancel, &mut |_, _, _| {}).unwrap();
+        let case2 = Arc::new(CaseSolution {
+            mesh: mesh2.clone(),
+            features: features2,
+            result: res2,
+            stats: stats2,
+            convergence: conv2,
+            param_value: None,
+            physics: PhysicsKind::ElectricCurrents,
+            case_label: "稳态".into(),
+        });
+        let evals2 = evaluate_derived_values(&defs, &p2, &params2, &case2);
+        let area2 = evals2[0].measure.unwrap();
+        assert!(
+            (area2 - 0.0128).abs() < 1e-4,
+            "expected partial-contact exterior area ~0.0128 m^2, got {area2}"
         );
     }
 }

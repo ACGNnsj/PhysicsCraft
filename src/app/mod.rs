@@ -363,7 +363,7 @@ pub struct WorkbenchApp {
     pub cut_line: CutLineResult,
     pub sweep_plot: Vec<(f64, f64)>,
     pub dataset_eval_cache: Option<(u64, String, Result<Arc<ResolvedDataset>, String>)>,
-    pub derived_eval_cache: Option<(u64, Vec<DerivedSweepRow>)>,
+    pub derived_eval_cache: Option<(u64, Vec<Arc<CaseSolution>>, Vec<DerivedSweepRow>)>,
     pub plot_eval_error: Option<String>,
     pub active_solve_sweep_param: Option<String>,
     solve_scene_rev: u64,

@@ -3133,9 +3133,6 @@ impl WorkbenchApp {
         let sol = self.solution.as_ref()?;
         let mut h = DefaultHasher::new();
         sol.cases.len().hash(&mut h);
-        for c in &sol.cases {
-            (Arc::as_ptr(c) as usize).hash(&mut h);
-        }
         std::mem::discriminant(&sol.physics).hash(&mut h);
         sol.sweep_parameter.hash(&mut h);
         for def in &self.project.results.derived_values {
@@ -3180,8 +3177,18 @@ impl WorkbenchApp {
         );
 
         let cache_sig = self.derived_values_cache_sig();
-        if let (Some(sig), Some(sol)) = (cache_sig, &self.solution) {
-            if self.derived_eval_cache.as_ref().map(|(s, _)| *s) != Some(sig) {
+        let cache_hit = matches!(
+            (&self.derived_eval_cache, cache_sig, &self.solution),
+            (Some((s, cached_cases, _)), Some(sig), Some(sol))
+                if *s == sig
+                    && cached_cases.len() == sol.cases.len()
+                    && cached_cases
+                        .iter()
+                        .zip(&sol.cases)
+                        .all(|(a, b)| Arc::ptr_eq(a, b))
+        );
+        if !cache_hit {
+            if let (Some(sig), Some(sol)) = (cache_sig, &self.solution) {
                 let rows = evaluate_derived_values_sweep(
                     &self.project.results.derived_values,
                     &self.project,
@@ -3189,15 +3196,15 @@ impl WorkbenchApp {
                     &sol.cases,
                     sol.sweep_parameter.as_deref(),
                 );
-                self.derived_eval_cache = Some((sig, rows));
+                self.derived_eval_cache = Some((sig, sol.cases.clone(), rows));
+            } else {
+                self.derived_eval_cache = None;
             }
-        } else {
-            self.derived_eval_cache = None;
         }
         let sweep_rows = self
             .derived_eval_cache
             .as_ref()
-            .map(|(_, rows)| rows.clone())
+            .map(|(_, _, rows)| rows.clone())
             .unwrap_or_default();
         let active_idx = self
             .solution

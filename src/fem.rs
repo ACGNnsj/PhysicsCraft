@@ -236,7 +236,27 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 fn norm(a: &[f64]) -> f64 {
-    dot(a, a).sqrt()
+    let mut scale = 0.0f64;
+    for &v in a {
+        let av = v.abs();
+        if av.is_nan() {
+            return f64::NAN;
+        }
+        if av > scale {
+            scale = av;
+        }
+    }
+    if scale == 0.0 || !scale.is_finite() {
+        return scale;
+    }
+    let sum_sq: f64 = a
+        .iter()
+        .map(|&v| {
+            let scaled = v / scale;
+            scaled * scaled
+        })
+        .sum();
+    scale * sum_sq.sqrt()
 }
 
 fn solve_cg(
@@ -365,7 +385,7 @@ fn eval_spatial(ast: &Expr, params: &HashMap<String, f64>, p: DVec3) -> Result<f
     expr::eval_ast(ast, &mut lookup)
 }
 
-fn assign_dirichlet(
+pub(crate) fn assign_dirichlet(
     is_dirichlet: &mut [bool],
     dir_value: &mut [f64],
     node: u32,
@@ -387,7 +407,7 @@ fn assign_dirichlet(
     Ok(())
 }
 
-fn validate_component_constraints(
+pub(crate) fn validate_component_constraints(
     n: usize,
     tets: &[[u32; 4]],
     coupled_edges: &[(u32, u32)],
