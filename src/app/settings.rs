@@ -1223,6 +1223,13 @@ impl WorkbenchApp {
                         changed |= expr_field(ui, pal, "粘度温度系数 βμ", ("mat_bmu", i), &mut mat.mu_temp_coeff, &params, None, "1/K", 0.0, "0 (线性)");
                         changed |= expr_field(ui, pal, "参考温度 T_ref", ("mat_tref", i), &mut mat.ref_temp, &params, None, "K", 293.15, "293.15");
                     });
+                egui::CollapsingHeader::new(RichText::new("J2 弹塑性屈服模型 (von Mises)").size(11.5).color(pal.text_muted))
+                    .id_salt(("mat_plast", i))
+                    .default_open(!mat.yield_stress.trim().is_empty())
+                    .show(ui, |ui| {
+                        changed |= expr_field(ui, pal, "屈服应力 σ_y", ("mat_sy", i), &mut mat.yield_stress, &params, None, "Pa", 0.0, "空 = 线弹性");
+                        changed |= expr_field(ui, pal, "强化模量 H", ("mat_h", i), &mut mat.hardening_modulus, &params, None, "Pa", 0.0, "0 (理想弹塑性)");
+                    });
                 let active_label = match kind {
                     PhysicsKind::HeatTransfer => "当前接口使用：导热系数 k",
                     PhysicsKind::Electrostatics => "当前接口使用：相对介电常数 εr",
@@ -1881,6 +1888,49 @@ impl WorkbenchApp {
         if import_clicked {
             self.action_import_mesh();
         }
+        ui.add_space(6.0);
+        section_title(ui, pal, "自适应网格加密 (AMR)");
+        card(ui, pal, |ui| {
+            let amr_auto_supported = matches!(
+                self.project.study.kind,
+                StudyKind::Stationary | StudyKind::Parametric
+            );
+            ui.add_enabled(
+                amr_auto_supported,
+                egui::Checkbox::new(&mut self.project.mesh.amr_enabled, "求解时自动执行误差驱动 AMR"),
+            );
+            if !amr_auto_supported {
+                ui.label(
+                    RichText::new("注：求解时自动 AMR 仅在稳态与参数化扫描研究中生效；其他研究可使用下方手动加密按钮。")
+                        .size(11.0)
+                        .color(pal.warning),
+                );
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("最大加密轮数").size(12.0).color(pal.text_muted));
+                ui.add(egui::DragValue::new(&mut self.project.mesh.amr_max_passes).range(1..=3).speed(1));
+            });
+            let mut frac_pct = (self.project.mesh.amr_refine_fraction * 100.0).clamp(5.0, 60.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("高误差单元比例").size(12.0).color(pal.text_muted));
+                if ui.add(egui::Slider::new(&mut frac_pct, 5.0..=60.0).fixed_decimals(0).suffix("%")).changed() {
+                    self.project.mesh.amr_refine_fraction = frac_pct / 100.0;
+                }
+            });
+            let has_sol = self.active_case().is_some();
+            if ui
+                .add_enabled(has_sol && !self.solving, egui::Button::new("按当前结果执行一次 AMR 加密"))
+                .on_hover_text("基于 Zienkiewicz-Zhu 梯度恢复误差指示子与三维 Rivara 最长边二分对高误差区域加密")
+                .clicked()
+            {
+                self.action_amr_refine_now();
+            }
+            ui.label(
+                RichText::new("采用 Zienkiewicz-Zhu 梯度恢复误差估计与无悬挂节点三维最长边二分 (LEB)，支持参数化与导入网格。")
+                    .size(11.0)
+                    .color(pal.text_faint),
+            );
+        });
         if clear_clicked {
             self.action_clear_imported_mesh();
         }
@@ -1967,6 +2017,9 @@ impl WorkbenchApp {
             if pill_button(ui, pal, "频域扫频", self.project.study.kind == StudyKind::FrequencyDomain, true).clicked() {
                 new_kind = Some(StudyKind::FrequencyDomain);
             }
+            if pill_button(ui, pal, "线性屈曲", self.project.study.kind == StudyKind::LinearBuckling, true).clicked() {
+                new_kind = Some(StudyKind::LinearBuckling);
+            }
         });
         if let Some(k) = new_kind {
             if self.project.study.kind != k {
@@ -2041,9 +2094,53 @@ impl WorkbenchApp {
                     ui.label(RichText::new("⚠ 频域谐响应分析仅适用于结构力学类物理场。").size(11.5).color(pal.error));
                 }
             });
+        } else if self.project.study.kind == StudyKind::LinearBuckling {
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
+                    ui.painter().text(Pos2::new(r.left(), r.center().y), egui::Align2::LEFT_CENTER, "屈曲模态阶数", egui::FontId::proportional(12.5), pal.text_muted);
+                    ui.add(egui::DragValue::new(&mut self.project.study.buckling_modes).range(1..=16).speed(1));
+                });
+                ui.label(RichText::new("先求解预应力静力平衡 K₀·u₀ = f，再组装几何刚度矩阵 K_G(σ₀) 求解 (K₀ + λ·K_G)·φ = 0，得到临界屈曲载荷因子 λ_cr 与屈曲振型。").size(11.0).color(pal.text_faint));
+                if !self.project.physics.kind.is_structural() {
+                    ui.label(RichText::new("⚠ 线性屈曲分析仅适用于结构力学类物理场（固体力学 / 热应力 / 电热力）。").size(11.5).color(pal.error));
+                }
+            });
         } else if self.project.study.kind == StudyKind::Transient {
             let params_snap = self.params.clone();
+            let is_fluid = self.project.physics.kind.uses_fluid();
+            if is_fluid {
+                self.project.study.time_stepper = crate::model::TimeStepperKind::Bdf1;
+                self.project.study.adaptive_time_step = false;
+            }
             card(ui, pal, |ui| {
+                ui.add_enabled_ui(!is_fluid, |ui| {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
+                        ui.painter().text(Pos2::new(r.left(), r.center().y), egui::Align2::LEFT_CENTER, "时间积分格式", egui::FontId::proportional(12.5), pal.text_muted);
+                        egui::ComboBox::from_id_salt("time_stepper_combo")
+                            .selected_text(self.project.study.time_stepper.label())
+                            .width(168.0)
+                            .show_ui(ui, |ui| {
+                                for kind in [
+                                    crate::model::TimeStepperKind::Bdf1,
+                                    crate::model::TimeStepperKind::Bdf2,
+                                    crate::model::TimeStepperKind::CrankNicolson,
+                                ] {
+                                    ui.selectable_value(&mut self.project.study.time_stepper, kind, kind.label());
+                                }
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.project.study.adaptive_time_step, "误差控制自适应步长");
+                    });
+                });
+                if is_fluid {
+                    ui.label(RichText::new("注：流体瞬态求解目前仅支持固定步长 BDF1。").size(11.0).color(pal.text_faint));
+                }
+                if self.project.study.adaptive_time_step {
+                    expr_field(ui, pal, "步长容差 tol_t", "study_time_tol", &mut self.project.study.time_tol, &params_snap, None, "-", 1e-3, "1e-3");
+                }
                 expr_field(ui, pal, "时间步长 Δt", "study_dt", &mut self.project.study.time_step, &params_snap, None, "s", 1.0, "");
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
@@ -2055,11 +2152,13 @@ impl WorkbenchApp {
                     Ok(dt) if dt.is_finite() && dt > 0.0 => {
                         let n = self.project.study.time_steps.clamp(1, 500);
                         let t_end = dt * n as f64;
+                        let mode_tag = if self.project.study.adaptive_time_step { "自适应" } else { "定步长" };
                         ui.label(
                             RichText::new(format!(
-                                "= 0 … {} s（共 {} 个时间点，向后欧拉 BDF1）",
+                                "= 0 … {} s（{} · {}）",
                                 fmt_smart(t_end),
-                                n + 1
+                                self.project.study.time_stepper.label(),
+                                mode_tag
                             ))
                             .size(11.5)
                             .color(pal.success),

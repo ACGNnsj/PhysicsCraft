@@ -481,6 +481,12 @@ pub struct MaterialDef {
     /// Reference temperature T_ref [K] for temperature-dependent properties.
     #[serde(default = "default_ref_temp")]
     pub ref_temp: String,
+    /// Initial von Mises yield stress σ_y [Pa] for J2 elastoplasticity (empty = purely elastic).
+    #[serde(default)]
+    pub yield_stress: String,
+    /// Linear isotropic hardening modulus H [Pa] for J2 elastoplasticity (empty/0 = ideally plastic).
+    #[serde(default)]
+    pub hardening_modulus: String,
     #[serde(default)]
     pub note: String,
 }
@@ -518,8 +524,16 @@ impl MaterialDef {
             sigma_temp_coeff: String::new(),
             mu_temp_coeff: String::new(),
             ref_temp: default_ref_temp(),
+            yield_stress: String::new(),
+            hardening_modulus: String::new(),
             note: note.to_owned(),
         }
+    }
+
+    pub fn with_plasticity(mut self, yield_stress: &str, hardening_modulus: &str) -> Self {
+        self.yield_stress = yield_stress.to_owned();
+        self.hardening_modulus = hardening_modulus.to_owned();
+        self
     }
 
     pub fn with_temp_coeffs(
@@ -1084,6 +1098,23 @@ pub struct MeshSettings {
     /// Feature angle threshold [deg] used to auto-group boundary faces on imported meshes.
     #[serde(default = "default_feature_angle_deg")]
     pub feature_angle_deg: f64,
+    /// Enable error-driven adaptive mesh refinement (AMR) passes during solve.
+    #[serde(default)]
+    pub amr_enabled: bool,
+    /// Maximum number of AMR refinement passes (1..=3).
+    #[serde(default = "default_amr_max_passes")]
+    pub amr_max_passes: u32,
+    /// Fraction of highest-error tetrahedra to mark for refinement in each AMR pass (0.05..=0.6).
+    #[serde(default = "default_amr_refine_fraction")]
+    pub amr_refine_fraction: f64,
+}
+
+fn default_amr_max_passes() -> u32 {
+    1
+}
+
+fn default_amr_refine_fraction() -> f64 {
+    0.25
 }
 
 impl MeshSettings {
@@ -1116,6 +1147,7 @@ pub enum StudyKind {
     Transient,
     Eigenfrequency,
     FrequencyDomain,
+    LinearBuckling,
 }
 
 impl StudyKind {
@@ -1126,8 +1158,35 @@ impl StudyKind {
             StudyKind::Transient => "瞬态",
             StudyKind::Eigenfrequency => "特征频率",
             StudyKind::FrequencyDomain => "频域",
+            StudyKind::LinearBuckling => "线性屈曲",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TimeStepperKind {
+    #[default]
+    Bdf1,
+    Bdf2,
+    CrankNicolson,
+}
+
+impl TimeStepperKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            TimeStepperKind::Bdf1 => "BDF1 (一阶隐式)",
+            TimeStepperKind::Bdf2 => "BDF2 (二阶隐式)",
+            TimeStepperKind::CrankNicolson => "Crank-Nicolson (二阶梯形)",
+        }
+    }
+}
+
+fn default_time_tol() -> String {
+    "1e-3".into()
+}
+
+fn default_buckling_modes() -> u32 {
+    4
 }
 
 fn default_time_step() -> String {
@@ -1207,6 +1266,18 @@ pub struct StudyConfig {
     /// Rayleigh stiffness-proportional damping β_d [s].
     #[serde(default = "default_damping_beta")]
     pub damping_beta: String,
+    /// Transient time integration scheme (BDF1 / BDF2 / Crank-Nicolson).
+    #[serde(default)]
+    pub time_stepper: TimeStepperKind,
+    /// Enable error-controlled adaptive time stepping in Transient studies.
+    #[serde(default)]
+    pub adaptive_time_step: bool,
+    /// Relative local truncation error tolerance for adaptive time stepping.
+    #[serde(default = "default_time_tol")]
+    pub time_tol: String,
+    /// Number of critical buckling modes to compute in LinearBuckling study.
+    #[serde(default = "default_buckling_modes")]
+    pub buckling_modes: u32,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1457,6 +1528,7 @@ pub enum PlotQuantity {
     GradientMagnitude,
     FluxMagnitude,
     VonMisesStress,
+    PlasticStrain,
     DisplacementX,
     DisplacementY,
     DisplacementZ,
@@ -1483,6 +1555,7 @@ impl PlotQuantity {
             (PlotQuantity::FluxMagnitude, PhysicsKind::ElectricCurrents) => "电流密度模长 |J| [A/m²]",
             (PlotQuantity::FluxMagnitude, p) if p.is_structural() => "位移模长 |u| [m]",
             (PlotQuantity::VonMisesStress, _) => "von Mises 应力 σ_vM [Pa]",
+            (PlotQuantity::PlasticStrain, _) => "等效塑性应变 ε_p [-]",
             (PlotQuantity::DisplacementX, _) => "X 向位移 u_x [m]",
             (PlotQuantity::DisplacementY, _) => "Y 向位移 u_y [m]",
             (PlotQuantity::DisplacementZ, _) => "Z 向位移 u_z [m]",
@@ -1501,6 +1574,7 @@ impl PlotQuantity {
             PhysicsKind::SolidMechanics => &[
                 PlotQuantity::Primary,
                 PlotQuantity::VonMisesStress,
+                PlotQuantity::PlasticStrain,
                 PlotQuantity::DisplacementX,
                 PlotQuantity::DisplacementY,
                 PlotQuantity::DisplacementZ,
@@ -1508,6 +1582,7 @@ impl PlotQuantity {
             PhysicsKind::ThermalStress => &[
                 PlotQuantity::Primary,
                 PlotQuantity::VonMisesStress,
+                PlotQuantity::PlasticStrain,
                 PlotQuantity::Temperature,
                 PlotQuantity::DisplacementX,
                 PlotQuantity::DisplacementY,
@@ -1516,6 +1591,7 @@ impl PlotQuantity {
             PhysicsKind::ElectroThermalStress => &[
                 PlotQuantity::Primary,
                 PlotQuantity::VonMisesStress,
+                PlotQuantity::PlasticStrain,
                 PlotQuantity::Temperature,
                 PlotQuantity::ElectricPotential,
                 PlotQuantity::DisplacementX,
@@ -2451,7 +2527,7 @@ impl Project {
                 },
                 fluid: FluidPhysics::default(),
             },
-            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1, domain_size_factors: Vec::new(), imported_mesh_path: String::new(), feature_angle_deg: default_feature_angle_deg() },
+            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1, domain_size_factors: Vec::new(), imported_mesh_path: String::new(), feature_angle_deg: default_feature_angle_deg(), amr_enabled: false, amr_max_passes: default_amr_max_passes(), amr_refine_fraction: default_amr_refine_fraction() },
             study: StudyConfig {
                 kind: StudyKind::Stationary,
                 sweep_parameter: "h_conv".into(),
@@ -2469,6 +2545,10 @@ impl Project {
                 freq_log_scale: false,
                 damping_alpha: default_damping_alpha(),
                 damping_beta: default_damping_beta(),
+                time_stepper: TimeStepperKind::Bdf1,
+                adaptive_time_step: false,
+                time_tol: default_time_tol(),
+                buckling_modes: default_buckling_modes(),
             },
             results: ResultsConfig {
                 mode: DisplayMode::SurfaceContour,
@@ -2586,7 +2666,7 @@ impl Project {
                 },
                 fluid: FluidPhysics::default(),
             },
-            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1, domain_size_factors: Vec::new(), imported_mesh_path: String::new(), feature_angle_deg: default_feature_angle_deg() },
+            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1, domain_size_factors: Vec::new(), imported_mesh_path: String::new(), feature_angle_deg: default_feature_angle_deg(), amr_enabled: false, amr_max_passes: default_amr_max_passes(), amr_refine_fraction: default_amr_refine_fraction() },
             study: StudyConfig {
                 kind: StudyKind::Stationary,
                 sweep_parameter: "h_conv".into(),
@@ -2604,6 +2684,10 @@ impl Project {
                 freq_log_scale: false,
                 damping_alpha: default_damping_alpha(),
                 damping_beta: default_damping_beta(),
+                time_stepper: TimeStepperKind::Bdf1,
+                adaptive_time_step: false,
+                time_tol: default_time_tol(),
+                buckling_modes: default_buckling_modes(),
             },
             results: ResultsConfig {
                 mode: DisplayMode::SurfaceContour,

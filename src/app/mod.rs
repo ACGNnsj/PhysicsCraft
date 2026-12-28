@@ -8,7 +8,7 @@ mod tree;
 mod widgets;
 
 use crate::external::{spawn_external_solver, write_job_file};
-use crate::fem::{run_study, CaseSolution, ConvergencePoint, SolverMsg};
+use crate::fem::{run_study_with_mesh, CaseSolution, ConvergencePoint, SolverMsg};
 use crate::math_render::MathCache;
 use crate::fonts;
 use crate::geometry::{
@@ -352,6 +352,15 @@ pub struct ScreenshotState {
     pub last_request: Option<u64>,
 }
 
+pub struct FrameExportState {
+    pub dir: PathBuf,
+    pub total_frames: usize,
+    pub current_frame: usize,
+    pub phase_mode: bool,
+    pub wait_frames: u32,
+    pub requested: bool,
+}
+
 pub struct WorkbenchApp {
     pub project: Project,
     pub project_path: Option<PathBuf>,
@@ -377,6 +386,7 @@ pub struct WorkbenchApp {
     pub preview: Option<PreviewScene>,
     pub mesh: Option<Arc<MeshData>>,
     pub mesh_stale: bool,
+    pub amr_mesh_override: Option<Arc<MeshData>>,
     pub solution: Option<SolutionData>,
     pub solving: bool,
     pub solve_is_external: bool,
@@ -412,7 +422,10 @@ pub struct WorkbenchApp {
     pub deform_anim_speed: f32,
     pub deform_anim_last_tick: Instant,
     pub transient_playing: bool,
+    pub transient_loop: bool,
+    pub transient_speed: f32,
     pub transient_last_tick: Instant,
+    pub frame_export: Option<FrameExportState>,
     pub plot_series_id: Option<String>,
     pub frf_db_scale: bool,
     pub frf_show_phase: bool,
@@ -503,6 +516,7 @@ impl WorkbenchApp {
             preview: None,
             mesh: None,
             mesh_stale: false,
+            amr_mesh_override: None,
             solution: None,
             solving: false,
             solve_is_external: false,
@@ -538,7 +552,10 @@ impl WorkbenchApp {
             deform_anim_speed: 1.0,
             deform_anim_last_tick: Instant::now(),
             transient_playing: false,
+            transient_loop: true,
+            transient_speed: 1.0,
             transient_last_tick: Instant::now(),
+            frame_export: None,
             plot_series_id: None,
             frf_db_scale: false,
             frf_show_phase: false,
@@ -917,6 +934,7 @@ impl WorkbenchApp {
             self.features.clear();
             self.preview = None;
             self.mesh = None;
+            self.amr_mesh_override = None;
             self.mesh_stale = false;
             self.solution = None;
             self.live_convergence.clear();
@@ -943,6 +961,7 @@ impl WorkbenchApp {
                 self.features = new_features;
                 if changed {
                     self.mesh = None;
+            self.amr_mesh_override = None;
                     self.mesh_stale = false;
                     self.solution = None;
                     self.live_convergence.clear();
@@ -963,6 +982,7 @@ impl WorkbenchApp {
             Err(e) => {
                 self.geometry_error = Some(e);
                 self.mesh = None;
+            self.amr_mesh_override = None;
                 self.mesh_stale = false;
                 self.solution = None;
                 self.live_convergence.clear();
@@ -1270,7 +1290,9 @@ impl WorkbenchApp {
                         .unwrap_or_else(|| disp_ref.unwrap());
                     let base = resolve_deform_scale(mesh, scale_ref, results.deform_scale);
                     if anim_for_case && harmonic_disp_owned.is_none() {
-                        let factor = if result.eigenfrequency_hz.is_some() {
+                        let factor = if result.eigenfrequency_hz.is_some()
+                            || result.buckling_factor.is_some()
+                        {
                             self.deform_anim_phase.cos()
                         } else {
                             0.5 * (1.0 - self.deform_anim_phase.cos())
@@ -1530,6 +1552,7 @@ impl WorkbenchApp {
         self.project = project;
         self.project_path = path;
         self.mesh = None;
+            self.amr_mesh_override = None;
         self.mesh_stale = false;
         self.solution = None;
         self.features.clear();
@@ -2256,6 +2279,7 @@ impl WorkbenchApp {
                     self.project.sync_identity_pairs(mesh.identity_pairs.clone());
                 }
                 self.mesh = Some(mesh);
+                self.amr_mesh_override = None;
                 self.mesh_stale = false;
                 self.solution = None;
                 self.live_convergence.clear();
@@ -2317,11 +2341,16 @@ impl WorkbenchApp {
         self.cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         self.solver_rx = Some(rx);
+        let initial_mesh = if !self.mesh_stale && self.project.study.kind != StudyKind::Parametric {
+            self.amr_mesh_override.clone()
+        } else {
+            None
+        };
         let project = self.project.clone();
         let cancel = self.cancel.clone();
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
-            run_study(project, tx, cancel);
+            run_study_with_mesh(project, initial_mesh, tx, cancel);
             ctx2.request_repaint();
         });
         self.invalidate_results();
@@ -2555,6 +2584,7 @@ impl WorkbenchApp {
         }
         self.project.mesh.imported_mesh_path.clear();
         self.mesh = None;
+            self.amr_mesh_override = None;
         self.mesh_stale = true;
         self.solution = None;
         self.invalidate_results();
@@ -2711,6 +2741,172 @@ impl WorkbenchApp {
     // -----------------------------------------------------------------------
     // Screenshot support
     // -----------------------------------------------------------------------
+
+    pub fn action_amr_refine_now(&mut self) {
+        let Some(case) = self.active_case().cloned() else {
+            self.push_log(LogLevel::Warn, "请先完成一次求解后再执行自适应网格加密 (AMR)".to_owned());
+            return;
+        };
+        let indicators = crate::amr::compute_element_error_indicators(&case.mesh, &case.result);
+        match crate::amr::refine_mesh_adaptive(
+            &case.mesh,
+            &indicators,
+            self.project.mesh.amr_refine_fraction,
+            100_000,
+        ) {
+            Ok((refined, stats)) => {
+                self.mesh = Some(refined.clone());
+                self.amr_mesh_override = Some(refined);
+                self.solution = None;
+                self.mesh_stale = false;
+                self.invalidate_results();
+                self.push_log(
+                    LogLevel::Success,
+                    format!(
+                        "AMR 自适应加密完成：标记 {} 个高误差单元，四面体 {} → {}，节点 {} → {}，最大误差指示子 {:.3e}（可重新点击计算）",
+                        stats.marked_tets,
+                        stats.tets_before,
+                        stats.tets_after,
+                        stats.nodes_before,
+                        stats.nodes_after,
+                        stats.max_indicator
+                    ),
+                );
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Warn, format!("AMR 加密未执行：{e}"));
+            }
+        }
+    }
+
+    pub fn start_frame_export(&mut self) {
+        let Some(sol) = self.solution.as_ref() else {
+            self.push_log(LogLevel::Warn, "当前无求解结果可导出动画帧".to_owned());
+            return;
+        };
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("选择动画 PNG 帧序列输出目录")
+            .pick_folder()
+        else {
+            return;
+        };
+        let has_disp = self
+            .active_case()
+            .map(|c| c.result.displacement.is_some())
+            .unwrap_or(false);
+        let phase_mode = has_disp
+            && (sol.cases.len() <= 1
+                || self.deform_anim_active
+                || self.deform_anim_playing
+                || matches!(
+                    self.project.study.kind,
+                    StudyKind::Eigenfrequency | StudyKind::LinearBuckling
+                ));
+        let total_frames = if phase_mode { 24 } else { sol.cases.len() };
+        if total_frames == 0 {
+            return;
+        }
+        let mut out_dir = dir.join("anim_001");
+        for idx in 1u32..=9999 {
+            let candidate = dir.join(format!("anim_{idx:03}"));
+            if !candidate.exists() {
+                out_dir = candidate;
+                break;
+            }
+        }
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            self.push_log(LogLevel::Error, format!("无法创建动画输出目录 {}: {e}", out_dir.display()));
+            return;
+        }
+        self.transient_playing = false;
+        self.deform_anim_playing = false;
+        if phase_mode {
+            self.project.results.deform_enabled = true;
+            self.deform_anim_active = true;
+            self.deform_anim_phase = 0.0;
+            self.deform_anim_case_ptr = self
+                .active_case()
+                .map_or(0, |c| Arc::as_ptr(c) as usize);
+            self.scene_rev = self.scene_rev.wrapping_add(1);
+        } else if let Some(s) = &mut self.solution {
+            s.active_case = 0;
+            self.project.results.set_legacy_case(0);
+            self.invalidate_results();
+        }
+        self.frame_export = Some(FrameExportState {
+            dir: out_dir.clone(),
+            total_frames,
+            current_frame: 0,
+            phase_mode,
+            wait_frames: 0,
+            requested: false,
+        });
+        self.push_log(
+            LogLevel::Info,
+            format!("开始导出 {} 帧 PNG 动画序列至 {}", total_frames, out_dir.display()),
+        );
+    }
+
+    fn frame_export_tick(&mut self, ctx: &egui::Context) {
+        let mut finished_msg: Option<(LogLevel, String)> = None;
+        let mut advance_to: Option<(usize, bool)> = None;
+        {
+            let Some(fe) = self.frame_export.as_mut() else { return };
+            if !fe.requested {
+                fe.wait_frames += 1;
+                if fe.wait_frames >= 2 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                    fe.requested = true;
+                }
+            } else {
+                let mut image: Option<Arc<egui::ColorImage>> = None;
+                ctx.input(|i| {
+                    for ev in &i.events {
+                        if let egui::Event::Screenshot { image: img, .. } = ev {
+                            image = Some(img.clone());
+                        }
+                    }
+                });
+                if let Some(img) = image {
+                    let path = fe.dir.join(format!("frame_{:03}.png", fe.current_frame));
+                    if let Err(e) = save_png(&path, &img) {
+                        finished_msg = Some((LogLevel::Error, format!("帧导出失败: {e}")));
+                    } else {
+                        fe.current_frame += 1;
+                        if fe.current_frame >= fe.total_frames {
+                            finished_msg = Some((
+                                LogLevel::Success,
+                                format!(
+                                    "已成功导出 {} 帧 PNG 序列至 {}",
+                                    fe.total_frames,
+                                    fe.dir.display()
+                                ),
+                            ));
+                        } else {
+                            fe.requested = false;
+                            fe.wait_frames = 0;
+                            advance_to = Some((fe.current_frame, fe.phase_mode));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((idx, phase_mode)) = advance_to {
+            if phase_mode {
+                let total = self.frame_export.as_ref().map(|f| f.total_frames).unwrap_or(24).max(1);
+                self.deform_anim_phase = (idx as f32 / total as f32) * std::f32::consts::TAU;
+                self.scene_rev = self.scene_rev.wrapping_add(1);
+            } else if let Some(sol) = &mut self.solution {
+                sol.active_case = idx.min(sol.cases.len().saturating_sub(1));
+                self.project.results.set_legacy_case(sol.active_case);
+                self.invalidate_results();
+            }
+        }
+        if let Some((lvl, msg)) = finished_msg {
+            self.frame_export = None;
+            self.push_log(lvl, msg);
+        }
+    }
 
     fn screenshot_tick(&mut self, ctx: &egui::Context) {
         let mut log: Option<(LogLevel, String)> = None;
@@ -2869,12 +3065,20 @@ impl eframe::App for WorkbenchApp {
             let mut stepped = None;
             if let Some(sol) = &mut self.solution {
                 if sol.cases.len() > 1 {
-                    if self.transient_last_tick.elapsed() >= std::time::Duration::from_millis(180) {
-                        sol.active_case = (sol.active_case + 1) % sol.cases.len();
-                        stepped = Some(sol.active_case);
+                    let interval_ms = (180.0 / self.transient_speed.clamp(0.25, 4.0)).round() as u64;
+                    if self.transient_last_tick.elapsed() >= std::time::Duration::from_millis(interval_ms.max(35)) {
+                        if sol.active_case + 1 < sol.cases.len() {
+                            sol.active_case += 1;
+                            stepped = Some(sol.active_case);
+                        } else if self.transient_loop {
+                            sol.active_case = 0;
+                            stepped = Some(0);
+                        } else {
+                            self.transient_playing = false;
+                        }
                         self.transient_last_tick = Instant::now();
                     }
-                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                    ctx.request_repaint_after(std::time::Duration::from_millis(40));
                 } else {
                     self.transient_playing = false;
                 }
@@ -2885,6 +3089,10 @@ impl eframe::App for WorkbenchApp {
                 self.project.results.set_legacy_case(idx);
                 self.invalidate_results();
             }
+        }
+        if self.frame_export.is_some() {
+            self.frame_export_tick(&ctx);
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
         if self.deform_anim_active || self.deform_anim_playing {
             let cur_ptr = self

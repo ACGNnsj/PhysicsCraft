@@ -1954,6 +1954,14 @@ pub fn compute_plot_nodal_values(
             }
             Err("当前工况无 von Mises 应力场（仅固体力学求解包含）".to_owned())
         }
+        PlotQuantity::PlasticStrain => {
+            if let Some(ep) = &case.result.plastic_strain {
+                if ep.len() == mesh.nodes.len() {
+                    return Ok((ep.as_ref().clone(), "等效塑性应变 ε_p".to_owned(), "1".to_owned()));
+                }
+            }
+            Err("当前工况无等效塑性应变场（需在材料中设置屈服应力 σ_y > 0 并使用内置求解器）".to_owned())
+        }
         PlotQuantity::DisplacementX | PlotQuantity::DisplacementY | PlotQuantity::DisplacementZ => {
             let (axis, lbl) = match qty {
                 PlotQuantity::DisplacementX => (0usize, "位移 u_x"),

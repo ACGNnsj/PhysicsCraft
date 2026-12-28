@@ -9,6 +9,7 @@ mod fonts;
 mod geometry;
 mod math_render;
 mod mesh;
+mod amr;
 mod mesh_import;
 mod model;
 mod render;

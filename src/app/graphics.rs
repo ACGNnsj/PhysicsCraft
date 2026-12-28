@@ -618,6 +618,8 @@ impl WorkbenchApp {
         self.paint_probe_markers(&painter, rect, aspect, uniforms);
         self.paint_axis_triad(&painter, rect);
 
+        self.paint_animation_bar_overlay(ui, &ctx, rect, slider_rect != Rect::NOTHING);
+
         if slider_rect != Rect::NOTHING {
             self.paint_clip_slider_overlay(ui, &ctx, &painter, slider_rect);
         } else if rect.height() > 220.0 {
@@ -629,6 +631,149 @@ impl WorkbenchApp {
             );
             painter.rect_filled(hr, CornerRadius::same(5), pal.overlay_bg);
             painter.galley(Pos2::new(hr.left() + 8.0, hr.top() + 3.0), g, pal.text_muted);
+        }
+    }
+
+    fn paint_animation_bar_overlay(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        rect: Rect,
+        has_clip_slider: bool,
+    ) {
+        if !self.solution_active() || rect.width() < 360.0 || rect.height() < 240.0 {
+            return;
+        }
+        let case_count = self.solution.as_ref().map(|s| s.cases.len()).unwrap_or(0);
+        let has_disp = self
+            .active_case()
+            .map(|c| c.result.displacement.is_some())
+            .unwrap_or(false);
+        if case_count <= 1 && !has_disp {
+            return;
+        }
+        let pal = self.pal;
+        let bar_w = (rect.width() - 40.0).clamp(320.0, 520.0);
+        let bar_h = 30.0;
+        let bottom_offset = if has_clip_slider { 82.0 } else { 36.0 };
+        let bar_rect = Rect::from_min_size(
+            Pos2::new(rect.center().x - bar_w * 0.5, rect.bottom() - bottom_offset - bar_h),
+            Vec2::new(bar_w, bar_h),
+        );
+        ui.painter_at(rect).rect_filled(bar_rect, CornerRadius::same(7), pal.overlay_bg);
+        ui.painter_at(rect).rect_stroke(
+            bar_rect,
+            CornerRadius::same(7),
+            Stroke::new(1.0, pal.stroke_strong),
+            egui::StrokeKind::Inside,
+        );
+
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(bar_rect.shrink2(Vec2::new(8.0, 3.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        child.spacing_mut().item_spacing.x = 5.0;
+
+        if case_count > 1 {
+            let active_idx = self.solution.as_ref().map(|s| s.active_case).unwrap_or(0);
+            let play_txt = if self.transient_playing { "⏸" } else { "▶" };
+            if child.small_button(play_txt).on_hover_text("播放 / 暂停多工况或瞬态动画").clicked() {
+                self.transient_playing = !self.transient_playing;
+                self.transient_last_tick = std::time::Instant::now();
+            }
+            if child.small_button("⏮").on_hover_text("上一帧").clicked() {
+                self.transient_playing = false;
+                let prev = if active_idx == 0 { case_count - 1 } else { active_idx - 1 };
+                if let Some(s) = &mut self.solution {
+                    s.active_case = prev;
+                }
+                self.project.results.set_legacy_case(prev);
+                self.invalidate_results();
+            }
+            if child.small_button("⏭").on_hover_text("下一帧").clicked() {
+                self.transient_playing = false;
+                let next = (active_idx + 1) % case_count;
+                if let Some(s) = &mut self.solution {
+                    s.active_case = next;
+                }
+                self.project.results.set_legacy_case(next);
+                self.invalidate_results();
+            }
+            let mut idx_val = active_idx;
+            child.style_mut().spacing.slider_width = (bar_w - 265.0).clamp(60.0, 180.0);
+            if child
+                .add(egui::Slider::new(&mut idx_val, 0..=(case_count - 1)).show_value(false))
+                .changed()
+            {
+                self.transient_playing = false;
+                if let Some(s) = &mut self.solution {
+                    s.active_case = idx_val;
+                }
+                self.project.results.set_legacy_case(idx_val);
+                self.invalidate_results();
+            }
+            child.label(
+                egui::RichText::new(format!("{}/{}", active_idx + 1, case_count))
+                    .size(11.0)
+                    .color(pal.text_muted),
+            );
+            let spd_lbl = format!("{:.1}x", self.transient_speed);
+            if child.small_button(spd_lbl).on_hover_text("切换播放倍速 (0.5x / 1x / 2x)").clicked() {
+                self.transient_speed = if self.transient_speed < 0.8 {
+                    1.0
+                } else if self.transient_speed < 1.5 {
+                    2.0
+                } else {
+                    0.5
+                };
+            }
+            let loop_lbl = if self.transient_loop { "循环" } else { "单次" };
+            if child.small_button(loop_lbl).on_hover_text("切换循环播放").clicked() {
+                self.transient_loop = !self.transient_loop;
+            }
+        } else if has_disp {
+            let play_txt = if self.deform_anim_playing { "⏸" } else { "▶" };
+            if child.small_button(play_txt).on_hover_text("播放 / 暂停变形相位动画").clicked() {
+                self.project.results.deform_enabled = true;
+                self.deform_anim_playing = !self.deform_anim_playing;
+                if self.deform_anim_playing {
+                    self.deform_anim_active = true;
+                    self.deform_anim_case_ptr = self.active_case().map_or(0, |c| std::sync::Arc::as_ptr(c) as usize);
+                    self.deform_anim_last_tick = std::time::Instant::now();
+                }
+            }
+            let mut deg = self.deform_anim_phase.to_degrees().rem_euclid(360.0);
+            child.style_mut().spacing.slider_width = (bar_w - 230.0).clamp(60.0, 200.0);
+            if child.add(egui::Slider::new(&mut deg, 0.0..=360.0).fixed_decimals(0).suffix("°")).changed() {
+                self.project.results.deform_enabled = true;
+                self.deform_anim_playing = false;
+                self.deform_anim_active = true;
+                self.deform_anim_case_ptr = self.active_case().map_or(0, |c| std::sync::Arc::as_ptr(c) as usize);
+                self.deform_anim_phase = deg.to_radians();
+                self.scene_rev = self.scene_rev.wrapping_add(1);
+            }
+            let spd_lbl = format!("{:.1}x", self.deform_anim_speed);
+            if child.small_button(spd_lbl).on_hover_text("切换相位倍速").clicked() {
+                self.deform_anim_speed = if self.deform_anim_speed < 0.8 {
+                    1.0
+                } else if self.deform_anim_speed < 1.5 {
+                    2.0
+                } else {
+                    0.5
+                };
+            }
+        }
+
+        let exporting = self.frame_export.is_some();
+        let exp_lbl = if exporting { "导出中…" } else { "帧PNG" };
+        if child
+            .add_enabled(!exporting, egui::Button::new(egui::RichText::new(exp_lbl).size(11.0)).small())
+            .on_hover_text("将当前动画序列导出为编号 PNG 帧文件")
+            .clicked()
+        {
+            self.start_frame_export();
+            ctx.request_repaint();
         }
     }
 }
