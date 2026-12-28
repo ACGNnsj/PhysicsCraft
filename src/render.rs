@@ -370,6 +370,8 @@ impl ViewportRenderer {
         tris: &[SurfaceTri],
         wire: &[([f32; 3], [f32; 3])],
         wire_color: [f32; 4],
+        arrows: &[([f32; 3], [f32; 3])],
+        arrow_color: [f32; 4],
     ) {
         if self.uploaded_rev == rev {
             return;
@@ -388,10 +390,14 @@ impl ViewportRenderer {
                 });
             }
         }
-        let mut lv: Vec<LineVertex> = Vec::with_capacity(wire.len() * 2);
+        let mut lv: Vec<LineVertex> = Vec::with_capacity((wire.len() + arrows.len()) * 2);
         for (a, b) in wire {
             lv.push(LineVertex { pos: *a, color: wire_color });
             lv.push(LineVertex { pos: *b, color: wire_color });
+        }
+        for (a, b) in arrows {
+            lv.push(LineVertex { pos: *a, color: arrow_color });
+            lv.push(LineVertex { pos: *b, color: arrow_color });
         }
         let surface = if sv.is_empty() {
             None

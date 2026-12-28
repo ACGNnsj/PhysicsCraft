@@ -141,6 +141,7 @@ impl ElmerPhysicsMode {
                 PhysicsKind::HeatTransfer => ResolvedElmerPhysics::HeatTransfer,
                 PhysicsKind::Electrostatics => ResolvedElmerPhysics::Electrostatics,
                 PhysicsKind::ElectricCurrents => ResolvedElmerPhysics::ElectricCurrents,
+                PhysicsKind::JouleHeating => ResolvedElmerPhysics::JouleHeating,
             },
             ElmerPhysicsMode::HeatTransfer => ResolvedElmerPhysics::HeatTransfer,
             ElmerPhysicsMode::Electrostatics => ResolvedElmerPhysics::Electrostatics,
@@ -3128,5 +3129,34 @@ End
         assert!(sif.contains(r#"Name = "ap2 destination""#));
         assert!(sif.contains(r#"Name = "ap2 source""#));
         assert_eq!(sif.matches("Mortar BC = Integer ").count(), 2);
+    }
+
+    #[test]
+    fn joule_heating_physics_auto_emits_coupled_elmer_solvers() {
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::JouleHeating;
+        p.mesh.preset = MeshPreset::Coarser;
+        p.physics.current.boundaries = vec![
+            crate::model::CurrentBc {
+                id: 1,
+                boundary: 1,
+                selection: None,
+                kind: crate::model::CurrentBcKind::Ground,
+                value: "0".into(),
+            },
+            crate::model::CurrentBc {
+                id: 2,
+                boundary: 2,
+                selection: None,
+                kind: crate::model::CurrentBcKind::Potential,
+                value: "5".into(),
+            },
+        ];
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let sif = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(sif.contains("StatCurrentSolve"), "missing StatCurrentSolve in JouleHeating SIF");
+        assert!(sif.contains("HeatSolve"), "missing HeatSolve in JouleHeating SIF");
+        assert!(sif.contains("Joule Heating = Logical True"), "missing Joule Heating flag in SIF");
     }
 }

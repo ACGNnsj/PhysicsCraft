@@ -21,6 +21,8 @@ pub const CANCELLED_MSG: &str = "已取消求解";
 #[derive(Clone, Debug)]
 pub struct FieldResult {
     pub values: Vec<f64>,
+    /// Secondary coupled field (e.g. electric potential V [V] in JouleHeating mode).
+    pub secondary_values: Option<Vec<f64>>,
     pub field: String,
     pub field_name: String,
     pub unit: String,
@@ -55,6 +57,7 @@ impl FieldResult {
         let avg = sum / values.len() as f64;
         Ok(Self {
             values,
+            secondary_values: None,
             field: physics.field_symbol().to_owned(),
             field_name: physics.field_name().to_owned(),
             unit: physics.unit().to_owned(),
@@ -463,27 +466,88 @@ pub(crate) fn validate_component_constraints(
     Ok(())
 }
 
-/// Solve one steady-state case on an existing mesh.
-pub fn solve_case(
+struct AssembledSystem {
+    triplets: Vec<(u32, u32, f64)>,
+    rhs: Vec<f64>,
+    is_dirichlet: Vec<bool>,
+    dir_value: Vec<f64>,
+    is_robin: Vec<bool>,
+    coupled_edges: Vec<(u32, u32)>,
+}
+
+fn compute_joule_heating_per_tet(
     project: &Project,
     params: &HashMap<String, f64>,
     mesh: &MeshData,
     features: &[ResolvedFeature],
+    v_values: &[f64],
+) -> Result<Vec<f64>, String> {
+    let mut sigma_asts: HashMap<usize, Expr> = HashMap::new();
+    for feat in features {
+        let mi = feat.material;
+        if sigma_asts.contains_key(&mi) {
+            continue;
+        }
+        let mat = project
+            .materials
+            .get(mi)
+            .ok_or_else(|| format!("域 {} 引用了不存在的材料", feat.index + 1))?;
+        let ast = parse_ctx(&mat.sigma, &format!("材料 '{}' 的电导率 σ", mat.name))?;
+        sigma_asts.insert(mi, ast);
+    }
+    let mut q_joule = vec![0.0f64; mesh.tets.len()];
+    for (ti, tet) in mesh.tets.iter().enumerate() {
+        let p = [
+            mesh.node_vec(tet[0]),
+            mesh.node_vec(tet[1]),
+            mesh.node_vec(tet[2]),
+            mesh.node_vec(tet[3]),
+        ];
+        let j = glam::DMat3::from_cols(p[1] - p[0], p[2] - p[0], p[3] - p[0]);
+        let det = j.determinant();
+        if det.abs() < 1e-26 || !det.is_finite() {
+            continue;
+        }
+        let inv_t = j.inverse().transpose();
+        let g1 = inv_t.x_axis;
+        let g2 = inv_t.y_axis;
+        let g3 = inv_t.z_axis;
+        let g0 = -(g1 + g2 + g3);
+        let grad_v = g0 * v_values[tet[0] as usize]
+            + g1 * v_values[tet[1] as usize]
+            + g2 * v_values[tet[2] as usize]
+            + g3 * v_values[tet[3] as usize];
+        let domain = mesh.tet_domain[ti] as usize;
+        let feat = features
+            .get(domain)
+            .ok_or_else(|| format!("网格单元引用了不存在的域 {domain}"))?;
+        let ast = sigma_asts
+            .get(&feat.material)
+            .ok_or_else(|| format!("域 {} 缺少电导率 σ", domain + 1))?;
+        let centroid = (p[0] + p[1] + p[2] + p[3]) * 0.25;
+        let sigma = eval_spatial(ast, params, centroid)
+            .map_err(|e| format!("域 {} 电导率 σ 求值失败: {e}", domain + 1))?;
+        if !(sigma > 0.0) || !sigma.is_finite() {
+            return Err(format!("域 {} 电导率 σ 必须为正数（当前 {sigma:.4e}）", domain + 1));
+        }
+        q_joule[ti] = sigma * grad_v.length_squared();
+    }
+    Ok(q_joule)
+}
+
+fn assemble_scalar_system(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    kind: PhysicsKind,
+    extra_tet_source: Option<&[f64]>,
     cancel: &AtomicBool,
-    progress: &mut dyn FnMut(usize, f64, f64),
-) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
-    let start = Instant::now();
-    let kind = project.physics.kind;
+) -> Result<AssembledSystem, String> {
     let n = mesh.nodes.len();
     if n == 0 || mesh.tets.is_empty() {
         return Err("网格为空，无法求解".to_owned());
     }
-    let tol = expr::eval(&project.study.tolerance, params)
-        .map_err(|e| format!("收敛容差 '{}': {e}", project.study.tolerance))?;
-    if !(tol > 0.0 && tol <= 0.1) {
-        return Err("收敛容差必须在 (0, 0.1] 范围内，例如 1e-8".to_owned());
-    }
-    let max_iter = project.study.max_iterations.clamp(10, 50_000);
 
     // Parse source expressions per domain.
     let mut source_asts: Vec<Expr> = Vec::with_capacity(features.len());
@@ -504,7 +568,7 @@ pub fn solve_case(
             .get(mi)
             .ok_or_else(|| format!("域 {} 引用了不存在的材料", feat.index + 1))?;
         let (text, what) = match kind {
-            PhysicsKind::HeatTransfer => (&mat.k, "导热系数 k"),
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => (&mat.k, "导热系数 k"),
             PhysicsKind::Electrostatics => (&mat.eps_r, "相对介电常数 εr"),
             PhysicsKind::ElectricCurrents => (&mat.sigma, "电导率 σ"),
         };
@@ -517,7 +581,7 @@ pub fn solve_case(
     let mut electro_bcs: Vec<ParsedElectroBc> = Vec::new();
     let mut current_bcs: Vec<ParsedCurrentBc> = Vec::new();
     match kind {
-        PhysicsKind::HeatTransfer => {
+        PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => {
             for bc in &project.physics.heat.boundaries {
                 let ctx = format!("热边界条件 #{} (边界 {})", bc.id, bc.boundary);
                 match bc.kind {
@@ -659,12 +723,21 @@ pub fn solve_case(
                 .map_err(|e| format!("域 {} 的{}求值失败: {e}", domain + 1, kind.source_label()))?;
             if q != 0.0 {
                 let q_scaled = match kind {
-                    PhysicsKind::HeatTransfer | PhysicsKind::ElectricCurrents => q,
+                    PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ElectricCurrents => q,
                     PhysicsKind::Electrostatics => q / EPS0,
                 };
                 let w = vol * 0.25 * q_scaled;
                 for a in 0..4 {
                     rhs[tet[a] as usize] += w * bary[a];
+                }
+            }
+        }
+        if let Some(extra) = extra_tet_source {
+            let qe = extra.get(ti).copied().unwrap_or(0.0);
+            if qe != 0.0 {
+                let w = vol * 0.25 * qe;
+                for a in 0..4 {
+                    rhs[tet[a] as usize] += w;
                 }
             }
         }
@@ -683,7 +756,7 @@ pub fn solve_case(
         let centroid = (pa + pb + pc) / 3.0;
         let bid = face.boundary_id;
         match kind {
-            PhysicsKind::HeatTransfer => {
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => {
                 for bc in &heat_bcs {
                     match bc {
                         ParsedHeatBc::Temperature { boundary, value } if *boundary == bid => {
@@ -789,7 +862,7 @@ pub fn solve_case(
     if !active_pairs.is_empty() {
         let mut explicit_bcs: std::collections::HashSet<u32> = std::collections::HashSet::new();
         match kind {
-            PhysicsKind::HeatTransfer => {
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => {
                 for bc in &project.physics.heat.boundaries {
                     explicit_bcs.insert(bc.boundary);
                 }
@@ -820,18 +893,49 @@ pub fn solve_case(
         );
     }
 
-    let dirichlet_nodes = is_dirichlet.iter().filter(|b| **b).count();
+    Ok(AssembledSystem {
+        triplets,
+        rhs,
+        is_dirichlet,
+        dir_value,
+        is_robin,
+        coupled_edges,
+    })
+}
+
+fn solve_single_steady(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    kind: PhysicsKind,
+    extra_tet_source: Option<&[f64]>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    let start = Instant::now();
+    let n = mesh.nodes.len();
+    let tol = expr::eval(&project.study.tolerance, params)
+        .map_err(|e| format!("收敛容差 '{}': {e}", project.study.tolerance))?;
+    if !(tol > 0.0 && tol <= 0.1) {
+        return Err("收敛容差必须在 (0, 0.1] 范围内，例如 1e-8".to_owned());
+    }
+    let max_iter = project.study.max_iterations.clamp(10, 50_000);
+
+    let mut sys = assemble_scalar_system(project, params, mesh, features, kind, extra_tet_source, cancel)?;
+    let dirichlet_nodes = sys.is_dirichlet.iter().filter(|b| **b).count();
     match kind {
-        PhysicsKind::HeatTransfer => {
-            let constrained: Vec<bool> = is_dirichlet
+        PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => {
+            let constrained: Vec<bool> = sys
+                .is_dirichlet
                 .iter()
-                .zip(&is_robin)
+                .zip(&sys.is_robin)
                 .map(|(&d, &r)| d || r)
                 .collect();
             validate_component_constraints(
                 n,
                 &mesh.tets,
-                &coupled_edges,
+                &sys.coupled_edges,
                 &constrained,
                 "稳态传热问题缺少约束：每个独立连通域至少需要设置一个固定温度边界或对流换热边界条件。",
             )?;
@@ -840,8 +944,8 @@ pub fn solve_case(
             validate_component_constraints(
                 n,
                 &mesh.tets,
-                &coupled_edges,
-                &is_dirichlet,
+                &sys.coupled_edges,
+                &sys.is_dirichlet,
                 "静电场问题缺少约束：每个独立连通域至少需要设置一个接地或固定电势边界条件。",
             )?;
         }
@@ -849,19 +953,27 @@ pub fn solve_case(
             validate_component_constraints(
                 n,
                 &mesh.tets,
-                &coupled_edges,
-                &is_dirichlet,
+                &sys.coupled_edges,
+                &sys.is_dirichlet,
                 "静电流场问题缺少约束：每个独立连通域至少需要设置一个接地或固定电势边界条件。",
             )?;
         }
     }
 
-    let mut matrix = Csr::from_triplets(n, triplets)?;
+    let mut matrix = Csr::from_triplets(n, sys.triplets)?;
     let nnz = matrix.values.len();
-    matrix.apply_dirichlet(&is_dirichlet, &dir_value, &mut rhs);
+    matrix.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut sys.rhs);
 
-    let (values, convergence, converged) =
-        solve_cg(&matrix, &rhs, &is_dirichlet, &dir_value, tol, max_iter, cancel, progress)?;
+    let (values, convergence, converged) = solve_cg(
+        &matrix,
+        &sys.rhs,
+        &sys.is_dirichlet,
+        &sys.dir_value,
+        tol,
+        max_iter,
+        cancel,
+        progress,
+    )?;
     let result = FieldResult::from_values(values, kind)?;
     let stats = SolveStats {
         iterations: convergence.last().map(|c| c.iter).unwrap_or(0),
@@ -876,6 +988,277 @@ pub fn solve_case(
         external: false,
     };
     Ok((result, stats, convergence))
+}
+
+/// Solve one steady-state case on an existing mesh (supports HeatTransfer,
+/// Electrostatics, ElectricCurrents, and coupled JouleHeating).
+pub fn solve_case(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    if project.physics.kind == PhysicsKind::JouleHeating {
+        let start = Instant::now();
+        let (v_res, v_stats, _) = solve_single_steady(
+            project,
+            params,
+            mesh,
+            features,
+            PhysicsKind::ElectricCurrents,
+            None,
+            cancel,
+            &mut |_, _, _| {},
+        )?;
+        let q_joule = compute_joule_heating_per_tet(project, params, mesh, features, &v_res.values)?;
+        let (mut t_res, mut t_stats, t_conv) = solve_single_steady(
+            project,
+            params,
+            mesh,
+            features,
+            PhysicsKind::HeatTransfer,
+            Some(&q_joule),
+            cancel,
+            progress,
+        )?;
+        t_res.secondary_values = Some(v_res.values);
+        t_stats.iterations += v_stats.iterations;
+        t_stats.converged = t_stats.converged && v_stats.converged;
+        t_stats.time_ms = start.elapsed().as_secs_f64() * 1000.0;
+        return Ok((t_res, t_stats, t_conv));
+    }
+    solve_single_steady(
+        project,
+        params,
+        mesh,
+        features,
+        project.physics.kind,
+        None,
+        cancel,
+        progress,
+    )
+}
+
+/// Solve a transient Backward-Euler (BDF1) thermal or Joule-heating sequence on an
+/// existing mesh, returning `(t = 0, t = dt, ..., t = N*dt)` results.
+pub fn solve_transient_cases(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &Arc<MeshData>,
+    features: &[ResolvedFeature],
+    cancel: &AtomicBool,
+    mut on_step: impl FnMut(usize, usize, Arc<CaseSolution>),
+    mut progress: impl FnMut(usize, usize, usize, f64, f64, f64),
+) -> Result<Vec<Arc<CaseSolution>>, String> {
+    let kind = project.physics.kind;
+    if !matches!(kind, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) {
+        return Err("瞬态求解仅支持“固体传热”或“焦耳热”物理场（静电场/静电流场为稳态方程）。".to_owned());
+    }
+    let dt = expr::eval(&project.study.time_step, params)
+        .map_err(|e| format!("时间步长 '{}': {e}", project.study.time_step))?;
+    if !(dt > 0.0) || !dt.is_finite() {
+        return Err(format!("时间步长必须为正有限数值（当前 {dt}）"));
+    }
+    let steps = project.study.time_steps.clamp(1, 2000) as usize;
+    let t0 = expr::eval(&project.study.initial_temp, params)
+        .map_err(|e| format!("初始温度 '{}': {e}", project.study.initial_temp))?;
+    if !t0.is_finite() {
+        return Err(format!("初始温度必须为有限数值（当前 {t0}）"));
+    }
+    let tol = expr::eval(&project.study.tolerance, params)
+        .map_err(|e| format!("收敛容差 '{}': {e}", project.study.tolerance))?;
+    if !(tol > 0.0 && tol <= 0.1) {
+        return Err("收敛容差必须在 (0, 0.1] 范围内，例如 1e-8".to_owned());
+    }
+    let max_iter = project.study.max_iterations.clamp(10, 50_000);
+    let n = mesh.nodes.len();
+    if n == 0 || mesh.tets.is_empty() {
+        return Err("网格为空，无法求解".to_owned());
+    }
+
+    let (v_values, q_joule) = if kind == PhysicsKind::JouleHeating {
+        let (v_res, _, _) = solve_single_steady(
+            project,
+            params,
+            mesh,
+            features,
+            PhysicsKind::ElectricCurrents,
+            None,
+            cancel,
+            &mut |_, _, _| {},
+        )?;
+        let qj = compute_joule_heating_per_tet(project, params, mesh, features, &v_res.values)?;
+        (Some(v_res.values), Some(qj))
+    } else {
+        (None, None)
+    };
+
+    let sys = assemble_scalar_system(
+        project,
+        params,
+        mesh,
+        features,
+        PhysicsKind::HeatTransfer,
+        q_joule.as_deref(),
+        cancel,
+    )?;
+
+    let mut rho_cp_asts: HashMap<usize, (Expr, Expr)> = HashMap::new();
+    for feat in features {
+        let mi = feat.material;
+        if rho_cp_asts.contains_key(&mi) {
+            continue;
+        }
+        let mat = project
+            .materials
+            .get(mi)
+            .ok_or_else(|| format!("域 {} 引用了不存在的材料", feat.index + 1))?;
+        let rho_ast = parse_ctx(&mat.rho, &format!("材料 '{}' 的密度 ρ", mat.name))?;
+        let cp_ast = parse_ctx(&mat.cp, &format!("材料 '{}' 的比热容 Cp", mat.name))?;
+        rho_cp_asts.insert(mi, (rho_ast, cp_ast));
+    }
+
+    let mut mass_triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(mesh.tets.len() * 16);
+    for (ti, tet) in mesh.tets.iter().enumerate() {
+        let p = [
+            mesh.node_vec(tet[0]),
+            mesh.node_vec(tet[1]),
+            mesh.node_vec(tet[2]),
+            mesh.node_vec(tet[3]),
+        ];
+        let vol = (p[1] - p[0]).dot((p[2] - p[0]).cross(p[3] - p[0])).abs() / 6.0;
+        if vol < 1e-26 || !vol.is_finite() {
+            continue;
+        }
+        let domain = mesh.tet_domain[ti] as usize;
+        let feat = features
+            .get(domain)
+            .ok_or_else(|| format!("网格单元引用了不存在的域 {domain}"))?;
+        let (rho_ast, cp_ast) = rho_cp_asts
+            .get(&feat.material)
+            .ok_or_else(|| format!("域 {} 缺少密度/比热容", domain + 1))?;
+        let centroid = (p[0] + p[1] + p[2] + p[3]) * 0.25;
+        let rho = eval_spatial(rho_ast, params, centroid)
+            .map_err(|e| format!("域 {} 密度 ρ 求值失败: {e}", domain + 1))?;
+        let cp = eval_spatial(cp_ast, params, centroid)
+            .map_err(|e| format!("域 {} 比热容 Cp 求值失败: {e}", domain + 1))?;
+        let cap = rho * cp;
+        if !(cap > 0.0) || !cap.is_finite() {
+            return Err(format!("域 {} 热容 ρ·Cp 必须为正有限数值（当前 {cap:.4e}）", domain + 1));
+        }
+        let m_base = cap * vol / 20.0;
+        for a in 0..4 {
+            for b in 0..4 {
+                let val = if a == b { 2.0 * m_base } else { m_base };
+                mass_triplets.push((tet[a], tet[b], val));
+            }
+        }
+    }
+
+    let mass_csr = Csr::from_triplets(n, mass_triplets.clone())?;
+    let inv_dt = 1.0 / dt;
+    let mut a_triplets = sys.triplets;
+    a_triplets.reserve(mass_triplets.len());
+    for (r, c, v) in mass_triplets {
+        a_triplets.push((r, c, v * inv_dt));
+    }
+    let mut a_mat = Csr::from_triplets(n, a_triplets)?;
+    let nnz = a_mat.values.len();
+    let dirichlet_nodes = sys.is_dirichlet.iter().filter(|b| **b).count();
+
+    let mut base_rhs = sys.rhs;
+    a_mat.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut base_rhs);
+
+    let total_cases = steps + 1;
+    let mut out = Vec::with_capacity(total_cases);
+
+    let mut t_prev = vec![t0; n];
+    let mut res0 = FieldResult::from_values(t_prev.clone(), kind)?;
+    res0.secondary_values = v_values.clone();
+    let case0 = Arc::new(CaseSolution {
+        mesh: mesh.clone(),
+        features: features.to_vec(),
+        result: res0,
+        stats: SolveStats {
+            iterations: 0,
+            final_rel_residual: 0.0,
+            initial_residual: 0.0,
+            time_ms: 0.0,
+            dof: n,
+            nnz,
+            dirichlet_nodes,
+            converged: true,
+            max_iterations: max_iter,
+            external: false,
+        },
+        convergence: Vec::new(),
+        param_value: Some(0.0),
+        physics: kind,
+        case_label: "t = 0 s".to_owned(),
+    });
+    on_step(0, total_cases, case0.clone());
+    out.push(case0);
+
+    let mut m_prev = vec![0.0f64; n];
+    let mut step_rhs = vec![0.0f64; n];
+    for step in 1..=steps {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MSG.to_owned());
+        }
+        let step_start = Instant::now();
+        let t_now = step as f64 * dt;
+        mass_csr.matvec(&t_prev, &mut m_prev);
+        for i in 0..n {
+            if sys.is_dirichlet[i] {
+                step_rhs[i] = sys.dir_value[i];
+            } else {
+                step_rhs[i] = base_rhs[i] + m_prev[i] * inv_dt;
+            }
+        }
+        let mut step_cb = |iter: usize, residual: f64, rel: f64| {
+            progress(step, total_cases, iter, residual, rel, t_now);
+        };
+        let (t_next, conv, converged) = solve_cg(
+            &a_mat,
+            &step_rhs,
+            &sys.is_dirichlet,
+            &sys.dir_value,
+            tol,
+            max_iter,
+            cancel,
+            &mut step_cb,
+        )?;
+        let mut res = FieldResult::from_values(t_next.clone(), kind)?;
+        res.secondary_values = v_values.clone();
+        let case = Arc::new(CaseSolution {
+            mesh: mesh.clone(),
+            features: features.to_vec(),
+            result: res,
+            stats: SolveStats {
+                iterations: conv.last().map(|c| c.iter).unwrap_or(0),
+                final_rel_residual: conv.last().map(|c| c.rel_residual).unwrap_or(0.0),
+                initial_residual: conv.first().map(|c| c.residual).unwrap_or(0.0),
+                time_ms: step_start.elapsed().as_secs_f64() * 1000.0,
+                dof: n,
+                nnz,
+                dirichlet_nodes,
+                converged,
+                max_iterations: max_iter,
+                external: false,
+            },
+            convergence: conv,
+            param_value: Some(t_now),
+            physics: kind,
+            case_label: format!("t = {} s", fmt_num(t_now)),
+        });
+        on_step(step, total_cases, case.clone());
+        out.push(case);
+        t_prev = t_next;
+    }
+
+    Ok(out)
 }
 
 fn fmt_num(v: f64) -> String {
@@ -1042,10 +1425,76 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
         return;
     }
     let mut cases: Vec<(Option<f64>, HashMap<String, f64>, String)> = Vec::new();
+    if project.study.kind == crate::model::StudyKind::Transient {
+        let features = match resolve_features(&project, &params) {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: format!("几何解析失败: {e}") });
+                return;
+            }
+        };
+        let mesh = match generate_mesh(&project, &params) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: format!("网格生成失败: {e}") });
+                return;
+            }
+        };
+        let _ = tx.send(SolverMsg::Log(format!(
+            "瞬态求解网格：{} 节点，{} 四面体单元，{} 边界面（{:.1} ms）",
+            mesh.nodes.len(),
+            mesh.tets.len(),
+            mesh.boundary_faces.len(),
+            mesh.generation_ms
+        )));
+        let max_iter = project.study.max_iterations.clamp(10, 50_000);
+        let res = solve_transient_cases(
+            &project,
+            &params,
+            &mesh,
+            &features,
+            &cancel,
+            |idx, total, sol| {
+                let _ = tx.send(SolverMsg::Log(format!(
+                    "时间步 {}/{total}（{}）：范围 [{:.4}, {:.4}] {}",
+                    idx + 1,
+                    sol.case_label,
+                    sol.result.min,
+                    sol.result.max,
+                    sol.result.unit
+                )));
+                let _ = tx.send(SolverMsg::CaseDone { index: idx, solution: sol });
+            },
+            |step, total, iter, residual, rel, t_now| {
+                let _ = tx.send(SolverMsg::Progress {
+                    case: step,
+                    case_count: total,
+                    iter,
+                    max_iter,
+                    residual,
+                    rel_residual: rel,
+                    param_value: Some(t_now),
+                });
+            },
+        );
+        match res {
+            Ok(solved_cases) => {
+                let _ = tx.send(SolverMsg::Finished { cases: solved_cases.len() });
+            }
+            Err(e) if e == CANCELLED_MSG => {
+                let _ = tx.send(SolverMsg::Cancelled);
+            }
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+            }
+        }
+        return;
+    }
     match project.study.kind {
         crate::model::StudyKind::Stationary => {
             cases.push((None, params.clone(), "稳态".to_owned()));
         }
+        crate::model::StudyKind::Transient => unreachable!(),
         crate::model::StudyKind::Parametric => {
             let pname = project.study.sweep_parameter.trim().to_owned();
             if pname.is_empty() {
@@ -1589,5 +2038,104 @@ mod tests {
         let features2 = resolve_features(&p, &params).unwrap();
         let mesh2 = generate_mesh(&p, &params).unwrap();
         assert!(solve_case(&p, &params, &mesh2, &features2, &quiet_cancel(), &mut |_, _, _| {}).is_err());
+    }
+
+    #[test]
+    fn joule_heating_coupled_solve_matches_analytical() {
+        use crate::model::{CurrentBc, CurrentBcKind, GeometryFeature, GeometryKind, HeatBc, HeatBcKind};
+
+        // 1D copper bar: L = 0.1 m, V(0)=0, V(L)=0.5 V, T(0)=T(L)=300 K, k=400, sigma=5.96e7.
+        // Exact peak temperature at x = L/2: T_max = T0 + sigma * V0^2 / (8 * k).
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::JouleHeating;
+        p.mesh.preset = MeshPreset::Coarser;
+        p.geometry = vec![GeometryFeature {
+            name: "铜棒".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.1".into(),
+                depth: "0.02".into(),
+                height: "0.02".into(),
+            },
+            position: ["0.05".into(), "0.0".into(), "0.0".into()],
+        }];
+        p.physics.heat.domain_sources.clear();
+        p.physics.current.domain_sources.clear();
+        p.physics.current.boundaries = vec![
+            CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+            CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "0.5".into() },
+        ];
+        p.physics.heat.boundaries = vec![
+            HeatBc { id: 3, boundary: 1, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into() },
+            HeatBc { id: 4, boundary: 2, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into() },
+        ];
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let (res, stats, _) = solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
+        assert!(stats.converged);
+        assert!(res.secondary_values.is_some());
+        let expected_tmax = 300.0 + 5.96e7 * 0.25 / (8.0 * 400.0);
+        let rel_err = (res.max - expected_tmax).abs() / (expected_tmax - 300.0);
+        assert!(
+            rel_err < 0.03,
+            "Joule peak T = {:.4} K, expected {:.4} K (rel err {:.4})",
+            res.max,
+            expected_tmax,
+            rel_err
+        );
+    }
+
+    #[test]
+    fn transient_heat_adiabatic_matches_analytical() {
+        use crate::model::{DomainCondition, GeometryFeature, GeometryKind, StudyKind};
+
+        // Adiabatic copper cube with uniform heat source Q = 1e6 W/m^3: T(t) = T0 + (Q / (rho*cp)) * t.
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::HeatTransfer;
+        p.study.kind = StudyKind::Transient;
+        p.study.time_step = "2.0".into();
+        p.study.time_steps = 5;
+        p.study.initial_temp = "300.0".into();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.geometry = vec![GeometryFeature {
+            name: "绝热铜块".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.04".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.0".into(), "0.0".into(), "0.0".into()],
+        }];
+        p.physics.heat.boundaries.clear();
+        p.physics.heat.domain_sources = vec![DomainCondition {
+            domain: 0,
+            expression: "1e6".into(),
+        }];
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let cases = solve_transient_cases(
+            &p,
+            &params,
+            &mesh,
+            &features,
+            &quiet_cancel(),
+            |_, _, _| {},
+            |_, _, _, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(cases.len(), 6);
+        let rate = 1e6 / (8960.0 * 385.0);
+        for (step, c) in cases.iter().enumerate() {
+            let t = step as f64 * 2.0;
+            let expected = 300.0 + rate * t;
+            assert!(
+                (c.result.avg - expected).abs() < 1e-4,
+                "step {step} (t={t}): avg = {}, expected = {expected}",
+                c.result.avg
+            );
+        }
     }
 }

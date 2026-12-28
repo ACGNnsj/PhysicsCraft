@@ -530,14 +530,16 @@ pub enum PhysicsKind {
     HeatTransfer,
     Electrostatics,
     ElectricCurrents,
+    JouleHeating,
 }
 
 impl PhysicsKind {
     pub fn label(self) -> &'static str {
         match self {
-            PhysicsKind::HeatTransfer => "固体传热（稳态）",
+            PhysicsKind::HeatTransfer => "固体传热",
             PhysicsKind::Electrostatics => "静电场",
             PhysicsKind::ElectricCurrents => "静电流场",
+            PhysicsKind::JouleHeating => "焦耳热（电热耦合）",
         }
     }
 
@@ -546,33 +548,34 @@ impl PhysicsKind {
             PhysicsKind::HeatTransfer => "固体传热",
             PhysicsKind::Electrostatics => "静电场",
             PhysicsKind::ElectricCurrents => "静电流场",
+            PhysicsKind::JouleHeating => "焦耳热",
         }
     }
 
     pub fn field_name(self) -> &'static str {
         match self {
-            PhysicsKind::HeatTransfer => "温度",
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "温度",
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "电势",
         }
     }
 
     pub fn field_symbol(self) -> &'static str {
         match self {
-            PhysicsKind::HeatTransfer => "T",
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "T",
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "V",
         }
     }
 
     pub fn unit(self) -> &'static str {
         match self {
-            PhysicsKind::HeatTransfer => "K",
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "K",
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "V",
         }
     }
 
     pub fn flux_unit(self) -> &'static str {
         match self {
-            PhysicsKind::HeatTransfer => "W",
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => "W",
             PhysicsKind::Electrostatics => "C",
             PhysicsKind::ElectricCurrents => "A",
         }
@@ -583,6 +586,7 @@ impl PhysicsKind {
             PhysicsKind::HeatTransfer => "热源 Q [W/m³]",
             PhysicsKind::Electrostatics => "体电荷密度 ρ [C/m³]",
             PhysicsKind::ElectricCurrents => "体电流源 Qj [A/m³]",
+            PhysicsKind::JouleHeating => "附加体热源 Q [W/m³]",
         }
     }
 
@@ -591,6 +595,7 @@ impl PhysicsKind {
             PhysicsKind::HeatTransfer => "导热系数 k [W/(m·K)]",
             PhysicsKind::Electrostatics => "相对介电常数 εr [-]",
             PhysicsKind::ElectricCurrents => "电导率 σ [S/m]",
+            PhysicsKind::JouleHeating => "导热系数 k 与电导率 σ",
         }
     }
 }
@@ -808,6 +813,7 @@ pub struct MeshSettings {
 pub enum StudyKind {
     Stationary,
     Parametric,
+    Transient,
 }
 
 impl StudyKind {
@@ -815,8 +821,21 @@ impl StudyKind {
         match self {
             StudyKind::Stationary => "稳态",
             StudyKind::Parametric => "参数扫描",
+            StudyKind::Transient => "瞬态",
         }
     }
+}
+
+fn default_time_step() -> String {
+    "1.0".into()
+}
+
+fn default_time_steps() -> u32 {
+    20
+}
+
+fn default_initial_temp() -> String {
+    "293.15".into()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -826,6 +845,12 @@ pub struct StudyConfig {
     pub sweep_values: String,
     pub tolerance: String,
     pub max_iterations: u32,
+    #[serde(default = "default_time_step")]
+    pub time_step: String,
+    #[serde(default = "default_time_steps")]
+    pub time_steps: u32,
+    #[serde(default = "default_initial_temp")]
+    pub initial_temp: String,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1067,6 +1092,54 @@ fn default_point_expr() -> [String; 3] {
     ["0".to_owned(), "0".to_owned(), "0".to_owned()]
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PlotQuantity {
+    #[default]
+    Primary,
+    ElectricPotential,
+    GradientMagnitude,
+    FluxMagnitude,
+}
+
+impl PlotQuantity {
+    pub fn label(self, physics: PhysicsKind) -> &'static str {
+        match (self, physics) {
+            (PlotQuantity::Primary, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) => "温度 T [K]",
+            (PlotQuantity::Primary, PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents) => "电势 V [V]",
+            (PlotQuantity::ElectricPotential, _) => "电势 V [V]",
+            (PlotQuantity::GradientMagnitude, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) => "温度梯度模长 |∇T| [K/m]",
+            (PlotQuantity::GradientMagnitude, PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents) => "电场强度模长 |E| [V/m]",
+            (PlotQuantity::FluxMagnitude, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) => "热通量模长 |q| [W/m²]",
+            (PlotQuantity::FluxMagnitude, PhysicsKind::Electrostatics) => "电位移模长 |D| [C/m²]",
+            (PlotQuantity::FluxMagnitude, PhysicsKind::ElectricCurrents) => "电流密度模长 |J| [A/m²]",
+        }
+    }
+
+    pub fn available_for(physics: PhysicsKind) -> &'static [PlotQuantity] {
+        match physics {
+            PhysicsKind::JouleHeating => &[
+                PlotQuantity::Primary,
+                PlotQuantity::ElectricPotential,
+                PlotQuantity::GradientMagnitude,
+                PlotQuantity::FluxMagnitude,
+            ],
+            _ => &[
+                PlotQuantity::Primary,
+                PlotQuantity::GradientMagnitude,
+                PlotQuantity::FluxMagnitude,
+            ],
+        }
+    }
+}
+
+fn default_arrow_scale() -> f32 {
+    1.0
+}
+
+fn default_arrow_max_count() -> usize {
+    900
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResultsConfig {
     pub mode: DisplayMode,
@@ -1095,6 +1168,14 @@ pub struct ResultsConfig {
     pub derived_values: Vec<DerivedValueDef>,
     #[serde(default)]
     pub next_dv_seq: usize,
+    #[serde(default)]
+    pub plot_quantity: PlotQuantity,
+    #[serde(default)]
+    pub vector_overlay: bool,
+    #[serde(default = "default_arrow_scale")]
+    pub arrow_scale: f32,
+    #[serde(default = "default_arrow_max_count")]
+    pub arrow_max_count: usize,
 }
 
 impl ResultsConfig {
@@ -1772,6 +1853,9 @@ impl Project {
                 sweep_values: "10, 25, 50, 100".into(),
                 tolerance: "1e-8".into(),
                 max_iterations: 4000,
+                time_step: default_time_step(),
+                time_steps: default_time_steps(),
+                initial_temp: default_initial_temp(),
             },
             results: ResultsConfig {
                 mode: DisplayMode::SurfaceContour,
@@ -1791,6 +1875,10 @@ impl Project {
                 next_pg_seq: 0,
                 derived_values: Vec::new(),
                 next_dv_seq: 0,
+                plot_quantity: PlotQuantity::Primary,
+                vector_overlay: false,
+                arrow_scale: default_arrow_scale(),
+                arrow_max_count: default_arrow_max_count(),
             },
             external: ExternalConfig {
                 command: String::new(),
@@ -1878,6 +1966,9 @@ impl Project {
                 sweep_values: "10, 25, 50, 100".into(),
                 tolerance: "1e-8".into(),
                 max_iterations: 4000,
+                time_step: default_time_step(),
+                time_steps: default_time_steps(),
+                initial_temp: default_initial_temp(),
             },
             results: ResultsConfig {
                 mode: DisplayMode::SurfaceContour,
@@ -1897,6 +1988,10 @@ impl Project {
                 next_pg_seq: 0,
                 derived_values: Vec::new(),
                 next_dv_seq: 0,
+                plot_quantity: PlotQuantity::Primary,
+                vector_overlay: false,
+                arrow_scale: default_arrow_scale(),
+                arrow_max_count: default_arrow_max_count(),
             },
             external: ExternalConfig {
                 command: String::new(),
@@ -2134,7 +2229,7 @@ impl Project {
 
     pub fn domain_condition_expr(&self, physics: PhysicsKind, domain: usize) -> &str {
         let list = match physics {
-            PhysicsKind::HeatTransfer => &self.physics.heat.domain_sources,
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => &self.physics.heat.domain_sources,
             PhysicsKind::Electrostatics => &self.physics.electro.domain_sources,
             PhysicsKind::ElectricCurrents => &self.physics.current.domain_sources,
         };
@@ -2146,7 +2241,7 @@ impl Project {
 
     pub fn set_domain_condition(&mut self, physics: PhysicsKind, domain: usize, expr: String) {
         let list = match physics {
-            PhysicsKind::HeatTransfer => &mut self.physics.heat.domain_sources,
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => &mut self.physics.heat.domain_sources,
             PhysicsKind::Electrostatics => &mut self.physics.electro.domain_sources,
             PhysicsKind::ElectricCurrents => &mut self.physics.current.domain_sources,
         };

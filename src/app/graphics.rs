@@ -170,6 +170,8 @@ impl WorkbenchApp {
                         &self.scene_cache.tris,
                         &self.scene_cache.wire,
                         self.scene_cache.wire_color,
+                        &self.scene_cache.arrows,
+                        self.scene_cache.arrow_color,
                     );
                 }
 
@@ -467,8 +469,16 @@ impl WorkbenchApp {
         // soft shadow so the legend floats above the model without clutter.
         if self.scene_cache.contour && self.project.results.colorbar && self.solution_active() {
             if let Some(case) = self.active_case().cloned() {
-                let unit = case.result.unit.clone();
-                let symbol = case.result.field.clone();
+                let unit = if self.scene_cache.field_unit.is_empty() {
+                    case.result.unit.clone()
+                } else {
+                    self.scene_cache.field_unit.clone()
+                };
+                let symbol = if self.scene_cache.field_symbol.is_empty() {
+                    case.result.field.clone()
+                } else {
+                    self.scene_cache.field_symbol.clone()
+                };
                 let vmin = self.scene_cache.vmin;
                 let vmax = self.scene_cache.vmax;
                 let cm = self.project.results.colormap;

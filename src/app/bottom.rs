@@ -295,21 +295,70 @@ impl WorkbenchApp {
             .active_case()
             .map(|c| c.result.field.clone())
             .unwrap_or_else(|| self.project.physics.kind.field_symbol().to_owned());
-        let sweep = self.sweep_plot.clone();
+        let is_transient = self.solution.as_ref().map(|s| s.is_transient).unwrap_or(false);
+        let derived_defs = self.project.results.derived_values.clone();
+        if let Some(idx) = self.plot_series_idx {
+            if idx >= derived_defs.len() {
+                self.plot_series_idx = None;
+            }
+        }
+        let selected_series = self.plot_series_idx;
+        let (series_pts, series_name, series_unit) = if let Some(dv_idx) = selected_series {
+            let rows = self.ensure_derived_eval_cache();
+            let mut pts = Vec::new();
+            let mut y_unit = unit.clone();
+            let mut y_name = derived_defs
+                .get(dv_idx)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| "衍生值".to_owned());
+            for (ci, row) in rows.iter().enumerate() {
+                if let Some(ev) = row.evals.get(dv_idx) {
+                    y_unit = ev.unit.clone();
+                    y_name = ev.name.clone();
+                    if let Some(yv) = ev.value {
+                        let xv = row.param_value.unwrap_or(ci as f64);
+                        pts.push([xv, yv]);
+                    }
+                }
+            }
+            (pts, y_name, y_unit)
+        } else {
+            let pts: Vec<[f64; 2]> = self.sweep_plot.iter().map(|(a, b)| [*a, *b]).collect();
+            (pts, format!("{} 最大值", field_symbol), unit.clone())
+        };
+
         let sweep_param = self
             .solution
             .as_ref()
             .and_then(|s| s.sweep_parameter.clone())
             .unwrap_or_else(|| self.project.study.sweep_parameter.clone());
+        let x_axis_label = if is_transient {
+            "时间 t [s]".to_owned()
+        } else {
+            format!("参数 {}", sweep_param)
+        };
+        let plot_title = if is_transient { "瞬态曲线" } else { "参数扫描" };
         let sweep_label = if self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false) {
-            format!("最大值随 {} 变化", sweep_param)
+            if is_transient {
+                format!("{} 随时间变化", series_name)
+            } else {
+                format!("{} 随 {} 变化", series_name, sweep_param)
+            }
+        } else if is_transient {
+            "瞬态曲线".to_owned()
         } else {
             "参数扫描曲线".to_owned()
         };
-        let sweep_note = if sweep.len() > 1 {
-            format!("{} 个工况 · 纵轴为 {} 最大值 [{}]", sweep.len(), field_name, unit)
+        let sweep_note = if series_pts.len() > 1 {
+            format!(
+                "{} 个{} · 纵轴为 {} [{}]",
+                series_pts.len(),
+                if is_transient { "时间步" } else { "工况" },
+                series_name,
+                series_unit
+            )
         } else {
-            "将研究类型设为“参数扫描”并完成计算后，这里显示场最大值随扫描参数的变化曲线。".to_owned()
+            "将研究类型设为“参数扫描”或“瞬态”并完成计算后，这里显示主场最大值或任意衍生值的演化曲线。".to_owned()
         };
 
         egui::Frame::new()
@@ -359,19 +408,38 @@ impl WorkbenchApp {
                         ui.label(RichText::new(summary).size(11.0).color(pal.text_muted));
                     }
 
-                    // Sweep plot
+                    // Sweep / Transient plot
                     let ui = &mut cols[1];
+                    let mut next_series = self.plot_series_idx;
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("参数扫描").size(12.5).strong().color(pal.text));
-                        badge(ui, &pal, &sweep_label, if sweep.len() > 1 { pal.success } else { pal.text_muted });
+                        ui.label(RichText::new(plot_title).size(12.5).strong().color(pal.text));
+                        badge(ui, &pal, &sweep_label, if series_pts.len() > 1 { pal.success } else { pal.text_muted });
+                        if !derived_defs.is_empty() {
+                            let cur_label = match next_series {
+                                None => "主场最大值".to_owned(),
+                                Some(i) => derived_defs
+                                    .get(i)
+                                    .map(|d| d.name.clone())
+                                    .unwrap_or_else(|| "衍生值".to_owned()),
+                            };
+                            egui::ComboBox::from_id_salt("bottom_plot_series_combo")
+                                .selected_text(cur_label)
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut next_series, None, "主场最大值");
+                                    for (i, dv) in derived_defs.iter().enumerate() {
+                                        ui.selectable_value(&mut next_series, Some(i), &dv.name);
+                                    }
+                                });
+                        }
                     });
+                    self.plot_series_idx = next_series;
                     ui.add_space(2.0);
-                    if sweep.len() < 2 {
+                    if series_pts.len() < 2 {
                         let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), plot_h), Sense::hover());
                         ui.painter().rect_filled(r, egui::CornerRadius::same(6), pal.panel_alt);
                         ui.painter().text(r.center(), Align2::CENTER_CENTER, &sweep_note, FontId::proportional(12.5), pal.text_muted);
                     } else {
-                        let pts: Vec<[f64; 2]> = sweep.iter().map(|(a, b)| [*a, *b]).collect();
                         let accent = pal.accent;
                         let highlight = pal.highlight;
                         let grid = pal.stroke;
@@ -386,11 +454,11 @@ impl WorkbenchApp {
                             .x_grid_spacer(|input| linear_marks(input.bounds, 6))
                             .y_grid_spacer(|input| linear_marks(input.bounds, 4))
                             .y_axis_min_width(46.0)
-                            .x_axis_label(format!("参数 {}", sweep_param))
-                            .y_axis_label(format!("{} 最大值 [{}]", field_symbol, unit))
+                            .x_axis_label(x_axis_label)
+                            .y_axis_label(format!("{} [{}]", series_name, series_unit))
                             .show(ui, |plot_ui| {
-                                plot_ui.line(Line::new(format!("{} 最大值", field_symbol), pts.clone()).color(accent).width(2.2));
-                                plot_ui.points(Points::new("工况点", pts).radius(3.8).color(highlight));
+                                plot_ui.line(Line::new(series_name.clone(), series_pts.clone()).color(accent).width(2.2));
+                                plot_ui.points(Points::new(if is_transient { "时间步" } else { "工况点" }, series_pts).radius(3.4).color(highlight));
                             });
                         ui.label(RichText::new(&sweep_note).size(11.0).color(pal.text_muted));
                     }

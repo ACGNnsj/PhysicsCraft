@@ -19,12 +19,13 @@ use crate::mesh::{generate_mesh, MeshData};
 use crate::model::{
     evaluate_project_parameters, evaluate_variables, BoxSelectionDef, ClipAxis, CoordSystem,
     DisplayMode, FunctionDef, GeometryFeature, GeometryKind, HeatBcKind, ParamEval, Parameter,
-    PhysicsKind, PlotGroupKind, Project, StudyKind, VariableDef,
+    PhysicsKind, PlotGroupKind, PlotQuantity, Project, StudyKind, VariableDef,
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
-    build_slice_tris, compute_cut_line, evaluate_plot_group, evaluate_probes,
-    slice_plane_coord, CutLineResult, DatasetSource, DerivedSweepRow, ProbeEval, ResolvedDataset,
+    build_slice_tris, build_vector_arrows, compute_cut_line, compute_plot_nodal_values,
+    evaluate_plot_group, evaluate_probes, slice_plane_coord, CutLineResult, DatasetSource,
+    DerivedSweepRow, ProbeEval, ResolvedDataset,
 };
 use crate::theme::{apply_theme, Palette, ThemeMode};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Vec2};
@@ -175,6 +176,7 @@ pub struct SolutionData {
     pub active_case: usize,
     pub external: bool,
     pub sweep_parameter: Option<String>,
+    pub is_transient: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -287,6 +289,10 @@ pub struct SceneCache {
     pub rev: u64,
     pub tris: Vec<SurfaceTri>,
     pub wire: Vec<([f32; 3], [f32; 3])>,
+    pub arrows: Vec<([f32; 3], [f32; 3])>,
+    pub arrow_color: [f32; 4],
+    pub field_symbol: String,
+    pub field_unit: String,
     pub contour: bool,
     pub vmin: f32,
     pub vmax: f32,
@@ -303,6 +309,10 @@ impl Default for SceneCache {
             rev: u64::MAX,
             tris: Vec::new(),
             wire: Vec::new(),
+            arrows: Vec::new(),
+            arrow_color: [0.88, 0.22, 0.12, 0.92],
+            field_symbol: String::new(),
+            field_unit: String::new(),
             contour: false,
             vmin: 0.0,
             vmax: 1.0,
@@ -373,6 +383,10 @@ pub struct WorkbenchApp {
     pub derived_eval_cache: Option<(u64, u64, Vec<DerivedSweepRow>)>,
     pub plot_eval_error: Option<String>,
     pub active_solve_sweep_param: Option<String>,
+    pub active_solve_is_transient: bool,
+    pub transient_playing: bool,
+    pub transient_last_tick: Instant,
+    pub plot_series_idx: Option<usize>,
     solve_scene_rev: u64,
     pub screenshot: Option<ScreenshotState>,
     pub auto_solve_pending: bool,
@@ -483,6 +497,10 @@ impl WorkbenchApp {
             derived_eval_cache: None,
             plot_eval_error: None,
             active_solve_sweep_param: None,
+            active_solve_is_transient: false,
+            transient_playing: false,
+            transient_last_tick: Instant::now(),
+            plot_series_idx: None,
             solve_scene_rev: 0,
             screenshot: opts.screenshot.clone().map(|path| ScreenshotState {
                 path,
@@ -1046,6 +1064,9 @@ impl WorkbenchApp {
         let results = self.project.results.clone();
         let mut tris: Vec<SurfaceTri> = Vec::new();
         let mut wire: Vec<([f32; 3], [f32; 3])> = Vec::new();
+        let mut arrows: Vec<([f32; 3], [f32; 3])> = Vec::new();
+        let mut field_symbol = String::new();
+        let mut field_unit = String::new();
         let mut contour = false;
         let mut vmin = 0.0f32;
         let mut vmax = 1.0f32;
@@ -1108,24 +1129,75 @@ impl WorkbenchApp {
                 used_solution = true;
                 mode = pg_mode;
                 contour = true;
-                vmin = result.min as f32;
-                vmax = result.max as f32;
+                field_symbol = result.field.clone();
+                field_unit = result.unit.clone();
+                let mut active_values = result.values.clone();
+                let mut custom_qty_applied = false;
+                if results.plot_quantity != PlotQuantity::Primary {
+                    if let Some(case) = self.active_case().cloned() {
+                        match compute_plot_nodal_values(&case, &self.project, &self.params, results.plot_quantity) {
+                            Ok((vals, lbl, unit)) if vals.len() == mesh.nodes.len() => {
+                                active_values = vals;
+                                field_symbol = lbl;
+                                field_unit = unit;
+                                custom_qty_applied = true;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                self.plot_eval_error = Some(e);
+                            }
+                        }
+                    }
+                }
+                if custom_qty_applied {
+                    let mut mn = f64::INFINITY;
+                    let mut mx = f64::NEG_INFINITY;
+                    for &v in &active_values {
+                        if v.is_finite() {
+                            mn = mn.min(v);
+                            mx = mx.max(v);
+                        }
+                    }
+                    vmin = if mn.is_finite() { mn as f32 } else { 0.0 };
+                    vmax = if mx.is_finite() { mx as f32 } else { 1.0 };
+                } else {
+                    vmin = result.min as f32;
+                    vmax = result.max as f32;
+                }
                 if (vmax - vmin).abs() < 1e-9 {
                     vmin -= 0.5;
                     vmax += 0.5;
                 }
-                tris = mesh.surface_tris(&features, Some(&result.values));
+                tris = mesh.surface_tris(&features, Some(&active_values));
                 if let Some((s_axis, s_offset, slice_tris)) = precomputed_slice {
                     clip_active = true;
                     clip_plane = Some((s_axis, s_offset, mesh.bbox));
-                    tris.extend(slice_tris);
+                    if custom_qty_applied {
+                        tris.extend(build_slice_tris(&mesh, &active_values, s_axis, s_offset));
+                    } else {
+                        tris.extend(slice_tris);
+                    }
                 } else {
                     clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
                     if clip_active {
                         clip_plane = Some((results.clip_axis, results.clip_offset, mesh.bbox));
                     }
                     if clip_active && (results.clip_show_slice || mode == DisplayMode::SliceContour) {
-                        tris.extend(build_slice_tris(&mesh, &result.values, results.clip_axis, results.clip_offset));
+                        tris.extend(build_slice_tris(&mesh, &active_values, results.clip_axis, results.clip_offset));
+                    }
+                }
+                if results.vector_overlay {
+                    if let Some(case) = self.active_case().cloned() {
+                        match build_vector_arrows(
+                            &case,
+                            &self.project,
+                            &self.params,
+                            results.arrow_scale,
+                            results.arrow_max_count,
+                        ) {
+                            Ok(segs) => arrows = segs,
+                            Err(e) => self.plot_eval_error = Some(e),
+                        }
                     }
                 }
                 if self.project.mesh.show_wireframe {
@@ -1160,10 +1232,19 @@ impl WorkbenchApp {
         } else {
             [pal.wire_color[0], pal.wire_color[1], pal.wire_color[2], (pal.wire_color[3] + 0.14).min(0.8)]
         };
+        let arrow_color = if pal.dark {
+            [1.0, 0.86, 0.25, 0.94]
+        } else {
+            [0.88, 0.20, 0.10, 0.94]
+        };
         self.scene_cache = SceneCache {
             rev: self.scene_rev,
             tris,
             wire,
+            arrows,
+            arrow_color,
+            field_symbol,
+            field_unit,
             contour,
             vmin,
             vmax,
@@ -2023,6 +2104,8 @@ impl WorkbenchApp {
         } else {
             None
         };
+        self.active_solve_is_transient = self.project.study.kind == StudyKind::Transient;
+        self.transient_playing = false;
         self.solving = true;
         self.solve_is_external = false;
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -2114,6 +2197,8 @@ impl WorkbenchApp {
         self.solver_rx = Some(rx);
         self.solving = true;
         self.solve_is_external = true;
+        self.active_solve_is_transient = false;
+        self.transient_playing = false;
         self.solution = None;
         self.sweep_plot.clear();
         self.live_convergence.clear();
@@ -2271,6 +2356,7 @@ impl WorkbenchApp {
             SolverMsg::CaseDone { index, solution } => {
                 let external = solution.stats.external;
                 let sweep_param = if external { None } else { self.active_solve_sweep_param.clone() };
+                let is_transient = !external && self.active_solve_is_transient;
                 let mut sol = self.solution.take().unwrap_or(SolutionData {
                     generation: 0,
                     cases: Vec::new(),
@@ -2278,6 +2364,7 @@ impl WorkbenchApp {
                     active_case: 0,
                     external,
                     sweep_parameter: sweep_param.clone(),
+                    is_transient,
                 });
                 if external || sol.external {
                     sol = SolutionData {
@@ -2287,10 +2374,12 @@ impl WorkbenchApp {
                         active_case: 0,
                         external: true,
                         sweep_parameter: None,
+                        is_transient: false,
                     };
                 } else {
                     sol.generation = next_solution_gen();
                     sol.sweep_parameter = sweep_param;
+                    sol.is_transient = is_transient;
                     if sol.cases.len() <= index {
                         sol.cases.resize(index + 1, solution.clone());
                     }
@@ -2509,6 +2598,27 @@ impl eframe::App for WorkbenchApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_solver(&ctx);
+        if self.transient_playing {
+            let mut stepped = None;
+            if let Some(sol) = &mut self.solution {
+                if sol.cases.len() > 1 {
+                    if self.transient_last_tick.elapsed() >= std::time::Duration::from_millis(180) {
+                        sol.active_case = (sol.active_case + 1) % sol.cases.len();
+                        stepped = Some(sol.active_case);
+                        self.transient_last_tick = Instant::now();
+                    }
+                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                } else {
+                    self.transient_playing = false;
+                }
+            } else {
+                self.transient_playing = false;
+            }
+            if let Some(idx) = stepped {
+                self.project.results.set_legacy_case(idx);
+                self.invalidate_results();
+            }
+        }
         if self.auto_solve_pending {
             self.auto_solve_pending = false;
             if self.do_generate_mesh() {
