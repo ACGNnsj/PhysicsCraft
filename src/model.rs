@@ -333,9 +333,26 @@ impl GeometryFinalization {
     pub fn short_desc(self) -> &'static str {
         match self {
             GeometryFinalization::FormUnion => "共形合并相邻域节点并消除内部重合界面（默认）",
-            GeometryFinalization::FormAssembly => "各域保持独立节点与边界（不焊接接触面）",
+            GeometryFinalization::FormAssembly => "各域保持独立节点与边界，并为接触面自动创建一致对（Identity Pair）",
         }
     }
+}
+
+/// COMSOL "一致对" (Identity Pair) created automatically on touching faces under FormAssembly.
+/// When enabled, field continuity is enforced across the source and destination boundaries
+/// (consistent mortar/penalty coupling in the internal FEM solver, and Elmer `Mortar BC` in SIF export).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IdentityPair {
+    pub id: u32,
+    pub name: String,
+    pub enabled: bool,
+    pub domain_a: usize,
+    pub domain_b: usize,
+    pub source_boundaries: Vec<u32>,
+    pub destination_boundaries: Vec<u32>,
+    /// Stable key identifying the contacting domain pair (e.g. "0|1") so user overrides survive rebuilds.
+    #[serde(default)]
+    pub key: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1386,6 +1403,8 @@ pub struct Project {
     pub geometry: Vec<GeometryFeature>,
     #[serde(default = "default_finalization_legacy")]
     pub geometry_finalization: GeometryFinalization,
+    #[serde(default)]
+    pub identity_pairs: Vec<IdentityPair>,
     pub materials: Vec<MaterialDef>,
     pub physics: PhysicsConfig,
     pub mesh: MeshSettings,
@@ -1476,6 +1495,7 @@ impl Project {
             box_selections: Vec::new(),
             geometry: vec![GeometryFeature::box_feature("金属块", "L", "W", "H", 1)],
             geometry_finalization: GeometryFinalization::FormUnion,
+            identity_pairs: Vec::new(),
             materials,
             physics: PhysicsConfig {
                 kind: PhysicsKind::HeatTransfer,
@@ -1571,6 +1591,7 @@ impl Project {
             ],
             geometry: vec![GeometryFeature::box_feature("散热块 (铝)", "L", "W", "H", 1)],
             geometry_finalization: GeometryFinalization::FormUnion,
+            identity_pairs: Vec::new(),
             materials,
             physics: PhysicsConfig {
                 kind: PhysicsKind::HeatTransfer,
@@ -1718,6 +1739,80 @@ impl Project {
                 }
             }
         }
+        self.identity_pairs.retain(|p| p.domain_a != removed && p.domain_b != removed);
+        for p in &mut self.identity_pairs {
+            if p.domain_a > removed {
+                p.domain_a -= 1;
+            }
+            if p.domain_b > removed {
+                p.domain_b -= 1;
+            }
+            for b in p.source_boundaries.iter_mut().chain(p.destination_boundaries.iter_mut()) {
+                if *b > hi {
+                    *b -= 6;
+                }
+            }
+            let (lo_d, hi_d) = if p.domain_a <= p.domain_b {
+                (p.domain_a, p.domain_b)
+            } else {
+                (p.domain_b, p.domain_a)
+            };
+            p.key = format!("{lo_d}|{hi_d}");
+        }
+    }
+
+    /// Synchronize `project.identity_pairs` with newly detected assembly contact pairs,
+    /// preserving each pair's `enabled` state and custom name when the domain-pair key matches.
+    pub fn sync_identity_pairs(&mut self, detected: Vec<IdentityPair>) {
+        if self.geometry_finalization != GeometryFinalization::FormAssembly {
+            self.identity_pairs.clear();
+            return;
+        }
+        let prev = std::mem::take(&mut self.identity_pairs);
+        self.identity_pairs = detected
+            .into_iter()
+            .map(|mut p| {
+                if let Some(old) = prev.iter().find(|o| {
+                    (!o.key.is_empty() && o.key == p.key)
+                        || (o.domain_a == p.domain_a && o.domain_b == p.domain_b)
+                }) {
+                    p.enabled = old.enabled;
+                    if !old.name.trim().is_empty() {
+                        p.name = old.name.clone();
+                    }
+                }
+                p
+            })
+            .collect();
+    }
+
+    /// Return the active (enabled) identity pairs for solving / Elmer export, applying any
+    /// `project.identity_pairs` enabled/disabled overrides onto `mesh_pairs`.
+    pub fn active_identity_pairs(&self, mesh_pairs: &[IdentityPair]) -> Vec<IdentityPair> {
+        if self.geometry_finalization != GeometryFinalization::FormAssembly {
+            return Vec::new();
+        }
+        mesh_pairs
+            .iter()
+            .filter_map(|mp| {
+                let enabled = self
+                    .identity_pairs
+                    .iter()
+                    .find(|pp| {
+                        (!pp.key.is_empty() && pp.key == mp.key)
+                            || (pp.domain_a == mp.domain_a && pp.domain_b == mp.domain_b)
+                    })
+                    .map(|pp| pp.enabled)
+                    .unwrap_or(mp.enabled);
+                if enabled && !mp.source_boundaries.is_empty() && !mp.destination_boundaries.is_empty() {
+                    let mut p = mp.clone();
+                    p.enabled = true;
+                    Some(p)
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     pub fn domain_condition_expr(&self, physics: PhysicsKind, domain: usize) -> &str {

@@ -4,7 +4,7 @@
 
 use crate::expr::{self, Expr};
 use crate::geometry::{resolve_features, ResolvedFeature};
-use crate::mesh::{generate_mesh, MeshData};
+use crate::mesh::{generate_mesh, point_to_triangle_barycentric, MeshData};
 use crate::model::{
     evaluate_project_parameters, parse_sweep_values, ElectroBcKind, HeatBcKind, PhysicsKind, Project, EPS0,
 };
@@ -454,6 +454,10 @@ pub fn solve_case(
         [QB, QB, QB, QA],
     ];
 
+    // Track characteristic diffusivity per domain for identity-pair penalty scaling.
+    let mut dom_diff_sum = vec![0.0f64; features.len().max(1)];
+    let mut dom_diff_cnt = vec![0usize; features.len().max(1)];
+
     // Volume assembly.
     for (ti, tet) in mesh.tets.iter().enumerate() {
         if ti % 512 == 0 && cancel.load(Ordering::Relaxed) {
@@ -497,6 +501,10 @@ pub fn solve_case(
                 "域 {} 的材料属性必须为正数（当前计算值 {raw:.4e}）",
                 domain + 1
             ));
+        }
+        if domain < dom_diff_sum.len() {
+            dom_diff_sum[domain] += coeff;
+            dom_diff_cnt[domain] += 1;
         }
         let factor = coeff * vol;
         for a in 0..4 {
@@ -610,6 +618,31 @@ pub fn solve_case(
         }
     }
 
+    // Assembly Identity Pairs: enforce field continuity across enabled touching interfaces
+    // via symmetric consistent mortar/penalty quadrature (works for both conforming and non-conforming meshes).
+    let active_pairs = project.active_identity_pairs(&mesh.identity_pairs);
+    if !active_pairs.is_empty() {
+        let mut explicit_bcs: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        match kind {
+            PhysicsKind::HeatTransfer => {
+                for bc in &project.physics.heat.boundaries {
+                    explicit_bcs.insert(bc.boundary);
+                }
+            }
+            PhysicsKind::Electrostatics => {
+                for bc in &project.physics.electro.boundaries {
+                    explicit_bcs.insert(bc.boundary);
+                }
+            }
+        }
+        let dom_k: Vec<f64> = dom_diff_sum
+            .iter()
+            .zip(&dom_diff_cnt)
+            .map(|(&s, &c)| if c > 0 { s / c as f64 } else { 1.0 })
+            .collect();
+        assemble_identity_pairs(mesh, &active_pairs, &explicit_bcs, &dom_k, &mut triplets);
+    }
+
     let dirichlet_nodes = is_dirichlet.iter().filter(|b| **b).count();
     match kind {
         PhysicsKind::HeatTransfer => {
@@ -658,6 +691,185 @@ fn fmt_num(v: f64) -> String {
 }
 
 /// Run a stationary or single-parameter-sweep study on a background thread.
+/// Enforce field continuity across enabled FormAssembly Identity Pairs using symmetric
+/// consistent penalty quadrature on the touching interface triangles.
+fn assemble_identity_pairs(
+    mesh: &MeshData,
+    pairs: &[crate::model::IdentityPair],
+    explicit_bcs: &std::collections::HashSet<u32>,
+    dom_k: &[f64],
+    triplets: &mut Vec<(u32, u32, f64)>,
+) {
+    struct TriRec {
+        nodes: [u32; 3],
+        pts: [DVec3; 3],
+        normal: DVec3,
+        area: f64,
+        mn: DVec3,
+        mx: DVec3,
+    }
+
+    let build_tris = |dom: usize, bnds: &[u32]| -> Vec<TriRec> {
+        let mut out = Vec::new();
+        for f in &mesh.boundary_faces {
+            if f.domain as usize != dom
+                || !bnds.contains(&f.boundary_id)
+                || explicit_bcs.contains(&f.boundary_id)
+            {
+                continue;
+            }
+            let p0 = mesh.node_vec(f.tri[0]);
+            let p1 = mesh.node_vec(f.tri[1]);
+            let p2 = mesh.node_vec(f.tri[2]);
+            let e1 = p1 - p0;
+            let e2 = p2 - p0;
+            let cross = e1.cross(e2);
+            let len2 = cross.length_squared();
+            let scale2 = e1.length_squared() * e2.length_squared();
+            if scale2 == 0.0 || len2 <= 1e-18 * scale2 {
+                continue;
+            }
+            let len = len2.sqrt();
+            out.push(TriRec {
+                nodes: f.tri,
+                pts: [p0, p1, p2],
+                normal: cross / len,
+                area: len * 0.5,
+                mn: p0.min(p1).min(p2),
+                mx: p0.max(p1).max(p2),
+            });
+        }
+        out
+    };
+
+    // 3-point Gauss rule on triangle (edge midpoints, exact for degree 2).
+    const TRI_Q: [[f64; 3]; 3] = [
+        [0.5, 0.5, 0.0],
+        [0.0, 0.5, 0.5],
+        [0.5, 0.0, 0.5],
+    ];
+
+    for pair in pairs {
+        let src_tris = build_tris(pair.domain_a, &pair.source_boundaries);
+        let dst_tris = build_tris(pair.domain_b, &pair.destination_boundaries);
+        if src_tris.is_empty() || dst_tris.is_empty() {
+            continue;
+        }
+        let mut h_sum = 0.0;
+        let mut h_cnt = 0usize;
+        let mut c_min = DVec3::splat(f64::INFINITY);
+        let mut c_max = DVec3::splat(f64::NEG_INFINITY);
+        for t in src_tris.iter().chain(dst_tris.iter()) {
+            h_sum += (t.pts[1] - t.pts[0]).length()
+                + (t.pts[2] - t.pts[1]).length()
+                + (t.pts[0] - t.pts[2]).length();
+            h_cnt += 3;
+            c_min = c_min.min(t.mn);
+            c_max = c_max.max(t.mx);
+        }
+        let h_avg = (h_sum / h_cnt.max(1) as f64).max(1e-9);
+        let tol = (h_avg * 1e-2).max(1e-6);
+        let ka = dom_k.get(pair.domain_a).copied().unwrap_or(1.0);
+        let kb = dom_k.get(pair.domain_b).copied().unwrap_or(1.0);
+        let k_pair = (0.5 * (ka + kb)).max(1e-30);
+        let gamma = 2.0e3 * k_pair / h_avg;
+
+        let couple_one_way = |queries: &[TriRec], targets: &[TriRec], triplets: &mut Vec<(u32, u32, f64)>| {
+            let pad = DVec3::splat(tol);
+            let gmin = c_min - pad;
+            let gmax = c_max + pad;
+            let extent = (gmax - gmin).max(DVec3::splat(tol));
+            let max_ext = extent.max_element();
+            let base_n = (targets.len() as f64 / 4.0).cbrt().ceil().clamp(2.0, 24.0);
+            let nx = ((extent.x / max_ext) * base_n).ceil().clamp(1.0, 24.0) as usize;
+            let ny = ((extent.y / max_ext) * base_n).ceil().clamp(1.0, 24.0) as usize;
+            let nz = ((extent.z / max_ext) * base_n).ceil().clamp(1.0, 24.0) as usize;
+            let cell_range = |mn: DVec3, mx: DVec3| -> ((usize, usize), (usize, usize), (usize, usize)) {
+                let axis_rng = |lo: f64, hi: f64, origin: f64, span: f64, n: usize| -> (usize, usize) {
+                    let c0 = (((lo - origin) / span) * n as f64).floor() as isize;
+                    let c1 = (((hi - origin) / span) * n as f64).floor() as isize;
+                    (
+                        c0.clamp(0, n as isize - 1) as usize,
+                        c1.clamp(0, n as isize - 1) as usize,
+                    )
+                };
+                (
+                    axis_rng(mn.x, mx.x, gmin.x, extent.x, nx),
+                    axis_rng(mn.y, mx.y, gmin.y, extent.y, ny),
+                    axis_rng(mn.z, mx.z, gmin.z, extent.z, nz),
+                )
+            };
+            let mut grid: Vec<Vec<usize>> = vec![Vec::new(); nx * ny * nz];
+            for (ti, t) in targets.iter().enumerate() {
+                let ((x0, x1), (y0, y1), (z0, z1)) = cell_range(t.mn - pad, t.mx + pad);
+                for iz in z0..=z1 {
+                    for iy in y0..=y1 {
+                        for ix in x0..=x1 {
+                            grid[(iz * ny + iy) * nx + ix].push(ti);
+                        }
+                    }
+                }
+            }
+            for qt in queries {
+                // Half-weight per direction so the two-way pass integrates once over the contact area.
+                let w_q = 0.5 * qt.area / 3.0;
+                for &bary_q in &TRI_Q {
+                    let qp = qt.pts[0] * bary_q[0] + qt.pts[1] * bary_q[1] + qt.pts[2] * bary_q[2];
+                    let ((x0, x1), (y0, y1), (z0, z1)) = cell_range(qp - pad, qp + pad);
+                    let mut best: Option<(f64, usize, [f64; 3])> = None;
+                    for iz in z0..=z1 {
+                        for iy in y0..=y1 {
+                            for ix in x0..=x1 {
+                                for &ti in &grid[(iz * ny + iy) * nx + ix] {
+                                    let tt = &targets[ti];
+                                    if qt.normal.dot(tt.normal).abs() < 0.7 {
+                                        continue;
+                                    }
+                                    if let Some((dist, bary_t)) = point_to_triangle_barycentric(
+                                        qp, tt.pts[0], tt.pts[1], tt.pts[2], tol,
+                                    ) {
+                                        if best.map(|(bd, _, _)| dist < bd).unwrap_or(true) {
+                                            best = Some((dist, ti, bary_t));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some((_, ti, bary_t)) = best {
+                        let tt = &targets[ti];
+                        let idx6 = [
+                            qt.nodes[0], qt.nodes[1], qt.nodes[2],
+                            tt.nodes[0], tt.nodes[1], tt.nodes[2],
+                        ];
+                        let c6 = [
+                            bary_q[0], bary_q[1], bary_q[2],
+                            -bary_t[0], -bary_t[1], -bary_t[2],
+                        ];
+                        let scale = w_q * gamma;
+                        for a in 0..6 {
+                            let ca = c6[a];
+                            if ca == 0.0 {
+                                continue;
+                            }
+                            for b in 0..6 {
+                                let cb = c6[b];
+                                if cb == 0.0 {
+                                    continue;
+                                }
+                                triplets.push((idx6[a], idx6[b], scale * ca * cb));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        couple_one_way(&src_tris, &dst_tris, triplets);
+        couple_one_way(&dst_tris, &src_tris, triplets);
+    }
+}
+
 pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool>) {
     let (params, evals) = evaluate_project_parameters(&project);
     if let Some((i, e)) = evals
@@ -873,5 +1085,115 @@ mod tests {
         assert!((res.min - 0.0).abs() < 1e-5, "min={}", res.min);
         assert!((res.max - 10.0).abs() < 1e-3, "max={}", res.max);
         println!("electro: min={:.4} max={:.4} iters={}", res.min, res.max, stats.iterations);
+    }
+
+    #[test]
+    fn form_assembly_identity_pair_continuity_and_disabled_control() {
+        use crate::model::{
+            GeometryFeature, GeometryFinalization, GeometryKind, HeatBc, HeatBcKind, MeshPreset,
+        };
+        let mut p = Project::demo();
+        p.geometry_finalization = GeometryFinalization::FormAssembly;
+        // Two touching blocks in series along X: [-0.05, 0.05] and [0.05, 0.15] (total length 0.20 m),
+        // with different depths on the second block's mesh or matching cross-section [0.04 x 0.04].
+        // Using widths 0.08 and 0.12 gives distinct X subdivisions while touching at x = 0.08.
+        p.geometry = vec![
+            GeometryFeature {
+                name: "左块".into(),
+                material: 0,
+                kind: GeometryKind::Box {
+                    width: "0.08".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.04".into(), "0.0".into(), "0.0".into()],
+            },
+            GeometryFeature {
+                name: "右块".into(),
+                material: 0,
+                kind: GeometryKind::Box {
+                    width: "0.12".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.14".into(), "0.0".into(), "0.0".into()],
+            },
+        ];
+        p.physics.heat.domain_sources.clear();
+        // Domain 0 -X face is boundary 1 (x = 0.0), Domain 1 +X face is boundary 8 (x = 0.20).
+        p.physics.heat.boundaries = vec![
+            HeatBc {
+                id: 1,
+                selection: None,
+                boundary: 1,
+                kind: HeatBcKind::Temperature,
+                value: "300".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+            },
+            HeatBc {
+                id: 2,
+                selection: None,
+                boundary: 8,
+                kind: HeatBcKind::Temperature,
+                value: "400".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+            },
+        ];
+        p.mesh.preset = MeshPreset::Coarser;
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        assert_eq!(mesh.identity_pairs.len(), 1);
+        p.sync_identity_pairs(mesh.identity_pairs.clone());
+
+        // 1. Enabled identity pair: temperature must be continuous linear profile T(x) = 300 + 500 * x.
+        let (res_on, stats_on, _) = solve_case(
+            &p,
+            &params,
+            mesh.as_ref(),
+            &features,
+            &AtomicBool::new(false),
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert!(stats_on.converged, "identity-pair solve did not converge");
+        let mut max_err = 0.0f64;
+        for (i, &pt) in mesh.nodes.iter().enumerate() {
+            let exact = 300.0 + 100.0 * (pt[0] / 0.20);
+            max_err = max_err.max((res_on.values[i] - exact).abs());
+        }
+        assert!(
+            max_err < 0.5,
+            "expected continuous linear T(x) across enabled identity pair, max error = {max_err:.4} K"
+        );
+
+        // 2. Disabled identity pair control: both blocks must remain thermally disconnected (300 K vs 400 K).
+        p.identity_pairs[0].enabled = false;
+        let (res_off, stats_off, _) = solve_case(
+            &p,
+            &params,
+            mesh.as_ref(),
+            &features,
+            &AtomicBool::new(false),
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert!(stats_off.converged, "disabled-pair solve did not converge");
+        for &ni in &mesh.domains[0].nodes {
+            assert!(
+                (res_off.values[ni as usize] - 300.0).abs() < 1e-3,
+                "left block should stay at 300 K when pair is disabled, got {}",
+                res_off.values[ni as usize]
+            );
+        }
+        for &ni in &mesh.domains[1].nodes {
+            assert!(
+                (res_off.values[ni as usize] - 400.0).abs() < 1e-3,
+                "right block should stay at 400 K when pair is disabled, got {}",
+                res_off.values[ni as usize]
+            );
+        }
     }
 }

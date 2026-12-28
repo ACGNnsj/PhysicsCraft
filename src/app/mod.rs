@@ -98,6 +98,7 @@ pub enum Selection {
     Variables,
     EquationView,
     CoordSystems,
+    IdentityPairs,
     MaterialLibrary,
     Geometry,
     GeometryFeature(usize),
@@ -116,6 +117,7 @@ impl Selection {
             Selection::Variables => "变量",
             Selection::EquationView => "方程视图",
             Selection::CoordSystems => "坐标系",
+            Selection::IdentityPairs => "一致对",
             Selection::MaterialLibrary => "材料库",
             Selection::Geometry => "几何",
             Selection::GeometryFeature(_) => "几何图元",
@@ -1941,6 +1943,8 @@ impl WorkbenchApp {
                 let faces = mesh.boundary_faces.len();
                 let ms = mesh.generation_ms;
                 let preset = mesh.preset.label();
+                let pair_count = mesh.identity_pairs.len();
+                self.project.sync_identity_pairs(mesh.identity_pairs.clone());
                 self.mesh = Some(mesh);
                 self.mesh_stale = false;
                 self.solution = None;
@@ -1948,9 +1952,14 @@ impl WorkbenchApp {
                 self.project.mesh.show_wireframe = true;
                 self.selected_boundary = None;
                 self.invalidate_results();
+                let pair_note = if self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly {
+                    format!("，检测到 {pair_count} 个装配一致对")
+                } else {
+                    String::new()
+                };
                 self.push_log(
                     LogLevel::Success,
-                    format!("网格生成完成（{preset}）：{nodes} 节点，{tets} 四面体单元，{faces} 边界三角形，耗时 {ms:.1} ms"),
+                    format!("网格生成完成（{preset}）：{nodes} 节点，{tets} 四面体单元，{faces} 边界三角形{pair_note}，耗时 {ms:.1} ms"),
                 );
                 true
             }
@@ -2523,6 +2532,9 @@ impl WorkbenchApp {
     pub(super) fn action_set_finalization(&mut self, mode: crate::model::GeometryFinalization) {
         if self.project.geometry_finalization != mode {
             self.project.geometry_finalization = mode;
+            if mode == crate::model::GeometryFinalization::FormUnion {
+                self.project.identity_pairs.clear();
+            }
             if self.mesh.is_some() {
                 self.mesh_stale = true;
             }

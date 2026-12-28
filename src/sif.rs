@@ -449,13 +449,41 @@ fn build_sif(
     s.push_str(
         "Solver 2\n  Exec Solver = After Saving\n  Equation = ResultOutput\n  Procedure = \"ResultOutputSolve\" \"ResultOutputSolver\"\n  Output File Name = case\n  Output Format = Vtu\n  Ascii Output = Logical True\n  Binary Output = Logical False\n  Single Precision = Logical False\nEnd\n\n",
     );
-    s.push_str(
-        "Solver 1\n  Equation = Heat\n  Procedure = \"HeatSolve\" \"HeatSolver\"\n  Variable = Temperature\n  Variable DOFs = 1\n  Steady State Convergence Tolerance = 1.0e-6\n  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n  Exec Solver = Always\nEnd\n\n",
-    );
+    // Collect active FormAssembly Identity Pairs (excluding boundaries with explicit user BCs).
+    let explicit_bnds: std::collections::HashSet<u32> =
+        heat.boundaries.iter().map(|bc| bc.boundary).collect();
+    let mut mortar_claimed: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut mortar_pairs: Vec<(u32, Vec<u32>, Vec<u32>)> = Vec::new();
+    for pair in project.active_identity_pairs(&mesh.identity_pairs) {
+        let src_bnds: Vec<u32> = pair
+            .source_boundaries
+            .into_iter()
+            .filter(|id| !explicit_bnds.contains(id) && !mortar_claimed.contains(id))
+            .collect();
+        let dst_bnds: Vec<u32> = pair
+            .destination_boundaries
+            .into_iter()
+            .filter(|id| !explicit_bnds.contains(id) && !mortar_claimed.contains(id))
+            .collect();
+        if !src_bnds.is_empty() && !dst_bnds.is_empty() {
+            for &id in src_bnds.iter().chain(dst_bnds.iter()) {
+                mortar_claimed.insert(id);
+            }
+            mortar_pairs.push((pair.id, src_bnds, dst_bnds));
+        }
+    }
+    let mortar_solver_kw = if mortar_pairs.is_empty() {
+        ""
+    } else {
+        "  Apply Mortar BCs = Logical True\n"
+    };
+    s.push_str(&format!(
+        "Solver 1\n  Equation = Heat\n  Procedure = \"HeatSolve\" \"HeatSolver\"\n  Variable = Temperature\n  Variable DOFs = 1\n  Steady State Convergence Tolerance = 1.0e-6\n  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n{mortar_solver_kw}  Exec Solver = Always\nEnd\n\n"
+    ));
     let mut bc_no = 1u32;
     let mut seen: Vec<u32> = Vec::new();
     for b in &mesh.boundaries {
-        if seen.contains(&b.id) {
+        if seen.contains(&b.id) || mortar_claimed.contains(&b.id) {
             continue;
         }
         seen.push(b.id);
@@ -494,6 +522,30 @@ fn build_sif(
         s.push_str(&format!(
             "Boundary Condition {bc_no}\n  Name = \"{name}\"\n  Target Boundaries(1) = {}\n{comment}{body}End\n\n",
             b.id
+        ));
+        bc_no += 1;
+    }
+    for (pair_id, src_bnds, dst_bnds) in mortar_pairs {
+        let dest_bc_no = bc_no;
+        let dst_list = dst_bnds
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        s.push_str(&format!(
+            "Boundary Condition {dest_bc_no}\n  Name = \"ap{pair_id} destination\"\n  Target Boundaries({}) = {dst_list}\nEnd\n\n",
+            dst_bnds.len()
+        ));
+        bc_no += 1;
+        let src_bc_no = bc_no;
+        let src_list = src_bnds
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        s.push_str(&format!(
+            "Boundary Condition {src_bc_no}\n  Name = \"ap{pair_id} source\"\n  Target Boundaries({}) = {src_list}\n  Mortar BC = Integer {dest_bc_no}\nEnd\n\n",
+            src_bnds.len()
         ));
         bc_no += 1;
     }
@@ -1086,5 +1138,74 @@ mod tests {
             (min_e - min_i).abs() < 1e-3 && (max_e - max_i).abs() / delta_i < 0.05,
             "spatial demo min/max differ: elmer {min_e}/{max_e} vs internal {min_i}/{max_i}"
         );
+    }
+
+    #[test]
+    fn elmer_export_emits_mortar_bc_for_enabled_identity_pair() {
+        use crate::mesh::generate_mesh;
+        use crate::model::{
+            GeometryFeature, GeometryFinalization, GeometryKind, HeatBc, HeatBcKind,
+        };
+        let mut p = Project::demo();
+        p.geometry_finalization = GeometryFinalization::FormAssembly;
+        p.geometry = vec![
+            GeometryFeature {
+                name: "左块".into(),
+                material: 0,
+                kind: GeometryKind::Box {
+                    width: "0.05".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.0".into(), "0.0".into(), "0.0".into()],
+            },
+            GeometryFeature {
+                name: "右块".into(),
+                material: 0,
+                kind: GeometryKind::Box {
+                    width: "0.05".into(),
+                    depth: "0.04".into(),
+                    height: "0.04".into(),
+                },
+                position: ["0.05".into(), "0.0".into(), "0.0".into()],
+            },
+        ];
+        p.physics.heat.boundaries = vec![
+            HeatBc {
+                id: 1,
+                selection: None,
+                boundary: 1,
+                kind: HeatBcKind::Temperature,
+                value: "300".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+            },
+            HeatBc {
+                id: 2,
+                selection: None,
+                boundary: 8,
+                kind: HeatBcKind::Temperature,
+                value: "400".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+            },
+        ];
+        p.mesh.preset = MeshPreset::Coarser;
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        assert_eq!(mesh.identity_pairs.len(), 1);
+        p.sync_identity_pairs(mesh.identity_pairs.clone());
+
+        let sif_on = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(sif_on.contains("Apply Mortar BCs = Logical True"));
+        assert!(sif_on.contains(r#"Name = "ap1 destination""#));
+        assert!(sif_on.contains(r#"Name = "ap1 source""#));
+        assert!(sif_on.contains("Mortar BC = Integer "));
+
+        // Disabled pair must emit neither Apply Mortar BCs nor Mortar BC.
+        p.identity_pairs[0].enabled = false;
+        let sif_off = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(!sif_off.contains("Apply Mortar BCs"));
+        assert!(!sif_off.contains("Mortar BC"));
     }
 }
