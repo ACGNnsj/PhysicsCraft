@@ -221,11 +221,7 @@ impl Csr {
 
     fn matvec(&self, x: &[f64], y: &mut [f64]) {
         let n_threads = if self.values.len() >= 1_000_000 {
-            std::thread::available_parallelism()
-                .map(|p| p.get())
-                .unwrap_or(1)
-                .min(8)
-                .min((self.n / 2048).max(1))
+            solver::cached_spmv_threads().min((self.n / 2048).max(1))
         } else {
             1
         };

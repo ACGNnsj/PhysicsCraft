@@ -1,36 +1,80 @@
 //! Safe parallel CSR SpMV and CSR ILU(0) preconditioner (zero external dependencies, zero unsafe).
 
+use std::sync::{Mutex, OnceLock};
+
 use super::Csr;
 
+/// Cached CPU parallelism (queried once per process to avoid repeated OS/cgroup reads).
+pub(super) fn cached_spmv_threads() -> usize {
+    static SPMV_THREADS: OnceLock<usize> = OnceLock::new();
+    *SPMV_THREADS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1)
+            .clamp(1, 8)
+    })
+}
+
+fn spmv_range(
+    row_ptr: &[usize],
+    col_idx: &[u32],
+    values: &[f64],
+    x: &[f64],
+    y_chunk: &mut [f64],
+    row_start: usize,
+) {
+    for (local_i, yi) in y_chunk.iter_mut().enumerate() {
+        let i = row_start + local_i;
+        let mut sum = 0.0;
+        for k in row_ptr[i]..row_ptr[i + 1] {
+            sum += values[k] * x[col_idx[k] as usize];
+        }
+        *yi = sum;
+    }
+}
+
 /// Execute `y = A * x` in parallel using `std::thread::scope` when `n_threads > 1`.
+/// Uses `spawn_scoped` and falls back inline on the caller thread if OS thread creation fails.
 pub(super) fn parallel_spmv(a: &Csr, x: &[f64], y: &mut [f64], n_threads: usize) {
     if n_threads <= 1 || a.n == 0 {
-        for i in 0..a.n {
-            let mut sum = 0.0;
-            for k in a.row_ptr[i]..a.row_ptr[i + 1] {
-                sum += a.values[k] * x[a.col_idx[k] as usize];
-            }
-            y[i] = sum;
-        }
+        spmv_range(&a.row_ptr, &a.col_idx, &a.values, x, &mut y[..a.n], 0);
         return;
     }
     let chunk = a.n.div_ceil(n_threads);
     let row_ptr = &a.row_ptr;
     let col_idx = &a.col_idx;
     let values = &a.values;
+    let slots: Vec<(usize, Mutex<Option<&mut [f64]>>)> = y[..a.n]
+        .chunks_mut(chunk)
+        .enumerate()
+        .map(|(t, buf)| (t * chunk, Mutex::new(Some(buf))))
+        .collect();
     std::thread::scope(|s| {
-        for (t, y_chunk) in y[..a.n].chunks_mut(chunk).enumerate() {
-            let row_start = t * chunk;
-            s.spawn(move || {
-                for (local_i, yi) in y_chunk.iter_mut().enumerate() {
-                    let i = row_start + local_i;
-                    let mut sum = 0.0;
-                    for k in row_ptr[i]..row_ptr[i + 1] {
-                        sum += values[k] * x[col_idx[k] as usize];
+        let last_idx = slots.len().saturating_sub(1);
+        for (idx, (start, slot)) in slots.iter().enumerate() {
+            let start = *start;
+            if idx == last_idx {
+                if let Ok(mut guard) = slot.lock() {
+                    if let Some(buf) = guard.take() {
+                        spmv_range(row_ptr, col_idx, values, x, buf, start);
                     }
-                    *yi = sum;
+                }
+                continue;
+            }
+            let spawned = std::thread::Builder::new().spawn_scoped(s, move || {
+                if let Ok(mut guard) = slot.lock() {
+                    if let Some(buf) = guard.take() {
+                        spmv_range(row_ptr, col_idx, values, x, buf, start);
+                    }
                 }
             });
+            if spawned.is_err() {
+                if let Ok(mut guard) = slot.lock() {
+                    if let Some(buf) = guard.take() {
+                        spmv_range(row_ptr, col_idx, values, x, buf, start);
+                    }
+                }
+            }
         }
     });
 }
