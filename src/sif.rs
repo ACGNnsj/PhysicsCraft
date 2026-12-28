@@ -1060,14 +1060,15 @@ fn validate_elmer_export_constraints(
     }
 
     let mut bnd_nodes: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut bnd_faces: HashMap<u32, Vec<usize>> = HashMap::new();
     for (fi, face) in mesh.boundary_faces.iter().enumerate() {
         let bid = mortar_plan
             .face_boundary_ids
             .get(fi)
             .copied()
             .unwrap_or(face.boundary_id);
-        let entry = bnd_nodes.entry(bid).or_default();
-        entry.extend_from_slice(&face.tri);
+        bnd_nodes.entry(bid).or_default().extend_from_slice(&face.tri);
+        bnd_faces.entry(bid).or_default().push(fi);
     }
     for nodes in bnd_nodes.values_mut() {
         nodes.sort_unstable();
@@ -1197,27 +1198,22 @@ fn validate_elmer_export_constraints(
                     let ast = crate::expr::parse(bc.h.trim())
                         .map_err(|e| format!("边界 {} 对流系数表达式解析失败: {e}", bc.boundary))?;
                     let label = format!("边界 {} 对流系数", bc.boundary);
-                    for (fi, face) in mesh.boundary_faces.iter().enumerate() {
-                        let eff_bid = mortar_plan
-                            .face_boundary_ids
-                            .get(fi)
-                            .copied()
-                            .unwrap_or(face.boundary_id);
-                        if eff_bid != bc.boundary {
-                            continue;
-                        }
-                        let p0 = glam::DVec3::from_array(mesh.nodes[face.tri[0] as usize]);
-                        let p1 = glam::DVec3::from_array(mesh.nodes[face.tri[1] as usize]);
-                        let p2 = glam::DVec3::from_array(mesh.nodes[face.tri[2] as usize]);
-                        let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
-                        if area < 1e-24 || !area.is_finite() {
-                            continue;
-                        }
-                        let centroid = ((p0 + p1 + p2) / 3.0).to_array();
-                        let h = eval_expr_on_node(&ast, params, centroid, &label)?;
-                        if h > 0.0 {
-                            for &node in &face.tri {
-                                constrained[node as usize] = true;
+                    if let Some(face_indices) = bnd_faces.get(&bc.boundary) {
+                        for &fi in face_indices {
+                            let face = &mesh.boundary_faces[fi];
+                            let p0 = glam::DVec3::from_array(mesh.nodes[face.tri[0] as usize]);
+                            let p1 = glam::DVec3::from_array(mesh.nodes[face.tri[1] as usize]);
+                            let p2 = glam::DVec3::from_array(mesh.nodes[face.tri[2] as usize]);
+                            let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+                            if area < 1e-26 || !area.is_finite() {
+                                continue;
+                            }
+                            let centroid = ((p0 + p1 + p2) / 3.0).to_array();
+                            let h = eval_expr_on_node(&ast, params, centroid, &label)?;
+                            if h > 0.0 {
+                                for &node in &face.tri {
+                                    constrained[node as usize] = true;
+                                }
                             }
                         }
                     }
