@@ -829,12 +829,15 @@ fn parse_material_diffusivities(
         .iter()
         .map(|mat| {
             let expr_str = match physics {
-                PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => &mat.k,
+                PhysicsKind::HeatTransfer
+                | PhysicsKind::JouleHeating
+                | PhysicsKind::ConjugateHeatTransfer => &mat.k,
                 PhysicsKind::Electrostatics => &mat.eps_r,
                 PhysicsKind::ElectricCurrents => &mat.sigma,
                 PhysicsKind::SolidMechanics
                 | PhysicsKind::ThermalStress
                 | PhysicsKind::ElectroThermalStress => &mat.youngs_modulus,
+                PhysicsKind::LaminarFlow => &mat.mu,
             };
             expr::parse(expr_str.trim())
                 .map(|ast| (mat.name.clone(), ast))
@@ -873,7 +876,9 @@ fn eval_material_diffusivity_at(
         | PhysicsKind::ElectricCurrents
         | PhysicsKind::SolidMechanics
         | PhysicsKind::ThermalStress
-        | PhysicsKind::ElectroThermalStress => val,
+        | PhysicsKind::ElectroThermalStress
+        | PhysicsKind::LaminarFlow
+        | PhysicsKind::ConjugateHeatTransfer => val,
         PhysicsKind::Electrostatics => EPS0 * val,
     })
 }
@@ -1386,6 +1391,18 @@ fn eval_derived_surface_flux(
             count += 1;
             continue;
         }
+        if case.physics == PhysicsKind::LaminarFlow {
+            if let Some(vel) = case.result.velocity.as_deref() {
+                let u_avg = (DVec3::from_array(vel[face.tri[0] as usize])
+                    + DVec3::from_array(vel[face.tri[1] as usize])
+                    + DVec3::from_array(vel[face.tri[2] as usize]))
+                    / 3.0;
+                flux_sum += u_avg.dot(outward) * area;
+                area_sum += area;
+                count += 1;
+                continue;
+            }
+        }
         let Some((centroid, _vol, grad_u)) = tet_grad_vol_centroid(mesh, values, mesh.tets[ti]) else {
             continue;
         };
@@ -1664,20 +1681,26 @@ fn tet_diffusivity(
 fn derived_quantity_meta(physics: PhysicsKind, needs_flux: bool) -> (&'static str, &'static str) {
     if needs_flux {
         match physics {
-            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => ("热通量模 |q|", "W/m²"),
+            PhysicsKind::HeatTransfer
+            | PhysicsKind::JouleHeating
+            | PhysicsKind::ConjugateHeatTransfer => ("热通量模 |q|", "W/m²"),
             PhysicsKind::Electrostatics => ("电位移模 |D|", "C/m²"),
             PhysicsKind::ElectricCurrents => ("电流密度模 |J|", "A/m²"),
             PhysicsKind::SolidMechanics
             | PhysicsKind::ThermalStress
             | PhysicsKind::ElectroThermalStress => ("位移模长 |u|", "m"),
+            PhysicsKind::LaminarFlow => ("粘性剪应力 |μ∇|u||", "Pa"),
         }
     } else {
         match physics {
-            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => ("温度梯度模 |∇T|", "K/m"),
+            PhysicsKind::HeatTransfer
+            | PhysicsKind::JouleHeating
+            | PhysicsKind::ConjugateHeatTransfer => ("温度梯度模 |∇T|", "K/m"),
             PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => ("电场强度模 |E|", "V/m"),
             PhysicsKind::SolidMechanics
             | PhysicsKind::ThermalStress
             | PhysicsKind::ElectroThermalStress => ("位移梯度模 |∇|u||", "-"),
+            PhysicsKind::LaminarFlow => ("速度梯度模 |∇|u||", "1/s"),
         }
     }
 }
@@ -1798,6 +1821,26 @@ pub fn compute_plot_nodal_values(
             }
             Err("当前工况无 3D 位移矢量场（仅固体力学求解包含）".to_owned())
         }
+        PlotQuantity::VelocityMag => {
+            if let Some(vel) = &case.result.velocity {
+                if vel.len() == mesh.nodes.len() {
+                    let vals = vel
+                        .iter()
+                        .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+                        .collect();
+                    return Ok((vals, "流速模 |u|".to_owned(), "m/s".to_owned()));
+                }
+            }
+            Err("当前工况无速度场（仅层流或共轭传热求解包含）".to_owned())
+        }
+        PlotQuantity::Pressure => {
+            if let Some(pres) = &case.result.pressure {
+                if pres.len() == mesh.nodes.len() {
+                    return Ok((pres.as_ref().clone(), "压力 p".to_owned(), "Pa".to_owned()));
+                }
+            }
+            Err("当前工况无压力场（仅层流或共轭传热求解包含）".to_owned())
+        }
     }
 }
 
@@ -1838,6 +1881,11 @@ pub fn build_vector_arrows(
     if case.physics.is_structural() {
         if let Some(disp) = &case.result.displacement {
             return Ok(build_displacement_arrows(mesh, disp, scale, max_arrows));
+        }
+    }
+    if case.physics.uses_fluid() {
+        if let Some(vel) = &case.result.velocity {
+            return Ok(build_displacement_arrows(mesh, vel, scale, max_arrows));
         }
     }
     check_external_multi_domain_flux(
@@ -2313,6 +2361,14 @@ pub fn compute_nodal_vector_field(
             }
         }
         return Err("固体力学工况缺少 3D 位移矢量场".to_owned());
+    }
+    if case.physics.uses_fluid() {
+        if let Some(vel) = &case.result.velocity {
+            if vel.len() == mesh.nodes.len() {
+                return Ok(vel.as_ref().clone());
+            }
+        }
+        return Err("流体工况缺少 3D 速度矢量场".to_owned());
     }
     let values = &case.result.values;
     if values.len() != mesh.nodes.len() {

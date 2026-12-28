@@ -25,7 +25,7 @@ use crate::external::{
 use crate::fem::{CaseSolution, ConvergencePoint, FieldResult, SolveStats, SolverMsg};
 use crate::geometry::ResolvedFeature;
 use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, MeshData, UniformGrid3D};
-use crate::model::{CurrentBcKind, ElectroBcKind, HeatBcKind, PhysicsKind, Project, SolidBcKind};
+use crate::model::{CurrentBcKind, ElectroBcKind, FluidBcKind, HeatBcKind, PhysicsKind, Project, SolidBcKind};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -120,10 +120,14 @@ pub enum ElmerPhysicsMode {
     ThermalStress,
     /// Coupled electro-thermal stress (`StatCurrentSolve` + `HeatSolve` + `StressSolve`).
     ElectroThermalStress,
+    /// Incompressible steady laminar flow (`FlowSolve` / `FlowSolver`).
+    LaminarFlow,
+    /// Coupled laminar flow + heat transfer (`FlowSolve` + `HeatSolve` with `Convection = Computed`).
+    ConjugateHeatTransfer,
 }
 
 impl ElmerPhysicsMode {
-    pub const ALL: [ElmerPhysicsMode; 8] = [
+    pub const ALL: [ElmerPhysicsMode; 10] = [
         ElmerPhysicsMode::Auto,
         ElmerPhysicsMode::HeatTransfer,
         ElmerPhysicsMode::Electrostatics,
@@ -132,6 +136,8 @@ impl ElmerPhysicsMode {
         ElmerPhysicsMode::SolidMechanics,
         ElmerPhysicsMode::ThermalStress,
         ElmerPhysicsMode::ElectroThermalStress,
+        ElmerPhysicsMode::LaminarFlow,
+        ElmerPhysicsMode::ConjugateHeatTransfer,
     ];
 
     pub fn label(self) -> &'static str {
@@ -144,6 +150,8 @@ impl ElmerPhysicsMode {
             ElmerPhysicsMode::SolidMechanics => "固体力学 (StressSolve)",
             ElmerPhysicsMode::ThermalStress => "热应力耦合 (HeatSolve + StressSolve)",
             ElmerPhysicsMode::ElectroThermalStress => "电热力耦合 (StatCurrent + Heat + Stress)",
+            ElmerPhysicsMode::LaminarFlow => "层流 (FlowSolve)",
+            ElmerPhysicsMode::ConjugateHeatTransfer => "共轭传热 (FlowSolve + HeatSolve)",
         }
     }
 
@@ -157,6 +165,8 @@ impl ElmerPhysicsMode {
                 PhysicsKind::SolidMechanics => ResolvedElmerPhysics::SolidMechanics,
                 PhysicsKind::ThermalStress => ResolvedElmerPhysics::ThermalStress,
                 PhysicsKind::ElectroThermalStress => ResolvedElmerPhysics::ElectroThermalStress,
+                PhysicsKind::LaminarFlow => ResolvedElmerPhysics::LaminarFlow,
+                PhysicsKind::ConjugateHeatTransfer => ResolvedElmerPhysics::ConjugateHeatTransfer,
             },
             ElmerPhysicsMode::HeatTransfer => ResolvedElmerPhysics::HeatTransfer,
             ElmerPhysicsMode::Electrostatics => ResolvedElmerPhysics::Electrostatics,
@@ -165,6 +175,8 @@ impl ElmerPhysicsMode {
             ElmerPhysicsMode::SolidMechanics => ResolvedElmerPhysics::SolidMechanics,
             ElmerPhysicsMode::ThermalStress => ResolvedElmerPhysics::ThermalStress,
             ElmerPhysicsMode::ElectroThermalStress => ResolvedElmerPhysics::ElectroThermalStress,
+            ElmerPhysicsMode::LaminarFlow => ResolvedElmerPhysics::LaminarFlow,
+            ElmerPhysicsMode::ConjugateHeatTransfer => ResolvedElmerPhysics::ConjugateHeatTransfer,
         }
     }
 }
@@ -179,14 +191,24 @@ pub enum ResolvedElmerPhysics {
     SolidMechanics,
     ThermalStress,
     ElectroThermalStress,
+    LaminarFlow,
+    ConjugateHeatTransfer,
 }
 
 impl ResolvedElmerPhysics {
     pub fn uses_heat(self) -> bool {
         matches!(
             self,
-            Self::HeatTransfer | Self::JouleHeating | Self::ThermalStress | Self::ElectroThermalStress
+            Self::HeatTransfer
+                | Self::JouleHeating
+                | Self::ThermalStress
+                | Self::ElectroThermalStress
+                | Self::ConjugateHeatTransfer
         )
+    }
+
+    pub fn uses_fluid(self) -> bool {
+        matches!(self, Self::LaminarFlow | Self::ConjugateHeatTransfer)
     }
 
     pub fn uses_electro(self) -> bool {
@@ -217,9 +239,10 @@ impl ResolvedElmerPhysics {
     /// Primary VTU nodal scalar field name to read back into the 3D viewport.
     pub fn vtu_field_name(self) -> &'static str {
         match self {
-            Self::HeatTransfer | Self::JouleHeating => "temperature",
+            Self::HeatTransfer | Self::JouleHeating | Self::ConjugateHeatTransfer => "temperature",
             Self::Electrostatics | Self::ElectricCurrents => "potential",
             Self::SolidMechanics | Self::ThermalStress | Self::ElectroThermalStress => "displacement",
+            Self::LaminarFlow => "velocity",
         }
     }
 
@@ -232,6 +255,8 @@ impl ResolvedElmerPhysics {
             Self::SolidMechanics => PhysicsKind::SolidMechanics,
             Self::ThermalStress => PhysicsKind::ThermalStress,
             Self::ElectroThermalStress => PhysicsKind::ElectroThermalStress,
+            Self::LaminarFlow => PhysicsKind::LaminarFlow,
+            Self::ConjugateHeatTransfer => PhysicsKind::ConjugateHeatTransfer,
         }
     }
 
@@ -244,6 +269,8 @@ impl ResolvedElmerPhysics {
             Self::SolidMechanics => "固体力学",
             Self::ThermalStress => "热应力耦合",
             Self::ElectroThermalStress => "电热力耦合",
+            Self::LaminarFlow => "层流",
+            Self::ConjugateHeatTransfer => "共轭传热",
         }
     }
 }
@@ -308,16 +335,24 @@ impl ElmerExportOptions {
         project_kind: PhysicsKind,
         study_kind: crate::model::StudyKind,
     ) -> Result<ResolvedElmerPhysics, String> {
-        if study_kind == crate::model::StudyKind::Eigenfrequency {
+        if matches!(
+            study_kind,
+            crate::model::StudyKind::Eigenfrequency | crate::model::StudyKind::FrequencyDomain
+        ) {
+            let kind_name = if study_kind == crate::model::StudyKind::Eigenfrequency {
+                "特征频率模态分析"
+            } else {
+                "频域谐响应分析"
+            };
             let raw = self.mode.resolve(project_kind);
             if !raw.uses_solid() {
                 return Err(format!(
-                    "特征频率模态分析仅支持包含固体力学的物理场（当前为{}）",
+                    "{kind_name}仅支持包含固体力学的物理场（当前为{}）",
                     raw.short_label()
                 ));
             }
             if matches!(self.time, ElmerTimeMode::Transient { .. }) {
-                return Err("特征频率模态分析不支持瞬态时间步，请切换为稳态模式导出".to_owned());
+                return Err(format!("{kind_name}不支持瞬态时间步，请切换为稳态模式导出"));
             }
             return Ok(ResolvedElmerPhysics::SolidMechanics);
         }
@@ -697,9 +732,17 @@ fn plan_elmer_mortar(
         .iter()
         .map(|bc| bc.boundary)
         .collect();
+    let fluid_bnds: std::collections::HashSet<u32> = project
+        .physics
+        .fluid
+        .boundaries
+        .iter()
+        .map(|bc| bc.boundary)
+        .collect();
     let active_fields_count = usize::from(resolved.uses_heat())
         + usize::from(resolved.uses_current())
-        + usize::from(resolved.uses_solid());
+        + usize::from(resolved.uses_solid())
+        + usize::from(resolved.uses_fluid());
     if active_fields_count >= 2 {
         for pair in &active {
             for &bid in pair
@@ -717,6 +760,9 @@ fn plan_elmer_mortar(
                 }
                 if resolved.uses_solid() {
                     if solid_bnds.contains(&bid) { present.push("结构"); } else { absent.push("结构"); }
+                }
+                if resolved.uses_fluid() {
+                    if fluid_bnds.contains(&bid) { present.push("流体"); } else { absent.push("流体"); }
                 }
                 if !present.is_empty() && !absent.is_empty() {
                     return Err(format!(
@@ -742,6 +788,9 @@ fn plan_elmer_mortar(
     }
     if resolved.uses_solid() {
         explicit_bnds.extend(&solid_bnds);
+    }
+    if resolved.uses_fluid() {
+        explicit_bnds.extend(&fluid_bnds);
     }
     let normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
     let tol = mesh.contact_tol;
@@ -1600,6 +1649,15 @@ fn emit_sif_materials(
             let sigma = eval_material_prop(name, "电导率 σ", &mat.sigma, params)?;
             s.push_str(&format!("  Electric Conductivity = Real {}\n", fmt_sif(sigma)));
         }
+        if resolved.uses_fluid() {
+            let mu = eval_material_prop(name, "动力粘度 μ", &mat.mu, params)?;
+            s.push_str(&format!("  Viscosity = Real {}\n", fmt_sif(mu)));
+            if !resolved.uses_heat() {
+                let rho = eval_material_prop(name, "密度 ρ", &mat.rho, params)?;
+                mat_rho.insert(mid, rho);
+                s.push_str(&format!("  Density = Real {}\n", fmt_sif(rho)));
+            }
+        }
         if resolved.uses_solid() {
             let e_val = eval_material_prop(name, "杨氏模量 E", &mat.youngs_modulus, params)?;
             let nu_ast = crate::expr::parse(&mat.poisson_ratio)
@@ -1638,6 +1696,25 @@ fn emit_sif_materials(
                     None,
                     "无应力参考温度 T_ref",
                 )?);
+            }
+            if project.study.kind == crate::model::StudyKind::FrequencyDomain {
+                let alpha_d = crate::expr::eval(&project.study.damping_alpha, params)
+                    .map_err(|e| format!("Rayleigh 阻尼 α '{}': {e}", project.study.damping_alpha))?;
+                let beta_d = crate::expr::eval(&project.study.damping_beta, params)
+                    .map_err(|e| format!("Rayleigh 阻尼 β '{}': {e}", project.study.damping_beta))?;
+                if !alpha_d.is_finite() || alpha_d < 0.0 {
+                    return Err(format!("Rayleigh 阻尼 α 必须为非负有限数值（当前 {alpha_d}）"));
+                }
+                if !beta_d.is_finite() || beta_d < 0.0 {
+                    return Err(format!("Rayleigh 阻尼 β 必须为非负有限数值（当前 {beta_d}）"));
+                }
+                if alpha_d > 0.0 || beta_d > 0.0 {
+                    s.push_str(&format!(
+                        "  Rayleigh Damping = Logical True\n  Rayleigh Damping Alpha = Real {}\n  Rayleigh Damping Beta = Real {}\n",
+                        fmt_sif(alpha_d),
+                        fmt_sif(beta_d)
+                    ));
+                }
             }
         }
         s.push_str("End\n\n");
@@ -1726,6 +1803,23 @@ fn emit_sif_body_forces(
                 None => {}
             }
         }
+        if resolved.uses_fluid() {
+            let raw = project.domain_condition_expr(PhysicsKind::LaminarFlow, d - 1);
+            let parts = crate::fem::split_vec3_expr(raw, &format!("域 {d} 流体体积力"))?;
+            for (axis, part) in parts.iter().enumerate() {
+                let kw = format!("Flow BodyForce {}", axis + 1);
+                let clause = format_scalar_sif_clause(
+                    &kw,
+                    part,
+                    params,
+                    Some(rho),
+                    &format!("域 {d} 流体体积力分量 {}", axis + 1),
+                )?;
+                if clause != format!("  {kw} = Real 0.0\n") {
+                    bf.push_str(&clause);
+                }
+            }
+        }
         if resolved.uses_solid() {
             let raw = project.domain_condition_expr(PhysicsKind::SolidMechanics, d - 1);
             let parts = crate::fem::split_vec3_expr(raw, &format!("域 {d} 体积力"))?;
@@ -1757,7 +1851,9 @@ fn emit_sif_solvers(
     has_mortar: bool,
 ) -> Result<(), String> {
     let result_solver_id = match resolved {
-        ResolvedElmerPhysics::JouleHeating | ResolvedElmerPhysics::ThermalStress => 3,
+        ResolvedElmerPhysics::JouleHeating
+        | ResolvedElmerPhysics::ThermalStress
+        | ResolvedElmerPhysics::ConjugateHeatTransfer => 3,
         ResolvedElmerPhysics::ElectroThermalStress => 4,
         _ => 2,
     };
@@ -1791,9 +1887,26 @@ fn emit_sif_solvers(
             let sigma = (2.0 * std::f64::consts::PI * shift_hz).powi(2);
             stress_extra.push_str(&format!("  Eigen System Shift = Real {}\n", fmt_sif(sigma)));
         }
+    } else if project.study.kind == crate::model::StudyKind::FrequencyDomain && resolved.uses_solid() {
+        if project.study.freq_steps > 1 {
+            return Err(format!(
+                "Elmer 外部导出当前仅支持单频点谐响应（当前设置了 {} 个频点）；请将频点数设为 1 或改用内置频域求解器执行扫频。",
+                project.study.freq_steps
+            ));
+        }
+        let f_hz = crate::expr::eval(&project.study.freq_start_hz, params)
+            .map_err(|e| format!("频域起始频率 '{}': {e}", project.study.freq_start_hz))?;
+        if !(f_hz > 0.0 && f_hz.is_finite()) {
+            return Err(format!("频域起始频率必须为正有限数值（当前 {f_hz}）"));
+        }
+        stress_extra.push_str(&format!(
+            "  Harmonic Analysis = Logical True\n  Frequency = Real {}\n",
+            fmt_sif(f_hz)
+        ));
     } else if matches!(time, ElmerTimeMode::Transient { .. }) && resolved.uses_solid() {
         stress_extra.push_str("  Quasi Stationary = Logical True\n");
     }
+    let flow_extra = "  Stabilize = Logical True\n  Nonlinear System Max Iterations = Integer 25\n  Nonlinear System Convergence Tolerance = Real 1.0e-5\n";
     let se = stress_extra.as_str();
     let specs: Vec<(u32, &str, &str, &str, &str, u8, &str)> = match resolved {
         ResolvedElmerPhysics::HeatTransfer => vec![(1, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, "")],
@@ -1812,6 +1925,13 @@ fn emit_sif_solvers(
             (1, "Static Current", "StatCurrentSolve", "StatCurrentSolver", "Potential", 1, ec_extra),
             (2, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, ""),
             (3, "Linear elasticity", "StressSolve", "StressSolver", "-dofs 3 Displacement", 3, se),
+        ],
+        ResolvedElmerPhysics::LaminarFlow => vec![
+            (1, "Navier-Stokes", "FlowSolve", "FlowSolver", "Flow Solution[Velocity:3 Pressure:1]", 4, flow_extra),
+        ],
+        ResolvedElmerPhysics::ConjugateHeatTransfer => vec![
+            (1, "Navier-Stokes", "FlowSolve", "FlowSolver", "Flow Solution[Velocity:3 Pressure:1]", 4, flow_extra),
+            (2, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, ""),
         ],
     };
     for (id, eq, module, proc_name, var, dofs, extra) in specs {
@@ -1950,6 +2070,58 @@ fn format_solid_bc_clauses(
     Ok((clauses, has_constraint))
 }
 
+fn format_fluid_bc_clauses(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    face_normals: &[Option<glam::DVec3>],
+    boundary_id: u32,
+) -> Result<String, String> {
+    let mut clauses = String::new();
+    for bc in &project.physics.fluid.boundaries {
+        if bc.boundary != boundary_id {
+            continue;
+        }
+        match bc.kind {
+            FluidBcKind::Wall => {
+                clauses.push_str("  Noslip wall BC = Logical True\n");
+            }
+            FluidBcKind::Inlet => {
+                for axis in 0..3 {
+                    let kw = format!("Velocity {}", axis + 1);
+                    clauses.push_str(&format_scalar_sif_clause(
+                        &kw,
+                        &bc.velocity[axis],
+                        params,
+                        None,
+                        &format!("边界 {boundary_id} 入口速度分量 {}", axis + 1),
+                    )?);
+                }
+            }
+            FluidBcKind::Outlet => {
+                clauses.push_str(&format_scalar_sif_clause(
+                    "Pressure",
+                    &bc.pressure,
+                    params,
+                    None,
+                    &format!("边界 {boundary_id} 出口压力"),
+                )?);
+            }
+            FluidBcKind::Symmetry => {
+                if let Some(axis) = boundary_axis_aligned_normal(mesh, face_normals, boundary_id) {
+                    clauses.push_str(&format!("  Velocity {} = Real 0.0\n", axis + 1));
+                } else {
+                    clauses.push_str("  Normal-Tangential Velocity = Logical True\n  Velocity 1 = Real 0.0\n");
+                }
+            }
+        }
+    }
+    if clauses.is_empty() {
+        clauses.push_str("  Noslip wall BC = Logical True\n");
+    }
+    Ok(clauses)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_sif_boundaries_and_mortar(
     s: &mut String,
@@ -1964,7 +2136,7 @@ fn emit_sif_boundaries_and_mortar(
         mortar_plan.face_boundary_ids.iter().copied().collect();
     let mut has_electro_dirichlet = false;
     let mut bc_no = 1u32;
-    let face_normals = if resolved.uses_solid() {
+    let face_normals = if resolved.uses_solid() || resolved.uses_fluid() {
         boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces)
     } else {
         Vec::new()
@@ -1991,6 +2163,9 @@ fn emit_sif_boundaries_and_mortar(
         if resolved.uses_solid() {
             let (s_clauses, _) = format_solid_bc_clauses(project, params, mesh, &face_normals, b.id)?;
             clauses.push_str(&s_clauses);
+        }
+        if resolved.uses_fluid() {
+            clauses.push_str(&format_fluid_bc_clauses(project, params, mesh, &face_normals, b.id)?);
         }
         s.push_str(&format!(
             "Boundary Condition {bc_no}\n  Name = \"{}\"\n  Target Boundaries(1) = {}\n{clauses}End\n\n",
@@ -2028,6 +2203,9 @@ fn build_sif_with_plan(
     options: &ElmerExportOptions,
     resolved: ResolvedElmerPhysics,
 ) -> Result<String, String> {
+    if project.mesh.element_order == crate::model::ElementOrder::QuadraticP2 && resolved.uses_solid() {
+        return Err("Elmer 外部导出当前仅支持一阶 P1 四面体（504 单元）；请先将网格单元阶次切换为「一阶 P1」或改用内置求解器计算二阶 P2。".to_owned());
+    }
     let (init_temp_clause, init_pot_clause) =
         build_sif_initial_clauses(project, params, options, resolved)?;
 
@@ -2057,6 +2235,8 @@ fn build_sif_with_plan(
         ResolvedElmerPhysics::SolidMechanics => "Equation 1\n  Name = \"Linear Elasticity\"\n  Active Solvers(1) = 1\nEnd\n\n",
         ResolvedElmerPhysics::ThermalStress => "Equation 1\n  Name = \"Thermal Stress\"\n  Active Solvers(2) = 1 2\nEnd\n\n",
         ResolvedElmerPhysics::ElectroThermalStress => "Equation 1\n  Name = \"Electro-Thermal Stress\"\n  Active Solvers(3) = 1 2 3\nEnd\n\n",
+        ResolvedElmerPhysics::LaminarFlow => "Equation 1\n  Name = \"Navier-Stokes\"\n  Active Solvers(1) = 1\nEnd\n\n",
+        ResolvedElmerPhysics::ConjugateHeatTransfer => "Equation 1\n  Name = \"Conjugate Heat Transfer\"\n  Active Solvers(2) = 1 2\n  Convection = Computed\nEnd\n\n",
     };
     s.push_str(eq_block);
 
@@ -2288,6 +2468,28 @@ fn load_elmer_vtu_result(
         }
         return Ok(r);
     }
+    if resolved.uses_fluid() {
+        let vel = read_vtu_vector3(vtu, "velocity", expected_nodes).ok();
+        let pres = read_vtu_scalar(vtu, "pressure", expected_nodes).ok();
+        let primary = if resolved == ResolvedElmerPhysics::ConjugateHeatTransfer {
+            read_vtu_scalar(vtu, "temperature", expected_nodes)?
+        } else {
+            let v = vel
+                .as_ref()
+                .ok_or_else(|| "Elmer VTU 结果缺少 velocity 矢量场".to_owned())?;
+            v.iter()
+                .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+                .collect()
+        };
+        let mut r = FieldResult::from_values(primary, display_physics)?;
+        if let Some(v) = vel {
+            r.velocity = Some(Arc::new(v));
+        }
+        if let Some(p_vec) = pres {
+            r.pressure = Some(Arc::new(p_vec));
+        }
+        return Ok(r);
+    }
     let values = read_vtu_scalar(vtu, vtu_field, expected_nodes)?;
     FieldResult::from_values(values, display_physics)
 }
@@ -2305,9 +2507,12 @@ pub fn spawn_elmer_solver(
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
     const ELMER_MAX_ITER: u32 = 1000;
-    if study_kind == crate::model::StudyKind::Eigenfrequency {
+    if matches!(
+        study_kind,
+        crate::model::StudyKind::Eigenfrequency | crate::model::StudyKind::FrequencyDomain
+    ) {
         return Err(
-            "Elmer 一键运行暂不支持多阶特征频率 VTU 模态自动回读；请使用「导出 Elmer」生成 case.sif，或使用内置求解器直接计算特征频率。"
+            "Elmer 一键运行暂不支持多阶特征频率/多频点谐响应 VTU 自动回读；请使用「导出 Elmer」生成 case.sif，或使用内置求解器直接计算。"
                 .to_owned(),
         );
     }
@@ -3732,5 +3937,70 @@ End
         p.materials[mesh.domains[0].material].thermal_expansion = "1e-5*(1 + x)".into();
         let deck_spatial_cte = build_sif(&p, &params_with_x, mesh.as_ref()).unwrap();
         assert!(deck_spatial_cte.contains("Heat Expansion Coefficient = Variable Coordinate"));
+    }
+
+    #[test]
+    fn elmer_export_laminar_flow_conjugate_heat_and_frequency_domain() {
+        use crate::model::{FluidBc, FluidBcKind, HeatBc, HeatBcKind, SolidBc, SolidBcKind, StudyKind};
+
+        let mut p = Project::demo();
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let bx0 = mesh.boundaries.iter().find(|b| b.name.contains("-X")).unwrap().id;
+        let bx1 = mesh.boundaries.iter().find(|b| b.name.contains("+X")).unwrap().id;
+
+        // 1. LaminarFlow SIF
+        p.physics.kind = PhysicsKind::LaminarFlow;
+        p.study.kind = StudyKind::Stationary;
+        p.physics.fluid.boundaries = vec![
+            FluidBc { id: 1, boundary: bx0, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.05".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 2, boundary: bx1, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+        ];
+        let deck_flow = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(deck_flow.contains("Procedure = \"FlowSolve\" \"FlowSolver\""));
+        assert!(deck_flow.contains("Viscosity = Real "));
+        assert!(deck_flow.contains("Velocity 1 = Real 0.05"));
+        assert!(deck_flow.contains("Pressure = Real 0"));
+        assert!(deck_flow.contains("Noslip wall BC = Logical True"));
+
+        // 2. ConjugateHeatTransfer SIF
+        p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
+        p.physics.heat.boundaries = vec![
+            HeatBc { id: 1, boundary: bx0, selection: None, kind: HeatBcKind::Temperature, value: "350".into(), h: "10".into(), t_inf: "293.15".into() },
+        ];
+        let deck_cht = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(deck_cht.contains("Active Solvers(2) = 1 2"));
+        assert!(deck_cht.contains("Procedure = \"FlowSolve\" \"FlowSolver\""));
+        assert!(deck_cht.contains("Procedure = \"HeatSolve\" \"HeatSolver\""));
+        assert!(deck_cht.contains("Convection = Computed"));
+
+        // 3. FrequencyDomain SIF (single-frequency supported; multi-frequency rejected; negative damping rejected)
+        p.physics.kind = PhysicsKind::SolidMechanics;
+        p.study.kind = StudyKind::FrequencyDomain;
+        p.study.freq_start_hz = "120".into();
+        p.study.freq_end_hz = "500".into();
+        p.study.freq_steps = 5;
+        p.study.damping_alpha = "0.5".into();
+        p.study.damping_beta = "1e-5".into();
+        p.physics.solid.boundaries = vec![
+            SolidBc { id: 1, boundary: bx0, selection: None, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
+            SolidBc { id: 2, boundary: bx1, selection: None, kind: SolidBcKind::BoundaryLoad, values: ["1e5".into(), "0".into(), "0".into()], mask: [true; 3] },
+        ];
+        assert!(build_sif(&p, &params, mesh.as_ref()).is_err(), "multi-point freq sweep should error on Elmer export");
+        p.study.freq_steps = 1;
+        let deck_freq = build_sif(&p, &params, mesh.as_ref()).unwrap();
+        assert!(deck_freq.contains("Harmonic Analysis = Logical True"));
+        assert!(deck_freq.contains("Frequency = Real 120"));
+        assert!(deck_freq.contains("Rayleigh Damping = Logical True"));
+        assert!(deck_freq.contains("Rayleigh Damping Alpha = Real 0.5"));
+        assert!(deck_freq.contains("Rayleigh Damping Beta = Real 1.0000000000e-5"));
+
+        p.study.damping_alpha = "-0.1".into();
+        assert!(build_sif(&p, &params, mesh.as_ref()).is_err(), "negative damping should error");
+        p.study.damping_alpha = "0.5".into();
+
+        // 4. QuadraticP2 solid export rejected
+        p.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        assert!(build_sif(&p, &params, mesh.as_ref()).is_err(), "QuadraticP2 should error on Elmer export");
     }
 }

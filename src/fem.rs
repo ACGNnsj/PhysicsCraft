@@ -16,6 +16,11 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::Instant;
 
+mod fluid;
+mod freq;
+mod p2;
+
+
 pub const CANCELLED_MSG: &str = "已取消求解";
 
 #[derive(Clone, Debug)]
@@ -31,6 +36,14 @@ pub struct FieldResult {
     pub temperature: Option<Arc<Vec<f64>>>,
     /// Modal eigenfrequency f [Hz] when produced by an Eigenfrequency study.
     pub eigenfrequency_hz: Option<f64>,
+    /// Nodal 3D velocity vector [u, v, w] [m/s] in LaminarFlow / ConjugateHeatTransfer modes.
+    pub velocity: Option<Arc<Vec<[f64; 3]>>>,
+    /// Nodal pressure p [Pa] in LaminarFlow / ConjugateHeatTransfer modes.
+    pub pressure: Option<Arc<Vec<f64>>>,
+    /// Imaginary part of nodal complex harmonic displacement [m] in FrequencyDomain studies.
+    pub displacement_imag: Option<Arc<Vec<[f64; 3]>>>,
+    /// Driving frequency f [Hz] in FrequencyDomain studies.
+    pub frequency_hz: Option<f64>,
     pub field: String,
     pub field_name: String,
     pub unit: String,
@@ -70,6 +83,10 @@ impl FieldResult {
             von_mises: None,
             temperature: None,
             eigenfrequency_hz: None,
+            velocity: None,
+            pressure: None,
+            displacement_imag: None,
+            frequency_hz: None,
             field: physics.field_symbol().to_owned(),
             field_name: physics.field_name().to_owned(),
             unit: physics.unit().to_owned(),
@@ -202,13 +219,49 @@ impl Csr {
     }
 
     fn matvec(&self, x: &[f64], y: &mut [f64]) {
-        for i in 0..self.n {
-            let mut sum = 0.0;
-            for k in self.row_ptr[i]..self.row_ptr[i + 1] {
-                sum += self.values[k] * x[self.col_idx[k] as usize];
+        // Only parallelize very large matrices so per-call thread overhead is amortized.
+        let n_threads = if self.values.len() >= 1_000_000 {
+            std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+                .min(8)
+                .min((self.n / 2048).max(1))
+        } else {
+            1
+        };
+        self.matvec_with_threads(x, y, n_threads);
+    }
+
+    fn matvec_with_threads(&self, x: &[f64], y: &mut [f64], n_threads: usize) {
+        if n_threads <= 1 {
+            for i in 0..self.n {
+                let mut sum = 0.0;
+                for k in self.row_ptr[i]..self.row_ptr[i + 1] {
+                    sum += self.values[k] * x[self.col_idx[k] as usize];
+                }
+                y[i] = sum;
             }
-            y[i] = sum;
+            return;
         }
+        let chunk = self.n.div_ceil(n_threads);
+        let row_ptr = &self.row_ptr;
+        let col_idx = &self.col_idx;
+        let values = &self.values;
+        std::thread::scope(|s| {
+            for (t, y_chunk) in y[..self.n].chunks_mut(chunk).enumerate() {
+                let row_start = t * chunk;
+                s.spawn(move || {
+                    for (local_i, yi) in y_chunk.iter_mut().enumerate() {
+                        let i = row_start + local_i;
+                        let mut sum = 0.0;
+                        for k in row_ptr[i]..row_ptr[i + 1] {
+                            sum += values[k] * x[col_idx[k] as usize];
+                        }
+                        *yi = sum;
+                    }
+                });
+            }
+        });
     }
 
     fn diag_values(&self) -> Vec<f64> {
@@ -615,12 +668,15 @@ fn parse_domain_sources_and_materials(
             .get(mi)
             .ok_or_else(|| format!("域 {} 引用了不存在的材料", feat.index + 1))?;
         let (text, what) = match kind {
-            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => (&mat.k, "导热系数 k"),
+            PhysicsKind::HeatTransfer
+            | PhysicsKind::JouleHeating
+            | PhysicsKind::ConjugateHeatTransfer => (&mat.k, "导热系数 k"),
             PhysicsKind::Electrostatics => (&mat.eps_r, "相对介电常数 εr"),
             PhysicsKind::ElectricCurrents => (&mat.sigma, "电导率 σ"),
             PhysicsKind::SolidMechanics
             | PhysicsKind::ThermalStress
             | PhysicsKind::ElectroThermalStress => (&mat.youngs_modulus, "杨氏模量 E"),
+            PhysicsKind::LaminarFlow => (&mat.mu, "动力粘度 μ"),
         };
         let ast = parse_ctx(text, &format!("材料 '{}' 的{what}", mat.name))?;
         mat_asts.insert(mi, ast);
@@ -630,7 +686,9 @@ fn parse_domain_sources_and_materials(
 
 fn parse_physics_bcs(project: &Project, kind: PhysicsKind) -> Result<ParsedPhysicsBcs, String> {
     match kind {
-        PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => {
+        PhysicsKind::HeatTransfer
+        | PhysicsKind::JouleHeating
+        | PhysicsKind::ConjugateHeatTransfer => {
             let mut bcs = Vec::new();
             for bc in &project.physics.heat.boundaries {
                 let ctx = format!("热边界条件 #{} (边界 {})", bc.id, bc.boundary);
@@ -691,6 +749,7 @@ fn parse_physics_bcs(project: &Project, kind: PhysicsKind) -> Result<ParsedPhysi
         PhysicsKind::SolidMechanics
         | PhysicsKind::ThermalStress
         | PhysicsKind::ElectroThermalStress => Err("结构力学请使用矢量弹性求解器".to_owned()),
+        PhysicsKind::LaminarFlow => Err("层流请使用流体求解器".to_owned()),
     }
 }
 
@@ -955,7 +1014,9 @@ fn assemble_boundary_terms(
 
 fn collect_explicit_bc_boundaries(project: &Project, kind: PhysicsKind) -> std::collections::HashSet<u32> {
     match kind {
-        PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => {
+        PhysicsKind::HeatTransfer
+        | PhysicsKind::JouleHeating
+        | PhysicsKind::ConjugateHeatTransfer => {
             project.physics.heat.boundaries.iter().map(|bc| bc.boundary).collect()
         }
         PhysicsKind::Electrostatics => {
@@ -968,6 +1029,9 @@ fn collect_explicit_bc_boundaries(project: &Project, kind: PhysicsKind) -> std::
         | PhysicsKind::ThermalStress
         | PhysicsKind::ElectroThermalStress => {
             project.physics.solid.boundaries.iter().map(|bc| bc.boundary).collect()
+        }
+        PhysicsKind::LaminarFlow => {
+            project.physics.fluid.boundaries.iter().map(|bc| bc.boundary).collect()
         }
     }
 }
@@ -1065,7 +1129,9 @@ fn solve_single_steady(
     let mut sys = assemble_scalar_system(project, params, mesh, features, kind, extra_tet_source, cancel)?;
     let dirichlet_nodes = sys.is_dirichlet.iter().filter(|b| **b).count();
     match kind {
-        PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating => {
+        PhysicsKind::HeatTransfer
+        | PhysicsKind::JouleHeating
+        | PhysicsKind::ConjugateHeatTransfer => {
             let constrained: Vec<bool> = sys
                 .is_dirichlet
                 .iter()
@@ -1102,6 +1168,9 @@ fn solve_single_steady(
         | PhysicsKind::ThermalStress
         | PhysicsKind::ElectroThermalStress => {
             return Err("结构力学请通过 solve_case 入口调用矢量弹性求解器".to_owned());
+        }
+        PhysicsKind::LaminarFlow => {
+            return Err("层流请通过 solve_case 入口调用流体求解器".to_owned());
         }
     }
 
@@ -1145,6 +1214,12 @@ pub fn solve_case(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    if project.physics.kind == PhysicsKind::LaminarFlow {
+        return fluid::solve_laminar_flow_steady(project, params, mesh, features, cancel, progress);
+    }
+    if project.physics.kind == PhysicsKind::ConjugateHeatTransfer {
+        return fluid::solve_conjugate_heat_steady(project, params, mesh, features, cancel, progress);
+    }
     if project.physics.kind == PhysicsKind::SolidMechanics {
         return solve_solid_steady(project, params, mesh, features, None, None, cancel, progress);
     }
@@ -1213,8 +1288,8 @@ fn parse_transient_config(
     mesh: &MeshData,
 ) -> Result<TransientConfig, String> {
     let kind = project.physics.kind;
-    if !kind.uses_heat() {
-        return Err("瞬态求解仅支持含传热的物理场（固体传热、焦耳热、热应力、焦耳热应力）。".to_owned());
+    if !kind.uses_heat() || kind == PhysicsKind::ConjugateHeatTransfer {
+        return Err("瞬态求解仅支持固体传热、焦耳热、热应力与电热力耦合（共轭传热暂仅支持稳态）。".to_owned());
     }
     let dt = expr::eval(&project.study.time_step, params)
         .map_err(|e| format!("时间步长 '{}': {e}", project.study.time_step))?;
@@ -1848,11 +1923,42 @@ pub fn run_study(project: Project, tx: Sender<SolverMsg>, cancel: Arc<AtomicBool
         }
         return;
     }
+    if project.study.kind == crate::model::StudyKind::FrequencyDomain {
+        let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "频域扫频网格", &tx) else {
+            return;
+        };
+        match freq::solve_frequency_domain_cases(&project, &params, &mesh, &features, &cancel, |idx, total, sol| {
+            let f_hz = sol.result.frequency_hz.unwrap_or(0.0);
+            let _ = tx.send(SolverMsg::Log(format!(
+                "频点 {}/{}：f = {:.3} Hz，最大幅值 {:.3e} m（{}，{} 次迭代）",
+                idx + 1,
+                total,
+                f_hz,
+                sol.result.max,
+                if sol.stats.converged { "已收敛" } else { "未完全收敛" },
+                sol.stats.iterations
+            )));
+            let _ = tx.send(SolverMsg::CaseDone { index: idx, solution: sol });
+        }) {
+            Ok(solved) => {
+                let _ = tx.send(SolverMsg::Finished { cases: solved.len() });
+            }
+            Err(e) if e == CANCELLED_MSG => {
+                let _ = tx.send(SolverMsg::Cancelled);
+            }
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+            }
+        }
+        return;
+    }
     match project.study.kind {
         crate::model::StudyKind::Stationary => {
             cases.push((None, params.clone(), "稳态".to_owned()));
         }
-        crate::model::StudyKind::Transient | crate::model::StudyKind::Eigenfrequency => unreachable!(),
+        crate::model::StudyKind::Transient
+        | crate::model::StudyKind::Eigenfrequency
+        | crate::model::StudyKind::FrequencyDomain => unreachable!(),
         crate::model::StudyKind::Parametric => {
             let pname = project.study.sweep_parameter.trim().to_owned();
             if pname.is_empty() {
@@ -2013,6 +2119,36 @@ pub(crate) fn lame_elasticity_matrix(e: f64, nu: f64) -> Result<[[f64; 6]; 6], S
     d[4][4] = mu;
     d[5][5] = mu;
     Ok(d)
+}
+
+fn tet_shape_grads(pts: [DVec3; 4]) -> Option<(f64, [DVec3; 4])> {
+    let e1 = pts[1] - pts[0];
+    let e2 = pts[2] - pts[0];
+    let e3 = pts[3] - pts[0];
+    let det = glam::DMat3::from_cols(e1, e2, e3).determinant();
+    let vol = det.abs() / 6.0;
+    if !(vol > 1e-24 && vol.is_finite()) {
+        return None;
+    }
+    let inv_t = glam::DMat3::from_cols(e1, e2, e3).inverse().transpose();
+    let g1 = inv_t.x_axis;
+    let g2 = inv_t.y_axis;
+    let g3 = inv_t.z_axis;
+    let g0 = -(g1 + g2 + g3);
+    Some((vol, [g0, g1, g2, g3]))
+}
+
+fn dominant_axis_index(n: DVec3) -> usize {
+    let ax = n.x.abs();
+    let ay = n.y.abs();
+    let az = n.z.abs();
+    if ax >= ay && ax >= az {
+        0
+    } else if ay >= az {
+        1
+    } else {
+        2
+    }
 }
 
 fn tet_b_matrix(grads: &[DVec3; 4]) -> [[f64; 12]; 6] {
@@ -2813,6 +2949,18 @@ fn solve_solid_steady(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    if p2::uses_p2(project) {
+        return p2::solve_solid_p2_steady(
+            project,
+            params,
+            mesh,
+            features,
+            temperature,
+            potential,
+            cancel,
+            progress,
+        );
+    }
     let start = Instant::now();
     let n = mesh.nodes.len();
     let tol = expr::eval(&project.study.tolerance, params)
@@ -3246,18 +3394,34 @@ pub fn solve_eigenfrequency_cases(
     let max_iter = project.study.max_iterations.clamp(50, 50_000);
     let mat_exprs = parse_solid_materials(project)?;
 
-    let sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, None, cancel)?;
-    if sigma == 0.0 {
-        validate_solid_rigid_body_constraints(
-            mesh,
-            &sys.coupled_edges,
-            &sys.is_dirichlet,
-            &sys.oblique_rollers,
-        )
-        .map_err(|e| format!("{e}（也可设置正移频 f₀ > 0 进行自由模态分析）"))?;
-    }
+    let use_p2 = p2::uses_p2(project);
+    let (p2_mesh_opt, sys, mass_triplets) = if use_p2 {
+        let (p2_mesh, p2_sys) = p2::assemble_solid_p2_system(
+            project, params, mesh, features, &mat_exprs, None, None, cancel,
+        )?;
+        if sigma == 0.0 {
+            p2::validate_p2_rigid_body_constraints(mesh, &p2_sys)
+                .map_err(|e| format!("{e}（也可设置正移频 f₀ > 0 进行自由模态分析）"))?;
+        }
+        let p2_mass = p2::assemble_solid_p2_mass_triplets(project, params, mesh, features, &p2_mesh, cancel)?;
+        (Some(p2_mesh), p2_sys, p2_mass)
+    } else {
+        let p1_sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, None, cancel)?;
+        if sigma == 0.0 {
+            validate_solid_rigid_body_constraints(
+                mesh,
+                &p1_sys.coupled_edges,
+                &p1_sys.is_dirichlet,
+                &p1_sys.oblique_rollers,
+            )
+            .map_err(|e| format!("{e}（也可设置正移频 f₀ > 0 进行自由模态分析）"))?;
+        }
+        let p1_mass = assemble_solid_mass_triplets(project, params, mesh, features)?;
+        (None, p1_sys, p1_mass)
+    };
 
-    let dof = 3 * n;
+    let n_total_nodes = p2_mesh_opt.as_ref().map(|m| m.nodes.len()).unwrap_or(n);
+    let dof = 3 * n_total_nodes;
     let free_dofs = sys.is_dirichlet.iter().filter(|&&d| !d).count();
     if free_dofs == 0 {
         return Err("所有位移自由度均已被约束，无法求解特征频率".to_owned());
@@ -3270,7 +3434,6 @@ pub fn solve_eigenfrequency_cases(
     };
     let dir_zero = vec![0.0f64; dof];
 
-    let mass_triplets = assemble_solid_mass_triplets(project, params, mesh, features)?;
     let m_mat = Csr::from_triplets(dof, mass_triplets.clone())?;
 
     let mut k_mat = Csr::from_triplets(dof, sys.triplets.clone())?;
@@ -3279,7 +3442,7 @@ pub fn solve_eigenfrequency_cases(
     k_mat.apply_dirichlet(&sys.is_dirichlet, &dir_zero, &mut dummy_rhs);
 
     let inv_blocks = if sigma == 0.0 {
-        Some(extract_block3_inv(&k_mat, n))
+        Some(extract_block3_inv(&k_mat, n_total_nodes))
     } else {
         None
     };
@@ -3461,7 +3624,12 @@ pub fn solve_eigenfrequency_cases(
             mag.push((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
             disp.push(u);
         }
-        let vm = compute_solid_von_mises(mesh, &disp, &mat_exprs, None, features, params)?;
+        let vm = if let Some(ref p2_mesh) = p2_mesh_opt {
+            let scaled_u: Vec<f64> = vec_m.iter().map(|&v| v * inv_max).collect();
+            p2::compute_solid_p2_von_mises(mesh, p2_mesh, &scaled_u, &mat_exprs, None, features, params)?
+        } else {
+            compute_solid_von_mises(mesh, &disp, &mat_exprs, None, features, params)?
+        };
         let mut result = FieldResult::from_values(mag, project.physics.kind)?;
         result.displacement = Some(Arc::new(disp));
         result.von_mises = Some(Arc::new(vm));
@@ -4027,6 +4195,35 @@ mod tests {
         }
     }
 
+    fn make_box_project(
+        name: &str,
+        w: &str,
+        d: &str,
+        h: &str,
+        kind: PhysicsKind,
+        preset: MeshPreset,
+    ) -> Project {
+        use crate::model::{ElementOrder, GeometryFeature, GeometryKind, StudyKind};
+        let mut p = Project::demo();
+        p.physics.kind = kind;
+        p.study.kind = StudyKind::Stationary;
+        p.mesh.preset = preset;
+        p.mesh.element_order = ElementOrder::LinearP1;
+        p.geometry = vec![GeometryFeature {
+            name: name.into(),
+            kind: GeometryKind::Box { width: w.into(), depth: d.into(), height: h.into() },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        p.materials[0].youngs_modulus = "2e11".into();
+        p.materials[0].poisson_ratio = "0.0".into();
+        p.materials[0].rho = "7850".into();
+        p.materials[0].thermal_expansion = "1e-5".into();
+        p.physics.solid.domain_sources.clear();
+        p.physics.fluid.domain_sources.clear();
+        p
+    }
+
     fn solid_steel_box_project(w: &str, d: &str, h: &str, pos: [&str; 3]) -> Project {
         use crate::model::{GeometryFeature, GeometryKind};
         let mut p = Project::demo();
@@ -4383,5 +4580,231 @@ mod tests {
             "shifted mode f_sh={f_sh:.2} Hz should match f1={:.2} Hz",
             freqs[0]
         );
+    }
+
+    #[test]
+    fn p2_cantilever_bending_and_eigenfrequency_beat_p1_shear_locking() {
+        use crate::model::{ElementOrder, MeshPreset, SolidBcKind, StudyKind};
+
+        let mut p = make_box_project("Beam", "1.0", "0.1", "0.1", PhysicsKind::SolidMechanics, MeshPreset::Coarser);
+
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let find_b = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+        let bx0 = find_b("-X");
+        let bx1 = find_b("+X");
+        // Tip traction t_z = -1e5 N/m^2 over A = 0.01 m^2 => F = -1000 N
+        p.physics.solid.boundaries = vec![
+            mk_solid_bc(1, bx0, SolidBcKind::FixedConstraint, ["0", "0", "0"]),
+            mk_solid_bc(2, bx1, SolidBcKind::BoundaryLoad, ["0", "0", "-1e5"]),
+        ];
+
+        // Analytical Euler-Bernoulli cantilever deflection: delta = F L^3 / (3 E I)
+        let (e, l, w, h, f_total) = (2e11f64, 1.0f64, 0.1f64, 0.1f64, 1e5 * 0.01);
+        let i_y = w * h.powi(3) / 12.0;
+        let delta_eb = f_total * l.powi(3) / (3.0 * e * i_y);
+
+        // P1 solve
+        p.mesh.element_order = ElementOrder::LinearP1;
+        let (res_p1, _, _) = solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
+        let disp_p1 = res_p1.displacement.as_ref().unwrap();
+        let tip_p1 = mesh.nodes.iter().enumerate()
+            .filter(|(_, pt)| (pt[0] - 0.5 * l).abs() < 1e-4)
+            .map(|(i, _)| -disp_p1[i][2])
+            .fold(0.0f64, f64::max);
+
+        // P2 solve
+        p.mesh.element_order = ElementOrder::QuadraticP2;
+        let (res_p2, stats_p2, _) = solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
+        assert!(stats_p2.converged, "P2 CG did not converge: rel={:.3e}", stats_p2.final_rel_residual);
+        let disp_p2 = res_p2.displacement.as_ref().unwrap();
+        let tip_p2 = mesh.nodes.iter().enumerate()
+            .filter(|(_, pt)| (pt[0] - 0.5 * l).abs() < 1e-4)
+            .map(|(i, _)| -disp_p2[i][2])
+            .fold(0.0f64, f64::max);
+
+        let err_p1 = ((tip_p1 - delta_eb) / delta_eb).abs();
+        let err_p2 = ((tip_p2 - delta_eb) / delta_eb).abs();
+        assert!(
+            err_p2 < 0.12 && err_p2 < err_p1 * 0.4,
+            "P2 should dramatically beat P1 shear locking: tip_p1={tip_p1:.4e} (err={err_p1:.2}), tip_p2={tip_p2:.4e} (err={err_p2:.2}), exact={delta_eb:.4e}"
+        );
+
+        // P2 fundamental bending eigenfrequency vs Euler-Bernoulli: f1 = 1.8751^2 / (2 pi L^2) * sqrt(E I / (rho A))
+        p.study.kind = StudyKind::Eigenfrequency;
+        p.study.eigen_modes = 2;
+        p.study.eigen_shift_hz = "0".into();
+        let modes_p2 = solve_eigenfrequency_cases(&p, &params, &mesh, &features, &quiet_cancel(), |_, _, _| {}).unwrap();
+        let f1_p2 = modes_p2[0].result.eigenfrequency_hz.unwrap();
+        let f1_eb = (1.8751f64.powi(2) / (2.0 * std::f64::consts::PI * l * l))
+            * (e * i_y / (7850.0 * w * h)).sqrt();
+        assert!(
+            ((f1_p2 - f1_eb) / f1_eb).abs() < 0.10,
+            "P2 1st bending eigenfrequency f1_p2={f1_p2:.2} Hz vs Euler-Bernoulli {f1_eb:.2} Hz"
+        );
+    }
+
+    #[test]
+    fn frequency_domain_static_limit_and_damped_resonance() {
+        use crate::model::{MeshPreset, SolidBcKind, StudyKind};
+
+        let mut p = make_box_project("Rod", "0.5", "0.08", "0.08", PhysicsKind::SolidMechanics, MeshPreset::Coarser);
+
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let find_b = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+        p.physics.solid.boundaries = vec![
+            mk_solid_bc(1, find_b("-X"), SolidBcKind::FixedConstraint, ["0", "0", "0"]),
+            mk_solid_bc(2, find_b("+X"), SolidBcKind::BoundaryLoad, ["1e6", "0", "0"]),
+            mk_solid_bc(3, find_b("-Y"), SolidBcKind::Roller, ["0", "0", "0"]),
+            mk_solid_bc(4, find_b("+Y"), SolidBcKind::Roller, ["0", "0", "0"]),
+            mk_solid_bc(5, find_b("-Z"), SolidBcKind::Roller, ["0", "0", "0"]),
+            mk_solid_bc(6, find_b("+Z"), SolidBcKind::Roller, ["0", "0", "0"]),
+        ];
+
+        // Static reference
+        p.study.kind = StudyKind::Stationary;
+        let (res_st, _, _) = solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
+        let u_static = res_st.max;
+
+        // First axial eigenfrequency
+        p.study.kind = StudyKind::Eigenfrequency;
+        p.study.eigen_modes = 1;
+        p.study.eigen_shift_hz = "0".into();
+        let modes = solve_eigenfrequency_cases(&p, &params, &mesh, &features, &quiet_cancel(), |_, _, _| {}).unwrap();
+        let f1 = modes[0].result.eigenfrequency_hz.unwrap();
+        let omega1 = 2.0 * std::f64::consts::PI * f1;
+
+        // Frequency-domain sweep: low (0.05 f1) and resonance (f1) with zeta = 0.05
+        p.study.kind = StudyKind::FrequencyDomain;
+        p.study.freq_start_hz = format!("{:.2}", f1 * 0.05);
+        p.study.freq_end_hz = format!("{:.2}", f1);
+        p.study.freq_steps = 2;
+        p.study.freq_log_scale = false;
+        p.study.damping_alpha = "0".into();
+        p.study.damping_beta = format!("{:.6e}", 2.0 * 0.05 / omega1);
+
+        let cases = freq::solve_frequency_domain_cases(&p, &params, &mesh, &features, &quiet_cancel(), |_, _, _| {}).unwrap();
+        assert_eq!(cases.len(), 2);
+
+        let amp_low = cases[0].result.max;
+        let amp_res = cases[1].result.max;
+        assert!(
+            ((amp_low - u_static) / u_static).abs() < 0.05,
+            "low-freq amplitude {amp_low:.4e} should match static {u_static:.4e}"
+        );
+        assert!(
+            amp_res > u_static * 4.0,
+            "resonance amplitude {amp_res:.4e} should strongly amplify static {u_static:.4e}"
+        );
+        let imag_res = cases[1].result.displacement_imag.as_ref().expect("displacement_imag populated");
+        let max_imag = imag_res.iter().map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()).fold(0.0f64, f64::max);
+        assert!(max_imag > u_static * 2.0, "resonance should show strong quadrature phase lag, max_imag={max_imag:.4e}");
+        assert!(cases[1].result.frequency_hz.is_some());
+    }
+
+    #[test]
+    fn laminar_flow_channel_poiseuille_and_conjugate_heat_transfer() {
+        use crate::model::{FluidBc, FluidBcKind, HeatBc, HeatBcKind, MeshPreset};
+
+        let mut p = make_box_project("Channel", "0.2", "0.04", "0.04", PhysicsKind::LaminarFlow, MeshPreset::Normal);
+        // Laminar fluid (Re = rho * U * D / mu = 1000 * 0.02 * 0.04 / 0.1 = 8)
+        p.materials[0].rho = "1000".into();
+        p.materials[0].mu = "0.1".into();
+        p.materials[0].k = "0.6".into();
+        p.materials[0].cp = "4180".into();
+
+        let params = p.param_map();
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let find_b = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+        let bx0 = find_b("-X");
+        let bx1 = find_b("+X");
+        p.physics.fluid.boundaries = vec![
+            FluidBc { id: 1, boundary: bx0, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.02".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 2, boundary: bx1, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 3, boundary: find_b("-Y"), selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 4, boundary: find_b("+Y"), selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 5, boundary: find_b("-Z"), selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 6, boundary: find_b("+Z"), selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+        ];
+
+        let (res_f, stats_f, _) = solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
+        assert!(stats_f.converged, "laminar flow did not converge: rel={:.3e}", stats_f.final_rel_residual);
+        let vel = res_f.velocity.as_ref().expect("velocity populated");
+        let pres = res_f.pressure.as_ref().expect("pressure populated");
+        assert_eq!(vel.len(), mesh.nodes.len());
+        assert_eq!(pres.len(), mesh.nodes.len());
+
+        // Average pressure at inlet (x=0) must exceed outlet (x=L) => positive pressure drop
+        let mut p_in_sum = 0.0;
+        let mut p_in_cnt = 0usize;
+        let mut p_out_sum = 0.0;
+        let mut p_out_cnt = 0usize;
+        for (i, pt) in mesh.nodes.iter().enumerate() {
+            if (pt[0] + 0.1).abs() < 1e-4 {
+                p_in_sum += pres[i];
+                p_in_cnt += 1;
+            } else if (pt[0] - 0.1).abs() < 1e-4 {
+                p_out_sum += pres[i];
+                p_out_cnt += 1;
+            }
+        }
+        let dp = p_in_sum / p_in_cnt.max(1) as f64 - p_out_sum / p_out_cnt.max(1) as f64;
+        assert!(dp > 0.0, "channel flow must have positive pressure drop dp={dp:.4e}");
+
+        // Conjugate Heat Transfer: hot inlet (350 K) + cold outlet (300 K) => advection pushes mid-channel T > 325 K
+        p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
+        p.physics.heat.domain_sources.clear();
+        p.physics.heat.boundaries = vec![
+            HeatBc { id: 1, boundary: bx0, selection: None, kind: HeatBcKind::Temperature, value: "350".into(), h: "10".into(), t_inf: "293.15".into() },
+            HeatBc { id: 2, boundary: bx1, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "10".into(), t_inf: "293.15".into() },
+        ];
+        let (res_cht, stats_cht, _) = solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
+        assert!(stats_cht.converged, "CHT did not converge: iters={} rel={:.3e}", stats_cht.iterations, stats_cht.final_rel_residual);
+        assert!(res_cht.velocity.is_some() && res_cht.pressure.is_some());
+        // Mid-channel (x ~ 0.1) temperature should be advected well above pure-conduction linear 325 K
+        let mut mid_t_sum = 0.0;
+        let mut mid_cnt = 0usize;
+        for (i, pt) in mesh.nodes.iter().enumerate() {
+            if pt[0].abs() < 0.025 && pt[1].abs() < 0.015 && pt[2].abs() < 0.015 {
+                mid_t_sum += res_cht.values[i];
+                mid_cnt += 1;
+            }
+        }
+        assert!(mid_cnt > 0);
+        let mid_t = mid_t_sum / mid_cnt as f64;
+        assert!(mid_t > 330.0 && mid_t <= 355.0, "CHT advection should elevate mid-channel T above 325 K, got {mid_t:.2} K");
+    }
+
+    #[test]
+    fn parallel_csr_matvec_matches_serial() {
+        let n = 4500usize;
+        let mut triplets = Vec::with_capacity(n * 3);
+        for i in 0..n {
+            triplets.push((i as u32, i as u32, 4.0 + (i % 7) as f64));
+            if i > 0 {
+                triplets.push((i as u32, (i - 1) as u32, -1.0));
+            }
+            if i + 1 < n {
+                triplets.push((i as u32, (i + 1) as u32, -0.5));
+            }
+        }
+        let csr = Csr::from_triplets(n, triplets).unwrap();
+        let x: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.13).sin()).collect();
+        let mut y_par = vec![0.0; n];
+        csr.matvec_with_threads(&x, &mut y_par, 4);
+        for i in 0..n {
+            let mut expected = (4.0 + (i % 7) as f64) * x[i];
+            if i > 0 {
+                expected -= x[i - 1];
+            }
+            if i + 1 < n {
+                expected -= 0.5 * x[i + 1];
+            }
+            assert!((y_par[i] - expected).abs() < 1e-12, "row {i}: got {}, expected {expected}", y_par[i]);
+        }
     }
 }
