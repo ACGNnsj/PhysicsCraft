@@ -450,6 +450,7 @@ impl WorkbenchApp {
                         GeometryKind::Cylinder { .. } => Icon::Cylinder,
                         GeometryKind::Sphere { .. } => Icon::Sphere,
                         GeometryKind::Imported { .. } => Icon::Import,
+                        GeometryKind::Boolean { .. } => Icon::Layout,
                     };
                     (g.name.clone(), icon)
                 };
@@ -479,6 +480,13 @@ impl WorkbenchApp {
             }
             if n == 0 {
                 let out = tree_row(ui, pal, 2, Icon::Add, pal.text_faint, "添加图元（几何为空）", false, None, None, None);
+                if out.clicked {
+                    self.select_node(Selection::Geometry, RibbonTab::Geometry);
+                }
+            } else {
+                let fin = self.project.geometry_finalization;
+                let fin_label = format!("{} (fin)", fin.label());
+                let out = tree_row(ui, pal, 2, Icon::Layout, pal.text_muted, &fin_label, false, None, None, Some("完成"));
                 if out.clicked {
                     self.select_node(Selection::Geometry, RibbonTab::Geometry);
                 }
@@ -936,8 +944,13 @@ impl WorkbenchApp {
                 GeometryKind::Cylinder { .. } => Icon::Cylinder,
                 GeometryKind::Sphere { .. } => Icon::Sphere,
                 GeometryKind::Imported { .. } => Icon::Import,
+                GeometryKind::Boolean { .. } => Icon::Layout,
             };
             entries.push((g.name.clone(), icon, pal.cat_orange, Selection::GeometryFeature(i), RibbonTab::Geometry, Some("geometry"), None));
+        }
+        if !self.project.geometry.is_empty() {
+            let fin_label = format!("{} (fin)", self.project.geometry_finalization.label());
+            entries.push((fin_label, Icon::Layout, pal.text_muted, Selection::Geometry, RibbonTab::Geometry, Some("geometry"), None));
         }
         for m in &self.project.materials {
             entries.push((m.name.clone(), Icon::Material, pal.cat_amber, Selection::Materials, RibbonTab::Materials, Some("materials"), None));
@@ -1070,5 +1083,6 @@ fn _shape_icon(shape: &Shape) -> Icon {
         Shape::Cylinder { .. } => Icon::Cylinder,
         Shape::Sphere { .. } => Icon::Sphere,
         Shape::Imported { .. } => Icon::Import,
+        Shape::Boolean { .. } => Icon::Layout,
     }
 }

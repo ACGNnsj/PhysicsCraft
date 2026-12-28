@@ -275,6 +275,69 @@ impl Axis {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum BooleanOp {
+    Union,
+    Difference,
+    Intersection,
+}
+
+impl BooleanOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            BooleanOp::Union => "并集",
+            BooleanOp::Difference => "差集",
+            BooleanOp::Intersection => "交集",
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BooleanOp::Union => "∪",
+            BooleanOp::Difference => "−",
+            BooleanOp::Intersection => "∩",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            BooleanOp::Union => "union",
+            BooleanOp::Difference => "difference",
+            BooleanOp::Intersection => "intersection",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum GeometryFinalization {
+    /// COMSOL "形成联合体": weld touching domains into a conforming mesh sharing nodes on interfaces.
+    #[default]
+    FormUnion,
+    /// COMSOL "形成装配": keep domains independent without welding interface nodes.
+    FormAssembly,
+}
+
+fn default_finalization_legacy() -> GeometryFinalization {
+    // Legacy project files predate FormUnion; keep their un-welded meshes unchanged.
+    GeometryFinalization::FormAssembly
+}
+
+impl GeometryFinalization {
+    pub fn label(self) -> &'static str {
+        match self {
+            GeometryFinalization::FormUnion => "形成联合体",
+            GeometryFinalization::FormAssembly => "形成装配",
+        }
+    }
+
+    pub fn short_desc(self) -> &'static str {
+        match self {
+            GeometryFinalization::FormUnion => "共形合并相邻域节点并消除内部重合界面（默认）",
+            GeometryFinalization::FormAssembly => "各域保持独立节点与边界（不焊接接触面）",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum GeometryKind {
     Box {
@@ -294,6 +357,11 @@ pub enum GeometryKind {
         source: String,
         triangles: Vec<[[f32; 3]; 3]>,
     },
+    Boolean {
+        op: BooleanOp,
+        a: Box<GeometryFeature>,
+        b: Box<GeometryFeature>,
+    },
 }
 
 impl GeometryKind {
@@ -303,6 +371,7 @@ impl GeometryKind {
             GeometryKind::Cylinder { .. } => "圆柱体",
             GeometryKind::Sphere { .. } => "球体",
             GeometryKind::Imported { .. } => "导入网格",
+            GeometryKind::Boolean { op, .. } => op.label(),
         }
     }
 }
@@ -1315,6 +1384,8 @@ pub struct Project {
     #[serde(default)]
     pub box_selections: Vec<BoxSelectionDef>,
     pub geometry: Vec<GeometryFeature>,
+    #[serde(default = "default_finalization_legacy")]
+    pub geometry_finalization: GeometryFinalization,
     pub materials: Vec<MaterialDef>,
     pub physics: PhysicsConfig,
     pub mesh: MeshSettings,
@@ -1404,6 +1475,7 @@ impl Project {
             coord_systems: vec![CoordSystem::new("csys1", "0", "0", "0", "0", "默认全局坐标系")],
             box_selections: Vec::new(),
             geometry: vec![GeometryFeature::box_feature("金属块", "L", "W", "H", 1)],
+            geometry_finalization: GeometryFinalization::FormUnion,
             materials,
             physics: PhysicsConfig {
                 kind: PhysicsKind::HeatTransfer,
@@ -1498,6 +1570,7 @@ impl Project {
                 },
             ],
             geometry: vec![GeometryFeature::box_feature("散热块 (铝)", "L", "W", "H", 1)],
+            geometry_finalization: GeometryFinalization::FormUnion,
             materials,
             physics: PhysicsConfig {
                 kind: PhysicsKind::HeatTransfer,

@@ -2,10 +2,10 @@
 
 use crate::geometry::{
     bin_normal, bin_of_boundary, boundary_id, boundary_name, classify_normal, features_bbox,
-    point_in_closed_mesh, resolve_features, Bounds, BoundaryInfo, ResolvedFeature,
-    Shape, SurfaceTri,
+    point_in_closed_mesh, resolve_features, shape_contains_point, shapes_provably_disjoint, Bounds, BoundaryInfo,
+    ResolvedFeature, Shape, SurfaceTri,
 };
-use crate::model::{MeshPreset, Project};
+use crate::model::{GeometryFinalization, MeshPreset, Project};
 use glam::{DMat3, DVec3};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -25,6 +25,8 @@ pub struct DomainInfo {
     pub material: usize,
     pub node_offset: u32,
     pub node_count: u32,
+    /// Explicit sorted node indices belonging to this domain (accurate even after FormUnion welding).
+    pub nodes: Vec<u32>,
     pub bbox: Bounds,
 }
 
@@ -209,7 +211,7 @@ impl MeshData {
                             }
                         }
                     }
-                    Shape::Imported { .. } => {}
+                    Shape::Imported { .. } | Shape::Boolean { .. } => {}
                 }
             }
             let scalar = match values {
@@ -296,6 +298,7 @@ pub fn mesh_from_external(nodes: Vec<[f64; 3]>, tets: Vec<[u32; 4]>) -> Result<M
         material: 0,
         node_offset: 0,
         node_count: nodes.len() as u32,
+        nodes: (0..nodes.len() as u32).collect(),
         bbox,
     }];
     Ok(MeshData {
@@ -381,19 +384,42 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
     let preset = project.mesh.preset;
     let h_target = max_extent / preset.factor();
 
+    let box_grid = if project.geometry_finalization == GeometryFinalization::FormUnion && features.len() > 1 {
+        build_conforming_box_grid(&features, h_target)
+    } else {
+        None
+    };
+
     let mut b = MeshBuilder::new();
     for feat in &features {
         match &feat.shape {
-            Shape::Box { half } => mesh_box(&mut b, feat, *half, h_target),
+            Shape::Box { half } => mesh_box(&mut b, feat, *half, h_target, box_grid.as_ref()),
             Shape::Cylinder { radius, half_height } => {
                 mesh_cylinder(&mut b, feat, *radius, *half_height, h_target)
             }
             Shape::Sphere { radius } => mesh_sphere(&mut b, feat, *radius, h_target),
-            Shape::Imported { triangles } => mesh_imported(&mut b, feat, triangles, h_target)?,
+            Shape::Imported { triangles } => mesh_voxel_predicate(
+                &mut b,
+                feat,
+                h_target,
+                |p| point_in_closed_mesh(p, triangles),
+                "无法在导入网格内部生成体素，请确认它是封闭表面或尝试更粗/更细的网格预设",
+            )?,
+            Shape::Boolean { .. } => mesh_voxel_predicate(
+                &mut b,
+                feat,
+                h_target,
+                |p| shape_contains_point(feat, p),
+                "布尔运算结果体积为空，请检查几何体位置与尺寸",
+            )?,
         }
     }
     if b.tets.is_empty() {
         return Err("网格生成失败：没有得到有效的四面体单元".to_owned());
+    }
+    if project.geometry_finalization == GeometryFinalization::FormUnion && features.len() > 1 {
+        let weld_tol = (h_target * 1e-4).max(1e-9);
+        weld_shared_nodes_and_interfaces(&mut b, &features, weld_tol)?;
     }
 
     // Boundary info with areas.
@@ -449,35 +475,161 @@ fn divisions(extent: f64, h: f64, max_div: usize) -> usize {
     ((extent / h).round() as usize).clamp(1, max_div)
 }
 
-fn mesh_box(b: &mut MeshBuilder, feat: &ResolvedFeature, half: DVec3, h: f64) {
-    let domain = feat.index;
-    let dims = half * 2.0;
-    let mut nx = divisions(dims.x, h, 40);
-    let mut ny = divisions(dims.y, h, 40);
-    let mut nz = divisions(dims.z, h, 24);
-    // Keep a single-domain cell count in a comfortable interactive range.
-    while nx * ny * nz > 36_000 {
-        if nx >= ny && nx >= nz && nx > 2 {
-            nx -= 1;
-        } else if ny >= nz && ny > 2 {
-            ny -= 1;
-        } else if nz > 1 {
-            nz -= 1;
+struct ConformingBoxGrid {
+    xs: Vec<f64>,
+    ys: Vec<f64>,
+    zs: Vec<f64>,
+    tol: f64,
+}
+
+fn subdivide_planes(mut planes: Vec<f64>, h: f64, tol: f64, max_total: usize) -> Vec<f64> {
+    planes.sort_by(|a, b| a.total_cmp(b));
+    let mut uniq: Vec<f64> = Vec::with_capacity(planes.len());
+    for v in planes {
+        if uniq.last().is_none_or(|&prev| (v - prev).abs() > tol) {
+            uniq.push(v);
+        }
+    }
+    if uniq.len() < 2 {
+        return uniq;
+    }
+    let mut seg_divs: Vec<usize> = uniq
+        .windows(2)
+        .map(|w| divisions(w[1] - w[0], h, 24))
+        .collect();
+    while seg_divs.iter().sum::<usize>() > max_total {
+        if let Some((idx, &max_d)) = seg_divs.iter().enumerate().max_by_key(|&(_, d)| d) {
+            if max_d <= 1 {
+                break;
+            }
+            seg_divs[idx] -= 1;
         } else {
             break;
         }
     }
+    let mut coords = Vec::with_capacity(seg_divs.iter().sum::<usize>() + 1);
+    coords.push(uniq[0]);
+    for (w, &d) in uniq.windows(2).zip(&seg_divs) {
+        for s in 1..=d {
+            coords.push(w[0] + (w[1] - w[0]) * (s as f64 / d as f64));
+        }
+    }
+    coords
+}
+
+fn build_conforming_box_grid(features: &[ResolvedFeature], h: f64) -> Option<ConformingBoxGrid> {
+    let mut px = Vec::new();
+    let mut py = Vec::new();
+    let mut pz = Vec::new();
+    let mut box_count = 0usize;
+    for feat in features {
+        if matches!(feat.shape, Shape::Box { .. }) {
+            box_count += 1;
+            px.push(feat.bbox.min.x);
+            px.push(feat.bbox.max.x);
+            py.push(feat.bbox.min.y);
+            py.push(feat.bbox.max.y);
+            pz.push(feat.bbox.min.z);
+            pz.push(feat.bbox.max.z);
+        }
+    }
+    if box_count < 2 {
+        return None;
+    }
+    let tol = (h * 1e-6).max(1e-11);
+    let xs = subdivide_planes(px, h, tol, 40);
+    let ys = subdivide_planes(py, h, tol, 40);
+    let zs = subdivide_planes(pz, h, tol, 24);
+    let cells = xs.len().saturating_sub(1)
+        .saturating_mul(ys.len().saturating_sub(1))
+        .saturating_mul(zs.len().saturating_sub(1));
+    if cells == 0 || cells > 60_000 {
+        return None;
+    }
+    Some(ConformingBoxGrid { xs, ys, zs, tol })
+}
+
+fn slice_coords(coords: &[f64], lo: f64, hi: f64, tol: f64) -> Option<Vec<f64>> {
+    let sub: Vec<f64> = coords
+        .iter()
+        .copied()
+        .filter(|&v| v >= lo - tol && v <= hi + tol)
+        .collect();
+    if sub.len() >= 2 { Some(sub) } else { None }
+}
+
+fn mesh_box(
+    b: &mut MeshBuilder,
+    feat: &ResolvedFeature,
+    half: DVec3,
+    h: f64,
+    global_grid: Option<&ConformingBoxGrid>,
+) {
+    let domain = feat.index;
+    let dims = half * 2.0;
+    let min = feat.center - half;
+    let max = feat.center + half;
+
+    let (xs, ys, zs) = if let Some(g) = global_grid {
+        if let (Some(sx), Some(sy), Some(sz)) = (
+            slice_coords(&g.xs, min.x, max.x, g.tol),
+            slice_coords(&g.ys, min.y, max.y, g.tol),
+            slice_coords(&g.zs, min.z, max.z, g.tol),
+        ) {
+            (sx, sy, sz)
+        } else {
+            let mut nx = divisions(dims.x, h, 40);
+            let mut ny = divisions(dims.y, h, 40);
+            let mut nz = divisions(dims.z, h, 24);
+            while nx * ny * nz > 36_000 {
+                if nx >= ny && nx >= nz && nx > 2 {
+                    nx -= 1;
+                } else if ny >= nz && ny > 2 {
+                    ny -= 1;
+                } else if nz > 1 {
+                    nz -= 1;
+                } else {
+                    break;
+                }
+            }
+            (
+                (0..=nx).map(|i| min.x + dims.x * (i as f64 / nx as f64)).collect(),
+                (0..=ny).map(|j| min.y + dims.y * (j as f64 / ny as f64)).collect(),
+                (0..=nz).map(|k| min.z + dims.z * (k as f64 / nz as f64)).collect(),
+            )
+        }
+    } else {
+        let mut nx = divisions(dims.x, h, 40);
+        let mut ny = divisions(dims.y, h, 40);
+        let mut nz = divisions(dims.z, h, 24);
+        while nx * ny * nz > 36_000 {
+            if nx >= ny && nx >= nz && nx > 2 {
+                nx -= 1;
+            } else if ny >= nz && ny > 2 {
+                ny -= 1;
+            } else if nz > 1 {
+                nz -= 1;
+            } else {
+                break;
+            }
+        }
+        (
+            (0..=nx).map(|i| min.x + dims.x * (i as f64 / nx as f64)).collect(),
+            (0..=ny).map(|j| min.y + dims.y * (j as f64 / ny as f64)).collect(),
+            (0..=nz).map(|k| min.z + dims.z * (k as f64 / nz as f64)).collect(),
+        )
+    };
+    let nx = xs.len() - 1;
+    let ny = ys.len() - 1;
+    let nz = zs.len() - 1;
     let base = b.nodes.len() as u32;
     let node_at = |i: usize, j: usize, k: usize| -> u32 {
         base + (i + (nx + 1) * (j + (ny + 1) * k)) as u32
     };
-    let min = feat.center - half;
-    let step = DVec3::new(dims.x / nx as f64, dims.y / ny as f64, dims.z / nz as f64);
-    for k in 0..=nz {
-        for j in 0..=ny {
-            for i in 0..=nx {
-                let p = min + DVec3::new(step.x * i as f64, step.y * j as f64, step.z * k as f64);
-                b.add_node(p);
+    for &z in &zs {
+        for &y in &ys {
+            for &x in &xs {
+                b.add_node(DVec3::new(x, y, z));
             }
         }
     }
@@ -554,6 +706,7 @@ fn mesh_box(b: &mut MeshBuilder, feat: &ResolvedFeature, half: DVec3, h: f64) {
         material: feat.material,
         node_offset: base,
         node_count,
+        nodes: (base..base + node_count).collect(),
         bbox: feat.bbox,
     });
 }
@@ -647,6 +800,7 @@ fn mesh_cylinder(b: &mut MeshBuilder, feat: &ResolvedFeature, radius: f64, half_
         material: feat.material,
         node_offset: base,
         node_count,
+        nodes: (base..base + node_count).collect(),
         bbox: feat.bbox,
     });
 }
@@ -737,15 +891,17 @@ fn mesh_sphere(b: &mut MeshBuilder, feat: &ResolvedFeature, radius: f64, h: f64)
         material: feat.material,
         node_offset: base,
         node_count,
+        nodes: (base..base + node_count).collect(),
         bbox: feat.bbox,
     });
 }
 
-fn mesh_imported(
+fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
     b: &mut MeshBuilder,
     feat: &ResolvedFeature,
-    triangles: &[[[f32; 3]; 3]],
     h: f64,
+    inside: F,
+    err_hint: &str,
 ) -> Result<(), String> {
     let domain = feat.index;
     let bbox = feat.bbox;
@@ -771,17 +927,14 @@ fn mesh_imported(
             for i in 0..nx {
                 let c = bbox.min
                     + DVec3::new((i as f64 + 0.5) * cell.x, (j as f64 + 0.5) * cell.y, (k as f64 + 0.5) * cell.z);
-                if point_in_closed_mesh(c, triangles) {
+                if inside(c) {
                     active.insert((i, j, k));
                 }
             }
         }
     }
     if active.is_empty() {
-        return Err(format!(
-            "[{}] 无法在导入网格内部生成体素，请确认它是封闭表面或尝试更粗/更细的网格预设",
-            feat.name
-        ));
+        return Err(format!("[{}] {err_hint}", feat.name));
     }
     let base = b.nodes.len() as u32;
     let mut corner_map: HashMap<(usize, usize, usize), u32> = HashMap::new();
@@ -854,8 +1007,433 @@ fn mesh_imported(
         material: feat.material,
         node_offset: base,
         node_count,
+        nodes: (base..base + node_count).collect(),
         bbox,
     });
+    Ok(())
+}
+
+/// Exact Separating Axis Theorem (SAT) test for 3D interior overlap between two tetrahedra.
+/// Returns `false` if the two tetrahedra are disjoint or penetrate by at most `eps` (weld tolerance).
+fn tets_strictly_overlap(a: [DVec3; 4], b: [DVec3; 4], eps: f64) -> bool {
+    let separated_on_cross = |u: DVec3, v: DVec3| -> bool {
+        let u2 = u.length_squared();
+        let v2 = v.length_squared();
+        if u2 == 0.0 || v2 == 0.0 {
+            return false;
+        }
+        let axis = u.cross(v);
+        let len2 = axis.length_squared();
+        // Scale-relative degeneracy check: skip near-parallel vectors (sin(theta) <= 1e-9).
+        if len2 <= 1e-18 * u2 * v2 {
+            return false;
+        }
+        let n = axis / len2.sqrt();
+        let (mut min_a, mut max_a) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_b, mut max_b) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &p in &a {
+            let proj = p.dot(n);
+            min_a = min_a.min(proj);
+            max_a = max_a.max(proj);
+        }
+        for &p in &b {
+            let proj = p.dot(n);
+            min_b = min_b.min(proj);
+            max_b = max_b.max(proj);
+        }
+        max_a <= min_b + eps || max_b <= min_a + eps
+    };
+    const FACES: [[usize; 3]; 4] = [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
+    const EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+    for f in FACES {
+        if separated_on_cross(a[f[1]] - a[f[0]], a[f[2]] - a[f[0]]) {
+            return false;
+        }
+        if separated_on_cross(b[f[1]] - b[f[0]], b[f[2]] - b[f[0]]) {
+            return false;
+        }
+    }
+    for (ai, aj) in EDGES {
+        let ea = a[aj] - a[ai];
+        for (bi, bj) in EDGES {
+            if separated_on_cross(ea, b[bj] - b[bi]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn domains_have_overlapping_tets(
+    nodes: &[[f64; 3]],
+    tets: &[[u32; 4]],
+    dom_a_tets: &[usize],
+    dom_b_tets: &[usize],
+    ov_min: DVec3,
+    ov_max: DVec3,
+    eps: f64,
+) -> bool {
+    let collect_in_overlap = |indices: &[usize]| -> Vec<([DVec3; 4], DVec3, DVec3)> {
+        indices
+            .iter()
+            .filter_map(|&ti| {
+                let tet = tets[ti];
+                let pts = [
+                    DVec3::from_array(nodes[tet[0] as usize]),
+                    DVec3::from_array(nodes[tet[1] as usize]),
+                    DVec3::from_array(nodes[tet[2] as usize]),
+                    DVec3::from_array(nodes[tet[3] as usize]),
+                ];
+                let mn = pts[0].min(pts[1]).min(pts[2]).min(pts[3]);
+                let mx = pts[0].max(pts[1]).max(pts[2]).max(pts[3]);
+                if mx.x > ov_min.x + eps
+                    && mn.x < ov_max.x - eps
+                    && mx.y > ov_min.y + eps
+                    && mn.y < ov_max.y - eps
+                    && mx.z > ov_min.z + eps
+                    && mn.z < ov_max.z - eps
+                {
+                    Some((pts, mn, mx))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let fa = collect_in_overlap(dom_a_tets);
+    let fb = collect_in_overlap(dom_b_tets);
+    if fa.is_empty() || fb.is_empty() {
+        return false;
+    }
+
+    // Build a 3D uniform spatial grid over the shared AABB overlap region to avoid O(Na * Nb) scans.
+    let extent = (ov_max - ov_min).max(DVec3::splat(eps.max(1e-12)));
+    let max_ext = extent.max_element();
+    let base_n = (fb.len() as f64 / 4.0).cbrt().ceil().clamp(2.0, 32.0);
+    let nx = ((extent.x / max_ext) * base_n).ceil().clamp(1.0, 32.0) as usize;
+    let ny = ((extent.y / max_ext) * base_n).ceil().clamp(1.0, 32.0) as usize;
+    let nz = ((extent.z / max_ext) * base_n).ceil().clamp(1.0, 32.0) as usize;
+    let cell_range = |mn: DVec3, mx: DVec3| -> ((usize, usize), (usize, usize), (usize, usize)) {
+        let axis_rng = |lo: f64, hi: f64, origin: f64, span: f64, n: usize| -> (usize, usize) {
+            let c0 = (((lo - origin) / span) * n as f64).floor() as isize;
+            let c1 = (((hi - origin) / span) * n as f64).floor() as isize;
+            (
+                c0.clamp(0, n as isize - 1) as usize,
+                c1.clamp(0, n as isize - 1) as usize,
+            )
+        };
+        (
+            axis_rng(mn.x, mx.x, ov_min.x, extent.x, nx),
+            axis_rng(mn.y, mx.y, ov_min.y, extent.y, ny),
+            axis_rng(mn.z, mx.z, ov_min.z, extent.z, nz),
+        )
+    };
+
+    let mut grid: Vec<Vec<usize>> = vec![Vec::new(); nx * ny * nz];
+    for (idx, &(_, mnb, mxb)) in fb.iter().enumerate() {
+        let ((x0, x1), (y0, y1), (z0, z1)) = cell_range(mnb, mxb);
+        for iz in z0..=z1 {
+            for iy in y0..=y1 {
+                for ix in x0..=x1 {
+                    grid[(iz * ny + iy) * nx + ix].push(idx);
+                }
+            }
+        }
+    }
+
+    let mut visited = vec![0u32; fb.len()];
+    let mut stamp = 0u32;
+    for &(pa, mna, mxa) in &fa {
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+            visited.fill(0);
+            stamp = 1;
+        }
+        let ((x0, x1), (y0, y1), (z0, z1)) = cell_range(mna, mxa);
+        for iz in z0..=z1 {
+            for iy in y0..=y1 {
+                for ix in x0..=x1 {
+                    for &idx in &grid[(iz * ny + iy) * nx + ix] {
+                        if visited[idx] == stamp {
+                            continue;
+                        }
+                        visited[idx] = stamp;
+                        let (pb, mnb, mxb) = fb[idx];
+                        if mxa.x <= mnb.x + eps
+                            || mxb.x <= mna.x + eps
+                            || mxa.y <= mnb.y + eps
+                            || mxb.y <= mna.y + eps
+                            || mxa.z <= mnb.z + eps
+                            || mxb.z <= mna.z + eps
+                        {
+                            continue;
+                        }
+                        if tets_strictly_overlap(pa, pb, eps) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns true only when two bounding boxes touch on *exactly one* axis (within `tol`)
+/// while overlapping with positive area on the other two axes (true planar face contact).
+fn bboxes_touch_on_plane(a: Bounds, b: Bounds, tol: f64) -> Option<(usize, f64)> {
+    let min_a = [a.min.x, a.min.y, a.min.z];
+    let max_a = [a.max.x, a.max.y, a.max.z];
+    let min_b = [b.min.x, b.min.y, b.min.z];
+    let max_b = [b.max.x, b.max.y, b.max.z];
+    let ov = [
+        max_a[0].min(max_b[0]) - min_a[0].max(min_b[0]),
+        max_a[1].min(max_b[1]) - min_a[1].max(min_b[1]),
+        max_a[2].min(max_b[2]) - min_a[2].max(min_b[2]),
+    ];
+    for axis in 0..3 {
+        let other1 = (axis + 1) % 3;
+        let other2 = (axis + 2) % 3;
+        if ov[axis].abs() <= tol && ov[other1] > tol && ov[other2] > tol {
+            let plane = if (max_a[axis] - min_b[axis]).abs() <= tol {
+                0.5 * (max_a[axis] + min_b[axis])
+            } else {
+                0.5 * (min_a[axis] + max_b[axis])
+            };
+            return Some((axis, plane));
+        }
+    }
+    None
+}
+
+/// COMSOL "形成联合体" finalization: weld coincident nodes *across distinct domains* within `tol`,
+/// deduplicate identical tetrahedra, remove internal interface triangles via tet-face incidence
+/// (winding-independent), and reject non-conforming planar contacts.
+fn weld_shared_nodes_and_interfaces(
+    b: &mut MeshBuilder,
+    features: &[ResolvedFeature],
+    tol: f64,
+) -> Result<(), String> {
+    let mut orig_domain = vec![u32::MAX; b.nodes.len()];
+    for d in &b.domains {
+        let start = d.node_offset as usize;
+        let end = (start + d.node_count as usize).min(orig_domain.len());
+        for slot in &mut orig_domain[start..end] {
+            *slot = d.index as u32;
+        }
+    }
+
+    let inv = 1.0 / tol.max(1e-12);
+    let tol_sq = tol * tol;
+    let mut grid: HashMap<(i64, i64, i64), Vec<u32>> = HashMap::new();
+    let mut new_nodes: Vec<[f64; 3]> = Vec::with_capacity(b.nodes.len());
+    let mut canon_domains: Vec<Vec<u32>> = Vec::with_capacity(b.nodes.len());
+    let mut remap: Vec<u32> = Vec::with_capacity(b.nodes.len());
+
+    for (idx, &p) in b.nodes.iter().enumerate() {
+        let dom = orig_domain[idx];
+        let gx = (p[0] * inv).floor() as i64;
+        let gy = (p[1] * inv).floor() as i64;
+        let gz = (p[2] * inv).floor() as i64;
+        let mut found = None;
+        'search: for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
+                        for &cand in bucket {
+                            if canon_domains[cand as usize].contains(&dom) {
+                                continue;
+                            }
+                            let q = new_nodes[cand as usize];
+                            let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2);
+                            if d2 <= tol_sq {
+                                found = Some(cand);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let id = match found {
+            Some(existing) => {
+                canon_domains[existing as usize].push(dom);
+                existing
+            }
+            None => {
+                let id = new_nodes.len() as u32;
+                new_nodes.push(p);
+                canon_domains.push(vec![dom]);
+                grid.entry((gx, gy, gz)).or_default().push(id);
+                id
+            }
+        };
+        remap.push(id);
+    }
+
+    if new_nodes.len() < b.nodes.len() {
+        b.nodes = new_nodes;
+        // Remap and deduplicate identical tetrahedra (prevents double-counting overlapping identical solids).
+        let mut seen_tets: HashSet<[u32; 4]> = HashSet::with_capacity(b.tets.len());
+        let mut new_tets = Vec::with_capacity(b.tets.len());
+        let mut new_tet_dom = Vec::with_capacity(b.tet_domain.len());
+        for (mut tet, dom) in b.tets.drain(..).zip(b.tet_domain.drain(..)) {
+            for v in &mut tet {
+                *v = remap[*v as usize];
+            }
+            let mut key = tet;
+            key.sort_unstable();
+            if seen_tets.insert(key) {
+                new_tets.push(tet);
+                new_tet_dom.push(dom);
+            }
+        }
+        b.tets = new_tets;
+        b.tet_domain = new_tet_dom;
+
+        // Count how many surviving tetrahedra share each triangle face (winding-independent).
+        let mut tet_face_count: HashMap<[u32; 3], u8> = HashMap::with_capacity(b.tets.len() * 2);
+        for tet in &b.tets {
+            for tri in [
+                [tet[0], tet[1], tet[2]],
+                [tet[0], tet[1], tet[3]],
+                [tet[0], tet[2], tet[3]],
+                [tet[1], tet[2], tet[3]],
+            ] {
+                let mut key = tri;
+                key.sort_unstable();
+                let e = tet_face_count.entry(key).or_insert(0);
+                *e = e.saturating_add(1);
+            }
+        }
+
+        // Keep each exterior boundary face (incident to exactly 1 surviving tet) at most once.
+        let mut seen_ext: HashSet<[u32; 3]> = HashSet::with_capacity(b.boundary_faces.len());
+        b.boundary_faces.retain_mut(|face| {
+            for v in &mut face.tri {
+                *v = remap[*v as usize];
+            }
+            let mut key = face.tri;
+            key.sort_unstable();
+            tet_face_count.get(&key).copied().unwrap_or(0) == 1 && seen_ext.insert(key)
+        });
+
+        // Refresh per-domain explicit sorted node lists after node welding.
+        let mut dom_nodes: Vec<Vec<u32>> = vec![Vec::new(); b.domains.len()];
+        for (tet, &dom) in b.tets.iter().zip(&b.tet_domain) {
+            if let Some(list) = dom_nodes.get_mut(dom as usize) {
+                list.extend(tet.iter().copied());
+            }
+        }
+        for (d, mut list) in b.domains.iter_mut().zip(dom_nodes) {
+            list.sort_unstable();
+            list.dedup();
+            d.node_offset = list.first().copied().unwrap_or(0);
+            d.node_count = list.len() as u32;
+            d.nodes = list;
+        }
+    }
+
+    // 1. Detect volumetric overlaps between distinct domains that still both hold surviving tetrahedra.
+    // (Identical duplicated solids already had their second domain's tets deduplicated away.)
+    let mut dom_has_tets = vec![false; features.len()];
+    for &dom in &b.tet_domain {
+        if let Some(slot) = dom_has_tets.get_mut(dom as usize) {
+            *slot = true;
+        }
+    }
+    let mut cached_domain_tets: Option<Vec<Vec<usize>>> = None;
+    for i in 0..features.len() {
+        if !dom_has_tets[i] {
+            continue;
+        }
+        for j in (i + 1)..features.len() {
+            if !dom_has_tets[j] {
+                continue;
+            }
+            let ov_min = features[i].bbox.min.max(features[j].bbox.min);
+            let ov_max = features[i].bbox.max.min(features[j].bbox.max);
+            if ov_max.x - ov_min.x <= tol || ov_max.y - ov_min.y <= tol || ov_max.z - ov_min.z <= tol {
+                continue;
+            }
+            if shapes_provably_disjoint(&features[i], &features[j]) {
+                continue;
+            }
+            let both_primitives = matches!(
+                features[i].shape,
+                Shape::Box { .. } | Shape::Cylinder { .. } | Shape::Sphere { .. }
+            ) && matches!(
+                features[j].shape,
+                Shape::Box { .. } | Shape::Cylinder { .. } | Shape::Sphere { .. }
+            );
+            // For analytic primitives, !shapes_provably_disjoint is exact 3D overlap.
+            // For Boolean/Imported domains, use a spatial-grid-accelerated SAT tet-tet overlap test
+            // so complementary voxelized Booleans never false-positive and overlaps deeper than the
+            // weld tolerance `tol` are rejected (contacts within `tol` are treated as touching).
+            let has_vol_overlap = if both_primitives {
+                true
+            } else {
+                let per_dom = cached_domain_tets.get_or_insert_with(|| {
+                    let mut grouped = vec![Vec::new(); features.len()];
+                    for (ti, &dom) in b.tet_domain.iter().enumerate() {
+                        if let Some(bucket) = grouped.get_mut(dom as usize) {
+                            bucket.push(ti);
+                        }
+                    }
+                    grouped
+                });
+                domains_have_overlapping_tets(&b.nodes, &b.tets, &per_dom[i], &per_dom[j], ov_min, ov_max, tol)
+            };
+            if has_vol_overlap {
+                return Err(format!(
+                    "形成联合体失败：域 {} ({}) 与域 {} ({}) 存在三维体积重叠。请先使用布尔并集/差集，或将几何完成方式切换为“形成装配”。",
+                    i + 1, features[i].name, j + 1, features[j].name
+                ));
+            }
+        }
+    }
+
+    // 2. Verify no planar-touching domain pair still has unmatched exterior contact faces
+    // intersecting the neighbor solid (7-point triangle sampling catches partial cap overlaps too).
+    for i in 0..features.len() {
+        for j in (i + 1)..features.len() {
+            let Some((axis, plane)) = bboxes_touch_on_plane(features[i].bbox, features[j].bbox, tol) else {
+                continue;
+            };
+            let has_unmatched_contact = b.boundary_faces.iter().any(|face| {
+                let other_idx = if face.domain as usize == i {
+                    j
+                } else if face.domain as usize == j {
+                    i
+                } else {
+                    return false;
+                };
+                let p0 = DVec3::from_array(b.nodes[face.tri[0] as usize]);
+                let p1 = DVec3::from_array(b.nodes[face.tri[1] as usize]);
+                let p2 = DVec3::from_array(b.nodes[face.tri[2] as usize]);
+                let c = (p0 + p1 + p2) / 3.0;
+                if ([c.x, c.y, c.z][axis] - plane).abs() > tol * 4.0 {
+                    return false;
+                }
+                let samples = [
+                    c,
+                    p0.lerp(c, 0.02),
+                    p1.lerp(c, 0.02),
+                    p2.lerp(c, 0.02),
+                    ((p0 + p1) * 0.5).lerp(c, 0.02),
+                    ((p1 + p2) * 0.5).lerp(c, 0.02),
+                    ((p2 + p0) * 0.5).lerp(c, 0.02),
+                ];
+                samples.iter().any(|&pt| shape_contains_point(&features[other_idx], pt))
+            });
+            if has_unmatched_contact {
+                return Err(format!(
+                    "形成联合体失败：域 {} ({}) 与域 {} ({}) 的接触面网格不共形，无法完成完整界面焊接。请先使用布尔并集/组合，或将几何完成方式切换为“形成装配”。",
+                    i + 1, features[i].name, j + 1, features[j].name
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -967,5 +1545,318 @@ mod tests {
         }
         let expected = cyl_vol + sph_vol;
         assert!((vol - expected).abs() / expected < 0.06, "volume {vol} vs {expected}");
+    }
+
+    #[test]
+    fn boolean_union_difference_intersection_volumes() {
+        use crate::model::{BooleanOp, GeometryFeature, GeometryKind};
+
+        let box_a = GeometryFeature {
+            name: "A".into(),
+            kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 1,
+        };
+        let box_b = GeometryFeature {
+            name: "B".into(),
+            kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0.02".into(), "0".into(), "0".into()],
+            material: 1,
+        };
+        let mesh_vol = |op: BooleanOp| -> f64 {
+            let mut project = Project::demo();
+            project.mesh.preset = MeshPreset::Coarser;
+            project.geometry = vec![GeometryFeature {
+                name: format!("bool_{}", op.code()),
+                kind: GeometryKind::Boolean {
+                    op,
+                    a: Box::new(box_a.clone()),
+                    b: Box::new(box_b.clone()),
+                },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 1,
+            }];
+            let params = project.param_map();
+            let mesh = generate_mesh(&project, &params).unwrap();
+            assert!(!mesh.tets.is_empty());
+            mesh.tets
+                .iter()
+                .map(|tet| {
+                    let p0 = mesh.node_vec(tet[0]);
+                    let p1 = mesh.node_vec(tet[1]);
+                    let p2 = mesh.node_vec(tet[2]);
+                    let p3 = mesh.node_vec(tet[3]);
+                    (p1 - p0).dot((p2 - p0).cross(p3 - p0)).abs() / 6.0
+                })
+                .sum()
+        };
+
+        let v_box = 0.04 * 0.04 * 0.04;
+        let v_union = mesh_vol(BooleanOp::Union);
+        let v_diff = mesh_vol(BooleanOp::Difference);
+        let v_inter = mesh_vol(BooleanOp::Intersection);
+        // Overlapping 50% along X: Union = 1.5*V, Difference = 0.5*V, Intersection = 0.5*V.
+        assert!((v_union - 1.5 * v_box).abs() / (1.5 * v_box) < 0.08, "union vol {v_union}");
+        assert!((v_diff - 0.5 * v_box).abs() / (0.5 * v_box) < 0.12, "diff vol {v_diff}");
+        assert!((v_inter - 0.5 * v_box).abs() / (0.5 * v_box) < 0.08, "inter vol {v_inter}");
+    }
+
+    #[test]
+    fn form_union_welds_nodes_and_interfaces_vs_form_assembly() {
+        use crate::model::{GeometryFeature, GeometryFinalization, GeometryKind};
+
+        let make_project = |fin: GeometryFinalization| {
+            let mut project = Project::demo();
+            project.mesh.preset = MeshPreset::Coarser;
+            project.geometry_finalization = fin;
+            project.geometry = vec![
+                GeometryFeature {
+                    name: "左块".into(),
+                    kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "0.04".into() },
+                    position: ["-0.02".into(), "0".into(), "0".into()],
+                    material: 1,
+                },
+                GeometryFeature {
+                    name: "右块".into(),
+                    kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "0.04".into() },
+                    position: ["0.02".into(), "0".into(), "0".into()],
+                    material: 0,
+                },
+            ];
+            project
+        };
+
+        let p_union = make_project(GeometryFinalization::FormUnion);
+        let p_asm = make_project(GeometryFinalization::FormAssembly);
+        let m_union = generate_mesh(&p_union, &p_union.param_map()).unwrap();
+        let m_asm = generate_mesh(&p_asm, &p_asm.param_map()).unwrap();
+
+        assert_eq!(m_union.tets.len(), m_asm.tets.len());
+        assert!(
+            m_union.nodes.len() < m_asm.nodes.len(),
+            "FormUnion should weld shared interface nodes: {} vs {}",
+            m_union.nodes.len(),
+            m_asm.nodes.len()
+        );
+        assert!(
+            m_union.boundary_faces.len() < m_asm.boundary_faces.len(),
+            "FormUnion should drop internal shared interface faces: {} vs {}",
+            m_union.boundary_faces.len(),
+            m_asm.boundary_faces.len()
+        );
+        // Domain explicit node lists remain exact after welding.
+        assert!(!m_union.domains[0].nodes.is_empty());
+        assert!(!m_union.domains[1].nodes.is_empty());
+        assert_eq!(m_union.domains[1].nodes.len(), m_union.domains[1].node_count as usize);
+    }
+
+    #[test]
+    fn form_union_conforms_touching_boxes_of_different_sizes() {
+        use crate::model::{GeometryFeature, GeometryFinalization, GeometryKind};
+
+        let mut project = Project::demo();
+        project.mesh.preset = MeshPreset::Coarser;
+        project.geometry_finalization = GeometryFinalization::FormUnion;
+        // 0.04m cross-section touching 0.03m cross-section along X (HeyDeer/Gitar regression case).
+        project.geometry = vec![
+            GeometryFeature {
+                name: "大块".into(),
+                kind: GeometryKind::Box { width: "0.06".into(), depth: "0.04".into(), height: "0.04".into() },
+                position: ["-0.03".into(), "0".into(), "0".into()],
+                material: 1,
+            },
+            GeometryFeature {
+                name: "小块".into(),
+                kind: GeometryKind::Box { width: "0.06".into(), depth: "0.03".into(), height: "0.03".into() },
+                position: ["0.03".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+        ];
+        let m_union = generate_mesh(&project, &project.param_map()).unwrap();
+        let mut p_asm = project.clone();
+        p_asm.geometry_finalization = GeometryFinalization::FormAssembly;
+        let m_asm = generate_mesh(&p_asm, &p_asm.param_map()).unwrap();
+
+        let d0: HashSet<u32> = m_union.domains[0].nodes.iter().copied().collect();
+        let shared = m_union.domains[1].nodes.iter().filter(|n| d0.contains(n)).count();
+        assert!(shared >= 9, "different-size boxes should share welded interface nodes, got {shared}");
+        assert_eq!(
+            m_union.nodes.len(),
+            m_union.domains[0].nodes.len() + m_union.domains[1].nodes.len() - shared
+        );
+        let asm_d0: HashSet<u32> = m_asm.domains[0].nodes.iter().copied().collect();
+        let asm_shared = m_asm.domains[1].nodes.iter().filter(|n| asm_d0.contains(n)).count();
+        assert_eq!(asm_shared, 0, "FormAssembly must keep domains disconnected");
+    }
+
+    #[test]
+    fn form_union_does_not_collapse_thin_domain_and_keeps_coincident_exterior() {
+        use crate::model::{GeometryFeature, GeometryFinalization, GeometryKind};
+
+        // 1. Thin domain (0.5 um) alongside a 0.12 m domain must not collapse its own nodes.
+        let mut p_thin = Project::demo();
+        p_thin.mesh.preset = MeshPreset::Coarser;
+        p_thin.geometry_finalization = GeometryFinalization::FormUnion;
+        p_thin.geometry = vec![
+            GeometryFeature {
+                name: "厚块".into(),
+                kind: GeometryKind::Box { width: "0.12".into(), depth: "0.04".into(), height: "0.04".into() },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 1,
+            },
+            GeometryFeature {
+                name: "超薄层".into(),
+                kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "5e-7".into() },
+                position: ["0".into(), "0".into(), "0.05".into()],
+                material: 0,
+            },
+        ];
+        let m_thin = generate_mesh(&p_thin, &p_thin.param_map()).unwrap();
+        for tet in &m_thin.tets {
+            let uniq: HashSet<u32> = tet.iter().copied().collect();
+            assert_eq!(uniq.len(), 4, "no tet may collapse onto repeated vertices");
+        }
+
+        // 2. Identical overlapping boxes must retain exterior boundary faces (not drop all).
+        let mut p_dup = Project::demo();
+        p_dup.mesh.preset = MeshPreset::Coarser;
+        p_dup.geometry_finalization = GeometryFinalization::FormUnion;
+        let b = GeometryFeature {
+            name: "重叠块".into(),
+            kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 1,
+        };
+        p_dup.geometry = vec![b.clone(), b];
+        let m_dup = generate_mesh(&p_dup, &p_dup.param_map()).unwrap();
+        assert!(!m_dup.boundary_faces.is_empty(), "identical boxes must retain exterior boundary faces");
+        let dup_vol: f64 = m_dup
+            .tets
+            .iter()
+            .map(|tet| {
+                let p0 = m_dup.node_vec(tet[0]);
+                let p1 = m_dup.node_vec(tet[1]);
+                let p2 = m_dup.node_vec(tet[2]);
+                let p3 = m_dup.node_vec(tet[3]);
+                (p1 - p0).dot((p2 - p0).cross(p3 - p0)).abs() / 6.0
+            })
+            .sum();
+        let single_vol = 0.04 * 0.04 * 0.04;
+        assert!(
+            (dup_vol - single_vol).abs() / single_vol < 1e-6,
+            "identical boxes must not double volume: {dup_vol} vs {single_vol}"
+        );
+
+        // 2b. Disjoint diagonal spheres with overlapping AABBs must NOT fail under FormUnion.
+        let mut p_sph = Project::demo();
+        p_sph.mesh.preset = MeshPreset::Coarser;
+        p_sph.geometry_finalization = GeometryFinalization::FormUnion;
+        p_sph.geometry = vec![
+            GeometryFeature {
+                name: "球A".into(),
+                kind: GeometryKind::Sphere { radius: "0.01".into() },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 1,
+            },
+            GeometryFeature {
+                name: "球B".into(),
+                kind: GeometryKind::Sphere { radius: "0.01".into() },
+                position: ["0.015".into(), "0.015".into(), "0".into()],
+                material: 0,
+            },
+        ];
+        assert!(generate_mesh(&p_sph, &p_sph.param_map()).is_ok());
+
+        // 2c. Coaxial touching cylinders with mismatched radii must be rejected under FormUnion.
+        let mut p_cyl = Project::demo();
+        p_cyl.mesh.preset = MeshPreset::Coarser;
+        p_cyl.geometry_finalization = GeometryFinalization::FormUnion;
+        p_cyl.geometry = vec![
+            GeometryFeature {
+                name: "大圆柱".into(),
+                kind: GeometryKind::Cylinder { radius: "0.019".into(), height: "0.06".into() },
+                position: ["0".into(), "0".into(), "-0.03".into()],
+                material: 1,
+            },
+            GeometryFeature {
+                name: "小圆柱".into(),
+                kind: GeometryKind::Cylinder { radius: "0.015".into(), height: "0.06".into() },
+                position: ["0".into(), "0".into(), "0.03".into()],
+                material: 0,
+            },
+        ];
+        assert!(generate_mesh(&p_cyl, &p_cyl.param_map()).is_err());
+
+        // 2d. Volumetrically overlapping offset cylinders must be rejected under FormUnion.
+        let mut p_ov = Project::demo();
+        p_ov.mesh.preset = MeshPreset::Coarser;
+        p_ov.geometry_finalization = GeometryFinalization::FormUnion;
+        p_ov.geometry = vec![
+            GeometryFeature {
+                name: "圆柱1".into(),
+                kind: GeometryKind::Cylinder { radius: "0.02".into(), height: "0.04".into() },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 1,
+            },
+            GeometryFeature {
+                name: "圆柱2".into(),
+                kind: GeometryKind::Cylinder { radius: "0.02".into(), height: "0.04".into() },
+                position: ["0.015".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+        ];
+        assert!(generate_mesh(&p_ov, &p_ov.param_map()).is_err());
+
+        // 2e. Empty Difference (B contains A) and disjoint Cylinder∩Box must be rejected by validate_feature.
+        let params = p_ov.param_map();
+        let empty_diff = GeometryFeature {
+            name: "空差集".into(),
+            kind: GeometryKind::Boolean {
+                op: crate::model::BooleanOp::Difference,
+                a: Box::new(GeometryFeature {
+                    name: "小球".into(),
+                    kind: GeometryKind::Sphere { radius: "0.01".into() },
+                    position: ["0".into(), "0".into(), "0".into()],
+                    material: 1,
+                }),
+                b: Box::new(GeometryFeature {
+                    name: "大球".into(),
+                    kind: GeometryKind::Sphere { radius: "0.03".into() },
+                    position: ["0".into(), "0".into(), "0".into()],
+                    material: 1,
+                }),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 1,
+        };
+        assert!(crate::geometry::validate_feature(&empty_diff, &params, 2).is_err());
+
+        let disjoint_cyl_box = GeometryFeature {
+            name: "相离交集".into(),
+            kind: GeometryKind::Boolean {
+                op: crate::model::BooleanOp::Intersection,
+                a: Box::new(GeometryFeature {
+                    name: "圆柱".into(),
+                    kind: GeometryKind::Cylinder { radius: "0.01".into(), height: "0.04".into() },
+                    position: ["0".into(), "0".into(), "0".into()],
+                    material: 1,
+                }),
+                b: Box::new(GeometryFeature {
+                    name: "角块".into(),
+                    kind: GeometryKind::Box { width: "0.002".into(), depth: "0.002".into(), height: "0.04".into() },
+                    position: ["0.0095".into(), "0.0095".into(), "0".into()],
+                    material: 1,
+                }),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 1,
+        };
+        assert!(crate::geometry::validate_feature(&disjoint_cyl_box, &params, 2).is_err());
+
+        // 3. Legacy JSON without geometry_finalization deserializes to FormAssembly.
+        let mut v: serde_json::Value = serde_json::to_value(Project::demo()).unwrap();
+        v.as_object_mut().unwrap().remove("geometry_finalization");
+        let legacy = Project::from_json(&v.to_string()).unwrap();
+        assert_eq!(legacy.geometry_finalization, GeometryFinalization::FormAssembly);
     }
 }

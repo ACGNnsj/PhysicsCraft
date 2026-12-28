@@ -2,7 +2,7 @@
 
 use super::widgets::{draw_icon, ribbon_button, with_alpha, Icon};
 use super::*;
-use crate::model::{ColormapKind, DisplayMode, MeshPreset, PhysicsKind, StudyKind};
+use crate::model::{BooleanOp, ColormapKind, DisplayMode, GeometryFinalization, MeshPreset, PhysicsKind, StudyKind};
 use crate::results::{export_field_csv, export_vtk};
 use crate::theme::Palette;
 
@@ -43,6 +43,9 @@ pub(super) enum RibbonAction {
     AddCylinder,
     AddSphere,
     ImportGeometry,
+    Boolean(BooleanOp),
+    Combine,
+    SetFinalization(GeometryFinalization),
     OpenGeometry,
     OpenMaterials,
     AssignMaterial(usize),
@@ -370,6 +373,18 @@ impl WorkbenchApp {
                 group(ui, pal, "导入", |ui| {
                     btn(ui, Icon::Import, "STL/OBJ", true, false, false, "导入 STL 或 OBJ 三角网格作为几何域", RibbonAction::ImportGeometry);
                 });
+                let has_two = self.project.geometry.len() >= 2;
+                group(ui, pal, "布尔与组合", |ui| {
+                    btn(ui, Icon::Layout, "并集", has_two && !solving, false, false, "对两个几何对象执行布尔并集 (A ∪ B)", RibbonAction::Boolean(BooleanOp::Union));
+                    btn(ui, Icon::Layout, "差集", has_two && !solving, false, false, "对两个几何对象执行布尔差集 (A − B)", RibbonAction::Boolean(BooleanOp::Difference));
+                    btn(ui, Icon::Layout, "交集", has_two && !solving, false, false, "对两个几何对象执行布尔交集 (A ∩ B)", RibbonAction::Boolean(BooleanOp::Intersection));
+                    btn(ui, Icon::Layout, "组合", has_two && !solving, false, false, "将多个几何对象组合成单一复合几何体", RibbonAction::Combine);
+                });
+                group(ui, pal, "完成几何", |ui| {
+                    let fin = self.project.geometry_finalization;
+                    btn(ui, Icon::Cube, "形成联合体", !solving, false, fin == GeometryFinalization::FormUnion, GeometryFinalization::FormUnion.short_desc(), RibbonAction::SetFinalization(GeometryFinalization::FormUnion));
+                    btn(ui, Icon::Layout, "形成装配", !solving, false, fin == GeometryFinalization::FormAssembly, GeometryFinalization::FormAssembly.short_desc(), RibbonAction::SetFinalization(GeometryFinalization::FormAssembly));
+                });
                 group(ui, pal, "操作", |ui| {
                     btn(ui, Icon::Cube, "几何设置", true, false, false, "打开几何设置面板", RibbonAction::OpenGeometry);
                     btn(ui, Icon::Mesh, "生成网格", !solving, true, false, "按当前网格预设生成四面体网格", RibbonAction::GenerateMesh);
@@ -557,6 +572,31 @@ impl WorkbenchApp {
             RibbonAction::AddCylinder => self.action_add_cylinder(),
             RibbonAction::AddSphere => self.action_add_sphere(),
             RibbonAction::ImportGeometry => self.action_import_geometry(),
+            RibbonAction::Boolean(op) => {
+                self.active_ribbon = RibbonTab::Geometry;
+                self.boolean_op = op;
+                let n = self.project.geometry.len();
+                if n >= 2 {
+                    let a = self.selected_domain.unwrap_or(0).min(n - 1);
+                    let b = if a == 0 { 1 } else { 0 };
+                    self.boolean_a = a;
+                    self.boolean_b = b;
+                    self.show_boolean = true;
+                } else {
+                    self.push_log(LogLevel::Warn, "布尔运算至少需要 2 个几何对象，请先添加更多图元。".to_owned());
+                }
+            }
+            RibbonAction::Combine => {
+                self.active_ribbon = RibbonTab::Geometry;
+                let n = self.project.geometry.len();
+                if n >= 2 {
+                    self.combine_selected = vec![true; n];
+                    self.show_combine = true;
+                } else {
+                    self.push_log(LogLevel::Warn, "组合至少需要 2 个几何对象，请先添加更多图元。".to_owned());
+                }
+            }
+            RibbonAction::SetFinalization(mode) => self.action_set_finalization(mode),
             RibbonAction::OpenGeometry => {
                 self.selection = Selection::Geometry;
                 self.active_ribbon = RibbonTab::Geometry;

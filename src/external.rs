@@ -74,6 +74,12 @@ pub fn write_job_file(
                     shape.insert("type".into(), json!("imported"));
                     shape.insert("triangle_count".into(), json!(triangles.len()));
                 }
+                crate::geometry::Shape::Boolean { op, a, b } => {
+                    shape.insert("type".into(), json!("boolean"));
+                    shape.insert("op".into(), json!(op.code()));
+                    shape.insert("a".into(), json!(a.name));
+                    shape.insert("b".into(), json!(b.name));
+                }
             }
             json!({
                 "index": f.index,
@@ -98,7 +104,7 @@ pub fn write_job_file(
     let domains: Vec<Value> = mesh
         .domains
         .iter()
-        .map(|d| json!({"index": d.index, "name": d.name, "material": d.material, "node_offset": d.node_offset, "node_count": d.node_count}))
+        .map(|d| json!({"index": d.index, "name": d.name, "material": d.material, "node_offset": d.node_offset, "node_count": d.node_count, "nodes": d.nodes}))
         .collect();
 
     let job = json!({
