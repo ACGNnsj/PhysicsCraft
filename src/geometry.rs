@@ -417,12 +417,79 @@ fn resolve_single_feature(
         color: DOMAIN_COLORS[idx % DOMAIN_COLORS.len()],
         bbox,
     };
-    if let Shape::Boolean { op: BooleanOp::Intersection, a, b } = &resolved.shape {
-        if shapes_provably_disjoint(a, b) {
-            return Err(format!("[{}] 交集为空：两个几何体实际形状无重叠体积", resolved.name));
+    if let Shape::Boolean { op, a, b } = &resolved.shape {
+        match op {
+            BooleanOp::Intersection if shapes_provably_disjoint(a, b) => {
+                return Err(format!("[{}] 交集为空：两个几何体实际形状无重叠体积", resolved.name));
+            }
+            BooleanOp::Difference if shape_provably_contains(b, a) => {
+                return Err(format!("[{}] 差集为空：工具对象完全包含目标对象", resolved.name));
+            }
+            _ => {}
         }
     }
     Ok(resolved)
+}
+
+/// Conservative analytic containment check: returns `true` only when `outer` is
+/// mathematically guaranteed to contain every point of `inner`.
+fn shape_provably_contains(outer: &ResolvedFeature, inner: &ResolvedFeature) -> bool {
+    const EPS: f64 = 1e-12;
+    if inner.bbox.min.x < outer.bbox.min.x - EPS
+        || inner.bbox.max.x > outer.bbox.max.x + EPS
+        || inner.bbox.min.y < outer.bbox.min.y - EPS
+        || inner.bbox.max.y > outer.bbox.max.y + EPS
+        || inner.bbox.min.z < outer.bbox.min.z - EPS
+        || inner.bbox.max.z > outer.bbox.max.z + EPS
+    {
+        return false;
+    }
+    match &outer.shape {
+        Shape::Box { .. } => true,
+        Shape::Sphere { radius } => {
+            if let Shape::Sphere { radius: ri } = inner.shape {
+                (outer.center - inner.center).length() + ri <= *radius + EPS
+            } else {
+                let b = inner.bbox;
+                let mut max_d2 = 0.0f64;
+                for &x in &[b.min.x, b.max.x] {
+                    for &y in &[b.min.y, b.max.y] {
+                        for &z in &[b.min.z, b.max.z] {
+                            let d2 = (DVec3::new(x, y, z) - outer.center).length_squared();
+                            max_d2 = max_d2.max(d2);
+                        }
+                    }
+                }
+                max_d2 <= (*radius + EPS) * (*radius + EPS)
+            }
+        }
+        Shape::Cylinder { radius, half_height } => {
+            if inner.bbox.min.z < outer.center.z - half_height - EPS
+                || inner.bbox.max.z > outer.center.z + half_height + EPS
+            {
+                return false;
+            }
+            match inner.shape {
+                Shape::Cylinder { radius: ri, .. } | Shape::Sphere { radius: ri } => {
+                    let dxy = DVec3::new(outer.center.x - inner.center.x, outer.center.y - inner.center.y, 0.0).length();
+                    dxy + ri <= *radius + EPS
+                }
+                _ => {
+                    let b = inner.bbox;
+                    let mut max_d2 = 0.0f64;
+                    for &x in &[b.min.x, b.max.x] {
+                        for &y in &[b.min.y, b.max.y] {
+                            let dx = x - outer.center.x;
+                            let dy = y - outer.center.y;
+                            max_d2 = max_d2.max(dx * dx + dy * dy);
+                        }
+                    }
+                    max_d2 <= (*radius + EPS) * (*radius + EPS)
+                }
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Conservative analytic disjointness check: returns `true` only when `a` and `b`
@@ -438,6 +505,19 @@ fn shapes_provably_disjoint(a: &ResolvedFeature, b: &ResolvedFeature) -> bool {
     {
         return true;
     }
+    let cyl_box_disjoint = |cyl: &ResolvedFeature, r: f64, bx: &ResolvedFeature| -> bool {
+        let cx = cyl.center.x.clamp(bx.bbox.min.x, bx.bbox.max.x);
+        let cy = cyl.center.y.clamp(bx.bbox.min.y, bx.bbox.max.y);
+        let dx = cyl.center.x - cx;
+        let dy = cyl.center.y - cy;
+        (dx * dx + dy * dy).sqrt() >= r - EPS
+    };
+    let cyl_sphere_disjoint = |cyl: &ResolvedFeature, rc: f64, hh: f64, sph: &ResolvedFeature, rs: f64| -> bool {
+        let dxy = ((sph.center.x - cyl.center.x).powi(2) + (sph.center.y - cyl.center.y).powi(2)).sqrt();
+        let dr = (dxy - rc).max(0.0);
+        let dz = ((sph.center.z - cyl.center.z).abs() - hh).max(0.0);
+        (dr * dr + dz * dz).sqrt() >= rs - EPS
+    };
     match (&a.shape, &b.shape) {
         (Shape::Sphere { radius: r1 }, Shape::Sphere { radius: r2 }) => {
             (a.center - b.center).length() >= r1 + r2 - EPS
@@ -453,6 +533,14 @@ fn shapes_provably_disjoint(a: &ResolvedFeature, b: &ResolvedFeature) -> bool {
         (Shape::Sphere { radius }, Shape::Box { .. }) => {
             let closest = a.center.clamp(b.bbox.min, b.bbox.max);
             (a.center - closest).length() >= radius - EPS
+        }
+        (Shape::Cylinder { radius, .. }, Shape::Box { .. }) => cyl_box_disjoint(a, *radius, b),
+        (Shape::Box { .. }, Shape::Cylinder { radius, .. }) => cyl_box_disjoint(b, *radius, a),
+        (Shape::Cylinder { radius: rc, half_height }, Shape::Sphere { radius: rs }) => {
+            cyl_sphere_disjoint(a, *rc, *half_height, b, *rs)
+        }
+        (Shape::Sphere { radius: rs }, Shape::Cylinder { radius: rc, half_height }) => {
+            cyl_sphere_disjoint(b, *rc, *half_height, a, *rs)
         }
         _ => false,
     }

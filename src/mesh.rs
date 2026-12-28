@@ -1168,30 +1168,87 @@ fn weld_shared_nodes_and_interfaces(
         }
     }
 
-    // Verify no planar-touching domain pair still has unmatched exterior contact faces
-    // lying on the contact plane inside the neighbor solid (catches 0-node AND single-node partial matches).
+    // 1. Detect volumetric overlaps between distinct domains that still both hold surviving tetrahedra.
+    // (Identical duplicated solids already had their second domain's tets deduplicated away.)
+    let mut dom_has_tets = vec![false; features.len()];
+    for &dom in &b.tet_domain {
+        if let Some(slot) = dom_has_tets.get_mut(dom as usize) {
+            *slot = true;
+        }
+    }
+    for i in 0..features.len() {
+        if !dom_has_tets[i] {
+            continue;
+        }
+        for j in (i + 1)..features.len() {
+            if !dom_has_tets[j] {
+                continue;
+            }
+            let ov_x = features[i].bbox.max.x.min(features[j].bbox.max.x)
+                - features[i].bbox.min.x.max(features[j].bbox.min.x);
+            let ov_y = features[i].bbox.max.y.min(features[j].bbox.max.y)
+                - features[i].bbox.min.y.max(features[j].bbox.min.y);
+            let ov_z = features[i].bbox.max.z.min(features[j].bbox.max.z)
+                - features[i].bbox.min.z.max(features[j].bbox.min.z);
+            if ov_x <= tol || ov_y <= tol || ov_z <= tol {
+                continue;
+            }
+            let has_vol_overlap = b.tets.iter().zip(&b.tet_domain).any(|(tet, &dom)| {
+                let other = if dom as usize == i {
+                    j
+                } else if dom as usize == j {
+                    i
+                } else {
+                    return false;
+                };
+                let c = (DVec3::from_array(b.nodes[tet[0] as usize])
+                    + DVec3::from_array(b.nodes[tet[1] as usize])
+                    + DVec3::from_array(b.nodes[tet[2] as usize])
+                    + DVec3::from_array(b.nodes[tet[3] as usize]))
+                    * 0.25;
+                shape_contains_point(&features[other], c)
+            });
+            if has_vol_overlap {
+                return Err(format!(
+                    "形成联合体失败：域 {} ({}) 与域 {} ({}) 存在三维体积重叠。请先使用布尔并集/差集，或将几何完成方式切换为“形成装配”。",
+                    i + 1, features[i].name, j + 1, features[j].name
+                ));
+            }
+        }
+    }
+
+    // 2. Verify no planar-touching domain pair still has unmatched exterior contact faces
+    // intersecting the neighbor solid (7-point triangle sampling catches partial cap overlaps too).
     for i in 0..features.len() {
         for j in (i + 1)..features.len() {
             let Some((axis, plane)) = bboxes_touch_on_plane(features[i].bbox, features[j].bbox, tol) else {
                 continue;
             };
             let has_unmatched_contact = b.boundary_faces.iter().any(|face| {
-                let (other_idx, ok) = if face.domain as usize == i {
-                    (j, true)
+                let other_idx = if face.domain as usize == i {
+                    j
                 } else if face.domain as usize == j {
-                    (i, true)
+                    i
                 } else {
-                    (0, false)
-                };
-                if !ok {
                     return false;
-                }
+                };
                 let p0 = DVec3::from_array(b.nodes[face.tri[0] as usize]);
                 let p1 = DVec3::from_array(b.nodes[face.tri[1] as usize]);
                 let p2 = DVec3::from_array(b.nodes[face.tri[2] as usize]);
                 let c = (p0 + p1 + p2) / 3.0;
-                let coord = [c.x, c.y, c.z][axis];
-                (coord - plane).abs() <= tol * 4.0 && shape_contains_point(&features[other_idx], c)
+                if ([c.x, c.y, c.z][axis] - plane).abs() > tol * 4.0 {
+                    return false;
+                }
+                let samples = [
+                    c,
+                    p0.lerp(c, 0.02),
+                    p1.lerp(c, 0.02),
+                    p2.lerp(c, 0.02),
+                    ((p0 + p1) * 0.5).lerp(c, 0.02),
+                    ((p1 + p2) * 0.5).lerp(c, 0.02),
+                    ((p2 + p0) * 0.5).lerp(c, 0.02),
+                ];
+                samples.iter().any(|&pt| shape_contains_point(&features[other_idx], pt))
             });
             if has_unmatched_contact {
                 return Err(format!(
@@ -1553,6 +1610,72 @@ mod tests {
             },
         ];
         assert!(generate_mesh(&p_cyl, &p_cyl.param_map()).is_err());
+
+        // 2d. Volumetrically overlapping offset cylinders must be rejected under FormUnion.
+        let mut p_ov = Project::demo();
+        p_ov.mesh.preset = MeshPreset::Coarser;
+        p_ov.geometry_finalization = GeometryFinalization::FormUnion;
+        p_ov.geometry = vec![
+            GeometryFeature {
+                name: "圆柱1".into(),
+                kind: GeometryKind::Cylinder { radius: "0.02".into(), height: "0.04".into() },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 1,
+            },
+            GeometryFeature {
+                name: "圆柱2".into(),
+                kind: GeometryKind::Cylinder { radius: "0.02".into(), height: "0.04".into() },
+                position: ["0.015".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+        ];
+        assert!(generate_mesh(&p_ov, &p_ov.param_map()).is_err());
+
+        // 2e. Empty Difference (B contains A) and disjoint Cylinder∩Box must be rejected by validate_feature.
+        let params = p_ov.param_map();
+        let empty_diff = GeometryFeature {
+            name: "空差集".into(),
+            kind: GeometryKind::Boolean {
+                op: crate::model::BooleanOp::Difference,
+                a: Box::new(GeometryFeature {
+                    name: "小球".into(),
+                    kind: GeometryKind::Sphere { radius: "0.01".into() },
+                    position: ["0".into(), "0".into(), "0".into()],
+                    material: 1,
+                }),
+                b: Box::new(GeometryFeature {
+                    name: "大球".into(),
+                    kind: GeometryKind::Sphere { radius: "0.03".into() },
+                    position: ["0".into(), "0".into(), "0".into()],
+                    material: 1,
+                }),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 1,
+        };
+        assert!(crate::geometry::validate_feature(&empty_diff, &params, 2).is_err());
+
+        let disjoint_cyl_box = GeometryFeature {
+            name: "相离交集".into(),
+            kind: GeometryKind::Boolean {
+                op: crate::model::BooleanOp::Intersection,
+                a: Box::new(GeometryFeature {
+                    name: "圆柱".into(),
+                    kind: GeometryKind::Cylinder { radius: "0.01".into(), height: "0.04".into() },
+                    position: ["0".into(), "0".into(), "0".into()],
+                    material: 1,
+                }),
+                b: Box::new(GeometryFeature {
+                    name: "角块".into(),
+                    kind: GeometryKind::Box { width: "0.002".into(), depth: "0.002".into(), height: "0.04".into() },
+                    position: ["0.0095".into(), "0.0095".into(), "0".into()],
+                    material: 1,
+                }),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 1,
+        };
+        assert!(crate::geometry::validate_feature(&disjoint_cyl_box, &params, 2).is_err());
 
         // 3. Legacy JSON without geometry_finalization deserializes to FormAssembly.
         let mut v: serde_json::Value = serde_json::to_value(Project::demo()).unwrap();
