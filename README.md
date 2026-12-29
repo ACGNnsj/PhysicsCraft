@@ -92,11 +92,11 @@ physiccraft.exe [--open <project.json>] [--screenshot <file.png>]
 src/
   main.rs         CLI、窗口与 eframe 启动
   expr.rs         表达式解析/求值
-  model.rs        工程数据模型、参数求值、内置演示
+  model/          工程数据模型、参数求值、内置演示（mod / results_cfg / project）
   geometry.rs     几何解析、边界命名、预览三角化、STL/OBJ 导入
   mesh.rs         四面体网格生成、表面提取、四面体定位器
-  fem.rs          CSR、装配、CG、后台研究与参数扫描
-  results.rs      色带、切片云图、探针、剖线、CSV/VTK 导出
+  fem.rs + fem/   CSR、装配、CG/直接求解器、固体/流体/瞬态/屈曲/拓扑优化
+  results/        色带、切片云图、探针、剖线、派生值、CSV/VTK/HTML 导出
   external.rs     job.json、外部 CLI 运行与结果回读
   render.rs       wgpu 离屏渲染器 + egui 纹理注册
   viewport.wgsl   表面/线框/云图/剖切着色器
