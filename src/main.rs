@@ -83,10 +83,6 @@ fn main() -> eframe::Result {
         {
             viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom);
         }
-        #[cfg(target_os = "macos")]
-        {
-            viewport = viewport.with_activate_ignoring_other_apps(false);
-        }
     }
 
     let native_options = eframe::NativeOptions {

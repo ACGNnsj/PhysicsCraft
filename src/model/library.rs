@@ -1,9 +1,9 @@
 //! Model Wizard builder and built-in Application Library (8 classic solvable models).
 
 use super::{
-    CurrentBc, CurrentBcKind, DomainCondition, ElectroBc, ElectroBcKind, ElementOrder, FluidBc,
-    FluidBcKind, GeometryFeature, GeometryKind, HeatBc, HeatBcKind, MeshPreset, Parameter,
-    PhysicsKind, Project, SolidBc, SolidBcKind, StudyKind,
+    CurrentBc, CurrentBcKind, CutLineDef, DomainCondition, ElectroBc, ElectroBcKind, ElementOrder,
+    FluidBc, FluidBcKind, GeometryFeature, GeometryKind, HeatBc, HeatBcKind, MeshPreset, Parameter,
+    PhysicsKind, ProbeDef, Project, SolidBc, SolidBcKind, StudyKind,
 };
 
 /// All supported physics interfaces in UI display order.
@@ -150,9 +150,9 @@ pub fn application_library() -> &'static [AppLibraryEntry] {
             category: LibraryCategory::Structural,
             physics: PhysicsKind::SolidMechanics,
             study: StudyKind::FrequencyDomain,
-            summary: "二阶 P2 悬臂钢梁在端部简谐激励下的 30–140 Hz 扫频谐响应，可在绘图区查看幅频曲线与共振峰。",
+            summary: "1.0×0.1×0.1 m 悬臂钢梁在端部简谐激励下的 30–140 Hz 阻尼扫频谐响应，可在绘图区查看幅频曲线与共振峰。",
             tags: &["3D", "频域", "FRF", "阻尼扫频"],
-            build: Project::demo_cantilever_frf,
+            build: demo_cantilever_frf,
         },
         AppLibraryEntry {
             id: "column-buckling",
@@ -198,95 +198,145 @@ pub fn application_library() -> &'static [AppLibraryEntry] {
     ENTRIES
 }
 
+// ---------------------------------------------------------------------------
+// Concise builder helpers (keep factory definitions DRY & self-contained)
+// ---------------------------------------------------------------------------
+
+fn param(name: &str, expression: &str, description: &str) -> Parameter {
+    Parameter {
+        name: name.into(),
+        expression: expression.into(),
+        description: description.into(),
+    }
+}
+
+fn heat_bc(id: u32, boundary: u32, kind: HeatBcKind, value: &str, h: &str, t_inf: &str) -> HeatBc {
+    HeatBc {
+        id,
+        boundary,
+        selection: None,
+        kind,
+        value: value.into(),
+        h: h.into(),
+        t_inf: t_inf.into(),
+    }
+}
+
+fn solid_bc(id: u32, boundary: u32, kind: SolidBcKind, values: [&str; 3]) -> SolidBc {
+    SolidBc {
+        id,
+        boundary,
+        selection: None,
+        kind,
+        values: values.map(String::from),
+        mask: [true; 3],
+    }
+}
+
+fn fluid_bc(id: u32, boundary: u32, kind: FluidBcKind, velocity: [&str; 3]) -> FluidBc {
+    FluidBc {
+        id,
+        boundary,
+        selection: None,
+        kind,
+        velocity: velocity.map(String::from),
+        pressure: "0".into(),
+    }
+}
+
+fn box_feat(name: &str, w: &str, d: &str, h: &str, pos: [&str; 3], material: usize) -> GeometryFeature {
+    GeometryFeature {
+        name: name.into(),
+        kind: GeometryKind::Box {
+            width: w.into(),
+            depth: d.into(),
+            height: h.into(),
+        },
+        position: pos.map(String::from),
+        material,
+    }
+}
+
+/// Replace inherited `Project::blank()` sampling definitions (`probes`,
+/// `cut_line`, and their derived `datasets` copies) with expressions valid for
+/// the generated geometry's own parameters.
+fn reset_sampling_results(
+    p: &mut Project,
+    probe: [&str; 3],
+    cut_start: [&str; 3],
+    cut_end: [&str; 3],
+) {
+    p.results.probes = vec![ProbeDef {
+        name: "中心探针".into(),
+        x: probe[0].into(),
+        y: probe[1].into(),
+        z: probe[2].into(),
+    }];
+    p.results.cut_line = CutLineDef {
+        start: cut_start.map(String::from),
+        end: cut_end.map(String::from),
+        samples: 40,
+    };
+    // Clear inherited dataset/plot-group copies so ensure_defaults() rebuilds
+    // them from the updated probes & cut_line.
+    p.results.datasets.clear();
+    p.results.plot_groups.clear();
+    p.results.ensure_defaults();
+}
+
+/// Ensure built-in Aluminum does not rely on an external `k_al` parameter when
+/// a template defines its own parameter table.
+fn make_builtin_materials_self_contained(p: &mut Project) {
+    if let Some(al) = p.materials.get_mut(1) {
+        if al.k.trim() == "k_al" {
+            al.k = "205".into();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classic built-in Application Library models
+// ---------------------------------------------------------------------------
+
 /// Built-in example: copper busbar Joule heating (electric currents + heat transfer).
 pub fn demo_busbar_joule() -> Project {
     let mut p = Project::blank();
     p.name = "铜母排焦耳热耦合".into();
     p.parameters = vec![
-        Parameter { name: "L".into(), expression: "0.12".into(), description: "母排长度 [m]".into() },
-        Parameter { name: "W".into(), expression: "0.03".into(), description: "母排宽度 [m]".into() },
-        Parameter { name: "H".into(), expression: "0.01".into(), description: "母排厚度 [m]".into() },
-        Parameter { name: "V_in".into(), expression: "0.05".into(), description: "左端电压 [V]".into() },
-        Parameter { name: "h_conv".into(), expression: "25".into(), description: "表面对流系数 [W/(m^2*K)]".into() },
-        Parameter { name: "T_amb".into(), expression: "293.15".into(), description: "环境温度 [K]".into() },
+        param("L", "0.12", "母排长度 [m]"),
+        param("W", "0.03", "母排宽度 [m]"),
+        param("H", "0.01", "母排厚度 [m]"),
+        param("V_in", "0.05", "左端电压 [V]"),
+        param("h_conv", "25", "表面对流系数 [W/(m^2*K)]"),
+        param("T_amb", "293.15", "环境温度 [K]"),
     ];
-    // Copper is material index 0 in builtin_materials().
-    p.geometry = vec![GeometryFeature {
-        name: "铜母排".into(),
-        kind: GeometryKind::Box {
-            width: "L".into(),
-            depth: "W".into(),
-            height: "H".into(),
-        },
-        position: ["0".into(), "0".into(), "0".into()],
-        material: 0,
-    }];
+    p.geometry = vec![box_feat("铜母排", "L", "W", "H", ["0", "0", "0"], 0)];
     p.physics.kind = PhysicsKind::JouleHeating;
     p.study.kind = StudyKind::Stationary;
     p.mesh.preset = MeshPreset::Coarser;
-    p.physics.current.domain_sources = vec![DomainCondition {
-        domain: 0,
-        expression: "0".into(),
-    }];
+    p.physics.current.domain_sources = vec![DomainCondition { domain: 0, expression: "0".into() }];
     p.physics.current.boundaries = vec![
-        CurrentBc {
-            id: 1,
-            boundary: 1,
-            selection: None,
-            kind: CurrentBcKind::Potential,
-            value: "V_in".into(),
-        },
-        CurrentBc {
-            id: 2,
-            boundary: 2,
-            selection: None,
-            kind: CurrentBcKind::Ground,
-            value: "0".into(),
-        },
+        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Potential, value: "V_in".into() },
+        CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
     ];
-    p.physics.heat.domain_sources = vec![DomainCondition {
-        domain: 0,
-        expression: "0".into(),
-    }];
-    p.physics.heat.boundaries = vec![
-        HeatBc {
-            id: 1,
-            boundary: 5,
-            selection: None,
-            kind: HeatBcKind::Convection,
-            value: "0".into(),
-            h: "h_conv".into(),
-            t_inf: "T_amb".into(),
-        },
-        HeatBc {
-            id: 2,
-            boundary: 6,
-            selection: None,
-            kind: HeatBcKind::Convection,
-            value: "0".into(),
-            h: "h_conv".into(),
-            t_inf: "T_amb".into(),
-        },
-        HeatBc {
-            id: 3,
-            boundary: 3,
-            selection: None,
-            kind: HeatBcKind::Convection,
-            value: "0".into(),
-            h: "h_conv".into(),
-            t_inf: "T_amb".into(),
-        },
-        HeatBc {
-            id: 4,
-            boundary: 4,
-            selection: None,
-            kind: HeatBcKind::Convection,
-            value: "0".into(),
-            h: "h_conv".into(),
-            t_inf: "T_amb".into(),
-        },
-    ];
-    p.results.ensure_defaults();
+    p.physics.heat.domain_sources = vec![DomainCondition { domain: 0, expression: "0".into() }];
+    p.physics.heat.boundaries = [3_u32, 4, 5, 6]
+        .into_iter()
+        .enumerate()
+        .map(|(i, bnd)| heat_bc((i + 1) as u32, bnd, HeatBcKind::Convection, "0", "h_conv", "T_amb"))
+        .collect();
+    reset_sampling_results(&mut p, ["0", "0", "0"], ["-L/2", "0", "0"], ["L/2", "0", "0"]);
+    p
+}
+
+/// Built-in example: steel cantilever beam frequency-response (FRF) sweep.
+pub fn demo_cantilever_frf() -> Project {
+    let mut p = Project::demo_cantilever_frf();
+    // Use P1 elements and a generous iteration cap so the complex BiCGSTAB
+    // harmonic solver converges reliably across the full sweep out of the box.
+    p.mesh.element_order = ElementOrder::LinearP1;
+    p.study.max_iterations = 20_000;
+    reset_sampling_results(&mut p, ["0.5", "0", "0"], ["-0.5", "0", "0"], ["0.5", "0", "0"]);
     p
 }
 
@@ -297,9 +347,8 @@ pub fn demo_cantilever_modal() -> Project {
     p.study.kind = StudyKind::Eigenfrequency;
     p.study.eigen_modes = 4;
     p.study.eigen_shift_hz = "0".into();
-    // Free vibration only needs the clamped root constraint.
     p.physics.solid.boundaries.retain(|bc| bc.kind == SolidBcKind::FixedConstraint);
-    p.results.ensure_defaults();
+    reset_sampling_results(&mut p, ["0.5", "0", "0"], ["-0.5", "0", "0"], ["0.5", "0", "0"]);
     p
 }
 
@@ -307,50 +356,25 @@ pub fn demo_cantilever_modal() -> Project {
 pub fn demo_column_buckling() -> Project {
     let mut p = Project::blank();
     p.name = "细长柱线性屈曲分析".into();
+    p.variables.clear();
     p.parameters = vec![
-        Parameter { name: "B".into(), expression: "0.04".into(), description: "柱截面边长 [m]".into() },
-        Parameter { name: "H".into(), expression: "0.40".into(), description: "柱高 [m]".into() },
-        Parameter { name: "P_ax".into(), expression: "1e6".into(), description: "顶端参考压应力 [Pa]".into() },
+        param("B", "0.04", "柱截面边长 [m]"),
+        param("H", "0.40", "柱高 [m]"),
+        param("P_ax", "1e6", "顶端参考压应力 [Pa]"),
     ];
     let steel_idx = 6.min(p.materials.len().saturating_sub(1));
-    p.geometry = vec![GeometryFeature {
-        name: "细长钢柱".into(),
-        kind: GeometryKind::Box {
-            width: "B".into(),
-            depth: "B".into(),
-            height: "H".into(),
-        },
-        position: ["0".into(), "0".into(), "0".into()],
-        material: steel_idx,
-    }];
+    p.geometry = vec![box_feat("细长钢柱", "B", "B", "H", ["0", "0", "0"], steel_idx)];
     p.physics.kind = PhysicsKind::SolidMechanics;
     p.study.kind = StudyKind::LinearBuckling;
     p.study.buckling_modes = 2;
     p.mesh.preset = MeshPreset::Coarser;
     p.mesh.element_order = ElementOrder::LinearP1;
-    p.physics.solid.domain_sources = vec![DomainCondition {
-        domain: 0,
-        expression: "0, 0, 0".into(),
-    }];
+    p.physics.solid.domain_sources = vec![DomainCondition { domain: 0, expression: "0, 0, 0".into() }];
     p.physics.solid.boundaries = vec![
-        SolidBc {
-            id: 1,
-            boundary: 5,
-            selection: None,
-            kind: SolidBcKind::FixedConstraint,
-            values: ["0".into(), "0".into(), "0".into()],
-            mask: [true; 3],
-        },
-        SolidBc {
-            id: 2,
-            boundary: 6,
-            selection: None,
-            kind: SolidBcKind::BoundaryLoad,
-            values: ["0".into(), "0".into(), "-P_ax".into()],
-            mask: [true; 3],
-        },
+        solid_bc(1, 5, SolidBcKind::FixedConstraint, ["0", "0", "0"]),
+        solid_bc(2, 6, SolidBcKind::BoundaryLoad, ["0", "0", "-P_ax"]),
     ];
-    p.results.ensure_defaults();
+    reset_sampling_results(&mut p, ["0", "0", "H/2"], ["0", "0", "-H/2"], ["0", "0", "H/2"]);
     p
 }
 
@@ -358,55 +382,36 @@ pub fn demo_column_buckling() -> Project {
 pub fn demo_bracket_topology() -> Project {
     let mut p = Project::blank();
     p.name = "悬臂支架 SIMP 拓扑优化".into();
+    p.variables.clear();
+    make_builtin_materials_self_contained(&mut p);
     p.parameters = vec![
-        Parameter { name: "L".into(), expression: "0.16".into(), description: "支架长度 [m]".into() },
-        Parameter { name: "W".into(), expression: "0.04".into(), description: "支架厚度 [m]".into() },
-        Parameter { name: "H".into(), expression: "0.08".into(), description: "支架高度 [m]".into() },
-        Parameter { name: "F_load".into(), expression: "2e5".into(), description: "右端向下均布载荷 [Pa]".into() },
+        param("L", "0.16", "支架长度 [m]"),
+        param("W", "0.04", "支架厚度 [m]"),
+        param("H", "0.08", "支架高度 [m]"),
+        param("F_load", "2e5", "右端向下均布载荷 [Pa]"),
     ];
     let al_idx = 1.min(p.materials.len().saturating_sub(1));
-    p.geometry = vec![GeometryFeature {
-        name: "悬臂设计域".into(),
-        kind: GeometryKind::Box {
-            width: "L".into(),
-            depth: "W".into(),
-            height: "H".into(),
-        },
-        position: ["0".into(), "0".into(), "0".into()],
-        material: al_idx,
-    }];
+    p.geometry = vec![box_feat("悬臂设计域", "L", "W", "H", ["0", "0", "0"], al_idx)];
     p.physics.kind = PhysicsKind::SolidMechanics;
     p.study.kind = StudyKind::TopologyOptimization;
+    p.study.linear_solver = super::LinearSolverKind::DirectLdlt;
     p.study.topo_vol_frac = "0.45".into();
     p.study.topo_penalty = "3.0".into();
-    p.study.topo_max_iter = 8;
+    p.study.topo_max_iter = 25;
     p.mesh.preset = MeshPreset::Coarser;
     p.mesh.element_order = ElementOrder::LinearP1;
-    p.physics.solid.domain_sources = vec![DomainCondition {
-        domain: 0,
-        expression: "0, 0, 0".into(),
-    }];
+    p.physics.solid.domain_sources = vec![DomainCondition { domain: 0, expression: "0, 0, 0".into() }];
     p.physics.solid.boundaries = vec![
-        SolidBc {
-            id: 1,
-            boundary: 1,
-            selection: None,
-            kind: SolidBcKind::FixedConstraint,
-            values: ["0".into(), "0".into(), "0".into()],
-            mask: [true; 3],
-        },
-        SolidBc {
-            id: 2,
-            boundary: 2,
-            selection: None,
-            kind: SolidBcKind::BoundaryLoad,
-            values: ["0".into(), "0".into(), "-F_load".into()],
-            mask: [true; 3],
-        },
+        solid_bc(1, 1, SolidBcKind::FixedConstraint, ["0", "0", "0"]),
+        solid_bc(2, 2, SolidBcKind::BoundaryLoad, ["0", "0", "-F_load"]),
     ];
-    p.results.ensure_defaults();
+    reset_sampling_results(&mut p, ["0", "0", "0"], ["-L/2", "0", "0"], ["L/2", "0", "0"]);
     p
 }
+
+// ---------------------------------------------------------------------------
+// 3-step Model Wizard
+// ---------------------------------------------------------------------------
 
 /// Starter geometry options in the 3-step Model Wizard.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -484,16 +489,14 @@ impl ModelWizardConfig {
 /// Build a ready-to-mesh, ready-to-solve [`Project`] from a [`ModelWizardConfig`].
 pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
     let mut p = Project::blank();
-    let compat = compatible_studies(cfg.physics);
-    let study = if compat.contains(&cfg.study) {
-        cfg.study
-    } else {
-        compat[0]
-    };
+    p.variables.clear();
+    make_builtin_materials_self_contained(&mut p);
 
-    let default_name = format!("{} · {}", cfg.physics.label(), study.label());
+    let compat = compatible_studies(cfg.physics);
+    let study = if compat.contains(&cfg.study) { cfg.study } else { compat[0] };
+
     p.name = if cfg.project_name.trim().is_empty() {
-        default_name
+        format!("{} · {}", cfg.physics.label(), study.label())
     } else {
         cfg.project_name.trim().to_owned()
     };
@@ -514,7 +517,6 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
         1.min(p.materials.len().saturating_sub(1))
     };
 
-    // Append a clean fluid material when fluid physics is selected.
     let fluid_mat = if cfg.physics.uses_fluid() {
         let mut fluid = p.materials[0].clone();
         fluid.name = "冷却液 (水)".into();
@@ -529,50 +531,36 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
         0
     };
 
-    let primary_mat = if cfg.physics == PhysicsKind::LaminarFlow {
-        fluid_mat
-    } else {
-        solid_mat
-    };
-
-    // Effective geometry template: CHT requires a solid domain + a fluid domain.
+    let primary_mat = if cfg.physics == PhysicsKind::LaminarFlow { fluid_mat } else { solid_mat };
     let geom_tpl = if cfg.physics == PhysicsKind::ConjugateHeatTransfer {
         WizardGeometryTemplate::TwoDomainStack
     } else {
         cfg.geometry
     };
 
-    match geom_tpl {
+    let (probe_pt, cut_start, cut_end) = match geom_tpl {
         WizardGeometryTemplate::SingleBlock => {
             p.parameters = vec![
-                Parameter { name: "L".into(), expression: "0.12".into(), description: "长度 [m]".into() },
-                Parameter { name: "W".into(), expression: "0.08".into(), description: "宽度 [m]".into() },
-                Parameter { name: "H".into(), expression: "0.02".into(), description: "高度 [m]".into() },
+                param("L", "0.12", "长度 [m]"),
+                param("W", "0.08", "宽度 [m]"),
+                param("H", "0.02", "高度 [m]"),
             ];
-            p.geometry = vec![GeometryFeature {
-                name: "块体 1".into(),
-                kind: GeometryKind::Box { width: "L".into(), depth: "W".into(), height: "H".into() },
-                position: ["0".into(), "0".into(), "0".into()],
-                material: primary_mat,
-            }];
+            p.geometry = vec![box_feat("块体 1", "L", "W", "H", ["0", "0", "0"], primary_mat)];
+            (["0", "0", "0"], ["-L/2", "0", "0"], ["L/2", "0", "0"])
         }
         WizardGeometryTemplate::SlenderBeam => {
             p.parameters = vec![
-                Parameter { name: "L".into(), expression: "0.50".into(), description: "梁长 [m]".into() },
-                Parameter { name: "W".into(), expression: "0.05".into(), description: "截面宽 [m]".into() },
-                Parameter { name: "H".into(), expression: "0.05".into(), description: "截面高 [m]".into() },
+                param("L", "0.50", "梁长 [m]"),
+                param("W", "0.05", "截面宽 [m]"),
+                param("H", "0.05", "截面高 [m]"),
             ];
-            p.geometry = vec![GeometryFeature {
-                name: "梁体 1".into(),
-                kind: GeometryKind::Box { width: "L".into(), depth: "W".into(), height: "H".into() },
-                position: ["0".into(), "0".into(), "0".into()],
-                material: primary_mat,
-            }];
+            p.geometry = vec![box_feat("梁体 1", "L", "W", "H", ["0", "0", "0"], primary_mat)];
+            (["0", "0", "0"], ["-L/2", "0", "0"], ["L/2", "0", "0"])
         }
         WizardGeometryTemplate::Cylinder => {
             p.parameters = vec![
-                Parameter { name: "R".into(), expression: "0.04".into(), description: "半径 [m]".into() },
-                Parameter { name: "H".into(), expression: "0.10".into(), description: "高度 [m]".into() },
+                param("R", "0.04", "半径 [m]"),
+                param("H", "0.10", "高度 [m]"),
             ];
             p.geometry = vec![GeometryFeature {
                 name: "圆柱 1".into(),
@@ -580,80 +568,52 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
                 position: ["0".into(), "0".into(), "0".into()],
                 material: primary_mat,
             }];
+            (["0", "0", "0"], ["0", "0", "-H/2"], ["0", "0", "H/2"])
         }
         WizardGeometryTemplate::TwoDomainStack => {
             p.parameters = vec![
-                Parameter { name: "L".into(), expression: "0.16".into(), description: "长度 [m]".into() },
-                Parameter { name: "W".into(), expression: "0.04".into(), description: "宽度 [m]".into() },
-                Parameter { name: "H1".into(), expression: "0.02".into(), description: "下层高度 [m]".into() },
-                Parameter { name: "H2".into(), expression: "0.03".into(), description: "上层高度 [m]".into() },
+                param("L", "0.16", "长度 [m]"),
+                param("W", "0.04", "宽度 [m]"),
+                param("H1", "0.02", "下层高度 [m]"),
+                param("H2", "0.03", "上层高度 [m]"),
             ];
-            let top_mat = if cfg.physics == PhysicsKind::ConjugateHeatTransfer {
-                fluid_mat
+            let lower_mat = if cfg.physics == PhysicsKind::LaminarFlow { fluid_mat } else { solid_mat };
+            let upper_mat = if cfg.physics.uses_fluid() { fluid_mat } else { 0 };
+            let upper_name = if cfg.physics == PhysicsKind::ConjugateHeatTransfer {
+                "冷却流道"
             } else {
-                0
+                "上层域"
             };
             p.geometry = vec![
-                GeometryFeature {
-                    name: "下层域".into(),
-                    kind: GeometryKind::Box { width: "L".into(), depth: "W".into(), height: "H1".into() },
-                    position: ["0".into(), "0".into(), "-H1/2".into()],
-                    material: solid_mat,
-                },
-                GeometryFeature {
-                    name: if cfg.physics == PhysicsKind::ConjugateHeatTransfer {
-                        "冷却流道".into()
-                    } else {
-                        "上层域".into()
-                    },
-                    kind: GeometryKind::Box { width: "L".into(), depth: "W".into(), height: "H2".into() },
-                    position: ["0".into(), "0".into(), "H2/2".into()],
-                    material: top_mat,
-                },
+                box_feat("下层域", "L", "W", "H1", ["0", "0", "-H1/2"], lower_mat),
+                box_feat(upper_name, "L", "W", "H2", ["0", "0", "H2/2"], upper_mat),
             ];
+            (["0", "0", "0"], ["-L/2", "0", "0"], ["L/2", "0", "0"])
         }
-    }
+    };
 
     let n_dom = p.geometry.len();
     p.ensure_domain_conditions(n_dom);
 
-    // Pick valid opposite boundary IDs: cylinder uses 5(-Z)/6(+Z), boxes use 1(-X)/2(+X).
     let (bnd_a, bnd_b) = match geom_tpl {
         WizardGeometryTemplate::Cylinder => (5_u32, 6_u32),
         _ => (1_u32, 2_u32),
     };
 
-    // Configure physically valid default boundary conditions & sources for the selected physics.
     if cfg.physics.uses_heat() {
+        let needs_external_source = !matches!(
+            cfg.physics,
+            PhysicsKind::JouleHeating | PhysicsKind::ElectroThermalStress
+        );
         p.physics.heat.domain_sources = (0..n_dom)
             .map(|d| DomainCondition {
                 domain: d,
-                expression: if d == 0 && !matches!(cfg.physics, PhysicsKind::JouleHeating | PhysicsKind::ElectroThermalStress) {
-                    "2e5".into()
-                } else {
-                    "0".into()
-                },
+                expression: if d == 0 && needs_external_source { "2e5".into() } else { "0".into() },
             })
             .collect();
         p.physics.heat.boundaries = vec![
-            HeatBc {
-                id: 1,
-                boundary: bnd_a,
-                selection: None,
-                kind: HeatBcKind::Temperature,
-                value: "293.15".into(),
-                h: "0".into(),
-                t_inf: "293.15".into(),
-            },
-            HeatBc {
-                id: 2,
-                boundary: bnd_b,
-                selection: None,
-                kind: HeatBcKind::Convection,
-                value: "0".into(),
-                h: "25".into(),
-                t_inf: "293.15".into(),
-            },
+            heat_bc(1, bnd_a, HeatBcKind::Temperature, "293.15", "0", "293.15"),
+            heat_bc(2, bnd_b, HeatBcKind::Convection, "0", "25", "293.15"),
         ];
     }
 
@@ -675,32 +635,18 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
     }
 
     if cfg.physics.is_structural() {
-        let mut bcs = vec![SolidBc {
-            id: 1,
-            boundary: bnd_a,
-            selection: None,
-            kind: SolidBcKind::FixedConstraint,
-            values: ["0".into(), "0".into(), "0".into()],
-            mask: [true; 3],
-        }];
+        let mut bcs = vec![solid_bc(1, bnd_a, SolidBcKind::FixedConstraint, ["0", "0", "0"])];
         if study != StudyKind::Eigenfrequency {
             let load_vec = if study == StudyKind::LinearBuckling {
                 if geom_tpl == WizardGeometryTemplate::Cylinder {
-                    ["0".into(), "0".into(), "-1e6".into()]
+                    ["0", "0", "-1e6"]
                 } else {
-                    ["-1e6".into(), "0".into(), "0".into()]
+                    ["-1e6", "0", "0"]
                 }
             } else {
-                ["0".into(), "0".into(), "-1e5".into()]
+                ["0", "0", "-1e5"]
             };
-            bcs.push(SolidBc {
-                id: 2,
-                boundary: bnd_b,
-                selection: None,
-                kind: SolidBcKind::BoundaryLoad,
-                values: load_vec,
-                mask: [true; 3],
-            });
+            bcs.push(solid_bc(2, bnd_b, SolidBcKind::BoundaryLoad, load_vec));
         }
         p.physics.solid.boundaries = bcs;
     }
@@ -708,62 +654,49 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
     if cfg.physics.uses_fluid() {
         if cfg.physics == PhysicsKind::ConjugateHeatTransfer {
             p.physics.fluid.fluid_domains = vec![1];
-            // Domain 1 boundaries: 7(-X), 8(+X), 9(-Y), 10(+Y), 12(+Z)
             p.physics.fluid.boundaries = vec![
-                FluidBc { id: 1, boundary: 7, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.03".into(), "0".into(), "0".into()], pressure: "0".into() },
-                FluidBc { id: 2, boundary: 8, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-                FluidBc { id: 3, boundary: 9, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-                FluidBc { id: 4, boundary: 10, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-                FluidBc { id: 5, boundary: 12, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+                fluid_bc(1, 7, FluidBcKind::Inlet, ["0.03", "0", "0"]),
+                fluid_bc(2, 8, FluidBcKind::Outlet, ["0", "0", "0"]),
+                fluid_bc(3, 9, FluidBcKind::Wall, ["0", "0", "0"]),
+                fluid_bc(4, 10, FluidBcKind::Wall, ["0", "0", "0"]),
+                fluid_bc(5, 12, FluidBcKind::Wall, ["0", "0", "0"]),
             ];
-            p.physics.heat.boundaries = vec![HeatBc {
-                id: 1,
-                boundary: 7,
-                selection: None,
-                kind: HeatBcKind::Temperature,
-                value: "293.15".into(),
-                h: "0".into(),
-                t_inf: "293.15".into(),
-            }];
+            p.physics.heat.boundaries = vec![heat_bc(1, 7, HeatBcKind::Temperature, "293.15", "0", "293.15")];
         } else {
             p.physics.fluid.fluid_domains.clear();
-            let (inlet_v, walls): ([&str; 3], &[u32]) = match geom_tpl {
-                WizardGeometryTemplate::Cylinder => (["0", "0", "0.02"], &[1, 2, 3, 4]),
-                _ => (["0.02", "0", "0"], &[3, 4, 5, 6]),
-            };
-            let mut bcs = vec![
-                FluidBc {
-                    id: 1,
-                    boundary: bnd_a,
-                    selection: None,
-                    kind: FluidBcKind::Inlet,
-                    velocity: inlet_v.map(String::from),
-                    pressure: "0".into(),
-                },
-                FluidBc {
-                    id: 2,
-                    boundary: bnd_b,
-                    selection: None,
-                    kind: FluidBcKind::Outlet,
-                    velocity: ["0".into(), "0".into(), "0".into()],
-                    pressure: "0".into(),
-                },
-            ];
-            for (k, &wb) in walls.iter().enumerate() {
-                bcs.push(FluidBc {
-                    id: (k + 3) as u32,
-                    boundary: wb,
-                    selection: None,
-                    kind: FluidBcKind::Wall,
-                    velocity: ["0".into(), "0".into(), "0".into()],
-                    pressure: "0".into(),
-                });
+            let mut bcs = Vec::new();
+            let mut next_id = 1_u32;
+            if geom_tpl == WizardGeometryTemplate::TwoDomainStack {
+                // Both stacked domains are fluid: bind exterior faces on both domains,
+                // leaving the shared internal interface (6 / 11) free.
+                for (inlet, outlet, walls) in [(1_u32, 2_u32, &[3_u32, 4, 5][..]), (7, 8, &[9, 10, 12][..])] {
+                    bcs.push(fluid_bc(next_id, inlet, FluidBcKind::Inlet, ["0.02", "0", "0"]));
+                    next_id += 1;
+                    bcs.push(fluid_bc(next_id, outlet, FluidBcKind::Outlet, ["0", "0", "0"]));
+                    next_id += 1;
+                    for &wb in walls {
+                        bcs.push(fluid_bc(next_id, wb, FluidBcKind::Wall, ["0", "0", "0"]));
+                        next_id += 1;
+                    }
+                }
+            } else {
+                let (inlet_v, walls): ([&str; 3], &[u32]) = match geom_tpl {
+                    WizardGeometryTemplate::Cylinder => (["0", "0", "0.02"], &[1, 2, 3, 4]),
+                    _ => (["0.02", "0", "0"], &[3, 4, 5, 6]),
+                };
+                bcs.push(fluid_bc(next_id, bnd_a, FluidBcKind::Inlet, inlet_v));
+                next_id += 1;
+                bcs.push(fluid_bc(next_id, bnd_b, FluidBcKind::Outlet, ["0", "0", "0"]));
+                next_id += 1;
+                for &wb in walls {
+                    bcs.push(fluid_bc(next_id, wb, FluidBcKind::Wall, ["0", "0", "0"]));
+                    next_id += 1;
+                }
             }
             p.physics.fluid.boundaries = bcs;
         }
     }
 
-    // Configure sensible study defaults for Parametric sweep (pick first parameter).
     if study == StudyKind::Parametric {
         if let Some(first) = p.parameters.first() {
             p.study.sweep_parameter = first.name.clone();
@@ -783,19 +716,103 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
         p.study.topo_max_iter = 8;
     }
 
-    p.results.ensure_defaults();
+    reset_sampling_results(&mut p, probe_pt, cut_start, cut_end);
     p
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::expr;
     use crate::fem::{run_study_with_mesh, SolverMsg};
     use crate::mesh::generate_mesh;
-    use crate::model::evaluate_project_parameters;
+    use crate::model::{evaluate_project_parameters, evaluate_variables, DatasetKind};
     use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::channel;
     use std::sync::Arc;
+
+    fn assert_project_expressions_valid(tag: &str, project: &Project) -> std::collections::HashMap<String, f64> {
+        let (params, evals) = evaluate_project_parameters(project);
+        for ev in &evals {
+            assert!(ev.error.is_none() && ev.value.is_some(), "{tag}: param failed: {:?}", ev.error);
+        }
+        let var_evals = evaluate_variables(&project.variables, &params);
+        for ev in &var_evals {
+            assert!(ev.error.is_none() && ev.value.is_some(), "{tag}: variable failed: {:?}", ev.error);
+        }
+        let check_probe = |ctx: &str, probe: &ProbeDef| {
+            for coord in [&probe.x, &probe.y, &probe.z] {
+                assert!(
+                    expr::eval(coord, &params).is_ok(),
+                    "{tag}: {ctx} probe coord `{coord}` failed to evaluate"
+                );
+            }
+        };
+        let check_cut_line = |ctx: &str, cl: &CutLineDef| {
+            for coord in cl.start.iter().chain(cl.end.iter()) {
+                assert!(
+                    expr::eval(coord, &params).is_ok(),
+                    "{tag}: {ctx} cut_line coord `{coord}` failed to evaluate"
+                );
+            }
+        };
+        for probe in &project.results.probes {
+            check_probe("results", probe);
+        }
+        check_cut_line("results", &project.results.cut_line);
+        for ds in &project.results.datasets {
+            match &ds.kind {
+                DatasetKind::CutLine3D { cut_line, .. } => check_cut_line("dataset", cut_line),
+                DatasetKind::CutPoint3D { probes, .. } => {
+                    for probe in probes {
+                        check_probe("dataset", probe);
+                    }
+                }
+                _ => {}
+            }
+        }
+        params
+    }
+
+    fn run_and_assert_converged_solve(tag: &str, mut project: Project) {
+        project.mesh.preset = MeshPreset::Coarser;
+        if project.study.kind == StudyKind::FrequencyDomain {
+            project.study.freq_steps = 3;
+        }
+
+        let params = assert_project_expressions_valid(tag, &project);
+        let mesh = generate_mesh(&project, &params)
+            .unwrap_or_else(|e| panic!("{tag}: mesh failed: {e}"));
+        assert!(!mesh.tets.is_empty(), "{tag}: empty mesh");
+
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        run_study_with_mesh(project, Some(mesh), tx, cancel);
+
+        let mut solved_cases = 0usize;
+        let mut finished = false;
+        for msg in rx {
+            match msg {
+                SolverMsg::CaseDone { solution, .. } => {
+                    assert!(!solution.result.values.is_empty(), "{tag}: empty solution values");
+                    assert!(
+                        solution.result.values.iter().all(|v| v.is_finite()),
+                        "{tag}: non-finite values in solution"
+                    );
+                    assert!(
+                        solution.stats.converged,
+                        "{tag}: solve did not converge (rel residual {:.2e})",
+                        solution.stats.final_rel_residual
+                    );
+                    solved_cases += 1;
+                }
+                SolverMsg::Finished { .. } => finished = true,
+                SolverMsg::Failed { message } => panic!("{tag}: solve failed: {message}"),
+                _ => {}
+            }
+        }
+        assert!(finished && solved_cases > 0, "{tag}: did not finish cleanly");
+    }
 
     #[test]
     fn all_application_library_models_roundtrip_mesh_and_solve() {
@@ -803,66 +820,20 @@ mod tests {
         assert!(entries.len() >= 8, "expected at least 8 library entries");
 
         for entry in entries {
-            let mut project = (entry.build)();
+            let project = (entry.build)();
             assert_eq!(project.physics.kind, entry.physics, "physics mismatch on {}", entry.id);
             assert_eq!(project.study.kind, entry.study, "study mismatch on {}", entry.id);
 
-            // Verify JSON schema roundtrip.
             let json = project.to_json().expect("library model must serialize");
             let reloaded = Project::from_json(&json).expect("library model must deserialize");
             assert_eq!(reloaded.physics.kind, entry.physics);
 
-            // Keep regression test runtime snappy while still exercising real 3D FEM solves.
-            project.mesh.preset = MeshPreset::Coarser;
-            if project.study.kind == StudyKind::FrequencyDomain {
-                project.study.freq_steps = 3;
-            }
-            if project.study.kind == StudyKind::TopologyOptimization {
-                project.study.topo_max_iter = 4;
-            }
-
-            let (params, evals) = evaluate_project_parameters(&project);
-            for ev in &evals {
-                assert!(ev.error.is_none() && ev.value.is_some(), "{}: param failed: {:?}", entry.id, ev.error);
-            }
-            let mesh = generate_mesh(&project, &params)
-                .unwrap_or_else(|e| panic!("{}: mesh failed: {e}", entry.id));
-            assert!(!mesh.tets.is_empty(), "{}: empty mesh", entry.id);
-
-            let (tx, rx) = channel();
-            let cancel = Arc::new(AtomicBool::new(false));
-            run_study_with_mesh(project, Some(mesh), tx, cancel);
-
-            let mut solved_cases = 0usize;
-            let mut finished = false;
-            for msg in rx {
-                match msg {
-                    SolverMsg::CaseDone { solution, .. } => {
-                        assert!(
-                            !solution.result.values.is_empty(),
-                            "{}: empty solution values",
-                            entry.id
-                        );
-                        assert!(
-                            solution.result.values.iter().all(|v| v.is_finite()),
-                            "{}: non-finite values in solution",
-                            entry.id
-                        );
-                        solved_cases += 1;
-                    }
-                    SolverMsg::Finished { .. } => finished = true,
-                    SolverMsg::Failed { message } => {
-                        panic!("{}: solve failed: {message}", entry.id);
-                    }
-                    _ => {}
-                }
-            }
-            assert!(finished && solved_cases > 0, "{}: did not finish cleanly", entry.id);
+            run_and_assert_converged_solve(entry.id, project);
         }
     }
 
     #[test]
-    fn wizard_builds_valid_meshable_projects_for_all_physics_and_templates() {
+    fn wizard_builds_valid_meshable_and_solvable_projects() {
         for &physics in &ALL_PHYSICS {
             let studies = compatible_studies(physics);
             assert!(!studies.is_empty(), "every physics must support at least one study");
@@ -873,10 +844,7 @@ mod tests {
                 let p = build_wizard_project(&cfg);
                 assert_eq!(p.physics.kind, physics);
                 assert_eq!(p.study.kind, study);
-                let (params, evals) = evaluate_project_parameters(&p);
-                for ev in &evals {
-                    assert!(ev.error.is_none() && ev.value.is_some(), "{physics:?}/{study:?}: param error {:?}", ev.error);
-                }
+                let params = assert_project_expressions_valid(&format!("{physics:?}/{study:?}"), &p);
                 let mesh = generate_mesh(&p, &params)
                     .unwrap_or_else(|e| panic!("{physics:?}/{study:?}: mesh failed: {e}"));
                 assert!(!mesh.tets.is_empty());
@@ -885,20 +853,28 @@ mod tests {
             }
         }
 
-        // Also verify all 4 starter geometry templates mesh cleanly.
-        for &geom in &WizardGeometryTemplate::ALL {
-            let cfg = ModelWizardConfig {
-                physics: PhysicsKind::HeatTransfer,
+        // Verify all 4 starter geometry templates + key wizard solves end-to-end.
+        let solve_cases = [
+            ("wizard-heat-block", PhysicsKind::HeatTransfer, WizardGeometryTemplate::SingleBlock),
+            ("wizard-heat-cyl", PhysicsKind::HeatTransfer, WizardGeometryTemplate::Cylinder),
+            ("wizard-cht-stack", PhysicsKind::ConjugateHeatTransfer, WizardGeometryTemplate::TwoDomainStack),
+            ("wizard-laminar-stack", PhysicsKind::LaminarFlow, WizardGeometryTemplate::TwoDomainStack),
+            ("wizard-solid-beam", PhysicsKind::SolidMechanics, WizardGeometryTemplate::SlenderBeam),
+        ];
+        for (tag, physics, geom) in solve_cases {
+            let mut cfg = ModelWizardConfig {
+                physics,
                 study: StudyKind::Stationary,
                 geometry: geom,
-                project_name: format!("Wizard-{geom:?}"),
+                project_name: tag.into(),
                 auto_mesh: true,
             };
+            cfg.set_physics(physics);
+            if physics != PhysicsKind::ConjugateHeatTransfer {
+                cfg.geometry = geom;
+            }
             let p = build_wizard_project(&cfg);
-            let (params, _) = evaluate_project_parameters(&p);
-            let mesh = generate_mesh(&p, &params)
-                .unwrap_or_else(|e| panic!("template {geom:?}: mesh failed: {e}"));
-            assert!(!mesh.tets.is_empty());
+            run_and_assert_converged_solve(tag, p);
         }
     }
 }
