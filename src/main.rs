@@ -27,10 +27,32 @@ mod vtu_export;
 
 use eframe::egui;
 
+#[cfg(target_os = "windows")]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    // Best-effort attach to parent cmd/PowerShell when running headless CLI in release builds.
+    // Fails harmlessly when stdout/stderr are already redirected or no parent console exists.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn attach_parent_console() {}
+
 fn main() -> eframe::Result {
-    let cmd = match cli::parse_cli_args(std::env::args().skip(1)) {
+    let raw_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let cmd = match cli::parse_cli_args(raw_args) {
         Ok(c) => c,
         Err(e) => {
+            attach_parent_console();
             eprintln!("参数错误: {e}\n\n使用 `physiccraft --help` 查看完整用法。");
             std::process::exit(cli::EXIT_USAGE_ERROR);
         }
@@ -39,6 +61,7 @@ fn main() -> eframe::Result {
     let opts = match cmd {
         cli::CliCommand::Gui(opts) => opts,
         headless => {
+            attach_parent_console();
             let code = cli::run_headless(headless);
             std::process::exit(code);
         }

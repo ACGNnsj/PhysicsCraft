@@ -9,7 +9,7 @@ use crate::fem::{self, CaseSolution, SolverMsg};
 use crate::geometry;
 use crate::mesh;
 use crate::model::library::{application_library, AppLibraryEntry};
-use crate::model::{evaluate_project_parameters, Parameter, Project, StudyKind};
+use crate::model::{evaluate_project_parameters, Parameter, Project, StudyKind, TimeStepperKind};
 use crate::results;
 use crate::toolchain::{self, ToolHealth, ToolProbeReport};
 use crate::vtu_export;
@@ -17,7 +17,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
@@ -176,9 +176,27 @@ where
     };
     match first {
         "-h" | "--help" | "help" => Ok(CliCommand::Help),
-        "solve" => parse_solve_args(&args[1..]).map(CliCommand::Solve),
-        "doctor" => parse_doctor_args(&args[1..]).map(CliCommand::Doctor),
-        "library" => parse_library_args(&args[1..]).map(CliCommand::Library),
+        "solve" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                Ok(CliCommand::Help)
+            } else {
+                parse_solve_args(&args[1..]).map(CliCommand::Solve)
+            }
+        }
+        "doctor" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                Ok(CliCommand::Help)
+            } else {
+                parse_doctor_args(&args[1..]).map(CliCommand::Doctor)
+            }
+        }
+        "library" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                Ok(CliCommand::Help)
+            } else {
+                parse_library_args(&args[1..]).map(CliCommand::Library)
+            }
+        }
         _ => parse_gui_args(&args),
     }
 }
@@ -573,7 +591,7 @@ fn load_solve_project(args: &SolveArgs) -> Result<Project, String> {
     };
 
     for (name, expr) in &args.params {
-        if let Some(existing) = project.parameters.iter_mut().find(|p| p.name == *name) {
+        if let Some(existing) = project.parameters.iter_mut().find(|p| p.name.trim() == name.as_str()) {
             existing.expression = expr.clone();
         } else {
             project.parameters.push(Parameter {
@@ -612,33 +630,52 @@ fn collect_solver_cases(
     args: &SolveArgs,
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
     let mut indexed: Vec<(usize, Arc<CaseSolution>)> = Vec::new();
+    let mut expected_cases: Option<usize> = None;
     while let Ok(msg) = rx.recv() {
         match msg {
             SolverMsg::Log(line) => log_line(args, &line),
             SolverMsg::Progress { .. } => {}
             SolverMsg::CaseDone { index, solution } => indexed.push((index, solution)),
-            SolverMsg::Finished { .. } => break,
+            SolverMsg::Finished { cases } => {
+                expected_cases = Some(cases);
+                break;
+            }
             SolverMsg::Failed { message } => return Err(message),
             SolverMsg::Cancelled => return Err("求解已取消".to_owned()),
         }
     }
+    let Some(expected) = expected_cases else {
+        return Err("求解线程异常提前终止（未收到完成信号）".to_owned());
+    };
     if indexed.is_empty() {
         return Err("求解器未返回任何有效工况结果".to_owned());
+    }
+    if indexed.len() != expected {
+        return Err(format!(
+            "求解结果不完整：预期 {expected} 个工况，实际收到 {} 个",
+            indexed.len()
+        ));
     }
     indexed.sort_by_key(|(idx, _)| *idx);
     Ok(indexed.into_iter().map(|(_, sol)| sol).collect())
 }
 
+static WORK_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn resolve_work_dir(args: &SolveArgs, suffix: &str) -> PathBuf {
     let base = if let Some(dir) = &args.work_dir {
         dir.clone()
-    } else if let Some(proj) = &args.project_file {
-        proj.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join(format!("physiccraft_cli_{suffix}"))
     } else {
-        PathBuf::from(format!("physiccraft_cli_{suffix}"))
+        let seq = WORK_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir_name = format!("physiccraft_cli_{suffix}_{}_{seq}", std::process::id());
+        if let Some(proj) = &args.project_file {
+            proj.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join(dir_name)
+        } else {
+            PathBuf::from(dir_name)
+        }
     };
     if base.is_absolute() {
         base
@@ -647,9 +684,7 @@ fn resolve_work_dir(args: &SolveArgs, suffix: &str) -> PathBuf {
     }
 }
 
-fn prepare_params_and_mesh(
-    project: &Project,
-) -> Result<(HashMap<String, f64>, Vec<geometry::ResolvedFeature>, Arc<mesh::MeshData>), String> {
+fn validate_project_params(project: &Project) -> Result<HashMap<String, f64>, String> {
     let (params, evals) = evaluate_project_parameters(project);
     if let Some((i, msg)) = evals
         .iter()
@@ -659,25 +694,53 @@ fn prepare_params_and_mesh(
         let name = project.parameters.get(i).map(|p| p.name.as_str()).unwrap_or("?");
         return Err(format!("参数表存在错误：参数 '{name}' — {msg}"));
     }
-    let features = geometry::resolve_features(project, &params)?;
-    let mesh = mesh::generate_mesh(project, &params)?;
-    Ok((params, features, mesh))
+    Ok(params)
+}
+
+fn prepare_params_and_mesh(
+    project: &Project,
+    params: &HashMap<String, f64>,
+) -> Result<(Vec<geometry::ResolvedFeature>, Arc<mesh::MeshData>), String> {
+    let has_import = !project.mesh.imported_mesh_path.trim().is_empty();
+    let mut features = if has_import && project.geometry.is_empty() {
+        Vec::new()
+    } else {
+        geometry::resolve_features(project, params)?
+    };
+    let mesh = mesh::generate_mesh(project, params)?;
+    if has_import && features.len() < mesh.domains.len() {
+        for dom in &mesh.domains[features.len()..] {
+            let ext = dom.bbox.extents().max(glam::DVec3::splat(1e-6));
+            let center = (dom.bbox.min + dom.bbox.max) * 0.5;
+            features.push(geometry::ResolvedFeature {
+                index: dom.index,
+                name: dom.name.clone(),
+                center,
+                shape: geometry::Shape::Box { half: ext * 0.5 },
+                material: dom.material,
+                color: [0.55, 0.65, 0.78],
+                bbox: dom.bbox,
+            });
+        }
+    }
+    Ok((features, mesh))
 }
 
 fn run_external_solve(
     project: &Project,
+    params: &HashMap<String, f64>,
     args: &SolveArgs,
-) -> Result<(HashMap<String, f64>, Vec<Arc<CaseSolution>>), String> {
-    let (params, features, mesh) = prepare_params_and_mesh(project)?;
+) -> Result<Vec<Arc<CaseSolution>>, String> {
+    let (features, mesh) = prepare_params_and_mesh(project, params)?;
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
 
     match args.backend {
         SolverBackend::Elmer => {
+            let opts = build_elmer_options(project, params)?;
             let solver = crate::sif::find_elmer_solver_with_override(&args.solver_bin)?;
             let work_dir = resolve_work_dir(args, "elmer");
-            let opts = build_elmer_options(project, &params)?;
-            crate::sif::write_elmer_case_with_options(project, &params, &mesh, &work_dir, &opts)?;
+            crate::sif::write_elmer_case_with_options(project, params, &mesh, &work_dir, &opts)?;
             crate::sif::spawn_elmer_solver(
                 &solver,
                 &work_dir,
@@ -698,7 +761,7 @@ fn run_external_solve(
                 nlgeom: false,
                 solver_path: args.solver_bin.clone(),
             };
-            crate::calculix::write_calculix_case(project, &params, &mesh, &work_dir, &opts)?;
+            crate::calculix::write_calculix_case(project, params, &mesh, &work_dir, &opts)?;
             crate::calculix::spawn_calculix_solver(
                 &solver,
                 &work_dir,
@@ -723,7 +786,7 @@ fn run_external_solve(
                 bin_dir_override: args.solver_bin.clone(),
             };
             let summary =
-                crate::openfoam::write_openfoam_case(project, &params, &mesh, &work_dir, &opts)?;
+                crate::openfoam::write_openfoam_case(project, params, &mesh, &work_dir, &opts)?;
             crate::openfoam::spawn_openfoam_solver(
                 &solver_bin,
                 &work_dir,
@@ -740,25 +803,43 @@ fn run_external_solve(
         SolverBackend::Internal => unreachable!(),
     }
 
-    let cases = collect_solver_cases(rx, args)?;
-    Ok((params, cases))
+    collect_solver_cases(rx, args)
 }
 
 fn build_elmer_options(
     project: &Project,
     params: &HashMap<String, f64>,
 ) -> Result<crate::sif::ElmerExportOptions, String> {
+    if !matches!(
+        project.study.kind,
+        StudyKind::Stationary | StudyKind::Transient
+    ) {
+        return Err(format!(
+            "Elmer 批处理后端暂不支持「{}」研究，请改用 `--backend internal`。",
+            project.study.kind.label()
+        ));
+    }
     let time = if project.study.kind == StudyKind::Transient {
         let dt = crate::expr::eval(&project.study.time_step, params)
             .map_err(|e| format!("瞬态时间步长表达式无效: {e}"))?;
         if !dt.is_finite() || dt <= 0.0 {
             return Err(format!("瞬态时间步长必须大于 0，当前为 {dt}"));
         }
+        let bdf_order = match project.study.time_stepper {
+            TimeStepperKind::Bdf1 => 1,
+            TimeStepperKind::Bdf2 => 2,
+            TimeStepperKind::CrankNicolson => {
+                return Err(
+                    "Elmer 批处理后端暂不支持 Crank-Nicolson 时间积分格式，请切换为 BDF1/BDF2 或改用 `--backend internal`。"
+                        .to_owned(),
+                );
+            }
+        };
         crate::sif::ElmerTimeMode::Transient {
             timestep_size: dt,
             timestep_intervals: project.study.time_steps.max(1),
             output_interval: 1,
-            bdf_order: 2,
+            bdf_order,
         }
     } else {
         crate::sif::ElmerTimeMode::SteadyState
@@ -771,6 +852,7 @@ fn build_elmer_options(
 
 pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     let project = load_solve_project(args)?;
+    let params = validate_project_params(&project)?;
     let mut exports = Vec::new();
 
     if let Some(save_path) = &args.save_project {
@@ -784,17 +866,8 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         });
     }
 
-    let (params, cases) = match args.backend {
+    let cases = match args.backend {
         SolverBackend::Internal => {
-            let (params, evals) = evaluate_project_parameters(&project);
-            if let Some((i, msg)) = evals
-                .iter()
-                .enumerate()
-                .find_map(|(i, ev)| ev.error.as_ref().map(|e| (i, e.clone())))
-            {
-                let name = project.parameters.get(i).map(|p| p.name.as_str()).unwrap_or("?");
-                return Err(format!("参数表存在错误：参数 '{name}' — {msg}"));
-            }
             let (tx, rx) = channel();
             let cancel = Arc::new(AtomicBool::new(false));
             let project_for_thread = project.clone();
@@ -803,10 +876,12 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
                 .spawn(move || fem::run_study(project_for_thread, tx, cancel))
                 .map_err(|e| format!("启动求解线程失败: {e}"))?;
             let collected = collect_solver_cases(rx, args);
-            let _ = handle.join();
-            (params, collected?)
+            handle
+                .join()
+                .map_err(|_| "内置求解线程发生异常崩溃 (panic)".to_owned())?;
+            collected?
         }
-        _ => run_external_solve(&project, args)?,
+        _ => run_external_solve(&project, &params, args)?,
     };
 
     let selected_case = match args.case_index {
@@ -1352,5 +1427,80 @@ mod tests {
         let doc_val: serde_json::Value = serde_json::from_str(&doc_json).unwrap();
         assert_eq!(doc_val["total_count"], 4);
         assert_eq!(doc_val["tools"].as_array().map(Vec::len), Some(4));
+    }
+
+    #[test]
+    fn subcommand_help_and_review_edge_cases_are_handled() {
+        assert_eq!(parse_cli_args(["solve", "--help"]).unwrap(), CliCommand::Help);
+        assert_eq!(parse_cli_args(["doctor", "-h"]).unwrap(), CliCommand::Help);
+        assert_eq!(parse_cli_args(["library", "--help"]).unwrap(), CliCommand::Help);
+
+        // Unique default work dirs across consecutive calls; explicit work_dir preserved.
+        let a = resolve_work_dir(&SolveArgs::default(), "calculix");
+        let b = resolve_work_dir(&SolveArgs::default(), "calculix");
+        assert_ne!(a, b);
+        let dir = test_scratch_dir("trim_param");
+        let explicit = dir.join("explicit_work_dir");
+        let c = resolve_work_dir(
+            &SolveArgs {
+                work_dir: Some(explicit.clone()),
+                ..Default::default()
+            },
+            "calculix",
+        );
+        assert_eq!(c, explicit);
+
+        // Whitespace-padded parameter name should update existing parameter instead of duplicating.
+        let mut proj = crate::model::Project::demo();
+        proj.parameters[0].name = format!(" {} ", proj.parameters[0].name);
+        let target_name = proj.parameters[0].name.trim().to_owned();
+        let proj_path = dir.join("padded.json");
+        fs::write(&proj_path, proj.to_json().unwrap()).unwrap();
+        let loaded = load_solve_project(&SolveArgs {
+            project_file: Some(proj_path.clone()),
+            params: vec![(target_name.clone(), "0.25".to_owned())],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(loaded.parameters.len(), proj.parameters.len());
+        assert!(validate_project_params(&loaded).is_ok());
+
+        // Invalid --param must not overwrite --save-project before validation.
+        let sentinel = "ORIGINAL_CONTENT";
+        let save_target = dir.join("protected.json");
+        fs::write(&save_target, sentinel).unwrap();
+        let err = execute_solve(&SolveArgs {
+            project_file: Some(proj_path),
+            params: vec![(target_name, "undefined_symbol_xyz".to_owned())],
+            save_project: Some(save_target.clone()),
+            quiet: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(err.contains("参数表存在错误"));
+        assert_eq!(fs::read_to_string(&save_target).unwrap(), sentinel);
+
+        // Elmer study & time-stepper guards.
+        let mut p = crate::model::Project::demo();
+        let params = validate_project_params(&p).unwrap();
+        p.study.kind = StudyKind::Parametric;
+        assert!(build_elmer_options(&p, &params).is_err());
+        p.study.kind = StudyKind::Transient;
+        p.study.time_stepper = TimeStepperKind::Bdf1;
+        assert!(matches!(
+            build_elmer_options(&p, &params).unwrap().time,
+            crate::sif::ElmerTimeMode::Transient { bdf_order: 1, .. }
+        ));
+        p.study.time_stepper = TimeStepperKind::CrankNicolson;
+        assert!(build_elmer_options(&p, &params).is_err());
+
+        // Truncated solver stream without Finished must fail.
+        let (tx, rx) = channel();
+        drop(tx);
+        let trunc_err = collect_solver_cases(rx, &SolveArgs { quiet: true, ..Default::default() })
+            .unwrap_err();
+        assert!(trunc_err.contains("未收到完成信号"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

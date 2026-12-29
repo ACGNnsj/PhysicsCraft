@@ -463,12 +463,16 @@ pub fn export_html_report(
         "特征频率"
     } else if case.result.frequency_hz.is_some() {
         "频域"
-    } else if case.case_label.starts_with("t =") {
+    } else if case.result.buckling_factor.is_some() {
+        "线性屈曲"
+    } else if case.result.topology_density.is_some() {
+        "拓扑优化"
+    } else if case.case_label.starts_with("t =") || project.study.kind == crate::model::StudyKind::Transient {
         "瞬态"
-    } else if case.param_value.is_some() {
+    } else if project.study.kind == crate::model::StudyKind::Parametric && case.param_value.is_some() {
         "参数扫描"
     } else {
-        "稳态"
+        project.study.kind.label()
     };
     html.push_str(&format!(
         "<p><strong>物理场</strong>：{} &nbsp;|&nbsp; <strong>研究类型</strong>：{} &nbsp;|&nbsp; <strong>当前工况</strong>：{}</p>",
