@@ -1,6 +1,6 @@
 //! Real-binary end-to-end verification tests for external tools:
 //! - Gmsh (parametric .geo meshing + STEP CAD unit-closed-loop import + FEM solve on Gmsh mesh)
-//! - CalculiX `ccx` (uniaxial tension vs analytical/internal FEM + eigenfrequency modal readback)
+//! - CalculiX `ccx` (uniaxial tension & P2 cantilever eigenfrequency vs analytical benchmarks)
 //! - OpenFOAM (`simpleFoam` laminar & kOmegaSST RANS + `pimpleFoam` transient duct flow end-to-end)
 //! - Elmer (`ElmerSolver` 1D steady heat conduction vs internal FEM, auto-skipped if not installed)
 //!
@@ -28,7 +28,12 @@ use std::sync::Arc;
 struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+            .join("e2e_tmp");
+        let dir = base.join(format!(
             "pc_e2e_{tag}_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -163,6 +168,8 @@ fn e2e_gmsh_parametric_meshing_step_cad_units_and_fem_solve() {
         solve_case(&p, &params, &mesh, &features, &AtomicBool::new(false), &mut |_, _, _| {})
             .expect("FEM solve on Gmsh mesh failed");
     assert!(stats.converged, "FEM solve on Gmsh mesh did not converge");
+    assert_eq!(res.values.len(), mesh.nodes.len(), "Gmsh FEM result length mismatch");
+    assert!(res.values.iter().all(|v| v.is_finite()), "Gmsh FEM result contains non-finite values");
     // Analytical linear profile T(x) = 350 + 500*x
     let max_err = mesh
         .nodes
@@ -216,7 +223,7 @@ fn e2e_gmsh_parametric_meshing_step_cad_units_and_fem_solve() {
 }
 
 #[test]
-fn e2e_calculix_uniaxial_tension_and_eigenfrequency_match_internal() {
+fn e2e_calculix_uniaxial_tension_and_eigenfrequency_analytical() {
     let Ok(ccx_bin) = find_calculix_solver("") else {
         eprintln!("[skip] calculix ccx binary not installed; skipping e2e_calculix test");
         return;
@@ -327,6 +334,75 @@ fn e2e_calculix_uniaxial_tension_and_eigenfrequency_match_internal() {
     );
 }
 
+fn run_openfoam_e2e(
+    solver_bin: &str,
+    case_dir: &std::path::Path,
+    project: &Project,
+    params: &std::collections::HashMap<String, f64>,
+    mesh: &Arc<MeshData>,
+    features: Arc<Vec<crate::geometry::ResolvedFeature>>,
+    opts: &OpenFoamOptions,
+    label: &str,
+) -> Vec<Arc<CaseSolution>> {
+    let summary = write_openfoam_case(project, params, mesh, case_dir, opts)
+        .unwrap_or_else(|e| panic!("write_openfoam_case {label} failed: {e}"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_openfoam_solver(
+        solver_bin,
+        case_dir,
+        mesh.clone(),
+        features,
+        project.physics.kind,
+        project.study.kind,
+        summary.rho,
+        summary.max_steps,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_or_else(|e| panic!("spawn_openfoam_solver {label} failed: {e}"));
+    let cases = collect_cases(rx)
+        .unwrap_or_else(|e| panic!("real OpenFOAM {label} solve failed: {e}"));
+    assert!(!cases.is_empty(), "OpenFOAM {label} returned no cases");
+    for case in &cases {
+        let vel = case
+            .result
+            .velocity
+            .as_ref()
+            .unwrap_or_else(|| panic!("OpenFOAM {label} velocity missing"));
+        let pres = case
+            .result
+            .pressure
+            .as_ref()
+            .unwrap_or_else(|| panic!("OpenFOAM {label} pressure missing"));
+        assert_eq!(vel.len(), mesh.nodes.len(), "OpenFOAM {label} velocity length mismatch");
+        assert_eq!(pres.len(), mesh.nodes.len(), "OpenFOAM {label} pressure length mismatch");
+        assert!(
+            vel.iter().all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite()),
+            "OpenFOAM {label} velocity contains non-finite values"
+        );
+        assert!(
+            pres.iter().all(|&pr| pr.is_finite()),
+            "OpenFOAM {label} pressure contains non-finite values"
+        );
+    }
+    cases
+}
+
+fn duct_pressure_drop(mesh: &MeshData, pres: &[f64], half_len: f64) -> f64 {
+    let (mut p_in, mut n_in, mut p_out, mut n_out) = (0.0, 0usize, 0.0, 0usize);
+    for (i, pt) in mesh.nodes.iter().enumerate() {
+        if (pt[0] + half_len).abs() < 1e-4 {
+            p_in += pres[i];
+            n_in += 1;
+        } else if (pt[0] - half_len).abs() < 1e-4 {
+            p_out += pres[i];
+            n_out += 1;
+        }
+    }
+    assert!(n_in > 0 && n_out > 0, "duct inlet/outlet sample sets must be non-empty ({n_in}, {n_out})");
+    p_in / n_in as f64 - p_out / n_out as f64
+}
+
 #[test]
 fn e2e_openfoam_simplefoam_rans_and_pimplefoam_roundtrip() {
     let solver_lam = openfoam_solver_name(PhysicsKind::LaminarFlow, StudyKind::Stationary).unwrap();
@@ -356,128 +432,64 @@ fn e2e_openfoam_simplefoam_rans_and_pimplefoam_roundtrip() {
         FluidBc { id: 6, boundary: bnd_by_tag(&mesh, "+Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
     ];
 
-    let lam_dir = tmp.0.join("laminar");
     let opts = OpenFoamOptions {
         max_iterations: 60,
         ..OpenFoamOptions::default()
     };
-    let summary = write_openfoam_case(&p, &params, &mesh, &lam_dir, &opts)
-        .expect("write_openfoam_case laminar failed");
-    let (tx, rx) = std::sync::mpsc::channel();
-    spawn_openfoam_solver(
-        &simple_bin,
-        &lam_dir,
-        mesh.clone(),
-        features.clone(),
-        p.physics.kind,
-        p.study.kind,
-        summary.rho,
-        summary.max_steps,
-        tx,
-        Arc::new(AtomicBool::new(false)),
-    )
-    .expect("spawn_openfoam_solver laminar failed");
-    let cases = collect_cases(rx).expect("real OpenFOAM simpleFoam solve failed");
+    let cases = run_openfoam_e2e(&simple_bin, &tmp.0.join("laminar"), &p, &params, &mesh, features.clone(), &opts, "laminar");
     assert_eq!(cases.len(), 1);
-    let vel = cases[0].result.velocity.as_ref().expect("OpenFOAM velocity missing");
-    let pres = cases[0].result.pressure.as_ref().expect("OpenFOAM pressure missing");
-    assert_eq!(vel.len(), mesh.nodes.len());
-    assert_eq!(pres.len(), mesh.nodes.len());
-    assert!(vel.iter().all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite()));
-    assert!(pres.iter().all(|&pr| pr.is_finite()));
-    let (mut p_in, mut n_in, mut p_out, mut n_out) = (0.0, 0usize, 0.0, 0usize);
-    let mut u_max = 0.0f64;
-    for (i, pt) in mesh.nodes.iter().enumerate() {
-        if (pt[0] + 0.10).abs() < 1e-4 {
-            p_in += pres[i];
-            n_in += 1;
-        } else if (pt[0] - 0.10).abs() < 1e-4 {
-            p_out += pres[i];
-            n_out += 1;
-        }
-        u_max = u_max.max(vel[i][0]);
-    }
-    let dp = p_in / n_in.max(1) as f64 - p_out / n_out.max(1) as f64;
+    let vel = cases[0].result.velocity.as_ref().unwrap();
+    let pres = cases[0].result.pressure.as_ref().unwrap();
+    let dp = duct_pressure_drop(&mesh, pres, 0.10);
     assert!(dp > 0.0, "OpenFOAM laminar duct must have positive pressure drop, got {dp}");
-    assert!(u_max > 0.02, "OpenFOAM centerline velocity {u_max} should exceed inlet 0.02 m/s");
+    let (mut u_center_max, mut center_cnt) = (f64::NEG_INFINITY, 0usize);
+    for (i, pt) in mesh.nodes.iter().enumerate() {
+        if pt[1].abs() < 1e-4 && pt[2].abs() < 1e-4 && pt[0].abs() < 0.09 {
+            u_center_max = u_center_max.max(vel[i][0]);
+            center_cnt += 1;
+        }
+    }
+    assert!(center_cnt > 0, "duct interior centerline sample set must be non-empty");
+    assert!(
+        u_center_max > 0.02,
+        "OpenFOAM centerline velocity {u_center_max} should exceed inlet 0.02 m/s"
+    );
 
     // 2. Turbulent kOmegaSST steady duct flow with real simpleFoam
-    let rans_dir = tmp.0.join("rans_kw");
     let rans_opts = OpenFoamOptions {
         max_iterations: 60,
         turbulence: OpenFoamTurbulence::KOmegaSst,
         ..OpenFoamOptions::default()
     };
-    let summary_r = write_openfoam_case(&p, &params, &mesh, &rans_dir, &rans_opts)
-        .expect("write_openfoam_case kOmegaSST failed");
-    let (tx_r, rx_r) = std::sync::mpsc::channel();
-    spawn_openfoam_solver(
-        &simple_bin,
-        &rans_dir,
-        mesh.clone(),
-        features.clone(),
-        p.physics.kind,
-        p.study.kind,
-        summary_r.rho,
-        summary_r.max_steps,
-        tx_r,
-        Arc::new(AtomicBool::new(false)),
-    )
-    .expect("spawn_openfoam_solver kOmegaSST failed");
-    let rans_cases = collect_cases(rx_r).expect("real OpenFOAM kOmegaSST solve failed");
+    let rans_cases = run_openfoam_e2e(&simple_bin, &tmp.0.join("rans_kw"), &p, &params, &mesh, features.clone(), &rans_opts, "kOmegaSST");
     assert_eq!(rans_cases.len(), 1);
-    let r_vel = rans_cases[0].result.velocity.as_ref().expect("kOmegaSST velocity missing");
-    let r_pres = rans_cases[0].result.pressure.as_ref().expect("kOmegaSST pressure missing");
-    assert!(r_vel.iter().all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite()));
-    assert!(r_pres.iter().all(|&pr| pr.is_finite()));
-    let (mut rp_in, mut rn_in, mut rp_out, mut rn_out) = (0.0, 0usize, 0.0, 0usize);
-    for (i, pt) in mesh.nodes.iter().enumerate() {
-        if (pt[0] + 0.10).abs() < 1e-4 {
-            rp_in += r_pres[i];
-            rn_in += 1;
-        } else if (pt[0] - 0.10).abs() < 1e-4 {
-            rp_out += r_pres[i];
-            rn_out += 1;
-        }
-    }
-    let r_dp = rp_in / rn_in.max(1) as f64 - rp_out / rn_out.max(1) as f64;
+    let r_dp = duct_pressure_drop(&mesh, rans_cases[0].result.pressure.as_ref().unwrap(), 0.10);
     assert!(r_dp > 0.0, "OpenFOAM kOmegaSST duct must have positive pressure drop, got {r_dp}");
 
     // 3. Transient laminar duct flow with real pimpleFoam (multi-step time-series readback)
     let solver_tr = openfoam_solver_name(PhysicsKind::LaminarFlow, StudyKind::Transient).unwrap();
-    if let Ok(pimple_bin) = find_openfoam_solver(solver_tr, "") {
-        p.study.kind = StudyKind::Transient;
-        p.study.time_step = "0.02".into();
-        p.study.time_steps = 5;
-        let tr_dir = tmp.0.join("transient");
-        let summary_t = write_openfoam_case(&p, &params, &mesh, &tr_dir, &opts)
-            .expect("write_openfoam_case transient failed");
-        let (tx2, rx2) = std::sync::mpsc::channel();
-        spawn_openfoam_solver(
-            &pimple_bin,
-            &tr_dir,
-            mesh.clone(),
-            features,
-            p.physics.kind,
-            p.study.kind,
-            summary_t.rho,
-            summary_t.max_steps,
-            tx2,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .expect("spawn_openfoam_solver pimpleFoam failed");
-        let tr_cases = collect_cases(rx2).expect("real OpenFOAM pimpleFoam solve failed");
-        assert!(
-            tr_cases.len() >= 2,
-            "pimpleFoam transient should return multiple time snapshots, got {}",
-            tr_cases.len()
-        );
-        let last = tr_cases.last().unwrap();
-        let t_vel = last.result.velocity.as_ref().expect("pimpleFoam velocity missing");
-        let t_pres = last.result.pressure.as_ref().expect("pimpleFoam pressure missing");
-        assert!(t_vel.iter().all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite()));
-        assert!(t_pres.iter().all(|&pr| pr.is_finite()));
+    let Ok(pimple_bin) = find_openfoam_solver(solver_tr, "") else {
+        eprintln!("[skip] OpenFOAM pimpleFoam binary not installed; skipping transient sub-test");
+        return;
+    };
+    p.study.kind = StudyKind::Transient;
+    p.study.time_step = "0.02".into();
+    p.study.time_steps = 5;
+    let tr_cases = run_openfoam_e2e(&pimple_bin, &tmp.0.join("transient"), &p, &params, &mesh, features, &opts, "pimpleFoam");
+    assert!(
+        tr_cases.len() >= 2,
+        "pimpleFoam transient should return multiple time snapshots, got {}",
+        tr_cases.len()
+    );
+    let mut prev_t = f64::NEG_INFINITY;
+    for c in &tr_cases {
+        let t_val = c.param_value.expect("pimpleFoam snapshot missing time value");
+        assert!(t_val > prev_t, "pimpleFoam timestamps must strictly increase ({prev_t} -> {t_val})");
+        prev_t = t_val;
     }
+    assert!(prev_t > 0.0, "pimpleFoam final timestamp must advance beyond t=0, got {prev_t}");
+    let tr_dp = duct_pressure_drop(&mesh, tr_cases.last().unwrap().result.pressure.as_ref().unwrap(), 0.10);
+    assert!(tr_dp > 0.0, "pimpleFoam final step must have positive pressure drop, got {tr_dp}");
 }
 
 #[test]
@@ -520,6 +532,16 @@ fn e2e_elmer_heat_matches_internal_if_installed() {
     let (internal_res, _, _) =
         solve_case(&p, &params, &mesh, &features, &AtomicBool::new(false), &mut |_, _, _| {})
             .unwrap();
+    assert_eq!(
+        cases[0].result.values.len(),
+        internal_res.values.len(),
+        "ElmerSolver result length mismatch"
+    );
+    assert_eq!(cases[0].result.values.len(), mesh.nodes.len());
+    assert!(
+        cases[0].result.values.iter().all(|v| v.is_finite()),
+        "ElmerSolver result contains non-finite values"
+    );
     let max_diff = cases[0]
         .result
         .values

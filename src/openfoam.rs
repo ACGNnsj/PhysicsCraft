@@ -1322,12 +1322,16 @@ pub fn read_openfoam_results(
 /// Locate OpenFOAM's `etc/` directory when `WM_PROJECT_DIR` / `FOAM_ETC` are not set in the
 /// parent environment (common when launching a GUI app outside an OpenFOAM-sourced shell).
 fn detect_openfoam_project_dir(solver_bin: &str) -> Option<PathBuf> {
-    // 1. Walk ancestors of the solver binary (handles /opt/openfoam*/platforms/.../bin/simpleFoam
+    // 1. Resolve symlinks first, then walk ancestors of the solver binary
+    //    (handles /usr/local/bin/simpleFoam -> /opt/openfoam*/platforms/.../bin/simpleFoam
     //    and /usr/lib/openfoam/openfoam*/platforms/.../bin/simpleFoam).
     let bin_path = Path::new(solver_bin);
-    for anc in bin_path.ancestors().skip(1) {
-        if anc.join("etc").join("controlDict").is_file() {
-            return Some(anc.to_path_buf());
+    let canonical = std::fs::canonicalize(bin_path).ok();
+    for candidate in canonical.as_deref().into_iter().chain(std::iter::once(bin_path)) {
+        for anc in candidate.ancestors().skip(1) {
+            if anc.join("etc").join("controlDict").is_file() {
+                return Some(anc.to_path_buf());
+            }
         }
     }
     // 2. Standard Debian/Ubuntu and ESI/Foundation Linux package locations.
@@ -1385,7 +1389,9 @@ pub fn spawn_openfoam_solver(
             cmd.current_dir(&dir)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            if std::env::var_os("FOAM_ETC").is_none() && std::env::var_os("WM_PROJECT_DIR").is_none() {
+            let has_foam_etc = std::env::var_os("FOAM_ETC").is_some_and(|v| !v.is_empty());
+            let has_wm_dir = std::env::var_os("WM_PROJECT_DIR").is_some_and(|v| !v.is_empty());
+            if !has_foam_etc && !has_wm_dir {
                 if let Some(proj_dir) = detect_openfoam_project_dir(&bin) {
                     cmd.env("WM_PROJECT_DIR", &proj_dir);
                     cmd.env("FOAM_ETC", proj_dir.join("etc"));
