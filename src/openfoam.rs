@@ -1339,11 +1339,9 @@ fn detect_openfoam_project_dir(solver_bin: &str) -> Option<PathBuf> {
         }
     }
     // 2. Standard Debian/Ubuntu and ESI/Foundation Linux package locations.
-    for fixed in ["/usr/share/openfoam"] {
-        let p = Path::new(fixed);
-        if p.join("etc").join("controlDict").is_file() {
-            return Some(p.to_path_buf());
-        }
+    let fixed_dir = Path::new("/usr/share/openfoam");
+    if fixed_dir.join("etc").join("controlDict").is_file() {
+        return Some(fixed_dir.to_path_buf());
     }
     for base in ["/usr/lib/openfoam", "/opt"] {
         if let Ok(rd) = std::fs::read_dir(base) {

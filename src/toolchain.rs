@@ -652,9 +652,45 @@ fn looks_like_error_line(line: &str) -> bool {
     low.contains("error")
         || low.contains("fatal")
         || low.contains("cannot open")
+        || low.contains("cannot execute")
+        || low.contains("permission denied")
+        || low.contains("operation not permitted")
+        || low.contains("exec format")
         || low.contains("not found")
         || low.contains("no such file")
         || low.contains("failed")
+        || low.contains("segmentation fault")
+        || low.contains("illegal instruction")
+        || low.contains("aborted")
+        || low.contains(": line ")
+}
+
+fn has_dotted_version(s: &str) -> bool {
+    s.as_bytes()
+        .windows(3)
+        .any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
+}
+
+fn has_openfoam_version_tag(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(idx) = rest.find("OpenFOAM") {
+        let after = &rest[idx + "OpenFOAM".len()..];
+        let after_sep = after
+            .strip_prefix('-')
+            .or_else(|| after.strip_prefix(' '))
+            .or_else(|| after.strip_prefix('='));
+        if let Some(ver) = after_sep {
+            let ver = ver
+                .strip_prefix('v')
+                .or_else(|| ver.strip_prefix('V'))
+                .unwrap_or(ver);
+            if ver.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+        rest = after;
+    }
+    false
 }
 
 fn extract_recognized_version_line(kind: ToolchainKind, text: &str) -> Option<String> {
@@ -663,20 +699,27 @@ fn extract_recognized_version_line(kind: ToolchainKind, text: &str) -> Option<St
         .map(str::trim)
         .filter(|l| !l.is_empty() && !looks_like_error_line(l))
         .collect();
-    let has_digit = |l: &&str| l.bytes().any(|b| b.is_ascii_digit());
     let matched = match kind {
-        ToolchainKind::CalculiX => lines
-            .iter()
-            .find(|l| has_digit(l) && (l.contains("Version") || l.contains("CalculiX"))),
-        ToolchainKind::Elmer => lines
-            .iter()
-            .find(|l| has_digit(l) && (l.contains("Elmer") || l.contains("Version") || l.contains("Rev"))),
-        ToolchainKind::OpenFoam => lines
-            .iter()
-            .find(|l| has_digit(l) && (l.contains("OpenFOAM") || l.contains("Using:") || l.contains("Build"))),
-        ToolchainKind::Gmsh => lines
-            .iter()
-            .find(|l| l.chars().next().is_some_and(|c| c.is_ascii_digit()) && l.contains('.')),
+        ToolchainKind::CalculiX => lines.iter().find(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("version") && has_dotted_version(l)
+        }),
+        ToolchainKind::Elmer => lines.iter().find(|l| {
+            let low = l.to_ascii_lowercase();
+            (low.contains("version") && has_dotted_version(l))
+                || (low.contains("elmer")
+                    && (has_dotted_version(l)
+                        || (low.contains("rev:") && l.bytes().any(|b| b.is_ascii_digit()))))
+        }),
+        ToolchainKind::OpenFoam => lines.iter().find(|l| {
+            has_openfoam_version_tag(l)
+                || (l.starts_with("Using:") && l.contains("OpenFOAM"))
+                || (l.starts_with("Build:")
+                    && (l.contains("OPENFOAM=") || l.contains("version=")))
+        }),
+        ToolchainKind::Gmsh => lines.iter().find(|l| {
+            l.bytes().next().is_some_and(|b| b.is_ascii_digit()) && has_dotted_version(l)
+        }),
     };
     matched.map(|l| truncate_chars(l, 96))
 }
@@ -1456,9 +1499,44 @@ mod tests {
             extract_recognized_version_line(ToolchainKind::Gmsh, "4.13.1\n"),
             Some("4.13.1".to_owned())
         );
+        assert!(
+            extract_recognized_version_line(
+                ToolchainKind::Elmer,
+                "/opt/ElmerSolver: line 3: /opt/bin/ElmerSolver: Permission denied"
+            )
+            .is_none()
+        );
+        assert!(
+            extract_recognized_version_line(
+                ToolchainKind::OpenFoam,
+                "/opt/OpenFOAM/simpleFoam: line 12: Permission denied"
+            )
+            .is_none()
+        );
+        assert!(
+            extract_recognized_version_line(
+                ToolchainKind::CalculiX,
+                "/opt/CalculiX/ccx: line 5: cannot execute binary file"
+            )
+            .is_none()
+        );
         assert_eq!(
             extract_recognized_version_line(ToolchainKind::CalculiX, "Version 2.22\n"),
             Some("Version 2.22".to_owned())
+        );
+        assert_eq!(
+            extract_recognized_version_line(
+                ToolchainKind::Elmer,
+                "ElmerSolver: Version: 9.0 (Rev: 1234567)\n"
+            ),
+            Some("ElmerSolver: Version: 9.0 (Rev: 1234567)".to_owned())
+        );
+        assert_eq!(
+            extract_recognized_version_line(
+                ToolchainKind::OpenFoam,
+                "Using: OpenFOAM-v2312 (2312) - visit www.openfoam.com\n"
+            ),
+            Some("Using: OpenFOAM-v2312 (2312) - visit www.openfoam.com".to_owned())
         );
     }
 
