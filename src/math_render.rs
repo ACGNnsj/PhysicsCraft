@@ -1,11 +1,18 @@
 //! LaTeX math rendering via latex-rust (egui backend) with a bounded shape
-//! cache, theme-aware colouring and graceful fallback to plain text.
+//! cache, responsive panel-width scaling, theme-aware colouring and graceful
+//! fallback to plain text.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use eframe::egui::{self, Color32, Pos2, Sense, Shape, Vec2};
-use latex_rust::{latex_to_shapes, EguiOptions, MathFont};
+use eframe::egui::{self, Color32, Pos2, Rect, Sense, Shape, Vec2};
+use latex_rust::{latex_to_shapes, Color, Dim, EguiOptions, MathFont};
+
+/// Minimum readable point size when shrinking a wide equation to fit a narrow panel.
+const MIN_EQUATION_PT: f32 = 9.0;
+
+/// Quantize adaptive font sizes to 0.25 pt steps so window resizing stays cache-friendly.
+const SCALE_QUANT_STEP: f32 = 0.25;
 
 /// The embedded STIX Two Math font is parsed once per process.
 static MATH_FONT: OnceLock<Result<MathFont, String>> = OnceLock::new();
@@ -30,45 +37,81 @@ struct CacheKey {
     color: [u8; 4],
 }
 
-/// Cache rendered shapes per (latex, scale, colour); cleared wholesale when it
-/// grows past `MAX_ENTRIES` so a dynamic-formula preview cannot grow forever.
+/// Cache rendered shapes and layout bounds per (latex, point size, colour);
+/// cleared wholesale when it grows past `MAX_ENTRIES` so a dynamic-formula
+/// preview cannot grow forever.
 #[derive(Default)]
 pub struct MathCache {
-    entries: HashMap<CacheKey, Result<(Vec<Shape>, Vec2), String>>,
+    entries: HashMap<CacheKey, Result<(Vec<Shape>, Rect), String>>,
 }
 
-const MAX_ENTRIES: usize = 128;
+const MAX_ENTRIES: usize = 192;
+
+fn build_egui_options(pt_size: f32, color: Color32) -> EguiOptions {
+    let clamped = if pt_size.is_finite() && pt_size > 0.5 {
+        pt_size
+    } else {
+        12.0
+    };
+    let mut opts = EguiOptions::new();
+    opts.font_size_pt = Dim::from_ieee32_bits(clamped.to_bits());
+    opts.color = Color::rgb(color.r(), color.g(), color.b());
+    opts
+}
+
+/// Compute a quantized adaptive point size so an equation of `natural_width`
+/// fits `max_width` on any screen resolution (1080p, 1440p, 2880x1800, 4K),
+/// falling back to horizontal scrolling only below `MIN_EQUATION_PT`.
+pub fn fit_scale_to_width(requested_pt: f32, natural_width: f32, max_width: f32) -> f32 {
+    if !requested_pt.is_finite() || requested_pt <= 0.5 {
+        return 12.0;
+    }
+    if !natural_width.is_finite()
+        || !max_width.is_finite()
+        || natural_width <= 0.0
+        || max_width <= 0.0
+        || natural_width <= max_width
+    {
+        return requested_pt;
+    }
+    let min_pt = MIN_EQUATION_PT.min(requested_pt);
+    let raw = (requested_pt * (max_width / natural_width)).clamp(min_pt, requested_pt);
+    ((raw / SCALE_QUANT_STEP).floor() * SCALE_QUANT_STEP).clamp(min_pt, requested_pt)
+}
 
 impl MathCache {
-    /// Render one LaTeX formula at `scale` pt in `color`, or fall back to a
-    /// monospace label carrying the reason in its tooltip.
-    pub fn render_equation(&mut self, ui: &mut egui::Ui, latex: &str, scale: f32, color: Color32) {
+    fn get_or_render(
+        &mut self,
+        latex: &str,
+        pt_size: f32,
+        color: Color32,
+    ) -> Result<&(Vec<Shape>, Rect), String> {
         if self.entries.len() > MAX_ENTRIES {
             self.entries.clear();
         }
         let key = CacheKey {
             latex: latex.to_owned(),
-            scale_bits: scale.to_bits(),
+            scale_bits: pt_size.to_bits(),
             color: color.to_array(),
         };
         let entry = self.entries.entry(key).or_insert_with(|| {
             let font = math_font()?;
-            let hex = format!("{:02X}{:02X}{:02X}", color.r(), color.g(), color.b());
-            let colored = format!(r"\color[HTML]{{{hex}}}{{{latex}}}");
-            // `scale` is the target body font size in egui points; the last
-            // argument of `latex_to_shapes` is an EM multiplier, so the EM size
-            // has to be `scale` / 10 pt to get that on-screen size.
-            let em = scale / 10.0;
-            let (shapes, rect) =
-                latex_to_shapes(&colored, font, &EguiOptions::new(), Pos2::ZERO, em)
-                    .map_err(|e| e.to_string())?;
-            Ok((shapes, rect.size()))
+            let opts = build_egui_options(pt_size, color);
+            // egui's Painter coordinates are in logical points (egui applies
+            // `pixels_per_point` itself during tessellation), so we pass `1.0`
+            // here and control physical size strictly via `opts.font_size_pt`.
+            latex_to_shapes(latex, font, &opts, Pos2::ZERO, 1.0).map_err(|e| e.to_string())
         });
+        entry.as_ref().map_err(Clone::clone)
+    }
 
-        match entry {
-            Ok((shapes, size)) => {
-                let (rect, _) = ui.allocate_exact_size(*size, Sense::hover());
-                let offset = rect.min.to_vec2();
+    /// Render one LaTeX formula at `scale` pt in `color`, or fall back to a
+    /// monospace label carrying the reason in its tooltip.
+    pub fn render_equation(&mut self, ui: &mut egui::Ui, latex: &str, scale: f32, color: Color32) {
+        match self.get_or_render(latex, scale, color) {
+            Ok((shapes, bounds)) => {
+                let (rect, _) = ui.allocate_exact_size(bounds.size(), Sense::hover());
+                let offset = rect.min - bounds.min;
                 let shifted: Vec<Shape> = shapes
                     .iter()
                     .cloned()
@@ -91,8 +134,10 @@ impl MathCache {
     }
 }
 
-/// A framed, horizontally scrollable display block for one formula — the
-/// COMSOL-style equation presentation area.
+/// A framed, resolution-adaptive display block for one formula — the
+/// COMSOL-style equation presentation area. Automatically scales down wide
+/// equations to fit narrower viewports/panels and enables horizontal scrolling
+/// only if the equation still exceeds the box at the minimum readable size.
 pub fn equation_box(
     ui: &mut egui::Ui,
     cache: &mut MathCache,
@@ -102,16 +147,23 @@ pub fn equation_box(
     bg: Color32,
     stroke: Color32,
 ) {
+    let inner_max_w = (ui.available_width() - 22.0).max(60.0);
+    let effective_scale = match cache.get_or_render(latex, scale, color) {
+        Ok((_, bounds)) => fit_scale_to_width(scale, bounds.width(), inner_max_w),
+        Err(_) => scale,
+    };
+
     egui::Frame::new()
         .fill(bg)
         .stroke(egui::Stroke::new(1.0, stroke))
         .corner_radius(egui::CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
+            ui.set_min_width(inner_max_w);
             egui::ScrollArea::horizontal()
                 .id_salt(format!("math_scroll_{latex}"))
                 .show(ui, |ui| {
-                    cache.render_equation(ui, latex, scale, color);
+                    cache.render_equation(ui, latex, effective_scale, color);
                 });
         });
 }
@@ -134,9 +186,8 @@ mod tests {
     /// the allocated size, so a bad scale cannot slip through.
     fn render_size(eq: &str, scale: f32) -> Vec2 {
         let font = math_font().expect("font");
-        let colored = format!(r"\color[HTML]{{202020}}{{{eq}}}");
-        let em = scale / 10.0;
-        let (_, rect) = latex_to_shapes(&colored, font, &EguiOptions::new(), Pos2::ZERO, em)
+        let opts = build_egui_options(scale, Color32::from_rgb(0x20, 0x20, 0x20));
+        let (_, rect) = latex_to_shapes(eq, font, &opts, Pos2::ZERO, 1.0)
             .unwrap_or_else(|e| panic!("LaTeX `{eq}` failed at {scale} pt: {e}"));
         rect.size()
     }
@@ -145,7 +196,8 @@ mod tests {
     fn builtin_equation_latex_renders() {
         for eq in EQUATIONS {
             let font = math_font().expect("font");
-            let (shapes, rect) = latex_to_shapes(eq, font, &EguiOptions::new(), Pos2::ZERO, 1.4)
+            let opts = build_egui_options(14.0, Color32::BLACK);
+            let (shapes, rect) = latex_to_shapes(eq, font, &opts, Pos2::ZERO, 1.0)
                 .unwrap_or_else(|e| panic!("LaTeX `{eq}` failed: {e}"));
             assert!(!shapes.is_empty(), "LaTeX `{eq}` produced no shapes");
             assert!(rect.size().x > 0.0, "LaTeX `{eq}` has empty width");
@@ -159,9 +211,9 @@ mod tests {
     fn rendered_size_tracks_requested_pt_size() {
         let small = render_size(r"\frac{a}{b} + c", 12.0);
         let large = render_size(r"\frac{a}{b} + c", 24.0);
-        assert!(large.x > small.x * 1.7, "{large:?} vs {small:?}");
-        assert!(small.x > 5.0 && small.x < 80.0, "{small:?}");
-        assert!(small.y > 0.5 && small.y < 60.0, "{small:?}");
+        assert!(large.x > small.x * 1.8 && large.x < small.x * 2.2, "{large:?} vs {small:?}");
+        assert!(small.x > 5.0 && small.x < 60.0, "{small:?}");
+        assert!(small.y > 0.5 && small.y < 45.0, "{small:?}");
     }
 
     /// Every equation shown in the settings panel must fit a sane box at the
@@ -180,7 +232,7 @@ mod tests {
         ] {
             let size = render_size(eq, scale);
             let h_max = scale * 3.5;
-            let w_max = 1400.0;
+            let w_max = 1000.0;
             assert!(
                 size.y > 0.5 && size.y < h_max,
                 "{eq} at {scale} pt: height {} outside 0.5..{h_max}",
@@ -192,5 +244,28 @@ mod tests {
                 size.x
             );
         }
+    }
+
+    /// Responsive scaling must preserve full requested size on wide displays
+    /// (e.g. 2880x1800), shrink proportionally on narrower displays (e.g. 1080p),
+    /// and never shrink below `MIN_EQUATION_PT`.
+    #[test]
+    fn responsive_scale_adapts_across_resolutions() {
+        let wide_eq = EQUATIONS[1];
+        let nat = render_size(wide_eq, 14.0);
+        // Wide panel fits at requested size without shrinking.
+        assert_eq!(fit_scale_to_width(14.0, nat.x, nat.x + 40.0), 14.0);
+        // Medium panel shrinks proportionally so the rendered width fits.
+        let medium_w = nat.x * 0.78;
+        let scaled = fit_scale_to_width(14.0, nat.x, medium_w);
+        assert!(scaled < 14.0 && scaled >= MIN_EQUATION_PT, "scaled={scaled}");
+        let shrunk = render_size(wide_eq, scaled);
+        assert!(
+            shrunk.x <= medium_w + 1.0,
+            "shrunk width {} should fit medium panel {medium_w}",
+            shrunk.x
+        );
+        // Very narrow panel clamps at MIN_EQUATION_PT (scroll area handles remainder).
+        assert_eq!(fit_scale_to_width(14.0, nat.x, 80.0), MIN_EQUATION_PT);
     }
 }
