@@ -467,12 +467,16 @@ pub fn export_html_report(
         "线性屈曲"
     } else if case.result.topology_density.is_some() {
         "拓扑优化"
-    } else if case.case_label.starts_with("t =") || project.study.kind == crate::model::StudyKind::Transient {
-        "瞬态"
-    } else if project.study.kind == crate::model::StudyKind::Parametric && case.param_value.is_some() {
+    } else if !case.stats.external && project.study.kind == crate::model::StudyKind::Parametric {
         "参数扫描"
+    } else if case.case_label.contains("稳态") {
+        "稳态"
+    } else if case.case_label.starts_with("t =") || case.case_label.contains("瞬态") {
+        "瞬态"
+    } else if project.study.kind == crate::model::StudyKind::Transient {
+        "瞬态"
     } else {
-        project.study.kind.label()
+        "稳态"
     };
     html.push_str(&format!(
         "<p><strong>物理场</strong>：{} &nbsp;|&nbsp; <strong>研究类型</strong>：{} &nbsp;|&nbsp; <strong>当前工况</strong>：{}</p>",

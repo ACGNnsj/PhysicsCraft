@@ -45,10 +45,18 @@ fn attach_parent_console() {
 fn attach_parent_console() {}
 
 fn main() -> eframe::Result {
-    let raw_args: Vec<String> = std::env::args_os()
+    let raw_args: Vec<String> = match std::env::args_os()
         .skip(1)
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
+        .map(std::ffi::OsString::into_string)
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(v) => v,
+        Err(_) => {
+            attach_parent_console();
+            eprintln!("参数错误: 命令行参数包含非 UTF-8 字节，已中止执行以避免路径写偏。");
+            std::process::exit(cli::EXIT_USAGE_ERROR);
+        }
+    };
     let cmd = match cli::parse_cli_args(raw_args) {
         Ok(c) => c,
         Err(e) => {
