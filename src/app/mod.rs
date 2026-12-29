@@ -489,6 +489,29 @@ pub struct WorkbenchApp {
     pub calculix_nlgeom: bool,
     pub calculix_log: Vec<String>,
     pub calculix_solver_cache: Option<(String, Result<String, String>)>,
+    pub show_openfoam: bool,
+    pub openfoam_dir: String,
+    pub openfoam_bin: String,
+    pub openfoam_turbulence: crate::openfoam::OpenFoamTurbulence,
+    pub openfoam_max_iter: String,
+    pub openfoam_log: Vec<String>,
+    pub openfoam_solver_cache: Option<((String, String), Result<String, String>)>,
+    pub show_gmsh: bool,
+    pub gmsh_dir: String,
+    pub gmsh_bin: String,
+    pub gmsh_use_cad: bool,
+    pub gmsh_cad_path: String,
+    pub gmsh_target_size: String,
+    pub gmsh_log: Vec<String>,
+    pub gmsh_bin_cache: Option<(String, Result<String, String>)>,
+    pub gmsh_running: bool,
+    pub gmsh_rx: Option<std::sync::mpsc::Receiver<Result<(Arc<MeshData>, std::path::PathBuf, Vec<String>), String>>>,
+    pub gmsh_cancel: Arc<AtomicBool>,
+    pub gmsh_launch_rev: u64,
+    pub gmsh_launched_parametric: bool,
+    pub project_rev: u64,
+    pub gmsh_bnds_need_review: bool,
+    pub gmsh_launch_mesh_sig: (crate::model::MeshPreset, u64, Vec<(usize, u64)>),
 }
 
 impl WorkbenchApp {
@@ -635,6 +658,29 @@ impl WorkbenchApp {
             calculix_nlgeom: false,
             calculix_log: Vec::new(),
             calculix_solver_cache: None,
+            show_openfoam: false,
+            openfoam_dir: "physiccraft_openfoam".into(),
+            openfoam_bin: String::new(),
+            openfoam_turbulence: crate::openfoam::OpenFoamTurbulence::Laminar,
+            openfoam_max_iter: "400".into(),
+            openfoam_log: Vec::new(),
+            openfoam_solver_cache: None,
+            show_gmsh: false,
+            gmsh_dir: "physiccraft_gmsh".into(),
+            gmsh_bin: String::new(),
+            gmsh_use_cad: false,
+            gmsh_cad_path: String::new(),
+            gmsh_target_size: String::new(),
+            gmsh_log: Vec::new(),
+            gmsh_bin_cache: None,
+            gmsh_running: false,
+            gmsh_rx: None,
+            gmsh_cancel: Arc::new(AtomicBool::new(false)),
+            gmsh_launch_rev: 0,
+            gmsh_launched_parametric: false,
+            project_rev: 1,
+            gmsh_bnds_need_review: false,
+            gmsh_launch_mesh_sig: (crate::model::MeshPreset::Normal, 35.0_f64.to_bits(), Vec::new()),
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -947,6 +993,7 @@ impl WorkbenchApp {
 
     /// Re-evaluate parameters, geometry and preview; invalidate mesh/solution as needed.
     pub fn recompute_model(&mut self, geometry_edit: bool) {
+        self.project_rev = self.project_rev.wrapping_add(1);
         if self.project.geometry.is_empty() {
             let (params, evals) = evaluate_project_parameters(&self.project);
             self.params = params;
@@ -1588,10 +1635,127 @@ impl WorkbenchApp {
             self.solver_rx = None;
             self.cancel = Arc::new(AtomicBool::new(false));
         }
+        self.cancel_gmsh_background();
+    }
+
+    fn cancel_gmsh_background(&mut self) {
+        if self.gmsh_running {
+            self.gmsh_cancel.store(true, Ordering::Relaxed);
+            self.gmsh_running = false;
+            self.gmsh_rx = None;
+            self.gmsh_cancel = Arc::new(AtomicBool::new(false));
+        }
+    }
+
+    pub(super) fn current_mesh_sig(&self) -> (crate::model::MeshPreset, u64, Vec<(usize, u64)>) {
+        let factors = self
+            .project
+            .mesh
+            .domain_size_factors
+            .iter()
+            .map(|&(d, f)| (d, f.to_bits()))
+            .collect();
+        (
+            self.project.mesh.preset,
+            self.project.mesh.feature_angle_deg.to_bits(),
+            factors,
+        )
+    }
+
+    pub(super) fn out_of_range_boundary_ids(&self, max_bnd: u32) -> Vec<u32> {
+        use crate::model::PhysicsKind;
+        let kind = self.project.physics.kind;
+        let check_heat = matches!(
+            kind,
+            PhysicsKind::HeatTransfer
+                | PhysicsKind::JouleHeating
+                | PhysicsKind::ThermalStress
+                | PhysicsKind::ElectroThermalStress
+                | PhysicsKind::ConjugateHeatTransfer
+        );
+        let check_electro = kind == PhysicsKind::Electrostatics;
+        let check_current = matches!(
+            kind,
+            PhysicsKind::ElectricCurrents
+                | PhysicsKind::JouleHeating
+                | PhysicsKind::ElectroThermalStress
+        );
+        let check_solid = matches!(
+            kind,
+            PhysicsKind::SolidMechanics
+                | PhysicsKind::ThermalStress
+                | PhysicsKind::ElectroThermalStress
+        );
+        let check_fluid = matches!(
+            kind,
+            PhysicsKind::LaminarFlow | PhysicsKind::ConjugateHeatTransfer
+        );
+
+        let mut bad = Vec::new();
+        if check_heat {
+            for bc in &self.project.physics.heat.boundaries {
+                if bc.boundary == 0 || bc.boundary > max_bnd {
+                    bad.push(bc.boundary);
+                }
+            }
+        }
+        if check_electro {
+            for bc in &self.project.physics.electro.boundaries {
+                if bc.boundary == 0 || bc.boundary > max_bnd {
+                    bad.push(bc.boundary);
+                }
+            }
+        }
+        if check_current {
+            for bc in &self.project.physics.current.boundaries {
+                if bc.boundary == 0 || bc.boundary > max_bnd {
+                    bad.push(bc.boundary);
+                }
+            }
+        }
+        if check_solid {
+            for bc in &self.project.physics.solid.boundaries {
+                if bc.boundary == 0 || bc.boundary > max_bnd {
+                    bad.push(bc.boundary);
+                }
+            }
+        }
+        if check_fluid {
+            for bc in &self.project.physics.fluid.boundaries {
+                if bc.boundary == 0 || bc.boundary > max_bnd {
+                    bad.push(bc.boundary);
+                }
+            }
+        }
+        bad.sort_unstable();
+        bad.dedup();
+        bad
+    }
+
+    fn check_gmsh_boundaries_before_solve(&mut self) -> bool {
+        if !self.gmsh_bnds_need_review {
+            return true;
+        }
+        let max_bnd = self.mesh.as_ref().map(|m| m.boundaries.len() as u32).unwrap_or(0);
+        let bad = self.out_of_range_boundary_ids(max_bnd);
+        if bad.is_empty() {
+            self.gmsh_bnds_need_review = false;
+            return true;
+        }
+        let ids = bad.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+        self.push_log(
+            LogLevel::Error,
+            format!(
+                "无法求解：切换为 Gmsh 网格后，物理场边界条件包含超出当前边界面组范围 (1..={max_bnd}) 的失效编号 [{ids}]，请先修正或删除这些边界条件。"
+            ),
+        );
+        false
     }
 
     pub fn load_project(&mut self, mut project: Project, path: Option<PathBuf>) {
         self.cancel_background();
+        self.project_rev = self.project_rev.wrapping_add(1);
+        self.gmsh_bnds_need_review = false;
         project.results.active_case = 0;
         project.results.ensure_defaults();
         self.project = project;
@@ -2527,6 +2691,8 @@ impl WorkbenchApp {
     // -----------------------------------------------------------------------
 
     pub fn do_generate_mesh(&mut self) -> bool {
+        self.cancel_gmsh_background();
+        self.project_rev = self.project_rev.wrapping_add(1);
         let has_import = !self.project.mesh.imported_mesh_path.trim().is_empty();
         if !has_import {
             if let Some(err) = self.geometry_error.clone() {
@@ -2556,6 +2722,8 @@ impl WorkbenchApp {
                 self.live_convergence.clear();
                 self.project.mesh.show_wireframe = true;
                 self.selected_boundary = None;
+                let max_bnd = self.mesh.as_ref().map(|m| m.boundaries.len() as u32).unwrap_or(0);
+                self.gmsh_bnds_need_review = !self.out_of_range_boundary_ids(max_bnd).is_empty();
                 self.invalidate_results();
                 let pair_note = if self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly {
                     format!("，检测到 {pair_count} 个装配一致对")
@@ -2576,6 +2744,13 @@ impl WorkbenchApp {
     }
 
     pub fn start_internal_solve(&mut self, ctx: &egui::Context) {
+        if self.gmsh_running {
+            self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
+            return;
+        }
+        if !self.check_gmsh_boundaries_before_solve() {
+            return;
+        }
         if self.solving {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
             return;
@@ -2636,6 +2811,13 @@ impl WorkbenchApp {
     }
 
     pub fn start_external_solve(&mut self, ctx: &egui::Context) {
+        if self.gmsh_running {
+            self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
+            return;
+        }
+        if !self.check_gmsh_boundaries_before_solve() {
+            return;
+        }
         if self.solving {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
             return;
@@ -2724,6 +2906,13 @@ impl WorkbenchApp {
     }
 
     pub fn start_elmer_solve(&mut self, ctx: &egui::Context) {
+        if self.gmsh_running {
+            self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
+            return;
+        }
+        if !self.check_gmsh_boundaries_before_solve() {
+            return;
+        }
         if self.solving {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
             return;
@@ -2808,6 +2997,13 @@ impl WorkbenchApp {
     }
 
     pub fn start_calculix_solve(&mut self, ctx: &egui::Context) {
+        if self.gmsh_running {
+            self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
+            return;
+        }
+        if !self.check_gmsh_boundaries_before_solve() {
+            return;
+        }
         if self.solving {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
             return;
@@ -2877,6 +3073,102 @@ impl WorkbenchApp {
         }
     }
 
+    pub fn start_openfoam_solve(&mut self, ctx: &egui::Context) {
+        if self.gmsh_running {
+            self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
+            return;
+        }
+        if !self.check_gmsh_boundaries_before_solve() {
+            return;
+        }
+        if self.solving {
+            self.push_log(LogLevel::Warn, "已有求解任务正在运行");
+            return;
+        }
+        let solver_name = match crate::openfoam::openfoam_solver_name(
+            self.project.physics.kind,
+            self.project.study.kind,
+        ) {
+            Ok(n) => n,
+            Err(e) => {
+                self.push_log(LogLevel::Error, e);
+                return;
+            }
+        };
+        let solver_bin = match crate::openfoam::find_openfoam_solver(solver_name, &self.openfoam_bin) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_log(LogLevel::Error, e);
+                return;
+            }
+        };
+        if (self.mesh.is_none() || self.mesh_stale) && !self.do_generate_mesh() {
+            return;
+        }
+        let Some(mesh) = self.mesh.clone() else {
+            return;
+        };
+        let features = Arc::new(self.features.clone());
+        let raw_dir = self.openfoam_dir.trim();
+        let dir_path = std::path::PathBuf::from(if raw_dir.is_empty() {
+            "physiccraft_openfoam"
+        } else {
+            raw_dir
+        });
+        let abs_dir = if dir_path.is_absolute() {
+            dir_path
+        } else {
+            std::env::current_dir().unwrap_or_default().join(dir_path)
+        };
+        let max_iter = self.openfoam_max_iter.trim().parse::<u32>().unwrap_or(400);
+        let opts = crate::openfoam::OpenFoamOptions {
+            turbulence: self.openfoam_turbulence,
+            max_iterations: max_iter,
+            bin_dir_override: self.openfoam_bin.clone(),
+        };
+        let summary = match crate::openfoam::write_openfoam_case(
+            &self.project,
+            &self.params,
+            &mesh,
+            &abs_dir,
+            &opts,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("导出 OpenFOAM 案例失败: {e}"));
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let is_transient = self.project.study.kind == StudyKind::Transient;
+        match crate::openfoam::spawn_openfoam_solver(
+            &solver_bin,
+            &abs_dir,
+            mesh,
+            features,
+            self.project.physics.kind,
+            self.project.study.kind,
+            summary.rho,
+            summary.max_steps,
+            tx,
+            cancel.clone(),
+        ) {
+            Ok(()) => {
+                self.begin_external_solve(rx, cancel, summary.max_steps, is_transient);
+                self.push_log(
+                    LogLevel::Success,
+                    format!(
+                        "已导出 OpenFOAM 案例 ({} 单元, {} 边界) 并启动 {}",
+                        summary.n_cells, summary.n_patches, summary.solver_name
+                    ),
+                );
+                ctx.request_repaint();
+            }
+            Err(e) => self.push_log(LogLevel::Error, format!("启动 OpenFOAM 失败: {e}")),
+        }
+    }
+
     pub fn action_export_job(&mut self) {
         if self.mesh.is_none() || self.mesh_stale {
             if !self.do_generate_mesh() {
@@ -2930,6 +3222,8 @@ impl WorkbenchApp {
         if self.solving || self.project.mesh.imported_mesh_path.is_empty() {
             return;
         }
+        self.project_rev = self.project_rev.wrapping_add(1);
+        self.gmsh_bnds_need_review = false;
         self.project.mesh.imported_mesh_path.clear();
         self.mesh = None;
             self.amr_mesh_override = None;
@@ -2937,6 +3231,95 @@ impl WorkbenchApp {
         self.solution = None;
         self.invalidate_results();
         self.push_log(LogLevel::Info, "已清除导入网格，恢复内置几何网格剖分。");
+    }
+
+    fn poll_gmsh(&mut self, ctx: &egui::Context) {
+        if !self.gmsh_running {
+            return;
+        }
+        ctx.request_repaint();
+        let finished = if let Some(rx) = &self.gmsh_rx {
+            match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Gmsh 后台线程意外中断".to_owned()))
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(res) = finished {
+            self.gmsh_running = false;
+            self.gmsh_rx = None;
+            let was_cancelled = self.gmsh_cancel.load(Ordering::Relaxed);
+            if was_cancelled {
+                self.gmsh_log.push("已取消 Gmsh 网格划分，未修改当前网格。".to_owned());
+                self.push_log(LogLevel::Info, "Gmsh 网格划分已取消");
+                return;
+            }
+            if self.solving
+                || self.project_rev != self.gmsh_launch_rev
+                || self.current_mesh_sig() != self.gmsh_launch_mesh_sig
+            {
+                self.gmsh_log.push("当前工程或网格设置已变更，或正在求解，已丢弃过期的 Gmsh 网格结果。".to_owned());
+                self.push_log(LogLevel::Warn, "Gmsh 网格划分完成但工程/网格设置已变更，已忽略过期结果");
+                return;
+            }
+            match res {
+                Ok((mesh, msh_path, logs)) => {
+                    let n_nodes = mesh.nodes.len();
+                    let n_tets = mesh.tets.len();
+                    let n_bnds = mesh.boundaries.len();
+                    if self.gmsh_launched_parametric {
+                        if self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly {
+                            self.project.sync_identity_pairs(mesh.identity_pairs.clone());
+                        }
+                        // Keep parametric geometry authoritative so subsequent geometry edits do not reload stale `.msh`
+                        self.project.mesh.imported_mesh_path.clear();
+                    } else {
+                        self.project.mesh.imported_mesh_path = msh_path.to_string_lossy().into_owned();
+                    }
+                    self.mesh = Some(mesh);
+                    self.mesh_stale = false;
+                    self.amr_mesh_override = None;
+                    self.solution = None;
+                    self.live_convergence.clear();
+                    self.selected_boundary = None;
+                    self.invalidate_results();
+                    self.gmsh_log = logs;
+                    self.gmsh_log.push(format!("已加载 Gmsh 网格: {n_nodes} 节点 / {n_tets} 四面体 / {n_bnds} 边界面组"));
+                    self.push_log(
+                        LogLevel::Success,
+                        format!("Gmsh 网格划分完成并加载: {n_nodes} 节点 / {n_tets} 四面体"),
+                    );
+                    let bad_bnds = self.out_of_range_boundary_ids(n_bnds as u32);
+                    if !bad_bnds.is_empty() {
+                        self.gmsh_bnds_need_review = true;
+                        let ids = bad_bnds.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+                        let src_lbl = if self.gmsh_launched_parametric { "Gmsh 参数化网格" } else { "导入的 CAD 网格" };
+                        let err_msg = format!(
+                            "警告：{src_lbl}共有 {n_bnds} 个边界面组（1..={n_bnds}），但当前激活物理场存在越界边界条件编号 [{ids}]；求解已暂时拦截，请修正或删除这些边界条件后再求解。"
+                        );
+                        self.gmsh_log.push(err_msg.clone());
+                        self.push_log(LogLevel::Error, err_msg);
+                    } else {
+                        self.gmsh_bnds_need_review = false;
+                        if self.gmsh_launched_parametric {
+                            let warn_msg = format!(
+                                "提示：Gmsh 网格已按特征角重新分组边界（共 {n_bnds} 个边界面组，编号 1..={n_bnds}），求解前请核对物理场边界条件编号。"
+                            );
+                            self.gmsh_log.push(warn_msg.clone());
+                            self.push_log(LogLevel::Warn, warn_msg);
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.gmsh_log = vec![format!("网格划分失败: {e}")];
+                    self.push_log(LogLevel::Error, format!("Gmsh 网格划分失败: {e}"));
+                }
+            }
+        }
     }
 
     fn poll_solver(&mut self, ctx: &egui::Context) {
@@ -3408,6 +3791,7 @@ impl eframe::App for WorkbenchApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_solver(&ctx);
+        self.poll_gmsh(&ctx);
         if self.transient_playing {
             let mut stepped = None;
             if let Some(sol) = &mut self.solution {
@@ -3528,6 +3912,8 @@ impl eframe::App for WorkbenchApp {
         self.ui_box_selection_window(&ctx);
         self.ui_export_window(&ctx);
         self.ui_calculix_window(&ctx);
+        self.ui_openfoam_window(&ctx);
+        self.ui_gmsh_window(&ctx);
 
         if self.screenshot.is_some() {
             ctx.request_repaint();
@@ -3539,6 +3925,7 @@ impl eframe::App for WorkbenchApp {
 impl WorkbenchApp {
     pub(super) fn action_set_finalization(&mut self, mode: crate::model::GeometryFinalization) {
         if self.project.geometry_finalization != mode {
+            self.project_rev = self.project_rev.wrapping_add(1);
             self.project.geometry_finalization = mode;
             if mode == crate::model::GeometryFinalization::FormUnion {
                 self.project.identity_pairs.clear();

@@ -3,6 +3,8 @@
 
 mod app;
 mod calculix;
+mod gmsh;
+mod openfoam;
 mod expr;
 mod external;
 mod fem;

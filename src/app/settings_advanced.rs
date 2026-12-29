@@ -3,6 +3,12 @@
 //! selection, and 3D SIMP topology optimization.
 
 use super::settings::expr_field;
+use super::LogLevel;
+
+fn shell_quote_path(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 use super::widgets::{card, section_title};
 use super::WorkbenchApp;
 use crate::geometry::measure_two_points;
@@ -453,5 +459,459 @@ impl WorkbenchApp {
             self.calculix_solver_cache = None;
         }
         self.show_calculix = open;
+    }
+
+    /// Render the OpenFOAM external CFD export & run dialog window.
+    pub(super) fn ui_openfoam_window(&mut self, ctx: &egui::Context) {
+        if !self.show_openfoam {
+            return;
+        }
+        let mut open = self.show_openfoam;
+        let mut close_clicked = false;
+        let mut export_clicked = false;
+        let mut solve_clicked = false;
+        let mut cancel_clicked = false;
+        let pal = self.pal;
+        let has_mesh = self.mesh.is_some();
+        let solving = self.solving;
+        let validation = crate::openfoam::validate_openfoam_project(&self.project);
+        let valid_project = validation.is_ok();
+        let solver_name = crate::openfoam::openfoam_solver_name(
+            self.project.physics.kind,
+            self.project.study.kind,
+        )
+        .unwrap_or("simpleFoam");
+
+        let cache_key = (solver_name.to_owned(), self.openfoam_bin.clone());
+        let need_probe = self
+            .openfoam_solver_cache
+            .as_ref()
+            .map_or(true, |(k, _)| k != &cache_key);
+        if need_probe {
+            let probed = crate::openfoam::find_openfoam_solver(solver_name, &self.openfoam_bin);
+            self.openfoam_solver_cache = Some((cache_key, probed));
+        }
+        let of_solver = self
+            .openfoam_solver_cache
+            .as_ref()
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| crate::openfoam::find_openfoam_solver(solver_name, &self.openfoam_bin));
+        let has_of = of_solver.is_ok();
+
+        egui::Window::new("导出 / 运行 OpenFOAM CFD")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(500.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.stroke_strong))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("OpenFOAM 外部流体与对流传热求解器").size(15.0).strong().color(pal.text));
+                ui.label(
+                    RichText::new("导出原生 polyMesh + 0/constant/system（支持 simpleFoam / pimpleFoam / buoyantBoussinesq 及 k-ω SST / k-ε 湍流），并回读速度/压力/温度场。")
+                        .size(11.5)
+                        .color(pal.text_muted),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("案例目录").size(12.5).color(pal.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.openfoam_dir)
+                            .id_salt("openfoam_dir")
+                            .font(egui::FontId::monospace(12.5))
+                            .desired_width(280.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("bin 路径").size(12.5).color(pal.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.openfoam_bin)
+                            .id_salt("openfoam_bin")
+                            .hint_text("留空自动从 PATH 查找求解器")
+                            .font(egui::FontId::monospace(12.0))
+                            .desired_width(280.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("湍流模型").size(12.5).color(pal.text_muted));
+                    egui::ComboBox::from_id_salt("openfoam_turb_combo")
+                        .selected_text(self.openfoam_turbulence.label())
+                        .show_ui(ui, |ui| {
+                            for m in crate::openfoam::OpenFoamTurbulence::ALL {
+                                ui.selectable_value(&mut self.openfoam_turbulence, m, m.label());
+                            }
+                        });
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("稳态迭代").size(12.5).color(pal.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.openfoam_max_iter)
+                            .id_salt("openfoam_max_iter")
+                            .font(egui::FontId::monospace(12.0))
+                            .desired_width(64.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                });
+                if let Err(err) = &validation {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).size(11.5).color(pal.error));
+                }
+                if !has_mesh {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("当前没有网格：请先生成网格再导出或求解。").size(11.5).color(pal.error));
+                }
+                match &of_solver {
+                    Ok(p) => {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format!("已找到 {solver_name}: {p}")).size(11.5).color(pal.success));
+                    }
+                    Err(e) => {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(e).size(11.5).color(pal.text_muted));
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(has_mesh && has_of && valid_project && !solving && !self.gmsh_running, egui::Button::new("用 OpenFOAM 求解"))
+                        .clicked()
+                    {
+                        solve_clicked = true;
+                    }
+                    if solving && ui.button("停止求解").clicked() {
+                        cancel_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(has_mesh && valid_project && !solving && !self.gmsh_running, egui::Button::new("仅导出算例"))
+                        .clicked()
+                    {
+                        export_clicked = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                });
+                if !self.openfoam_log.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("导出结果").size(12.0).strong().color(pal.text));
+                    for line in &self.openfoam_log {
+                        ui.label(RichText::new(line).font(egui::FontId::monospace(11.0)).color(pal.text_muted));
+                    }
+                }
+            });
+
+        if close_clicked {
+            open = false;
+        }
+        if cancel_clicked {
+            self.action_cancel_solve();
+        }
+        if solve_clicked {
+            open = false;
+            self.start_openfoam_solve(ctx);
+        }
+        if export_clicked {
+            if (self.mesh.is_none() || self.mesh_stale) && !self.do_generate_mesh() {
+                self.openfoam_log = vec!["导出失败: 网格已过期且重新生成失败".to_owned()];
+            } else if let Some(mesh) = &self.mesh {
+                let dir = self.openfoam_dir.trim().to_owned();
+                let out = std::path::Path::new(if dir.is_empty() { "physiccraft_openfoam" } else { &dir });
+                let opts = crate::openfoam::OpenFoamOptions {
+                    turbulence: self.openfoam_turbulence,
+                    max_iterations: self.openfoam_max_iter.trim().parse::<u32>().unwrap_or(400),
+                    bin_dir_override: self.openfoam_bin.clone(),
+                };
+                match crate::openfoam::write_openfoam_case(&self.project, &self.params, mesh, out, &opts) {
+                    Ok(sum) => {
+                        let out_q = shell_quote_path(&out.display().to_string());
+                        let solver_cmd = match &of_solver {
+                            Ok(p) => shell_quote_path(p),
+                            Err(_) => sum.solver_name.to_owned(),
+                        };
+                        self.openfoam_log = vec![
+                            format!("已导出 OpenFOAM 案例: {}", out.display()),
+                            format!("网格: {} 单元 / {} 边界面组，求解器: {}", sum.n_cells, sum.n_patches, sum.solver_name),
+                            format!("运行命令: cd {out_q} && {solver_cmd}"),
+                        ];
+                        self.push_log(LogLevel::Success, format!("已导出 OpenFOAM 案例: {}", out.display()));
+                    }
+                    Err(e) => {
+                        self.openfoam_log = vec![format!("导出失败: {e}")];
+                        self.push_log(LogLevel::Error, format!("导出 OpenFOAM 案例失败: {e}"));
+                    }
+                }
+            }
+        }
+        if !open {
+            self.openfoam_solver_cache = None;
+        }
+        self.show_openfoam = open;
+    }
+
+    /// Render the Gmsh external mesher & STEP/IGES CAD import dialog window.
+    pub(super) fn ui_gmsh_window(&mut self, ctx: &egui::Context) {
+        if !self.show_gmsh {
+            return;
+        }
+        let mut open = self.show_gmsh;
+        let mut close_clicked = false;
+        let mut export_geo_clicked = false;
+        let mut mesh_clicked = false;
+        let mut cancel_gmsh_clicked = false;
+        let pal = self.pal;
+        let solving = self.solving;
+        let gmsh_running = self.gmsh_running;
+
+        let need_probe = self
+            .gmsh_bin_cache
+            .as_ref()
+            .map_or(true, |(k, _)| k != &self.gmsh_bin);
+        if need_probe {
+            let probed = crate::gmsh::find_gmsh_binary(&self.gmsh_bin);
+            self.gmsh_bin_cache = Some((self.gmsh_bin.clone(), probed));
+        }
+        let gmsh_probe = self
+            .gmsh_bin_cache
+            .as_ref()
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| crate::gmsh::find_gmsh_binary(&self.gmsh_bin));
+        let has_gmsh = gmsh_probe.is_ok();
+
+        egui::Window::new("Gmsh 外部网格器 / STEP 导入")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(510.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.stroke_strong))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Gmsh OpenCASCADE 3D 四面体网格划分").size(15.0).strong().color(pal.text));
+                ui.label(
+                    RichText::new("支持将当前参数化几何导出为 OpenCASCADE .geo，或直接导入 .step/.stp/.iges/.igs CAD 文件，调用 gmsh -3 生成网格并无缝加载。")
+                        .size(11.5)
+                        .color(pal.text_muted),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.gmsh_use_cad, false, "当前参数化几何");
+                    ui.radio_value(&mut self.gmsh_use_cad, true, "导入 STEP / IGES CAD 文件");
+                });
+                ui.add_space(4.0);
+                if self.gmsh_use_cad {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("CAD 路径").size(12.5).color(pal.text_muted));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.gmsh_cad_path)
+                                .id_salt("gmsh_cad_path")
+                                .hint_text("/path/to/model.step 或 .iges")
+                                .font(egui::FontId::monospace(12.0))
+                                .desired_width(300.0)
+                                .text_color(pal.text)
+                                .background_color(pal.input_bg),
+                        );
+                    });
+                    ui.add_space(4.0);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("输出目录").size(12.5).color(pal.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.gmsh_dir)
+                            .id_salt("gmsh_dir")
+                            .font(egui::FontId::monospace(12.0))
+                            .desired_width(280.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("gmsh 路径").size(12.5).color(pal.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.gmsh_bin)
+                            .id_salt("gmsh_bin")
+                            .hint_text("留空自动从 PATH 查找 gmsh")
+                            .font(egui::FontId::monospace(12.0))
+                            .desired_width(280.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("目标尺寸 [m]").size(12.5).color(pal.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.gmsh_target_size)
+                            .id_salt("gmsh_target_size")
+                            .hint_text("留空按当前网格预设自动估算")
+                            .font(egui::FontId::monospace(12.0))
+                            .desired_width(180.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                });
+                match &gmsh_probe {
+                    Ok(p) => {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format!("已找到 Gmsh: {p}")).size(11.5).color(pal.success));
+                    }
+                    Err(e) => {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(e).size(11.5).color(pal.text_muted));
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(has_gmsh && !solving && !gmsh_running, egui::Button::new("用 Gmsh 划分并加载"))
+                        .clicked()
+                    {
+                        mesh_clicked = true;
+                    }
+                    if gmsh_running && ui.button("取消划分").clicked() {
+                        cancel_gmsh_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(!gmsh_running, egui::Button::new("仅导出 .geo"))
+                        .clicked()
+                    {
+                        export_geo_clicked = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                });
+                if self.gmsh_bnds_need_review {
+                    let max_bnd = self.mesh.as_ref().map(|m| m.boundaries.len() as u32).unwrap_or(0);
+                    let bad = self.out_of_range_boundary_ids(max_bnd);
+                    if !bad.is_empty() {
+                        let ids = bad.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "边界条件编号 [{ids}] 超出当前 Gmsh 边界面组范围 (1..={max_bnd})，请先修正后再求解。"
+                            ))
+                            .size(11.5)
+                            .color(pal.error),
+                        );
+                    }
+                }
+                if !self.gmsh_log.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Gmsh 输出").size(12.0).strong().color(pal.text));
+                    for line in &self.gmsh_log {
+                        ui.label(RichText::new(line).font(egui::FontId::monospace(11.0)).color(pal.text_muted));
+                    }
+                }
+            });
+
+        if close_clicked {
+            open = false;
+        }
+        let build_opts = |this: &Self| -> Result<crate::gmsh::GmshOptions, String> {
+            let source = if this.gmsh_use_cad {
+                let cp = this.gmsh_cad_path.trim();
+                if cp.is_empty() {
+                    return Err("请先输入 STEP / IGES CAD 文件路径".to_owned());
+                }
+                crate::gmsh::GmshSource::CadFile(std::path::PathBuf::from(cp))
+            } else {
+                crate::gmsh::GmshSource::ParametricGeometry
+            };
+            let target_size = if this.gmsh_target_size.trim().is_empty() {
+                None
+            } else {
+                let v = this
+                    .gmsh_target_size
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("无效的目标网格尺寸: '{}'", this.gmsh_target_size))?;
+                Some(v)
+            };
+            Ok(crate::gmsh::GmshOptions {
+                source,
+                target_size,
+                feature_angle_deg: this.project.mesh.feature_angle_deg,
+                gmsh_bin_override: this.gmsh_bin.clone(),
+            })
+        };
+        if export_geo_clicked {
+            let dir = self.gmsh_dir.trim().to_owned();
+            let out = std::path::Path::new(if dir.is_empty() { "physiccraft_gmsh" } else { &dir });
+            match build_opts(self).and_then(|opts| {
+                crate::gmsh::write_gmsh_geo(&self.project, &self.params, out, &opts)
+            }) {
+                Ok(geo) => {
+                    let gmsh_cmd = match &gmsh_probe {
+                        Ok(p) => shell_quote_path(p),
+                        Err(_) => "gmsh".to_owned(),
+                    };
+                    self.gmsh_log = vec![
+                        format!("已导出 OpenCASCADE 脚本: {}", geo.display()),
+                        format!("手动运行: {gmsh_cmd} -3 -format msh4 {}", shell_quote_path(&geo.display().to_string())),
+                    ];
+                    self.push_log(LogLevel::Success, format!("已导出 Gmsh .geo: {}", geo.display()));
+                }
+                Err(e) => {
+                    self.gmsh_log = vec![format!("导出失败: {e}")];
+                    self.push_log(LogLevel::Error, format!("导出 Gmsh .geo 失败: {e}"));
+                }
+            }
+        }
+        if cancel_gmsh_clicked {
+            self.gmsh_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.gmsh_log.push("正在取消 Gmsh 网格划分...".to_owned());
+        }
+        if mesh_clicked && !self.gmsh_running {
+            let dir = self.gmsh_dir.trim().to_owned();
+            let out_dir = std::path::PathBuf::from(if dir.is_empty() { "physiccraft_gmsh" } else { &dir });
+            match build_opts(self) {
+                Ok(opts) => {
+                    let project = self.project.clone();
+                    let params = self.params.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    self.gmsh_cancel = cancel.clone();
+                    self.gmsh_rx = Some(rx);
+                    self.gmsh_running = true;
+                    self.gmsh_launch_rev = self.project_rev;
+                    self.gmsh_launched_parametric = !self.gmsh_use_cad;
+                    self.gmsh_launch_mesh_sig = self.current_mesh_sig();
+                    self.gmsh_log = vec!["正在后台运行 Gmsh 网格划分...".to_owned()];
+                    std::thread::spawn(move || {
+                        let res = crate::gmsh::run_gmsh_mesher_cancellable(
+                            &project, &params, &out_dir, &opts, &cancel,
+                        );
+                        let _ = tx.send(res);
+                    });
+                    ctx.request_repaint();
+                }
+                Err(e) => {
+                    self.gmsh_log = vec![format!("网格划分失败: {e}")];
+                    self.push_log(LogLevel::Error, format!("Gmsh 网格划分失败: {e}"));
+                }
+            }
+        }
+        if !open {
+            self.gmsh_bin_cache = None;
+        }
+        self.show_gmsh = open;
     }
 }

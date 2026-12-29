@@ -39,6 +39,8 @@ pub(super) enum RibbonAction {
     ExportElmer,
     RunElmer,
     ExportCalculix,
+    ExportOpenFoam,
+    OpenGmsh,
     Array,
     Split,
     Mirror,
@@ -372,6 +374,7 @@ impl WorkbenchApp {
                 group(ui, pal, "外部求解器", |ui| {
                     btn(ui, Icon::Export, "导出 Elmer", true, false, false, "导出 Elmer 案例目录（case.sif + 原生网格），可用 ElmerSolver 求解", RibbonAction::ExportElmer);
                     btn(ui, Icon::Export, "CalculiX", true, false, false, "导出或运行 CalculiX (ccx) 结构/热-力耦合案例（case.inp + .frd/.dat 回读）", RibbonAction::ExportCalculix);
+                    btn(ui, Icon::Export, "OpenFOAM", true, false, false, "导出或运行 OpenFOAM CFD 案例（polyMesh + simpleFoam/pimpleFoam/buoyantBoussinesq + 场回读）", RibbonAction::ExportOpenFoam);
                 });
                 group(ui, pal, "材料", |ui| {
                     btn(ui, Icon::Library, "材料库", true, false, false, "查看内置材料库（铜 / 铝 / 水 / 空气 / 硅 / 玻璃）", RibbonAction::OpenLibrary);
@@ -454,6 +457,7 @@ impl WorkbenchApp {
                 group(ui, pal, "操作", |ui| {
                     btn(ui, Icon::Mesh, "生成网格", !solving, true, false, "一键生成 3D 四面体网格并在视口显示线框", RibbonAction::GenerateMesh);
                     btn(ui, Icon::Open, "导入网格", !solving, false, false, "导入外部 Gmsh (.msh) 或 STL (.stl) 3D 网格并自动分组边界面", RibbonAction::ImportMesh);
+                    btn(ui, Icon::Mesh, "Gmsh / STEP", !solving, false, false, "使用外部 Gmsh 划分参数化几何或导入 STEP/IGES CAD 文件", RibbonAction::OpenGmsh);
                     btn(ui, Icon::Wireframe, "线框", true, false, self.project.mesh.show_wireframe, "显示 / 隐藏线框叠加", RibbonAction::ToggleWireframe);
                     btn(ui, Icon::Info, "网格设置", true, false, false, "打开网格设置面板", RibbonAction::OpenMesh);
                 });
@@ -588,6 +592,14 @@ impl WorkbenchApp {
             RibbonAction::ExportCalculix => {
                 self.active_ribbon = RibbonTab::Definitions;
                 self.show_calculix = true;
+            }
+            RibbonAction::ExportOpenFoam => {
+                self.active_ribbon = RibbonTab::Definitions;
+                self.show_openfoam = true;
+            }
+            RibbonAction::OpenGmsh => {
+                self.active_ribbon = RibbonTab::Mesh;
+                self.show_gmsh = true;
             }
             RibbonAction::Array => {
                 self.active_ribbon = RibbonTab::Definitions;

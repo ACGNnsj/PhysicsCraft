@@ -362,6 +362,48 @@ fn parse_msh2_elements(
     Ok((tets, tet_doms, surf_tags))
 }
 
+/// Parse Gmsh v4 `$Entities` volume records to map elementary `volumeTag -> first physicalTag`.
+fn parse_msh4_volume_physical_tags(text: &str) -> HashMap<usize, usize> {
+    let mut map = HashMap::new();
+    let Some(lines) = find_section(text, "$Entities", "$EndEntities") else {
+        return map;
+    };
+    if lines.is_empty() {
+        return map;
+    }
+    let counts: Vec<usize> = lines[0]
+        .split_whitespace()
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    if counts.len() < 4 {
+        return map;
+    }
+    let skip = 1usize
+        .saturating_add(counts[0])
+        .saturating_add(counts[1])
+        .saturating_add(counts[2]);
+    let n_vols = counts[3];
+    for line in lines.iter().skip(skip).take(n_vols) {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        // volumeTag minX minY minZ maxX maxY maxZ numPhysicalTags physicalTag1 ...
+        if toks.len() < 8 {
+            continue;
+        }
+        let Ok(vol_tag) = toks[0].parse::<usize>() else {
+            continue;
+        };
+        let Ok(num_phys) = toks[7].parse::<usize>() else {
+            continue;
+        };
+        if num_phys > 0 {
+            if let Some(Ok(phys_tag)) = toks.get(8).map(|t| t.parse::<usize>()) {
+                map.insert(vol_tag, phys_tag);
+            }
+        }
+    }
+    map
+}
+
 fn parse_msh4_elements(
     text: &str,
     id_to_idx: &HashMap<usize, u32>,
@@ -379,10 +421,10 @@ fn parse_msh4_elements(
         return Err("Gmsh v4 $Elements 头格式错误".to_owned());
     }
     let num_blocks = header[0];
+    let vol_to_phys = parse_msh4_volume_physical_tags(text);
     let mut tets = Vec::new();
-    let mut tet_doms = Vec::new();
+    let mut tet_raw_keys = Vec::new();
     let mut surf_tags: HashMap<[u32; 3], u32> = HashMap::new();
-    let mut dom_remap: HashMap<usize, u32> = HashMap::new();
     let mut cursor = 1usize;
 
     for _ in 0..num_blocks {
@@ -411,10 +453,12 @@ fn parse_msh4_elements(
             cursor += 1;
             if elem_type == 4 && nums.len() >= 5 {
                 if let Some(tet) = map_nodes_4(&nums[1..5], id_to_idx) {
-                    let next_id = dom_remap.len() as u32;
-                    let dom = *dom_remap.entry(entity_tag).or_insert(next_id);
+                    let group_key = match vol_to_phys.get(&entity_tag) {
+                        Some(&phys) => (0u8, phys),
+                        None => (1u8, entity_tag),
+                    };
                     tets.push(tet);
-                    tet_doms.push(dom);
+                    tet_raw_keys.push(group_key);
                 }
             } else if elem_type == 2 && nums.len() >= 4 {
                 if let Some(tri) = map_nodes_3(&nums[1..4], id_to_idx) {
@@ -422,6 +466,28 @@ fn parse_msh4_elements(
                 }
             }
         }
+    }
+    let mut dom_remap: HashMap<(u8, usize), u32> = HashMap::new();
+    if !vol_to_phys.is_empty() {
+        // Sort physical-group domains first (preserving Physical Volume(1..N) ordering),
+        // while keeping untagged elementary entities in a separate namespace so tags never collide.
+        let mut distinct_phys: Vec<(u8, usize)> = tet_raw_keys
+            .iter()
+            .copied()
+            .filter(|(ns, _)| *ns == 0)
+            .collect();
+        distinct_phys.sort_unstable();
+        distinct_phys.dedup();
+        for k in distinct_phys {
+            let next_id = dom_remap.len() as u32;
+            dom_remap.insert(k, next_id);
+        }
+    }
+    let mut tet_doms = Vec::with_capacity(tet_raw_keys.len());
+    for k in tet_raw_keys {
+        let next_id = dom_remap.len() as u32;
+        let dom = *dom_remap.entry(k).or_insert(next_id);
+        tet_doms.push(dom);
     }
     Ok((tets, tet_doms, surf_tags))
 }
