@@ -929,17 +929,21 @@ impl WorkbenchApp {
         self.scene_rev = self.scene_rev.wrapping_add(1);
     }
 
+    pub fn history_locked(&self) -> bool {
+        self.solving || self.gmsh_running || self.frame_export.is_some()
+    }
+
     pub fn can_undo(&self) -> bool {
-        !self.solving && !self.gmsh_running && self.history.can_undo()
+        !self.history_locked() && self.history.can_undo()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.solving && !self.gmsh_running && self.history.can_redo()
+        !self.history_locked() && self.history.can_redo()
     }
 
     pub fn action_undo(&mut self) {
-        if self.solving || self.gmsh_running {
-            self.push_log(LogLevel::Warn, "求解或网格生成正在运行，暂不可撤销。");
+        if self.history_locked() {
+            self.push_log(LogLevel::Warn, "求解、网格生成或动画导出正在运行，暂不可撤销。");
             return;
         }
         if let Some(prev) = self.history.undo(&self.project) {
@@ -956,8 +960,8 @@ impl WorkbenchApp {
     }
 
     pub fn action_redo(&mut self) {
-        if self.solving || self.gmsh_running {
-            self.push_log(LogLevel::Warn, "求解或网格生成正在运行，暂不可重做。");
+        if self.history_locked() {
+            self.push_log(LogLevel::Warn, "求解、网格生成或动画导出正在运行，暂不可重做。");
             return;
         }
         if let Some(next) = self.history.redo(&self.project) {
@@ -974,12 +978,11 @@ impl WorkbenchApp {
     }
 
     fn restore_project_snapshot(&mut self, mut snapshot: Project) {
-        let old_import = self.project.mesh.imported_mesh_path.clone();
-        let old_finalization = self.project.geometry_finalization;
+        let old_project = self.project.clone();
         let old_mesh_sig = self.current_mesh_sig();
-        let old_physics = self.project.physics.kind;
 
         snapshot.results.ensure_defaults();
+        let visual_only = history::solver_inputs_equal(&old_project, &snapshot);
         self.project = snapshot;
 
         // Clamp selections so indices never point past restored collections.
@@ -999,35 +1002,46 @@ impl WorkbenchApp {
             self.selected_domain = None;
         }
 
-        if self.project.mesh.imported_mesh_path != old_import
-            || self.project.geometry_finalization != old_finalization
+        self.dataset_eval_cache = None;
+        self.derived_eval_cache = None;
+        self.plot_eval_error = None;
+
+        if visual_only {
+            // Display-only change (colormap, wireframe, clip, probe, cut line,
+            // plot group, etc.): preserve the computed solution and mesh.
+            if let Some(sol) = &mut self.solution {
+                if !sol.cases.is_empty() {
+                    sol.active_case = self.project.results.active_case.min(sol.cases.len() - 1);
+                }
+            }
+            self.invalidate_results();
+            return;
+        }
+
+        if self.project.mesh.imported_mesh_path != old_project.mesh.imported_mesh_path
+            || self.project.geometry_finalization != old_project.geometry_finalization
         {
             self.mesh = None;
             self.amr_mesh_override = None;
             self.mesh_stale = false;
-            self.solution = None;
-            self.live_convergence.clear();
         } else if self.current_mesh_sig() != old_mesh_sig && self.mesh.is_some() {
             self.mesh_stale = true;
         }
 
-        if self.project.physics.kind != old_physics
-            || self.solution.as_ref().is_some_and(|s| s.physics != self.project.physics.kind)
-        {
-            self.solution = None;
-            self.live_convergence.clear();
-            self.transient_playing = false;
-            self.deform_anim_playing = false;
-            self.deform_anim_active = false;
-        }
+        self.solution = None;
+        self.live_convergence.clear();
+        self.transient_playing = false;
+        self.deform_anim_playing = false;
+        self.deform_anim_active = false;
 
-        self.dataset_eval_cache = None;
-        self.derived_eval_cache = None;
-        self.plot_eval_error = None;
         self.recompute_model(false);
+        self.gmsh_bnds_need_review = self
+            .mesh
+            .as_ref()
+            .is_some_and(|m| !self.out_of_range_boundary_ids(m.boundaries.len() as u32).is_empty());
         self.invalidate_results();
         // Keep baseline aligned if recompute_model normalized domain conditions.
-        self.history.absorb(&self.project);
+        self.history.absorb_restored(&self.project);
     }
 
     // -----------------------------------------------------------------------
@@ -1970,8 +1984,9 @@ impl eframe::App for WorkbenchApp {
                 self.transient_playing = false;
             }
             if let Some(idx) = stepped {
-                self.project.results.set_legacy_case(idx);
-                self.history.absorb(&self.project);
+                self.history.apply_system_mutation(&mut self.project, |p| {
+                    p.results.set_legacy_case(idx);
+                });
                 self.invalidate_results();
             }
         }
@@ -2015,7 +2030,7 @@ impl eframe::App for WorkbenchApp {
 
         // Global Undo / Redo shortcuts (skip while typing in a text field so
         // native text-box editing keeps its own Ctrl+Z/Ctrl+Y).
-        if !ctx.egui_wants_keyboard_input() && !self.solving && !self.gmsh_running {
+        if !ctx.egui_wants_keyboard_input() && !self.history_locked() {
             let (trigger_undo, trigger_redo) = ctx.input(|i| {
                 let cmd = i.modifiers.command && !i.modifiers.alt;
                 let redo = cmd
