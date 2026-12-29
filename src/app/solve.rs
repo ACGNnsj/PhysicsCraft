@@ -29,15 +29,22 @@ impl WorkbenchApp {
                 let ms = mesh.generation_ms;
                 let preset = mesh.preset.label();
                 let pair_count = mesh.identity_pairs.len();
-                if !has_import {
-                    self.project.sync_identity_pairs(mesh.identity_pairs.clone());
-                }
+                let pairs = if !has_import {
+                    Some(mesh.identity_pairs.clone())
+                } else {
+                    None
+                };
+                self.history.apply_system_mutation(&mut self.project, |p| {
+                    if let Some(ip) = &pairs {
+                        p.sync_identity_pairs(ip.clone());
+                    }
+                    p.mesh.show_wireframe = true;
+                });
                 self.mesh = Some(mesh);
                 self.amr_mesh_override = None;
                 self.mesh_stale = false;
                 self.solution = None;
                 self.live_convergence.clear();
-                self.project.mesh.show_wireframe = true;
                 self.selected_boundary = None;
                 let max_bnd = self.mesh.as_ref().map(|m| m.boundaries.len() as u32).unwrap_or(0);
                 self.gmsh_bnds_need_review = !self.out_of_range_boundary_ids(max_bnd).is_empty();
@@ -589,12 +596,20 @@ impl WorkbenchApp {
                     let n_tets = mesh.tets.len();
                     let n_bnds = mesh.boundaries.len();
                     if self.gmsh_launched_parametric {
-                        if self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly {
-                            self.project.sync_identity_pairs(mesh.identity_pairs.clone());
-                        }
-                        // Keep parametric geometry authoritative so subsequent geometry edits do not reload stale `.msh`
-                        self.project.mesh.imported_mesh_path.clear();
+                        let pairs = if self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly {
+                            Some(mesh.identity_pairs.clone())
+                        } else {
+                            None
+                        };
+                        self.history.apply_system_mutation(&mut self.project, |p| {
+                            if let Some(ip) = &pairs {
+                                p.sync_identity_pairs(ip.clone());
+                            }
+                            // Keep parametric geometry authoritative so subsequent geometry edits do not reload stale `.msh`
+                            p.mesh.imported_mesh_path.clear();
+                        });
                     } else {
+                        // CAD-imported Gmsh mesh changes the user's active mesh path (kept undoable).
                         self.project.mesh.imported_mesh_path = msh_path.to_string_lossy().into_owned();
                     }
                     self.mesh = Some(mesh);
@@ -720,23 +735,32 @@ impl WorkbenchApp {
                 sol.external = external;
                 let case_count = sol.cases.len();
                 self.solution = Some(sol);
-                if external || case_count <= 1 {
+                let sync_pairs = if external || case_count <= 1 {
                     let is_sweep = self.active_solve_sweep_param.is_some() || solution.param_value.is_some();
-                    if !external && !is_sweep && self.scene_rev == self.solve_scene_rev {
-                        self.project.sync_identity_pairs(solution.mesh.identity_pairs.clone());
-                    }
+                    let pairs = if !external && !is_sweep && self.scene_rev == self.solve_scene_rev {
+                        Some(solution.mesh.identity_pairs.clone())
+                    } else {
+                        None
+                    };
                     self.mesh = Some(solution.mesh.clone());
                     self.mesh_stale = false;
-                }
-                self.project.results.set_legacy_case(index);
-                if self.project.results.plot_quantity == PlotQuantity::ElectricPotential
-                    && solution.result.secondary_values.is_none()
-                {
-                    self.project.results.plot_quantity = PlotQuantity::Primary;
-                }
-                if self.project.results.mode == DisplayMode::Geometry {
-                    self.project.results.mode = DisplayMode::SurfaceContour;
-                }
+                    pairs
+                } else {
+                    None
+                };
+                let clear_secondary = solution.result.secondary_values.is_none();
+                self.history.apply_system_mutation(&mut self.project, |p| {
+                    if let Some(ip) = &sync_pairs {
+                        p.sync_identity_pairs(ip.clone());
+                    }
+                    p.results.set_legacy_case(index);
+                    if p.results.plot_quantity == PlotQuantity::ElectricPotential && clear_secondary {
+                        p.results.plot_quantity = PlotQuantity::Primary;
+                    }
+                    if p.results.mode == DisplayMode::Geometry {
+                        p.results.mode = DisplayMode::SurfaceContour;
+                    }
+                });
                 self.invalidate_results();
                 if self.screenshot.is_some() && !external {
                     self.selection = Selection::Results(if self.project.results.mode == DisplayMode::SliceContour {
@@ -877,7 +901,9 @@ impl WorkbenchApp {
             self.scene_rev = self.scene_rev.wrapping_add(1);
         } else if let Some(s) = &mut self.solution {
             s.active_case = 0;
-            self.project.results.set_legacy_case(0);
+            self.history.apply_system_mutation(&mut self.project, |p| {
+                p.results.set_legacy_case(0);
+            });
             self.invalidate_results();
         }
         self.frame_export = Some(FrameExportState {
@@ -944,8 +970,11 @@ impl WorkbenchApp {
                 self.deform_anim_phase = (idx as f32 / total as f32) * std::f32::consts::TAU;
                 self.scene_rev = self.scene_rev.wrapping_add(1);
             } else if let Some(sol) = &mut self.solution {
-                sol.active_case = idx.min(sol.cases.len().saturating_sub(1));
-                self.project.results.set_legacy_case(sol.active_case);
+                let target_case = idx.min(sol.cases.len().saturating_sub(1));
+                sol.active_case = target_case;
+                self.history.apply_system_mutation(&mut self.project, |p| {
+                    p.results.set_legacy_case(target_case);
+                });
                 self.invalidate_results();
             }
         }

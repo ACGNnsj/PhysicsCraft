@@ -11,6 +11,8 @@ pub(super) enum RibbonAction {
     Open,
     Save,
     SaveAs,
+    Undo,
+    Redo,
     Demo,
     TemplateFrf,
     TemplatePoiseuille,
@@ -81,29 +83,65 @@ pub(super) enum RibbonAction {
 }
 
 fn small_title_button(ui: &mut egui::Ui, pal: &Palette, icon: Icon, text: &str, tooltip: &str) -> bool {
+    small_title_button_enabled(ui, pal, icon, text, true, tooltip)
+}
+
+fn small_title_button_enabled(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    icon: Icon,
+    text: &str,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
     let text_w = text.chars().map(|c| if c.is_ascii() { 7.2 } else { 12.8 }).sum::<f32>();
     let size = Vec2::new(text_w + 38.0, 26.0);
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-    let hovered = response.hovered();
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let hovered = enabled && response.hovered();
     if hovered {
         ui.painter().rect_filled(rect, egui::CornerRadius::same(6), pal.hover_bg);
-        ui.painter().rect_stroke(rect.shrink(0.5), egui::CornerRadius::same(6), egui::Stroke::new(1.0, with_alpha(pal.accent, 70)), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rect.shrink(0.5),
+            egui::CornerRadius::same(6),
+            egui::Stroke::new(1.0, with_alpha(pal.accent, 70)),
+            egui::StrokeKind::Inside,
+        );
     }
+    let icon_color = if !enabled {
+        with_alpha(pal.text_muted, 95)
+    } else if hovered {
+        pal.accent
+    } else {
+        pal.text_muted
+    };
+    let text_color = if !enabled {
+        with_alpha(pal.text_muted, 110)
+    } else if hovered {
+        pal.text
+    } else {
+        pal.text_muted
+    };
     draw_icon(
         ui.painter(),
         Pos2::new(rect.left() + 16.0, rect.center().y),
         15.0,
         icon,
-        if hovered { pal.accent } else { pal.text_muted },
+        icon_color,
     );
     ui.painter().text(
         Pos2::new(rect.left() + 28.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         text,
         egui::FontId::proportional(12.2),
-        if hovered { pal.text } else { pal.text_muted },
+        text_color,
     );
-    response.on_hover_text(tooltip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    let response = response.on_hover_text(tooltip);
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    } else {
+        false
+    }
 }
 
 /// Returns `(double_clicked, clicked)` so the caller can reproduce the
@@ -241,6 +279,25 @@ impl WorkbenchApp {
                         if small_title_button(ui, &pal, Icon::Save, "保存", "保存当前工程为 JSON") {
                             title_action = Some(RibbonAction::Save);
                         }
+                        let (sep2, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), egui::Sense::hover());
+                        ui.painter().rect_filled(sep2, 0.0, pal.stroke);
+                        ui.add_space(2.0);
+                        let redo_tip = if self.can_redo() {
+                            format!("重做 (Ctrl+Y / Ctrl+Shift+Z) · 可重做 {} 步", self.history.redo_count())
+                        } else {
+                            "重做 (Ctrl+Y / Ctrl+Shift+Z) · 暂无可重做操作".to_owned()
+                        };
+                        if small_title_button_enabled(ui, &pal, Icon::Redo, "重做", self.can_redo(), &redo_tip) {
+                            title_action = Some(RibbonAction::Redo);
+                        }
+                        let undo_tip = if self.can_undo() {
+                            format!("撤销 (Ctrl+Z) · 可撤销 {} 步", self.history.undo_count())
+                        } else {
+                            "撤销 (Ctrl+Z) · 暂无可撤销操作".to_owned()
+                        };
+                        if small_title_button_enabled(ui, &pal, Icon::Undo, "撤销", self.can_undo(), &undo_tip) {
+                            title_action = Some(RibbonAction::Undo);
+                        }
                     });
                 });
 
@@ -320,6 +377,20 @@ impl WorkbenchApp {
                     btn(ui, Icon::Open, "打开", true, false, false, "打开 JSON 工程文件", RibbonAction::Open);
                     btn(ui, Icon::Save, "保存", true, false, false, "保存工程到 JSON 文件", RibbonAction::Save);
                     btn(ui, Icon::Save, "另存为", true, false, false, "将工程另存到新的 JSON 文件", RibbonAction::SaveAs);
+                });
+                group(ui, pal, "编辑", |ui| {
+                    let undo_tip = if self.can_undo() {
+                        format!("撤销上一步模型修改 (Ctrl+Z) · 当前可撤销 {} 步（最多 50 步）", self.history.undo_count())
+                    } else {
+                        "撤销上一步模型修改 (Ctrl+Z) · 暂无可撤销操作".to_owned()
+                    };
+                    let redo_tip = if self.can_redo() {
+                        format!("重做已撤销的修改 (Ctrl+Y / Ctrl+Shift+Z) · 当前可重做 {} 步", self.history.redo_count())
+                    } else {
+                        "重做已撤销的修改 (Ctrl+Y / Ctrl+Shift+Z) · 暂无可重做操作".to_owned()
+                    };
+                    btn(ui, Icon::Undo, "撤销", self.can_undo(), false, false, &undo_tip, RibbonAction::Undo);
+                    btn(ui, Icon::Redo, "重做", self.can_redo(), false, false, &redo_tip, RibbonAction::Redo);
                 });
                 group(ui, pal, "模型", |ui| {
                     btn(ui, Icon::Demo, "热传导案例", true, false, false, "一键加载：带局部热源与对流散热的 3D 金属散热块", RibbonAction::Demo);
@@ -523,6 +594,8 @@ impl WorkbenchApp {
             RibbonAction::Open => self.action_open_project(),
             RibbonAction::Save => self.action_save_project(false),
             RibbonAction::SaveAs => self.action_save_project(true),
+            RibbonAction::Undo => self.action_undo(),
+            RibbonAction::Redo => self.action_redo(),
             RibbonAction::Demo => self.action_load_demo(),
             RibbonAction::TemplateFrf => self.action_load_template(Project::demo_cantilever_frf(), "悬臂梁频域谐响应 (FRF)"),
             RibbonAction::TemplatePoiseuille => self.action_load_template(Project::demo_poiseuille_channel(), "微流道层流 (Poiseuille)"),

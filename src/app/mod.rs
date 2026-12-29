@@ -4,6 +4,7 @@ mod actions;
 mod bottom;
 mod dialogs;
 mod graphics;
+mod history;
 mod ribbon;
 mod settings;
 mod settings_advanced;
@@ -369,6 +370,7 @@ pub struct FrameExportState {
 
 pub struct WorkbenchApp {
     pub project: Project,
+    pub history: history::UndoHistory,
     pub project_path: Option<PathBuf>,
     pub theme_mode: ThemeMode,
     pub pal: Palette,
@@ -533,8 +535,11 @@ impl WorkbenchApp {
             None => (None, Some("eframe 未提供 wgpu 渲染状态，无法创建离屏视口".to_owned())),
         };
 
+        let initial_project = Project::demo();
+        let initial_history = history::UndoHistory::new(&initial_project);
         let mut app = Self {
-            project: Project::demo(),
+            project: initial_project,
+            history: initial_history,
             project_path: None,
             theme_mode,
             pal,
@@ -922,6 +927,121 @@ impl WorkbenchApp {
     pub fn invalidate_results(&mut self) {
         self.deform_anim_tick_only = false;
         self.scene_rev = self.scene_rev.wrapping_add(1);
+    }
+
+    pub fn history_locked(&self) -> bool {
+        self.solving || self.gmsh_running || self.frame_export.is_some()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.history_locked() && self.history.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.history_locked() && self.history.can_redo()
+    }
+
+    pub fn action_undo(&mut self) {
+        if self.history_locked() {
+            self.push_log(LogLevel::Warn, "求解、网格生成或动画导出正在运行，暂不可撤销。");
+            return;
+        }
+        if let Some(prev) = self.history.undo(&self.project) {
+            self.restore_project_snapshot(prev);
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "已撤销（剩余可撤销 {} 步，可重做 {} 步）",
+                    self.history.undo_count(),
+                    self.history.redo_count()
+                ),
+            );
+        }
+    }
+
+    pub fn action_redo(&mut self) {
+        if self.history_locked() {
+            self.push_log(LogLevel::Warn, "求解、网格生成或动画导出正在运行，暂不可重做。");
+            return;
+        }
+        if let Some(next) = self.history.redo(&self.project) {
+            self.restore_project_snapshot(next);
+            self.push_log(
+                LogLevel::Info,
+                format!(
+                    "已重做（剩余可撤销 {} 步，可重做 {} 步）",
+                    self.history.undo_count(),
+                    self.history.redo_count()
+                ),
+            );
+        }
+    }
+
+    fn restore_project_snapshot(&mut self, mut snapshot: Project) {
+        let old_project = self.project.clone();
+        let old_mesh_sig = self.current_mesh_sig();
+
+        snapshot.results.ensure_defaults();
+        let visual_only = history::solver_inputs_equal(&old_project, &snapshot);
+        self.project = snapshot;
+
+        // Clamp selections so indices never point past restored collections.
+        match self.selection {
+            Selection::GeometryFeature(i) if i >= self.project.geometry.len() => {
+                self.selection = Selection::Geometry;
+            }
+            Selection::Results(ResultView::Dataset(i)) if i >= self.project.results.datasets.len() => {
+                self.selection = Selection::Results(ResultView::Surface);
+            }
+            Selection::Results(ResultView::PlotGroup(i)) if i >= self.project.results.plot_groups.len() => {
+                self.selection = Selection::Results(ResultView::Surface);
+            }
+            _ => {}
+        }
+        if self.selected_domain.is_some_and(|d| d >= self.project.geometry.len()) {
+            self.selected_domain = None;
+        }
+
+        self.dataset_eval_cache = None;
+        self.derived_eval_cache = None;
+        self.plot_eval_error = None;
+
+        if visual_only {
+            // Display-only change (colormap, wireframe, clip, probe, cut line,
+            // plot group, etc.): preserve the computed solution and mesh.
+            if let Some(sol) = &mut self.solution {
+                if !sol.cases.is_empty() {
+                    sol.active_case = self.project.results.active_case.min(sol.cases.len() - 1);
+                }
+            }
+            self.invalidate_results();
+            return;
+        }
+
+        if self.project.mesh.imported_mesh_path != old_project.mesh.imported_mesh_path
+            || self.project.geometry_finalization != old_project.geometry_finalization
+        {
+            self.mesh = None;
+            self.amr_mesh_override = None;
+            self.mesh_stale = false;
+        } else if self.current_mesh_sig() != old_mesh_sig && self.mesh.is_some() {
+            self.mesh_stale = true;
+        }
+
+        self.solution = None;
+        self.live_convergence.clear();
+        self.transient_playing = false;
+        self.deform_anim_playing = false;
+        self.deform_anim_active = false;
+
+        self.recompute_model(false);
+        self.gmsh_bnds_need_review = self
+            .mesh
+            .as_ref()
+            .is_some_and(|m| !self.out_of_range_boundary_ids(m.boundaries.len() as u32).is_empty());
+        self.invalidate_results();
+        // Keep baseline aligned if recompute_model normalized domain conditions.
+        self.history.absorb_restored(&self.project);
     }
 
     // -----------------------------------------------------------------------
@@ -1864,7 +1984,9 @@ impl eframe::App for WorkbenchApp {
                 self.transient_playing = false;
             }
             if let Some(idx) = stepped {
-                self.project.results.set_legacy_case(idx);
+                self.history.apply_system_mutation(&mut self.project, |p| {
+                    p.results.set_legacy_case(idx);
+                });
                 self.invalidate_results();
             }
         }
@@ -1903,6 +2025,24 @@ impl eframe::App for WorkbenchApp {
             self.auto_solve_pending = false;
             if self.do_generate_mesh() {
                 self.start_internal_solve(&ctx);
+            }
+        }
+
+        // Global Undo / Redo shortcuts (skip while typing in a text field so
+        // native text-box editing keeps its own Ctrl+Z/Ctrl+Y).
+        if !ctx.egui_wants_keyboard_input() && !self.history_locked() {
+            let (trigger_undo, trigger_redo) = ctx.input(|i| {
+                let cmd = i.modifiers.command && !i.modifiers.alt;
+                let redo = cmd
+                    && ((i.modifiers.shift && i.key_pressed(egui::Key::Z))
+                        || (!i.modifiers.shift && i.key_pressed(egui::Key::Y)));
+                let undo = cmd && !i.modifiers.shift && i.key_pressed(egui::Key::Z);
+                (undo, redo)
+            });
+            if trigger_redo {
+                self.action_redo();
+            } else if trigger_undo {
+                self.action_undo();
             }
         }
 
@@ -1961,6 +2101,10 @@ impl eframe::App for WorkbenchApp {
         self.ui_calculix_window(&ctx);
         self.ui_openfoam_window(&ctx);
         self.ui_gmsh_window(&ctx);
+
+        let editing_active =
+            ctx.egui_wants_keyboard_input() || ctx.input(|i| i.pointer.any_down());
+        self.history.sync_frame(&self.project, editing_active);
 
         if self.screenshot.is_some() {
             ctx.request_repaint();

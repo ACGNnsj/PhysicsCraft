@@ -37,6 +37,7 @@ impl WorkbenchApp {
         self.recompute_model(true);
         self.fit_view();
         self.invalidate_results();
+        self.history.reset(&self.project);
     }
 
     pub fn action_new_project(&mut self) {

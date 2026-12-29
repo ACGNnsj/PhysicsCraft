@@ -11,6 +11,8 @@ pub enum Icon {
     New,
     Open,
     Save,
+    Undo,
+    Redo,
     Demo,
     Cube,
     Cylinder,
@@ -305,6 +307,32 @@ pub fn draw_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, c
         Icon::Stop => {
             let r = Rect::from_center_size(c, Vec2::splat(s * 0.58));
             painter.rect_filled(r, 2.0, color);
+        }
+        Icon::Undo => {
+            // Curved counter-clockwise arrow pointing left.
+            let mut arc = Vec::new();
+            for i in 0..=18 {
+                let t = i as f32 / 18.0;
+                let a = 0.35 - t * 2.55;
+                arc.push(p(0.04 + 0.30 * a.cos(), 0.14 + 0.30 * a.sin()));
+            }
+            let head = *arc.last().unwrap();
+            painter.add(Shape::line(arc, stroke));
+            painter.line_segment([head, Pos2::new(head.x + 0.20 * s, head.y - 0.05 * s)], stroke);
+            painter.line_segment([head, Pos2::new(head.x + 0.04 * s, head.y - 0.22 * s)], stroke);
+        }
+        Icon::Redo => {
+            // Curved clockwise arrow pointing right (mirror of Undo).
+            let mut arc = Vec::new();
+            for i in 0..=18 {
+                let t = i as f32 / 18.0;
+                let a = (std::f32::consts::PI - 0.35) + t * 2.55;
+                arc.push(p(-0.04 + 0.30 * a.cos(), 0.14 + 0.30 * a.sin()));
+            }
+            let head = *arc.last().unwrap();
+            painter.add(Shape::line(arc, stroke));
+            painter.line_segment([head, Pos2::new(head.x - 0.20 * s, head.y - 0.05 * s)], stroke);
+            painter.line_segment([head, Pos2::new(head.x - 0.04 * s, head.y - 0.22 * s)], stroke);
         }
         Icon::Reset => {
             let mut pts = Vec::new();
