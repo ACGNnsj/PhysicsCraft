@@ -3,6 +3,7 @@
 
 mod app;
 mod calculix;
+mod cli;
 mod gmsh;
 mod openfoam;
 mod expr;
@@ -24,52 +25,25 @@ mod theme;
 mod toolchain;
 mod vtu_export;
 
-use app::StartupOptions;
 use eframe::egui;
-use std::path::PathBuf;
-
-fn print_usage() {
-    println!(
-        "多物理场仿真工作台 MVP\n\n用法:\n  physiccraft [--open <project.json>] [--screenshot <file.png>]\n\n选项:\n  --open <path>        启动时打开指定 JSON 工程文件\n  --screenshot <path>  在后台无焦点窗口渲染约 120 帧，保存窗口截图后退出\n  -h, --help           显示本帮助"
-    );
-}
-
-fn parse_args() -> StartupOptions {
-    let mut opts = StartupOptions::default();
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--screenshot" {
-            match args.next() {
-                Some(p) => opts.screenshot = Some(PathBuf::from(p)),
-                None => {
-                    eprintln!("错误: --screenshot 需要一个输出 PNG 路径");
-                    std::process::exit(2);
-                }
-            }
-        } else if let Some(p) = arg.strip_prefix("--screenshot=") {
-            opts.screenshot = Some(PathBuf::from(p));
-        } else if arg == "--open" {
-            match args.next() {
-                Some(p) => opts.open_project = Some(PathBuf::from(p)),
-                None => {
-                    eprintln!("错误: --open 需要一个工程 JSON 路径");
-                    std::process::exit(2);
-                }
-            }
-        } else if let Some(p) = arg.strip_prefix("--open=") {
-            opts.open_project = Some(PathBuf::from(p));
-        } else if arg == "--help" || arg == "-h" {
-            print_usage();
-            std::process::exit(0);
-        } else {
-            eprintln!("忽略未知参数: {arg}");
-        }
-    }
-    opts
-}
 
 fn main() -> eframe::Result {
-    let opts = parse_args();
+    let cmd = match cli::parse_cli_args(std::env::args().skip(1)) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("参数错误: {e}\n\n使用 `physiccraft --help` 查看完整用法。");
+            std::process::exit(cli::EXIT_USAGE_ERROR);
+        }
+    };
+
+    let opts = match cmd {
+        cli::CliCommand::Gui(opts) => opts,
+        headless => {
+            let code = cli::run_headless(headless);
+            std::process::exit(code);
+        }
+    };
+
     let screenshot_mode = opts.screenshot.is_some();
 
     let mut viewport = egui::ViewportBuilder::default()
