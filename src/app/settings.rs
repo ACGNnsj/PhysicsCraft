@@ -1504,6 +1504,8 @@ impl WorkbenchApp {
                 GeometryKind::Cone { .. } => Icon::Cylinder,
                 GeometryKind::Torus { .. } => Icon::Sphere,
                 GeometryKind::Extrude2D { .. } => Icon::Cube,
+                GeometryKind::Revolve2D { .. } => Icon::Cylinder,
+                GeometryKind::Fillet { .. } => Icon::Cube,
                 GeometryKind::Mirror { .. } => Icon::Layout,
                 GeometryKind::Imported { .. } => Icon::Import,
                 GeometryKind::Boolean { .. } => Icon::Layout,
@@ -1542,8 +1544,20 @@ impl WorkbenchApp {
                     GeometryKind::Torus { major_radius, minor_radius } => {
                         rows.push(("主/管半径".into(), format!("{} / {}", show_eval(major_radius, &params), show_eval(minor_radius, &params))));
                     }
-                    GeometryKind::Extrude2D { height, .. } => {
-                        rows.push(("2D 拉伸高度".into(), show_eval(height, &params)));
+                    GeometryKind::Extrude2D { height, plane, fillet_radius, .. } => {
+                        rows.push(("工作平面 / 拉伸高".into(), format!("{} / {}", plane.label(), show_eval(height, &params))));
+                        if !fillet_radius.trim().is_empty() && fillet_radius.trim() != "0" {
+                            rows.push(("2D 圆角半径".into(), show_eval(fillet_radius, &params)));
+                        }
+                    }
+                    GeometryKind::Revolve2D { angle_deg, plane, fillet_radius, .. } => {
+                        rows.push(("工作平面 / 旋转角".into(), format!("{} / {}°", plane.label(), show_eval(angle_deg, &params))));
+                        if !fillet_radius.trim().is_empty() && fillet_radius.trim() != "0" {
+                            rows.push(("2D 圆角半径".into(), show_eval(fillet_radius, &params)));
+                        }
+                    }
+                    GeometryKind::Fillet { source, radius } => {
+                        rows.push(("源对象 / 倒角半径".into(), format!("{} / {}", source.name, show_eval(radius, &params))));
                     }
                     GeometryKind::Mirror { axis, offset, source } => {
                         rows.push(("镜像平面".into(), format!("{} @ {}", axis.label(), show_eval(offset, &params))));
@@ -1684,6 +1698,8 @@ impl WorkbenchApp {
                 kind @ (GeometryKind::Cone { .. }
                 | GeometryKind::Torus { .. }
                 | GeometryKind::Extrude2D { .. }
+                | GeometryKind::Revolve2D { .. }
+                | GeometryKind::Fillet { .. }
                 | GeometryKind::Mirror { .. }) => {
                     changed |= Self::ui_advanced_geometry_fields(ui, pal, kind, &params);
                 }
