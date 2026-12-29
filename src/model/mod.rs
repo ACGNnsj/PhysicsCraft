@@ -1440,8 +1440,10 @@ impl Default for StudyConfig {
 }
 
 
+pub mod library;
 mod project;
 mod results_cfg;
+pub use library::*;
 pub use project::*;
 pub use results_cfg::*;
 
