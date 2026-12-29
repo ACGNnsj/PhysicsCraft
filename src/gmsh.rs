@@ -192,36 +192,58 @@ impl<'a> GeoBuilder<'a> {
         if r_fil < 0.0 {
             return Err(format!("草图「{feat_name}」圆角半径不能为负数"));
         }
-        let verts = if r_fil > 1e-12 {
-            crate::geometry::fillet_polygon_2d(&raw, r_fil, 4)
-        } else {
-            raw
-        };
-        let c_vec = glam::DVec3::from_array(origin);
-        let mut pids = Vec::with_capacity(verts.len());
+        let validated_verts =
+            crate::geometry::apply_optional_polygon_fillet(&raw, r_fil, require_nonneg_u, feat_name)?;
         let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
         let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
-        for &[u, v] in &verts {
+        for &[u, v] in &validated_verts {
             if require_nonneg_u && u < -1e-9 {
                 return Err(format!("2D 旋转「{feat_name}」截面径向坐标 U 必须 >= 0"));
             }
-            let u_clamped = if require_nonneg_u { u.max(0.0) } else { u };
-            min_u = min_u.min(u_clamped);
-            max_u = max_u.max(u_clamped);
+            let u_c = if require_nonneg_u { u.max(0.0) } else { u };
+            min_u = min_u.min(u_c);
+            max_u = max_u.max(u_c);
             min_v = min_v.min(v);
             max_v = max_v.max(v);
-            let pt = c_vec + crate::geometry::workplane_to_world(plane, glam::DVec3::new(u_clamped, v, normal_offset));
-            let pid = self.alloc();
-            let _ = writeln!(self.buf, "p_{pid} = newp; Point(p_{pid}) = {{{:.10e}, {:.10e}, {:.10e}}};", pt.x, pt.y, pt.z);
-            pids.push(pid);
         }
-        let mut lids = Vec::with_capacity(pids.len());
-        for i in 0..pids.len() {
-            let lid = self.alloc();
-            let p0 = pids[i];
-            let p1 = pids[(i + 1) % pids.len()];
-            let _ = writeln!(self.buf, "l_{lid} = newl; Line(l_{lid}) = {{p_{p0}, p_{p1}}};");
-            lids.push(lid);
+        let edges = crate::geometry::build_filleted_sketch_2d(&raw, r_fil, require_nonneg_u);
+        if edges.is_empty() {
+            return Err(format!("草图「{feat_name}」轮廓退化，无法生成平面"));
+        }
+        let c_vec = glam::DVec3::from_array(origin);
+        let emit_pt = |buf: &mut String, next_id: &mut usize, uv: [f64; 2]| -> usize {
+            let u_c = if require_nonneg_u { uv[0].max(0.0) } else { uv[0] };
+            let pt = c_vec + crate::geometry::workplane_to_world(plane, glam::DVec3::new(u_c, uv[1], normal_offset));
+            let pid = *next_id;
+            *next_id += 1;
+            let _ = writeln!(buf, "p_{pid} = newp; Point(p_{pid}) = {{{:.10e}, {:.10e}, {:.10e}}};", pt.x, pt.y, pt.z);
+            pid
+        };
+        let mut start_pids = Vec::with_capacity(edges.len());
+        for edge in &edges {
+            let uv = match *edge {
+                crate::geometry::SketchEdge2D::Line { start, .. }
+                | crate::geometry::SketchEdge2D::Arc { start, .. } => start,
+            };
+            start_pids.push(emit_pt(&mut self.buf, &mut self.next_id, uv));
+        }
+        let mut lids = Vec::with_capacity(edges.len());
+        for (i, edge) in edges.iter().enumerate() {
+            let p0 = start_pids[i];
+            let p1 = start_pids[(i + 1) % start_pids.len()];
+            match *edge {
+                crate::geometry::SketchEdge2D::Line { .. } => {
+                    let lid = self.alloc();
+                    let _ = writeln!(self.buf, "l_{lid} = newl; Line(l_{lid}) = {{p_{p0}, p_{p1}}};");
+                    lids.push(lid);
+                }
+                crate::geometry::SketchEdge2D::Arc { center, .. } => {
+                    let pc = emit_pt(&mut self.buf, &mut self.next_id, center);
+                    let lid = self.alloc();
+                    let _ = writeln!(self.buf, "l_{lid} = newl; Circle(l_{lid}) = {{p_{p0}, p_{pc}, p_{p1}}};");
+                    lids.push(lid);
+                }
+            }
         }
         let clid = self.alloc();
         let line_list = lids.iter().map(|i| format!("l_{i}")).collect::<Vec<_>>().join(", ");
@@ -397,6 +419,13 @@ impl<'a> GeoBuilder<'a> {
                 Ok(format!("vol_{vid}"))
             }
             GeometryKind::Fillet { source, radius } => {
+                if !crate::geometry::is_fillet_source_supported(&source.kind) {
+                    return Err(format!(
+                        "3D 倒角「{}」当前仅支持长方体、圆柱、2D 拉伸及其镜像（不支持「{}」）",
+                        feat.name,
+                        source.kind.kind_label()
+                    ));
+                }
                 let r = eval_f64(radius, self.params, &format!("{} fillet radius", feat.name))?;
                 if r <= 0.0 {
                     return Err(format!("3D 倒角「{}」半径必须为正数", feat.name));
@@ -404,7 +433,7 @@ impl<'a> GeoBuilder<'a> {
                 let src_vid = self.emit_feature(source, [cx, cy, cz])?;
                 let vid = self.alloc();
                 let _ = writeln!(self.buf, "fs_{vid}[] = Boundary{{ Volume{{{src_vid}}}; }};");
-                let _ = writeln!(self.buf, "fe_{vid}[] = Boundary{{ Surface{{fs_{vid}[]}}; }};");
+                let _ = writeln!(self.buf, "fe_{vid}[] = Unique(Abs(Boundary{{ Surface{{fs_{vid}[]}}; }}));");
                 let _ = writeln!(self.buf, "vol_{vid}[] = Fillet{{{src_vid}}}{{fe_{vid}[]}}{{{r:.10e}}};");
                 Ok(format!("vol_{vid}[0]"))
             }
@@ -938,6 +967,31 @@ mod tests {
         let params = p.param_map();
         let geo = build_gmsh_geo(&p, &params, &GmshOptions::default()).unwrap();
         assert!(geo.contains("Extrude {{0.0000000000e0, 0.0000000000e0, 1.0000000000e0}"));
+        assert!(geo.contains("Circle("), "2D filleted sketch must emit native Gmsh Circle arcs");
+        assert!(geo.contains("Unique(Abs(Boundary{ Surface{"));
         assert!(geo.contains("Fillet{"));
+
+        // Unsupported Fillet source (Revolve2D) must be rejected by Gmsh export
+        p.geometry = vec![GeometryFeature {
+            name: "非法旋转倒角".into(),
+            kind: GeometryKind::Fillet {
+                source: Box::new(GeometryFeature {
+                    name: "旋转源".into(),
+                    kind: GeometryKind::Revolve2D {
+                        polygon: "0.02,0; 0.04,0; 0.04,0.03; 0.02,0.03".into(),
+                        angle_deg: "360".into(),
+                        plane: crate::model::WorkPlane::XZ,
+                        fillet_radius: String::new(),
+                        segments: 16,
+                    },
+                    position: ["0".into(), "0".into(), "0".into()],
+                    material: 0,
+                }),
+                radius: "0.002".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        assert!(build_gmsh_geo(&p, &params, &GmshOptions::default()).is_err());
     }
 }

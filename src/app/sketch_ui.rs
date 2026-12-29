@@ -1,16 +1,40 @@
 //! Interactive 2D Work Plane sketch canvas & preset generator for `Extrude2D`
 //! and `Revolve2D` geometry features.
 
-use crate::geometry::{ear_clip_2d, fillet_polygon_2d, parse_polygon_2d};
+use crate::geometry::{
+    ear_clip_2d, fillet_polygon_2d_with_options, parse_polygon_2d_with_tokens,
+};
 use crate::model::WorkPlane;
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::HashMap;
 
-fn format_polygon_string(verts: &[[f64; 2]]) -> String {
-    verts
-        .iter()
-        .map(|[u, v]| format!("{:.4},{:.4}", u, v))
+#[derive(Clone, Copy)]
+struct DragViewTransform {
+    cu: f64,
+    cv: f64,
+    scale: f64,
+    step: f64,
+}
+
+fn format_coord(v: f64) -> String {
+    let clean = if v.abs() < 1e-12 { 0.0 } else { v };
+    let s = format!("{clean:.6}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn format_tokens_string(tokens: &[(String, String)], reversed: bool) -> String {
+    let iter: Box<dyn Iterator<Item = &(String, String)>> = if reversed {
+        Box::new(tokens.iter().rev())
+    } else {
+        Box::new(tokens.iter())
+    };
+    iter.map(|(u, v)| format!("{u},{v}"))
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -26,13 +50,13 @@ fn polygon_area_2d(verts: &[[f64; 2]]) -> f64 {
 }
 
 fn preset_circle(cx: f64, cy: f64, r: f64, segs: usize) -> String {
-    let verts: Vec<[f64; 2]> = (0..segs)
+    (0..segs)
         .map(|i| {
             let a = std::f64::consts::TAU * (i as f64) / (segs as f64);
-            [cx + r * a.cos(), cy + r * a.sin()]
+            format!("{},{}", format_coord(cx + r * a.cos()), format_coord(cy + r * a.sin()))
         })
-        .collect();
-    format_polygon_string(&verts)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Render the Work Plane selector, quick sketch presets, interactive 2D sketch
@@ -109,7 +133,7 @@ pub(super) fn ui_workplane_sketch_editor(
     });
 
     // 3. Interactive 2D sketch canvas
-    let parsed = parse_polygon_2d(polygon, params, "2D草图");
+    let parsed = parse_polygon_2d_with_tokens(polygon, params, "2D草图");
     let canvas_w = ui.available_width().clamp(180.0, 420.0);
     let canvas_h = 175.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), Sense::click_and_drag());
@@ -118,47 +142,63 @@ pub(super) fn ui_workplane_sketch_editor(
     painter.rect_filled(rect, 6.0, pal.panel_alt);
     painter.rect_stroke(rect, 6.0, Stroke::new(1.0, pal.stroke), egui::StrokeKind::Inside);
 
+    let drag_id = ui.make_persistent_id(format!("{id_salt}_drag_vert"));
+    let xform_id = ui.make_persistent_id(format!("{id_salt}_drag_xform"));
+
     let (u_lbl, v_lbl) = plane.axis_labels();
     match parsed {
-        Ok(mut verts) => {
+        Ok(mut poly) => {
             let filleted = if fillet_radius_val > 1e-12 {
-                fillet_polygon_2d(&verts, fillet_radius_val, 4)
+                fillet_polygon_2d_with_options(&poly.verts, fillet_radius_val, 8, is_revolve)
             } else {
-                verts.clone()
+                poly.verts.clone()
             };
 
-            let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
-            let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
-            for &[u, v] in &verts {
-                min_u = min_u.min(u);
-                max_u = max_u.max(u);
-                min_v = min_v.min(v);
-                max_v = max_v.max(v);
-            }
-            if is_revolve {
-                min_u = min_u.min(0.0);
-            }
-            let span = (max_u - min_u).max(max_v - min_v).max(0.02);
-            let pad = span * 0.22;
-            let cu = 0.5 * (min_u + max_u);
-            let cv = 0.5 * (min_v + max_v);
-            let half_world = 0.5 * span + pad;
+            let mut active_drag: Option<usize> = ui.data(|d| d.get_temp(drag_id));
+            let frozen_xform: Option<DragViewTransform> = ui.data(|d| d.get_temp(xform_id));
+
             let inner = rect.shrink(14.0);
-            let scale = (inner.width().min(inner.height()) as f64) / (2.0 * half_world);
+            let live_xform = {
+                let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+                let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+                for &[u, v] in &poly.verts {
+                    min_u = min_u.min(u);
+                    max_u = max_u.max(u);
+                    min_v = min_v.min(v);
+                    max_v = max_v.max(v);
+                }
+                if is_revolve {
+                    min_u = min_u.min(0.0);
+                }
+                let span = (max_u - min_u).max(max_v - min_v).max(0.02);
+                let pad = span * 0.22;
+                let half_world = 0.5 * span + pad;
+                DragViewTransform {
+                    cu: 0.5 * (min_u + max_u),
+                    cv: 0.5 * (min_v + max_v),
+                    scale: (inner.width().min(inner.height()) as f64) / (2.0 * half_world),
+                    step: (span / 40.0).max(1e-4),
+                }
+            };
+            // Keep the viewport transform and snap interval frozen while actively dragging
+            // so moving an extreme vertex past the old bbox does not runaway-rescale.
+            let xform = if active_drag.is_some() {
+                frozen_xform.unwrap_or(live_xform)
+            } else {
+                live_xform
+            };
 
             let to_screen = |u: f64, v: f64| -> Pos2 {
                 Pos2::new(
-                    inner.center().x + ((u - cu) * scale) as f32,
-                    inner.center().y - ((v - cv) * scale) as f32,
+                    inner.center().x + ((u - xform.cu) * xform.scale) as f32,
+                    inner.center().y - ((v - xform.cv) * xform.scale) as f32,
                 )
             };
             let to_world = |p: Pos2| -> [f64; 2] {
-                let u = cu + ((p.x - inner.center().x) as f64) / scale;
-                let v = cv - ((p.y - inner.center().y) as f64) / scale;
-                // Snap to 1/50 of span for clean coordinates
-                let step = (span / 40.0).max(1e-4);
-                let su = (u / step).round() * step;
-                let sv = (v / step).round() * step;
+                let u = xform.cu + ((p.x - inner.center().x) as f64) / xform.scale;
+                let v = xform.cv - ((p.y - inner.center().y) as f64) / xform.scale;
+                let su = (u / xform.step).round() * xform.step;
+                let sv = (v / xform.step).round() * xform.step;
                 [if is_revolve { su.max(0.0) } else { su }, sv]
             };
 
@@ -206,7 +246,7 @@ pub(super) fn ui_workplane_sketch_editor(
 
             // Raw control polygon (subtle guide when filleted)
             if fillet_radius_val > 1e-12 {
-                let raw_pts: Vec<Pos2> = verts.iter().map(|&[u, v]| to_screen(u, v)).collect();
+                let raw_pts: Vec<Pos2> = poly.verts.iter().map(|&[u, v]| to_screen(u, v)).collect();
                 painter.add(egui::Shape::closed_line(
                     raw_pts,
                     Stroke::new(1.0, axis_col),
@@ -235,14 +275,11 @@ pub(super) fn ui_workplane_sketch_editor(
             ));
 
             // Interactive vertex handles (drag to move, right-click to remove)
-            let drag_id = ui.make_persistent_id(format!("{id_salt}_drag_vert"));
-            let mut active_drag: Option<usize> = ui.data(|d| d.get_temp(drag_id));
-
             if resp.drag_started() {
                 if let Some(pointer) = resp.interact_pointer_pos() {
                     let mut best = None;
                     let mut best_d = 12.0f32;
-                    for (i, &[u, v]) in verts.iter().enumerate() {
+                    for (i, &[u, v]) in poly.verts.iter().enumerate() {
                         let d = to_screen(u, v).distance(pointer);
                         if d < best_d {
                             best_d = d;
@@ -250,51 +287,66 @@ pub(super) fn ui_workplane_sketch_editor(
                         }
                     }
                     active_drag = best;
-                    ui.data_mut(|d| d.insert_temp(drag_id, active_drag));
+                    ui.data_mut(|d| {
+                        d.insert_temp(drag_id, active_drag);
+                        if active_drag.is_some() {
+                            d.insert_temp(xform_id, live_xform);
+                        } else {
+                            d.remove::<DragViewTransform>(xform_id);
+                        }
+                    });
                 }
             }
             if resp.dragged() {
                 if let (Some(vi), Some(pointer)) = (active_drag, resp.interact_pointer_pos()) {
-                    if vi < verts.len() {
-                        verts[vi] = to_world(pointer);
-                        *polygon = format_polygon_string(&verts);
+                    if vi < poly.tokens.len() {
+                        let [nu, nv] = to_world(pointer);
+                        poly.verts[vi] = [nu, nv];
+                        poly.tokens[vi] = (format_coord(nu), format_coord(nv));
+                        *polygon = format_tokens_string(&poly.tokens, poly.reversed);
                         changed = true;
                     }
                 }
             }
             if resp.drag_stopped() {
                 active_drag = None;
-                ui.data_mut(|d| d.insert_temp(drag_id, active_drag));
+                ui.data_mut(|d| {
+                    d.insert_temp(drag_id, active_drag);
+                    d.remove::<DragViewTransform>(xform_id);
+                });
             }
 
-            // Right-click a vertex to delete (keep >= 3)
-            if resp.secondary_clicked() && verts.len() > 3 {
+            // Right-click a vertex to delete (keep >= 3), preserving untouched expressions
+            if resp.secondary_clicked() && poly.tokens.len() > 3 {
                 if let Some(pointer) = resp.interact_pointer_pos() {
-                    if let Some((vi, _)) = verts
+                    if let Some((vi, _)) = poly
+                        .verts
                         .iter()
                         .enumerate()
                         .find(|(_, &[u, v])| to_screen(u, v).distance(pointer) < 11.0)
                     {
-                        verts.remove(vi);
-                        *polygon = format_polygon_string(&verts);
+                        poly.verts.remove(vi);
+                        poly.tokens.remove(vi);
+                        *polygon = format_tokens_string(&poly.tokens, poly.reversed);
                         changed = true;
                     }
                 }
             }
 
-            // Double-click empty canvas to append vertex
+            // Double-click empty canvas to append vertex, preserving existing expressions
             if resp.double_clicked() {
                 if let Some(pointer) = resp.interact_pointer_pos() {
-                    let new_pt = to_world(pointer);
-                    verts.push(new_pt);
-                    *polygon = format_polygon_string(&verts);
+                    let [nu, nv] = to_world(pointer);
+                    poly.verts.push([nu, nv]);
+                    poly.tokens.push((format_coord(nu), format_coord(nv)));
+                    *polygon = format_tokens_string(&poly.tokens, poly.reversed);
                     changed = true;
                 }
             }
 
             // Draw vertex handles (only if <= 32 vertices so circles stay clean)
-            if verts.len() <= 32 {
-                for (i, &[u, v]) in verts.iter().enumerate() {
+            if poly.verts.len() <= 32 {
+                for (i, &[u, v]) in poly.verts.iter().enumerate() {
                     let sp = to_screen(u, v);
                     let is_dragged = active_drag == Some(i);
                     let r = if is_dragged { 5.0 } else { 3.8 };
@@ -307,7 +359,7 @@ pub(super) fn ui_workplane_sketch_editor(
             ui.label(
                 RichText::new(format!(
                     "顶点 {} 个 · 截面积 {:.2} cm² · 拖拽顶点改形状，双击加点，右键删点",
-                    verts.len(),
+                    poly.verts.len(),
                     area_cm2
                 ))
                 .size(10.8)
@@ -315,6 +367,11 @@ pub(super) fn ui_workplane_sketch_editor(
             );
         }
         Err(err) => {
+            // Clear drag state if an edit produced an invalid/self-intersecting polygon
+            ui.data_mut(|d| {
+                d.insert_temp(drag_id, None::<usize>);
+                d.remove::<DragViewTransform>(xform_id);
+            });
             let msg_rect = Rect::from_center_size(rect.center(), Vec2::new(rect.width() - 16.0, 48.0));
             painter.text(
                 msg_rect.center(),

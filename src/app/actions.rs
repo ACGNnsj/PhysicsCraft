@@ -306,6 +306,17 @@ impl WorkbenchApp {
         };
         if let Some(i) = target_idx {
             let orig = self.project.geometry[i].clone();
+            if !crate::geometry::is_fillet_source_supported(&orig.kind) {
+                self.push_log(
+                    LogLevel::Warn,
+                    format!(
+                        "「{}」({}) 暂不支持 3D 倒角；请选用长方体、圆柱、2D 拉伸或其镜像（2D 旋转体请直接设置草图 2D 圆角半径）",
+                        orig.name,
+                        orig.kind.kind_label()
+                    ),
+                );
+                return;
+            }
             let orig_name = orig.name.clone();
             let mat = orig.material;
             self.project.geometry[i] = GeometryFeature {
