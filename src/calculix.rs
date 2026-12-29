@@ -56,6 +56,9 @@ pub fn find_calculix_solver(override_path: &str) -> Result<String, String> {
         }
         return Err(format!("指定的 CalculiX 路径不存在或不是文件: {trimmed}"));
     }
+    if let Some(managed) = crate::toolchain::find_managed_binary(crate::toolchain::ToolchainKind::CalculiX) {
+        return Ok(managed);
+    }
     let candidates = if cfg!(windows) {
         vec![
             "ccx.exe",

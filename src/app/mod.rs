@@ -13,6 +13,7 @@ mod settings_results;
 mod solve;
 mod tree;
 mod widgets;
+mod toolchain_ui;
 mod wizard;
 
 use crate::external::{spawn_external_solver, write_job_file};
@@ -455,6 +456,15 @@ pub struct WorkbenchApp {
     pub show_library: bool,
     pub library_category: Option<crate::model::LibraryCategory>,
     pub library_query: String,
+    pub show_toolchain: bool,
+    pub elmer_bin: String,
+    pub toolchain_reports: Vec<crate::toolchain::ToolProbeReport>,
+    pub toolchain_urls: [String; 4],
+    pub toolchain_sha256s: [String; 4],
+    pub toolchain_deploying: Option<crate::toolchain::ToolchainKind>,
+    pub toolchain_deploy_rx: Option<std::sync::mpsc::Receiver<crate::toolchain::DeployMsg>>,
+    pub toolchain_deploy_cancel: Arc<AtomicBool>,
+    pub toolchain_log: Vec<String>,
     pub show_measure: bool,
     pub measure: Option<Measurements>,
     pub show_query: bool,
@@ -633,6 +643,16 @@ impl WorkbenchApp {
             show_library: false,
             library_category: None,
             library_query: String::new(),
+            show_toolchain: false,
+            elmer_bin: String::new(),
+            toolchain_reports: Vec::new(),
+            toolchain_urls: crate::toolchain::ToolchainKind::ALL
+                .map(|k| k.default_portable_spec().default_url.to_owned()),
+            toolchain_sha256s: std::array::from_fn(|_| String::new()),
+            toolchain_deploying: None,
+            toolchain_deploy_rx: None,
+            toolchain_deploy_cancel: Arc::new(AtomicBool::new(false)),
+            toolchain_log: Vec::new(),
             show_measure: false,
             measure: None,
             show_query: false,
@@ -2103,6 +2123,7 @@ impl eframe::App for WorkbenchApp {
         self.ui_help_window(&ctx);
         self.ui_wizard_window(&ctx);
         self.ui_library_window(&ctx);
+        self.ui_toolchain_window(&ctx);
         self.ui_measure_window(&ctx);
         self.ui_query_window(&ctx);
         self.ui_array_window(&ctx);

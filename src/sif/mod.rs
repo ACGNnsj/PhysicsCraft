@@ -45,6 +45,32 @@ pub struct ElmerScalar {
 /// usual install folders. Returns the program and a human-readable reason when
 /// nothing was found.
 pub fn find_elmer_solver() -> Result<String, String> {
+    find_elmer_solver_with_override("")
+}
+
+/// Locate `ElmerSolver` from an explicit override path, managed portable
+/// directory, `ELMER_HOME`, common install roots, or `PATH`.
+pub fn find_elmer_solver_with_override(override_path: &str) -> Result<String, String> {
+    let trimmed = override_path.trim();
+    if !trimmed.is_empty() {
+        let p = Path::new(trimmed);
+        if p.is_file() {
+            return Ok(p.to_string_lossy().into_owned());
+        }
+        if p.is_dir() {
+            let exe = if cfg!(windows) { "ElmerSolver.exe" } else { "ElmerSolver" };
+            for cand in [p.join(exe), p.join("bin").join(exe)] {
+                if cand.is_file() {
+                    return Ok(cand.to_string_lossy().into_owned());
+                }
+            }
+            return Err(format!("指定目录中未找到 {exe}: {trimmed}"));
+        }
+        return Err(format!("指定的 ElmerSolver 路径不存在: {trimmed}"));
+    }
+    if let Some(managed) = crate::toolchain::find_managed_binary(crate::toolchain::ToolchainKind::Elmer) {
+        return Ok(managed);
+    }
     if let Ok(home) = std::env::var("ELMER_HOME") {
         let p = Path::new(&home).join(if cfg!(windows) { "bin\\ElmerSolver.exe" } else { "bin/ElmerSolver" });
         if p.is_file() {

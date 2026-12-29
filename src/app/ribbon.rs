@@ -10,6 +10,7 @@ pub(super) enum RibbonAction {
     New,
     OpenWizard,
     OpenAppLibrary,
+    OpenToolchain,
     Open,
     Save,
     SaveAs,
@@ -260,6 +261,9 @@ impl WorkbenchApp {
                         if small_title_button(ui, &pal, Icon::Help, "帮助", "查看操作提示与求解器协议说明") {
                             title_action = Some(RibbonAction::Help);
                         }
+                        if small_title_button(ui, &pal, Icon::External, "工具链", "外部工具链诊断、自动探测与便携部署 (Gmsh / Elmer / CalculiX / OpenFOAM)") {
+                            title_action = Some(RibbonAction::OpenToolchain);
+                        }
                         let theme_text = match self.theme_mode {
                             ThemeMode::Dark => "浅色主题",
                             ThemeMode::Light => "深色主题",
@@ -410,6 +414,7 @@ impl WorkbenchApp {
                     btn(ui, Icon::Layout, "重置布局", true, false, false, "恢复默认的四栏停靠布局", RibbonAction::ResetLayout);
                 });
                 group(ui, pal, "帮助", |ui| {
+                    btn(ui, Icon::External, "工具链管理", true, false, self.show_toolchain, "自动探测与管理 Gmsh / Elmer / CalculiX / OpenFOAM 外部工具链", RibbonAction::OpenToolchain);
                     btn(ui, Icon::Help, "使用说明", true, false, false, "查看工作流、快捷键与外部求解器协议", RibbonAction::Help);
                 });
             }
@@ -595,6 +600,9 @@ impl WorkbenchApp {
             }
             RibbonAction::OpenAppLibrary => {
                 self.show_library = true;
+            }
+            RibbonAction::OpenToolchain => {
+                self.open_toolchain_manager();
             }
             RibbonAction::Open => self.action_open_project(),
             RibbonAction::Save => self.action_save_project(false),

@@ -70,6 +70,9 @@ pub fn find_gmsh_binary(override_path: &str) -> Result<String, String> {
         }
         return Err(format!("指定的 Gmsh 路径不存在或不是文件: {trimmed}"));
     }
+    if let Some(managed) = crate::toolchain::find_managed_binary(crate::toolchain::ToolchainKind::Gmsh) {
+        return Ok(managed);
+    }
     let candidates: &[&str] = if cfg!(windows) {
         &["gmsh.exe", "gmsh"]
     } else {

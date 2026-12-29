@@ -241,7 +241,7 @@ impl WorkbenchApp {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
             return;
         }
-        let solver = match crate::sif::find_elmer_solver() {
+        let solver = match crate::sif::find_elmer_solver_with_override(&self.elmer_bin) {
             Ok(p) => p,
             Err(e) => {
                 self.push_log(LogLevel::Error, e);
