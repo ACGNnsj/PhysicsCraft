@@ -1611,6 +1611,33 @@ fn assemble_identity_pairs(
     triplets: &mut Vec<(u32, u32, f64)>,
     coupled_edges: &mut Vec<(u32, u32)>,
 ) -> Result<(), String> {
+    assemble_identity_pairs_with_measure(
+        mesh,
+        pairs,
+        explicit_bcs,
+        dom_k,
+        dof_stride,
+        is_thermal,
+        false,
+        params,
+        triplets,
+        coupled_edges,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assemble_identity_pairs_with_measure(
+    mesh: &MeshData,
+    pairs: &[crate::model::IdentityPair],
+    explicit_bcs: &std::collections::HashSet<u32>,
+    dom_k: &[f64],
+    dof_stride: u32,
+    is_thermal: bool,
+    axisymmetric: bool,
+    params: &HashMap<String, f64>,
+    triplets: &mut Vec<(u32, u32, f64)>,
+    coupled_edges: &mut Vec<(u32, u32)>,
+) -> Result<(), String> {
     let normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
     let tol = mesh.contact_tol;
     let pad = DVec3::splat(tol);
@@ -1736,6 +1763,11 @@ fn assemble_identity_pairs(
                         let Some(bd) = triangle_barycentric(qp, dt.pts[0], dt.pts[1], dt.pts[2]) else {
                             continue;
                         };
+                        let q_scale = if axisymmetric {
+                            scale * std::f64::consts::TAU * qp.x.max(0.0)
+                        } else {
+                            scale
+                        };
                         let c6 = [bs[0], bs[1], bs[2], -bd[0], -bd[1], -bd[2]];
                         for a in 0..6 {
                             let ca = c6[a];
@@ -1755,7 +1787,7 @@ fn assemble_identity_pairs(
                                                 triplets.push((
                                                     idx6[a] * 3 + d1,
                                                     idx6[b] * 3 + d2,
-                                                    scale * ca * cb * nn,
+                                                    q_scale * ca * cb * nn,
                                                 ));
                                             }
                                         }
@@ -1765,7 +1797,7 @@ fn assemble_identity_pairs(
                                         triplets.push((
                                             idx6[a] * dof_stride + comp,
                                             idx6[b] * dof_stride + comp,
-                                            scale * ca * cb,
+                                            q_scale * ca * cb,
                                         ));
                                     }
                                 }

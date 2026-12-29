@@ -316,6 +316,9 @@ pub fn solve_frequency_domain_cases(
     if project.physics.kind != PhysicsKind::SolidMechanics {
         return Err("频域谐响应分析目前仅支持固体力学（SolidMechanics）；热应力/电热力谐波耦合尚未支持".to_owned());
     }
+    if project.physics.solid.formulation.is_2d() {
+        return Err("2D 平面应力/平面应变/轴对称模式当前支持稳态、平面热应力与参数扫描求解；频域谐响应分析请使用 3D 实体模式".to_owned());
+    }
     let (freqs, alpha_d, beta_d) = parse_frequency_sweep(project, params)?;
     let mat_exprs = parse_solid_materials(project)?;
 

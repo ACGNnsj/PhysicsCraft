@@ -160,6 +160,9 @@ pub fn solve_linear_buckling_cases(
     if !project.physics.kind.is_structural() {
         return Err("线性屈曲分析仅支持结构力学类物理场（固体力学、热应力、焦耳热应力）。".to_owned());
     }
+    if project.physics.solid.formulation.is_2d() {
+        return Err("2D 平面应力/平面应变/轴对称模式当前支持稳态、平面热应力与参数扫描求解；线性屈曲分析请使用 3D 实体模式".to_owned());
+    }
     if super::p2::uses_p2(project) {
         return Err("线性屈曲分析当前仅支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
     }

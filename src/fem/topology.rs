@@ -126,6 +126,9 @@ pub fn solve_topology_optimization(
     if project.physics.kind != PhysicsKind::SolidMechanics {
         return Err("拓扑优化目前仅支持「固体力学」物理场".to_owned());
     }
+    if project.physics.solid.formulation.is_2d() {
+        return Err("拓扑优化目前仅支持 3D 实体模式，请将力学假定切换为「3D 实体」".to_owned());
+    }
     if super::p2::uses_p2(project) {
         return Err("拓扑优化目前仅支持一阶 P1 四面体网格（请将单元阶次切换为「一阶 P1」）".to_owned());
     }

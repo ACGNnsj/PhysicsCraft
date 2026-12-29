@@ -994,20 +994,27 @@ pub(super) fn assemble_solid_system(
     let active_pairs = project.active_identity_pairs(&mesh.identity_pairs);
     if !active_pairs.is_empty() {
         let explicit_bcs = collect_explicit_bc_boundaries(project, PhysicsKind::SolidMechanics);
-        assemble_identity_pairs(
+        super::assemble_identity_pairs_with_measure(
             mesh,
             &active_pairs,
             &explicit_bcs,
             &dom_e,
             3,
             false,
+            formulation == SolidFormulation::Axisymmetric2D,
             params,
             &mut triplets,
             &mut coupled_edges,
         )?;
     }
 
-    solid_2d::apply_2d_out_of_plane_constraints(formulation, n, &mut triplets, &mut is_dirichlet, &mut dir_value);
+    solid_2d::apply_2d_out_of_plane_constraints(
+        formulation,
+        mesh,
+        &mut triplets,
+        &mut is_dirichlet,
+        &mut dir_value,
+    )?;
 
     Ok(SolidAssembly {
         triplets,
@@ -1019,7 +1026,6 @@ pub(super) fn assemble_solid_system(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn solve_linear_solid_symmetric(
     project: &Project,
@@ -1219,6 +1225,12 @@ pub(super) fn solve_thermo_mechanical_steady(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    if project.physics.solid.formulation == SolidFormulation::Axisymmetric2D {
+        return Err(
+            "2D 轴对称模式当前暂不支持热应力/焦耳热应力耦合（前置传热与电流求解器仍采用笛卡尔传导），请使用 3D 实体或 2D 平面应力/平面应变模式"
+                .to_owned(),
+        );
+    }
     let start = Instant::now();
     let mut extra_iters = 0usize;
     let mut pre_converged = true;

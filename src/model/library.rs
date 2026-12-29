@@ -211,7 +211,7 @@ pub fn application_library() -> &'static [AppLibraryEntry] {
             category: LibraryCategory::Structural,
             physics: PhysicsKind::SolidMechanics,
             study: StudyKind::Stationary,
-            summary: "内径 20 mm、外径 40 mm 厚壁钢筒受 10 MPa 内压的 2D 轴对称 (r-z) 模型，自动计入环向应变 ε_θ = u_r/r 与 2πr 柱坐标积分（Lamé 基准）。",
+            summary: "内半径 20 mm、外半径 40 mm 厚壁钢筒受 10 MPa 内压的 2D 轴对称 (r-z) 模型，自动计入环向应变 ε_θ = u_r/r 与 2πr 柱坐标积分（Lamé 基准）。",
             tags: &["2D", "轴对称", "压力容器", "Lamé"],
             build: demo_axisymmetric_pressure_vessel,
         },
@@ -769,7 +769,7 @@ fn demo_plane_stress_plate() -> Project {
             height: "t_plate".into(),
         },
         position: ["L/2".into(), "W/2".into(), "t_plate/2".into()],
-        material: 0,
+        material: 1,
     }];
     p.physics.kind = PhysicsKind::SolidMechanics;
     p.physics.solid.formulation = SolidFormulation::PlaneStress;
@@ -782,6 +782,13 @@ fn demo_plane_stress_plate() -> Project {
     ];
     p.mesh.preset = MeshPreset::Coarser;
     p.study.kind = StudyKind::Stationary;
+    reset_sampling_results(
+        &mut p,
+        "薄板中心探针",
+        ["L/2", "W/2", "t_plate/2"],
+        ["0", "W/2", "t_plate/2"],
+        ["L", "W/2", "t_plate/2"],
+    );
     p
 }
 
@@ -818,8 +825,15 @@ fn demo_axisymmetric_pressure_vessel() -> Project {
         solid_bc(2, 5, SolidBcKind::Roller, ["0", "0", "0"]),
         solid_bc(3, 6, SolidBcKind::Roller, ["0", "0", "0"]),
     ];
-    p.mesh.preset = MeshPreset::Coarser;
+    p.mesh.preset = MeshPreset::Normal;
     p.study.kind = StudyKind::Stationary;
+    reset_sampling_results(
+        &mut p,
+        "壁厚中心探针",
+        ["(r_in+r_out)/2", "0", "H_cyl/2"],
+        ["r_in", "0", "H_cyl/2"],
+        ["r_out", "0", "H_cyl/2"],
+    );
     p
 }
 

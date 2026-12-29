@@ -265,35 +265,38 @@ impl WorkbenchApp {
         ) {
             let params_snap = self.params.clone();
             let mut form_changed = false;
+            let mut thickness_changed = false;
             card(ui, pal, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("力学假定").size(12.5).color(pal.text_muted));
-                    egui::ComboBox::from_id_salt("solid_formulation_combo")
-                        .selected_text(self.project.physics.solid.formulation.label())
-                        .width(172.0)
-                        .show_ui(ui, |ui| {
-                            for f in crate::model::SolidFormulation::all() {
-                                if ui
-                                    .selectable_value(
-                                        &mut self.project.physics.solid.formulation,
-                                        f,
-                                        f.label(),
-                                    )
-                                    .changed()
-                                {
-                                    form_changed = true;
+                    ui.add_enabled_ui(!self.solving, |ui| {
+                        egui::ComboBox::from_id_salt("solid_formulation_combo")
+                            .selected_text(self.project.physics.solid.formulation.label())
+                            .width(172.0)
+                            .show_ui(ui, |ui| {
+                                for f in crate::model::SolidFormulation::all() {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.project.physics.solid.formulation,
+                                            f,
+                                            f.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        form_changed = true;
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    });
                 });
                 match self.project.physics.solid.formulation {
                     crate::model::SolidFormulation::Full3D => {}
                     crate::model::SolidFormulation::PlaneStress
                     | crate::model::SolidFormulation::PlaneStrain => {
-                        form_changed |= expr_field(
+                        thickness_changed |= expr_field(
                             ui,
                             pal,
-                            "参考厚度 d_z",
+                            "参考厚度 d_z (元数据)",
                             "solid_plane_t",
                             &mut self.project.physics.solid.thickness,
                             &params_snap,
@@ -327,6 +330,8 @@ impl WorkbenchApp {
                 self.deform_anim_phase = 0.0;
                 self.deform_anim_case_ptr = 0;
                 self.invalidate_results();
+            } else if thickness_changed {
+                self.project_rev = self.project_rev.wrapping_add(1);
             }
         }
         if matches!(kind, PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress) {

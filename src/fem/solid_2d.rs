@@ -2,7 +2,7 @@
 //! constitutive matrices, axisymmetric Gauss-quadrature element assembly, and
 //! analytical verification benchmarks.
 
-use super::solid::{lame_elasticity_matrix, tet_stress_voigt};
+use super::solid::{assign_solid_dirichlet, lame_elasticity_matrix, tet_stress_voigt};
 use crate::mesh::MeshData;
 use crate::model::SolidFormulation;
 use glam::DVec3;
@@ -47,27 +47,47 @@ pub(crate) fn elasticity_matrix_for_formulation(
     }
 }
 
-/// Apply automatic out-of-plane zero-displacement constraints for 2D formulations.
+/// Apply automatic out-of-plane zero-displacement constraints for 2D formulations,
+/// checking for conflicts with user-prescribed nonzero displacements.
 /// - `PlaneStress` / `PlaneStrain` (XY plane): `u_z = 0` on all nodes.
-/// - `Axisymmetric2D` (XZ / r-z plane): `u_y = 0` on all nodes.
+/// - `Axisymmetric2D` (XZ / r-z plane): `u_y = 0` on all nodes, plus radial symmetry
+///   `u_r = 0` on nodes lying on the symmetry axis `|r| <= 1e-7`.
 pub(crate) fn apply_2d_out_of_plane_constraints(
     formulation: SolidFormulation,
-    num_nodes: usize,
+    mesh: &MeshData,
     triplets: &mut Vec<(u32, u32, f64)>,
     is_dirichlet: &mut [bool],
     dir_value: &mut [f64],
-) {
-    let fixed_comp = match formulation {
-        SolidFormulation::Full3D => return,
-        SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain => 2,
-        SolidFormulation::Axisymmetric2D => 1,
+) -> Result<(), String> {
+    let (fixed_comp, label) = match formulation {
+        SolidFormulation::Full3D => return Ok(()),
+        SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain => (2usize, "2D 平面假定自动面外约束 (u_z = 0)"),
+        SolidFormulation::Axisymmetric2D => (1usize, "2D 轴对称假定自动面外约束 (u_y = 0)"),
     };
-    for i in 0..num_nodes {
+    for (i, pos) in mesh.nodes.iter().enumerate() {
         let dof = 3 * i + fixed_comp;
-        triplets.push((dof as u32, dof as u32, 1.0));
-        is_dirichlet[dof] = true;
-        dir_value[dof] = 0.0;
+        let was_dirichlet = is_dirichlet[dof];
+        assign_solid_dirichlet(is_dirichlet, dir_value, i as u32, fixed_comp, 0.0, label)?;
+        if !was_dirichlet {
+            triplets.push((dof as u32, dof as u32, 1.0));
+        }
+        if formulation == SolidFormulation::Axisymmetric2D && (pos[0] as f64).abs() <= 1e-7 {
+            let r_dof = 3 * i;
+            let r_was_dir = is_dirichlet[r_dof];
+            assign_solid_dirichlet(
+                is_dirichlet,
+                dir_value,
+                i as u32,
+                0,
+                0.0,
+                "2D 轴对称对称轴径向约束 (r = 0, u_r = 0)",
+            )?;
+            if !r_was_dir {
+                triplets.push((r_dof as u32, r_dof as u32, 1.0));
+            }
+        }
     }
+    Ok(())
 }
 
 /// 4-point symmetric Gauss quadrature rule on a reference tetrahedron (exact for degree 2).
@@ -498,6 +518,29 @@ mod tests {
             (avg_ur_b - exact_ur_b).abs() / exact_ur_b < 0.03,
             "outer u_r={avg_ur_b:.4e}, exact={exact_ur_b:.4e}"
         );
+
+        // Verify mid-wall Von Mises stress against analytical Lamé formula (ε_zz = 0):
+        // σ_rr(r) = -p_i a^2/(b^2-a^2) * (b^2/r^2 - 1), σ_θθ(r) = p_i a^2/(b^2-a^2) * (b^2/r^2 + 1),
+        // σ_zz = ν * (σ_rr + σ_θθ) = 2 ν p_i a^2 / (b^2 - a^2)
+        let r_mid = 0.5 * (a + b);
+        let k_lame = p_i * a * a / (b * b - a * a);
+        let s_rr = -k_lame * (b * b / (r_mid * r_mid) - 1.0);
+        let s_tt = k_lame * (b * b / (r_mid * r_mid) + 1.0);
+        let s_zz = nu * (s_rr + s_tt);
+        let exact_vm_mid = (0.5 * ((s_rr - s_tt).powi(2) + (s_tt - s_zz).powi(2) + (s_zz - s_rr).powi(2))).sqrt();
+        let mid_vms: Vec<f64> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, pos)| ((pos[0] as f64) - r_mid).abs() < 2e-3)
+            .map(|(i, _)| field.von_mises.as_ref().unwrap()[i])
+            .collect();
+        assert!(!mid_vms.is_empty(), "expected mid-wall nodes for Lamé Von Mises check");
+        let avg_vm_mid = mid_vms.iter().sum::<f64>() / mid_vms.len() as f64;
+        assert!(
+            (avg_vm_mid - exact_vm_mid).abs() / exact_vm_mid < 0.08,
+            "mid-wall von_mises={avg_vm_mid:.4e}, exact={exact_vm_mid:.4e}"
+        );
     }
 
     #[test]
@@ -537,5 +580,65 @@ mod tests {
         let feats2 = resolve_features(&p_no_z, &params2).unwrap();
         let mesh2 = generate_mesh(&p_no_z, &params2).unwrap();
         assert!(solve_case(&p_no_z, &params2, &mesh2, &feats2, &cancel, &mut |_, _, _| {}).is_err());
+    }
+
+    #[test]
+    fn two_d_formulations_reject_unsupported_studies_and_conflicting_out_of_plane_bc() {
+        let mut p = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.02",
+            "0.004",
+            "0.04",
+            ["0.03", "0", "0.02"],
+            vec![
+                SolidBc {
+                    id: 1,
+                    boundary: 5,
+                    kind: SolidBcKind::Roller,
+                    values: ["0".into(), "0".into(), "0".into()],
+                    mask: [false, false, true],
+                    selection: None,
+                },
+                SolidBc {
+                    id: 2,
+                    boundary: 1,
+                    kind: SolidBcKind::BoundaryLoad,
+                    values: ["1.0e6".into(), "0".into(), "0".into()],
+                    mask: [true, false, false],
+                    selection: None,
+                },
+            ],
+        );
+        let params = p.param_map();
+        let feats = resolve_features(&p, &params).unwrap();
+        let mesh = std::sync::Arc::new(generate_mesh(&p, &params).unwrap());
+        let cancel = AtomicBool::new(false);
+
+        // Linear buckling, frequency domain, and topology optimization must reject 2D formulations
+        assert!(crate::fem::buckling::solve_linear_buckling_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).is_err());
+        assert!(crate::fem::freq::solve_frequency_domain_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).is_err());
+        assert!(crate::fem::topology::solve_topology_optimization(&p, &params, &mesh, &feats, &cancel, |_, _, _, _, _| {}).is_err());
+
+        // Axisymmetric thermal stress must reject until cylindrical heat solver is implemented
+        let mut p_th = p.clone();
+        p_th.physics.kind = PhysicsKind::ThermalStress;
+        assert!(solve_case(&p_th, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).is_err());
+
+        // Nonzero prescribed out-of-plane displacement (u_y != 0 in Axisymmetric2D) must error
+        p.physics.solid.boundaries.push(SolidBc {
+            id: 3,
+            boundary: 2,
+            kind: SolidBcKind::PrescribedDisplacement,
+            values: ["0".into(), "1e-4".into(), "0".into()],
+            mask: [false, true, false],
+            selection: None,
+        });
+        assert!(solve_case(&p, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).is_err());
+
+        // CalculiX heat-only export must NOT be blocked by an inactive retained 2D solid formulation
+        let mut p_heat = Project::demo();
+        p_heat.physics.kind = PhysicsKind::HeatTransfer;
+        p_heat.physics.solid.formulation = SolidFormulation::PlaneStress;
+        assert!(crate::calculix::validate_calculix_project(&p_heat).is_ok());
     }
 }
