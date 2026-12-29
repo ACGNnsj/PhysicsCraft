@@ -147,11 +147,29 @@ pub fn equation_box(
     bg: Color32,
     stroke: Color32,
 ) {
-    let inner_max_w = (ui.available_width() - 22.0).max(60.0);
-    let effective_scale = match cache.get_or_render(latex, scale, color) {
-        Ok((_, bounds)) => fit_scale_to_width(scale, bounds.width(), inner_max_w),
-        Err(_) => scale,
+    let raw_inner = ui.available_width() - 22.0;
+    let bounded_inner = (raw_inner.is_finite() && raw_inner > 0.0).then_some(raw_inner);
+    let mut effective_scale = match (bounded_inner, cache.get_or_render(latex, scale, color)) {
+        (Some(max_w), Ok((_, bounds))) => fit_scale_to_width(scale, bounds.width(), max_w),
+        _ => scale,
     };
+    // Fraction layouts include fixed horizontal padding that does not scale
+    // strictly linearly with font size; re-measure and step down if still wide.
+    if let Some(max_w) = bounded_inner {
+        let min_pt = MIN_EQUATION_PT.min(scale);
+        for _ in 0..4 {
+            if effective_scale <= min_pt {
+                break;
+            }
+            let Ok((_, bounds)) = cache.get_or_render(latex, effective_scale, color) else {
+                break;
+            };
+            if bounds.width() <= max_w {
+                break;
+            }
+            effective_scale = (effective_scale - SCALE_QUANT_STEP).max(min_pt);
+        }
+    }
 
     egui::Frame::new()
         .fill(bg)
@@ -159,7 +177,9 @@ pub fn equation_box(
         .corner_radius(egui::CornerRadius::same(6))
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            ui.set_min_width(inner_max_w);
+            if let Some(min_w) = bounded_inner {
+                ui.set_min_width(min_w);
+            }
             egui::ScrollArea::horizontal()
                 .id_salt(format!("math_scroll_{latex}"))
                 .show(ui, |ui| {
