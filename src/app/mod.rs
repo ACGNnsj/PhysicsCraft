@@ -483,6 +483,12 @@ pub struct WorkbenchApp {
     pub elmer_steps: String,
     pub elmer_out_interval: String,
     pub elmer_bdf_order: u32,
+    pub show_calculix: bool,
+    pub calculix_dir: String,
+    pub calculix_bin: String,
+    pub calculix_nlgeom: bool,
+    pub calculix_log: Vec<String>,
+    pub calculix_solver_cache: Option<(String, Result<String, String>)>,
 }
 
 impl WorkbenchApp {
@@ -623,6 +629,12 @@ impl WorkbenchApp {
             elmer_steps: "20".into(),
             elmer_out_interval: "1".into(),
             elmer_bdf_order: 2,
+            show_calculix: false,
+            calculix_dir: "physiccraft_calculix".into(),
+            calculix_bin: String::new(),
+            calculix_nlgeom: false,
+            calculix_log: Vec::new(),
+            calculix_solver_cache: None,
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -2674,7 +2686,7 @@ impl WorkbenchApp {
             cancel.clone(),
         ) {
             Ok(()) => {
-                self.begin_external_solve(rx, cancel, 0);
+                self.begin_external_solve(rx, cancel, 0, self.project.study.kind == StudyKind::Transient);
                 self.push_log(
                     LogLevel::Success,
                     format!("已导出 job.json: {}", abs_job.display()),
@@ -2686,13 +2698,19 @@ impl WorkbenchApp {
         }
     }
 
-    fn begin_external_solve(&mut self, rx: Receiver<SolverMsg>, cancel: Arc<AtomicBool>, max_iter: u32) {
+    fn begin_external_solve(
+        &mut self,
+        rx: Receiver<SolverMsg>,
+        cancel: Arc<AtomicBool>,
+        max_iter: u32,
+        is_transient: bool,
+    ) {
         self.cancel = cancel;
         self.solver_rx = Some(rx);
         self.solving = true;
         self.solve_is_external = true;
         self.solve_started_at = Some(Instant::now());
-        self.active_solve_is_transient = false;
+        self.active_solve_is_transient = is_transient;
         self.transient_playing = false;
         self.solution = None;
         self.sweep_plot.clear();
@@ -2764,6 +2782,7 @@ impl WorkbenchApp {
             );
             return;
         }
+        let elmer_is_transient = matches!(elmer_options.time, crate::sif::ElmerTimeMode::Transient { .. });
         match crate::sif::spawn_elmer_solver(
             &solver,
             &abs_dir,
@@ -2776,7 +2795,7 @@ impl WorkbenchApp {
             cancel.clone(),
         ) {
             Ok(()) => {
-                self.begin_external_solve(rx, cancel, 1000);
+                self.begin_external_solve(rx, cancel, 1000, elmer_is_transient);
                 self.push_log(
                     LogLevel::Success,
                     format!("已导出 Elmer 案例: {}", sif_path.display()),
@@ -2785,6 +2804,76 @@ impl WorkbenchApp {
                 ctx.request_repaint();
             }
             Err(e) => self.push_log(LogLevel::Error, format!("启动 ElmerSolver 失败: {e}")),
+        }
+    }
+
+    pub fn start_calculix_solve(&mut self, ctx: &egui::Context) {
+        if self.solving {
+            self.push_log(LogLevel::Warn, "已有求解任务正在运行");
+            return;
+        }
+        let solver = match crate::calculix::find_calculix_solver(&self.calculix_bin) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_log(LogLevel::Error, e);
+                return;
+            }
+        };
+        if (self.mesh.is_none() || self.mesh_stale) && !self.do_generate_mesh() {
+            return;
+        }
+        let Some(mesh) = self.mesh.clone() else { return };
+        let features = self.features.clone();
+        let dir_str = self.calculix_dir.trim();
+        let raw_dir = PathBuf::from(if dir_str.is_empty() {
+            "physiccraft_calculix"
+        } else {
+            dir_str
+        });
+        let abs_dir = if raw_dir.is_absolute() {
+            raw_dir
+        } else {
+            std::env::current_dir().unwrap_or_default().join(raw_dir)
+        };
+        let opts = crate::calculix::CalculixOptions {
+            nlgeom: self.calculix_nlgeom,
+            solver_path: self.calculix_bin.clone(),
+        };
+        let inp_path = match crate::calculix::write_calculix_case(
+            &self.project,
+            &self.params,
+            &mesh,
+            &abs_dir,
+            &opts,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("导出 CalculiX 案例失败: {e}"));
+                return;
+            }
+        };
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        match crate::calculix::spawn_calculix_solver(
+            &solver,
+            &abs_dir,
+            mesh,
+            Arc::new(features),
+            self.project.physics.kind,
+            self.project.study.kind,
+            tx,
+            cancel.clone(),
+        ) {
+            Ok(()) => {
+                self.begin_external_solve(rx, cancel, 100, self.project.study.kind == StudyKind::Transient);
+                self.push_log(
+                    LogLevel::Success,
+                    format!("已导出 CalculiX 案例: {}", inp_path.display()),
+                );
+                self.push_log(LogLevel::Info, format!("已启动 CalculiX (ccx): {solver}"));
+                ctx.request_repaint();
+            }
+            Err(e) => self.push_log(LogLevel::Error, format!("启动 CalculiX 失败: {e}")),
         }
     }
 
@@ -2898,7 +2987,7 @@ impl WorkbenchApp {
             SolverMsg::CaseDone { index, solution } => {
                 let external = solution.stats.external;
                 let sweep_param = if external { None } else { self.active_solve_sweep_param.clone() };
-                let is_transient = !external && self.active_solve_is_transient;
+                let is_transient = self.active_solve_is_transient;
                 let mut sol = self.solution.take().unwrap_or(SolutionData {
                     generation: 0,
                     cases: Vec::new(),
@@ -2908,28 +2997,27 @@ impl WorkbenchApp {
                     sweep_parameter: sweep_param.clone(),
                     is_transient,
                 });
-                if external || sol.external {
+                if sol.external != external || (external && index == 0) {
                     sol = SolutionData {
-                        generation: next_solution_gen(),
-                        cases: vec![solution.clone()],
+                        generation: 0,
+                        cases: Vec::new(),
                         physics: solution.physics,
                         active_case: 0,
-                        external: true,
-                        sweep_parameter: None,
-                        is_transient: false,
+                        external,
+                        sweep_parameter: sweep_param.clone(),
+                        is_transient,
                     };
-                } else {
-                    sol.generation = next_solution_gen();
-                    sol.sweep_parameter = sweep_param;
-                    sol.is_transient = is_transient;
-                    if sol.cases.len() <= index {
-                        sol.cases.resize(index + 1, solution.clone());
-                    }
-                    sol.cases[index] = solution.clone();
-                    sol.active_case = index;
-                    sol.physics = solution.physics;
-                    sol.external = false;
                 }
+                sol.generation = next_solution_gen();
+                sol.sweep_parameter = sweep_param;
+                sol.is_transient = is_transient;
+                if sol.cases.len() <= index {
+                    sol.cases.resize(index + 1, solution.clone());
+                }
+                sol.cases[index] = solution.clone();
+                sol.active_case = index;
+                sol.physics = solution.physics;
+                sol.external = external;
                 let case_count = sol.cases.len();
                 self.solution = Some(sol);
                 if external || case_count <= 1 {
@@ -3439,6 +3527,7 @@ impl eframe::App for WorkbenchApp {
         self.ui_combine_window(&ctx);
         self.ui_box_selection_window(&ctx);
         self.ui_export_window(&ctx);
+        self.ui_calculix_window(&ctx);
 
         if self.screenshot.is_some() {
             ctx.request_repaint();

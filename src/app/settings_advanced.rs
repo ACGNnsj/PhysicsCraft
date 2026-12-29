@@ -278,4 +278,180 @@ impl WorkbenchApp {
             }
         });
     }
+
+    /// Render the CalculiX (`ccx`) export & run dialog window.
+    pub(super) fn ui_calculix_window(&mut self, ctx: &egui::Context) {
+        if !self.show_calculix {
+            return;
+        }
+        let mut open = self.show_calculix;
+        let mut close_clicked = false;
+        let mut export_clicked = false;
+        let mut solve_clicked = false;
+        let mut cancel_clicked = false;
+        let pal = self.pal;
+        let has_mesh = self.mesh.is_some();
+        let solving = self.solving;
+        let need_probe = self
+            .calculix_solver_cache
+            .as_ref()
+            .map_or(true, |(k, _)| k != &self.calculix_bin);
+        if need_probe {
+            let probed = crate::calculix::find_calculix_solver(&self.calculix_bin);
+            self.calculix_solver_cache = Some((self.calculix_bin.clone(), probed));
+        }
+        let ccx_solver = self
+            .calculix_solver_cache
+            .as_ref()
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| crate::calculix::find_calculix_solver(&self.calculix_bin));
+        let has_ccx = ccx_solver.is_ok();
+        let validation = crate::calculix::validate_calculix_project(&self.project);
+        let valid_project = validation.is_ok();
+
+        egui::Window::new("导出 / 运行 CalculiX (ccx)")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(500.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.stroke_strong))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.label(RichText::new("CalculiX (ccx) 结构与热-力耦合求解器").size(15.0).strong().color(pal.text));
+                ui.label(
+                    RichText::new("写出 Abaqus 兼容 case.inp（支持 P1 C3D4 / P2 C3D10、J2 弹塑性、NLGEOM 大变形、模态、频响、特征值屈曲、热应力与 *TIE/*CONTACT PAIR），并可直接回读 .frd / .dat 结果。")
+                        .size(11.5)
+                        .color(pal.text_muted),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("工作目录").size(12.5).color(pal.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.calculix_dir)
+                            .id_salt("calculix_dir")
+                            .font(egui::FontId::monospace(12.5))
+                            .desired_width(280.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("ccx 路径").size(12.5).color(pal.text_muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.calculix_bin)
+                            .id_salt("calculix_bin")
+                            .hint_text("留空自动从 PATH 查找 ccx")
+                            .font(egui::FontId::monospace(12.0))
+                            .desired_width(280.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.calculix_nlgeom, "启用几何非线性大变形 (*STEP, NLGEOM)");
+                if let Err(err) = &validation {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).size(11.5).color(pal.error));
+                }
+                if !has_mesh {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("当前没有网格：请先生成网格再导出或求解。").size(11.5).color(pal.error));
+                }
+                match &ccx_solver {
+                    Ok(p) => {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(format!("已找到 CalculiX: {p}")).size(11.5).color(pal.success));
+                    }
+                    Err(e) => {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(e).size(11.5).color(pal.text_muted));
+                    }
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(has_mesh && has_ccx && valid_project && !solving, egui::Button::new("用 CalculiX 求解"))
+                        .clicked()
+                    {
+                        solve_clicked = true;
+                    }
+                    if solving && ui.button("停止求解").clicked() {
+                        cancel_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(has_mesh && valid_project, egui::Button::new("仅导出 .inp"))
+                        .clicked()
+                    {
+                        export_clicked = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                });
+                if !self.calculix_log.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("导出结果").size(12.0).strong().color(pal.text));
+                    for line in &self.calculix_log {
+                        ui.label(RichText::new(line).font(egui::FontId::monospace(11.0)).color(pal.text_muted));
+                    }
+                }
+            });
+
+        if close_clicked {
+            open = false;
+        }
+        if cancel_clicked {
+            self.action_cancel_solve();
+        }
+        if solve_clicked {
+            open = false;
+            self.start_calculix_solve(ctx);
+        }
+        if export_clicked {
+            if (self.mesh.is_none() || self.mesh_stale) && !self.do_generate_mesh() {
+                self.calculix_log = vec!["导出失败: 网格已过期且重新生成失败".to_owned()];
+            } else if let Some(mesh) = &self.mesh {
+                let dir = self.calculix_dir.trim().to_owned();
+                let out = std::path::Path::new(if dir.is_empty() { "physiccraft_calculix" } else { &dir });
+                let opts = crate::calculix::CalculixOptions {
+                    nlgeom: self.calculix_nlgeom,
+                    solver_path: self.calculix_bin.clone(),
+                };
+                match crate::calculix::write_calculix_case(&self.project, &self.params, mesh, out, &opts) {
+                    Ok(inp_path) => {
+                        let quote_arg = |raw: &str| format!("'{}'", raw.replace('\'', "'\\''"));
+                        let ccx_bin = crate::calculix::find_calculix_solver(&self.calculix_bin).unwrap_or_else(|_| {
+                            let trimmed = self.calculix_bin.trim();
+                            if trimmed.is_empty() {
+                                "ccx".to_owned()
+                            } else {
+                                trimmed.to_owned()
+                            }
+                        });
+                        let dir_s = out.display().to_string();
+                        self.calculix_log = vec![
+                            format!("已写出 {}", inp_path.display()),
+                            format!("运行命令: cd {} && {} -i case", quote_arg(&dir_s), quote_arg(&ccx_bin)),
+                        ];
+                        self.push_log(super::LogLevel::Success, format!("已导出 CalculiX 案例: {}", inp_path.display()));
+                    }
+                    Err(e) => {
+                        self.calculix_log = vec![format!("导出失败: {e}")];
+                        self.push_log(super::LogLevel::Error, format!("导出 CalculiX 案例失败: {e}"));
+                    }
+                }
+            }
+        }
+        if !open {
+            self.calculix_solver_cache = None;
+        }
+        self.show_calculix = open;
+    }
 }
