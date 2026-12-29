@@ -13,6 +13,7 @@ mod settings_results;
 mod solve;
 mod tree;
 mod widgets;
+mod wizard;
 
 use crate::external::{spawn_external_solver, write_job_file};
 use crate::fem::{run_study_with_mesh, CaseSolution, ConvergencePoint, SolverMsg};
@@ -448,6 +449,12 @@ pub struct WorkbenchApp {
     pub auto_solve_pending: bool,
     pub font_desc: String,
     pub show_help: bool,
+    pub show_wizard: bool,
+    pub wizard_cfg: crate::model::ModelWizardConfig,
+    pub wizard_step: usize,
+    pub show_library: bool,
+    pub library_category: Option<crate::model::LibraryCategory>,
+    pub library_query: String,
     pub show_measure: bool,
     pub measure: Option<Measurements>,
     pub show_query: bool,
@@ -620,6 +627,12 @@ impl WorkbenchApp {
             auto_solve_pending: opts.screenshot.is_some(),
             font_desc,
             show_help: false,
+            show_wizard: false,
+            wizard_cfg: crate::model::ModelWizardConfig::default(),
+            wizard_step: 0,
+            show_library: false,
+            library_category: None,
+            library_query: String::new(),
             show_measure: false,
             measure: None,
             show_query: false,
@@ -2088,6 +2101,8 @@ impl eframe::App for WorkbenchApp {
             });
 
         self.ui_help_window(&ctx);
+        self.ui_wizard_window(&ctx);
+        self.ui_library_window(&ctx);
         self.ui_measure_window(&ctx);
         self.ui_query_window(&ctx);
         self.ui_array_window(&ctx);

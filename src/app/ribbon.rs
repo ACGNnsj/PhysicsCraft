@@ -8,15 +8,14 @@ use crate::theme::Palette;
 
 pub(super) enum RibbonAction {
     New,
+    OpenWizard,
+    OpenAppLibrary,
     Open,
     Save,
     SaveAs,
     Undo,
     Redo,
     Demo,
-    TemplateFrf,
-    TemplatePoiseuille,
-    TemplateCht,
     ExportHtmlReport,
     GenerateMesh,
     ImportMesh,
@@ -373,7 +372,8 @@ impl WorkbenchApp {
         match self.active_ribbon {
             RibbonTab::Home => {
                 group(ui, pal, "文件", |ui| {
-                    btn(ui, Icon::New, "新建", true, false, false, "新建一个基础金属块模型", RibbonAction::New);
+                    btn(ui, Icon::New, "模型向导", true, false, false, "三步引导新建模型：选物理场 → 选研究 → 选起步几何", RibbonAction::OpenWizard);
+                    btn(ui, Icon::New, "空白新建", true, false, false, "新建一个基础金属块稳态传热模型", RibbonAction::New);
                     btn(ui, Icon::Open, "打开", true, false, false, "打开 JSON 工程文件", RibbonAction::Open);
                     btn(ui, Icon::Save, "保存", true, false, false, "保存工程到 JSON 文件", RibbonAction::Save);
                     btn(ui, Icon::Save, "另存为", true, false, false, "将工程另存到新的 JSON 文件", RibbonAction::SaveAs);
@@ -393,10 +393,8 @@ impl WorkbenchApp {
                     btn(ui, Icon::Redo, "重做", self.can_redo(), false, false, &redo_tip, RibbonAction::Redo);
                 });
                 group(ui, pal, "模型", |ui| {
-                    btn(ui, Icon::Demo, "热传导案例", true, false, false, "一键加载：带局部热源与对流散热的 3D 金属散热块", RibbonAction::Demo);
-                    btn(ui, Icon::Curve, "悬臂梁FRF", true, false, false, "一键加载：二阶 P2 悬臂钢梁频域谐响应扫频模板", RibbonAction::TemplateFrf);
-                    btn(ui, Icon::Demo, "微流道层流", true, false, false, "一键加载：3D 微流道 Poiseuille 层流模板", RibbonAction::TemplatePoiseuille);
-                    btn(ui, Icon::Demo, "散热器CHT", true, false, false, "一键加载：发热铝基板 + 冷却流道共轭传热模板", RibbonAction::TemplateCht);
+                    btn(ui, Icon::Library, "案例库", true, false, false, "浏览并一键加载 8 个内置经典多物理场案例（传热/焦耳热/模态/FRF/屈曲/拓扑优化/层流/CHT）", RibbonAction::OpenAppLibrary);
+                    btn(ui, Icon::Demo, "热传导案例", true, false, false, "快速加载：带局部热源与对流散热的 3D 金属散热块", RibbonAction::Demo);
                     btn(ui, Icon::Mesh, "生成网格", !solving, false, false, "按当前网格预设生成 3D 四面体网格并显示线框", RibbonAction::GenerateMesh);
                     btn(ui, Icon::Solve, "计算", !solving, true, false, "在后台运行内置 3D 有限元求解器（CSR + CG）", RibbonAction::Solve);
                     btn(ui, Icon::Stop, "停止", solving, false, false, "取消当前求解任务", RibbonAction::Cancel);
@@ -591,15 +589,19 @@ impl WorkbenchApp {
     fn handle_ribbon_action(&mut self, ctx: &egui::Context, action: RibbonAction) {
         match action {
             RibbonAction::New => self.action_new_project(),
+            RibbonAction::OpenWizard => {
+                self.wizard_step = 0;
+                self.show_wizard = true;
+            }
+            RibbonAction::OpenAppLibrary => {
+                self.show_library = true;
+            }
             RibbonAction::Open => self.action_open_project(),
             RibbonAction::Save => self.action_save_project(false),
             RibbonAction::SaveAs => self.action_save_project(true),
             RibbonAction::Undo => self.action_undo(),
             RibbonAction::Redo => self.action_redo(),
             RibbonAction::Demo => self.action_load_demo(),
-            RibbonAction::TemplateFrf => self.action_load_template(Project::demo_cantilever_frf(), "悬臂梁频域谐响应 (FRF)"),
-            RibbonAction::TemplatePoiseuille => self.action_load_template(Project::demo_poiseuille_channel(), "微流道层流 (Poiseuille)"),
-            RibbonAction::TemplateCht => self.action_load_template(Project::demo_heatsink_cht(), "散热基板共轭传热 (CHT)"),
             RibbonAction::ExportHtmlReport => self.action_export_html_report(),
             RibbonAction::ImportMesh => self.action_import_mesh(),
             RibbonAction::GenerateMesh => {

@@ -30,6 +30,7 @@ impl WorkbenchApp {
         self.active_solve_sweep_param = None;
         self.solving = false;
         self.solve_is_external = false;
+        self.frame_export = None;
         self.expanded = default_expanded();
         self.selection = Selection::Parameters;
         self.active_ribbon = RibbonTab::Home;
@@ -43,11 +44,6 @@ impl WorkbenchApp {
     pub fn action_new_project(&mut self) {
         self.load_project(Project::blank(), None);
         self.push_log(LogLevel::Success, "已新建空白工程（金属块稳态传热）");
-    }
-
-    pub(super) fn action_load_template(&mut self, project: Project, desc: &str) {
-        self.load_project(project, None);
-        self.push_log(LogLevel::Success, format!("已加载工程模板：{desc}"));
     }
 
     pub fn action_load_demo(&mut self) {
