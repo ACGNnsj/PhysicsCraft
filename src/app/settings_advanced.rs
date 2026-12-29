@@ -798,6 +798,21 @@ impl WorkbenchApp {
                         close_clicked = true;
                     }
                 });
+                if self.gmsh_bnds_need_review {
+                    let max_bnd = self.mesh.as_ref().map(|m| m.boundaries.len() as u32).unwrap_or(0);
+                    let bad = self.out_of_range_boundary_ids(max_bnd);
+                    if !bad.is_empty() {
+                        let ids = bad.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "边界条件编号 [{ids}] 超出当前 Gmsh 边界面组范围 (1..={max_bnd})，请先修正后再求解。"
+                            ))
+                            .size(11.5)
+                            .color(pal.error),
+                        );
+                    }
+                }
                 if !self.gmsh_log.is_empty() {
                     ui.add_space(6.0);
                     ui.label(RichText::new("Gmsh 输出").size(12.0).strong().color(pal.text));
@@ -876,7 +891,7 @@ impl WorkbenchApp {
                     self.gmsh_cancel = cancel.clone();
                     self.gmsh_rx = Some(rx);
                     self.gmsh_running = true;
-                    self.gmsh_launch_rev = self.scene_rev;
+                    self.gmsh_launch_rev = self.project_rev;
                     self.gmsh_launched_parametric = !self.gmsh_use_cad;
                     self.gmsh_log = vec!["正在后台运行 Gmsh 网格划分...".to_owned()];
                     std::thread::spawn(move || {

@@ -590,6 +590,23 @@ pub fn write_openfoam_case(
         turb.push_str("simulationType  laminar;\n");
     }
 
+    // Refuse to overwrite or mark an existing non-empty directory that is not already an OpenFOAM case
+    if case_dir.is_dir() {
+        let is_known_case = case_dir.join(OPENFOAM_CASE_MARKER).is_file()
+            || (case_dir.join("system").join("controlDict").is_file()
+                && case_dir.join("constant").join("polyMesh").is_dir());
+        let has_entries = std::fs::read_dir(case_dir)
+            .map_err(|e| format!("读取目标目录失败 ({}): {e}", case_dir.display()))?
+            .next()
+            .is_some();
+        if has_entries && !is_known_case {
+            return Err(format!(
+                "目标目录 {} 已存在且非空（并非 PhysicsCraft/OpenFOAM 案例目录）；为避免覆盖或误删无关文件，请指定空目录或新建子目录。",
+                case_dir.display()
+            ));
+        }
+    }
+
     // All validation passed; now safely clean old time directories (if already an OpenFOAM case) and write files
     clean_old_time_dirs(case_dir)?;
 
@@ -1102,13 +1119,25 @@ fn tet_volume(nodes: &[[f64; 3]], t: [u32; 4]) -> f64 {
 }
 
 /// Discover numeric time directories > 0 in an OpenFOAM case folder, sorted ascending.
+/// Returns `true` only if `path` looks like an actual OpenFOAM time-step output directory
+/// (contains at least one solver field file or `uniform/time`), preventing unrelated numeric
+/// folders (such as `2025/`) from ever being parsed or deleted.
+fn is_openfoam_time_dir(path: &Path) -> bool {
+    path.is_dir()
+        && (path.join("U").is_file()
+            || path.join("p").is_file()
+            || path.join("p_rgh").is_file()
+            || path.join("T").is_file()
+            || path.join("uniform").join("time").is_file())
+}
+
 pub fn find_openfoam_time_dirs(case_dir: &Path) -> Result<Vec<(f64, PathBuf)>, String> {
     let entries = std::fs::read_dir(case_dir)
         .map_err(|e| format!("读取 OpenFOAM 案例目录失败: {e}"))?;
     let mut times = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        if !is_openfoam_time_dir(&path) {
             continue;
         }
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
@@ -1531,6 +1560,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         // Seed a stale time directory > 0 to verify export cleans it
         std::fs::create_dir_all(tmp.join("400")).unwrap();
+        std::fs::write(tmp.join("400").join("U"), "dummy").unwrap();
         std::fs::write(tmp.join(OPENFOAM_CASE_MARKER), "ok").unwrap();
 
         // 1. k-omega SST steady LaminarFlow -> simpleFoam + outlet zeroGradient + nut calculated + pRefCell
@@ -1673,20 +1703,28 @@ mod tests {
         std::fs::create_dir_all(&unrelated).unwrap();
         std::fs::write(unrelated.join("keep.txt"), "important").unwrap();
 
-        // Not an OpenFOAM case -> clean_old_time_dirs must leave 2025/ untouched
+        // Not an OpenFOAM case -> clean_old_time_dirs & find_openfoam_time_dirs must ignore 2025/
         clean_old_time_dirs(&tmp).unwrap();
+        assert!(find_openfoam_time_dirs(&tmp).unwrap().is_empty());
         assert!(unrelated.join("keep.txt").is_file());
 
-        // Failed export (dt <= 0) must not create or delete anything in an existing case dir
+        // Exporting into a non-empty unrelated directory must be rejected without writing marker or deleting 2025/
         let mut p = Project::demo();
         p.physics.kind = PhysicsKind::LaminarFlow;
-        p.study.kind = StudyKind::Transient;
-        p.study.time_step = "-0.1".into();
+        p.study.kind = StudyKind::Stationary;
         p.mesh.preset = MeshPreset::Coarser;
         let params = p.param_map();
         let mesh = generate_mesh(&p, &params).unwrap();
+        assert!(write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).is_err());
+        assert!(!tmp.join(OPENFOAM_CASE_MARKER).exists());
+        assert!(unrelated.join("keep.txt").is_file());
+
+        // Failed export (dt <= 0) must not create or delete anything in an existing case dir
+        p.study.kind = StudyKind::Transient;
+        p.study.time_step = "-0.1".into();
         let existing_case = tmp.join("existing_case");
         std::fs::create_dir_all(existing_case.join("10")).unwrap();
+        std::fs::write(existing_case.join("10").join("U"), "dummy").unwrap();
         std::fs::write(existing_case.join(OPENFOAM_CASE_MARKER), "ok").unwrap();
         assert!(write_openfoam_case(&p, &params, &mesh, &existing_case, &OpenFoamOptions::default()).is_err());
         assert!(existing_case.join("10").is_dir(), "failed export must not delete old time dirs");
