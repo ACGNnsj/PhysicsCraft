@@ -1,0 +1,1370 @@
+use super::*;
+use crate::mesh::generate_mesh;
+use crate::model::{MeshPreset, Project};
+
+fn demo_case() -> (Project, HashMap<String, f64>, MeshData) {
+    let mut project = Project::demo();
+    project.mesh.preset = MeshPreset::Coarser;
+    let params = project.param_map();
+    let mesh = generate_mesh(&project, &params).unwrap();
+    (project, params, (*mesh).clone())
+}
+
+#[test]
+fn elmer_case_exports_sif_and_native_mesh() {
+    let (project, params, mesh) = demo_case();
+    let dir = std::env::temp_dir().join("physiccraft_elmer_export");
+    let _ = std::fs::remove_dir_all(&dir);
+    let sif = write_elmer_case(&project, &params, &mesh, &dir).unwrap();
+    assert!(sif.exists());
+    assert!(dir.join("ELMERSOLVER_STARTINFO").exists());
+    let deck = std::fs::read_to_string(&sif).unwrap();
+    assert!(deck.contains("Procedure = \"HeatSolve\" \"HeatSolver\""));
+    assert!(deck.contains("Equation = Heat"));
+    assert!(deck.contains("CHECK KEYWORDS Warn"));
+    assert!(deck.contains("Initial Condition = 1"));
+    assert!(deck.contains("Heat Conductivity = Real "));
+    assert!(deck.contains("Heat Source = Variable Coordinate"));
+    assert!(deck.contains("Real MATC \""));
+    assert!(deck.contains("tx(0)"));
+    assert!(deck.contains("tx(1)"));
+    assert!(deck.contains("Heat Transfer Coefficient = Real "));
+    assert!(deck.contains("External Temperature = Real "));
+    assert!(deck.contains("Boundary Condition"));
+    assert!(deck.contains("Target Boundaries(1)"));
+    assert!(deck.contains("ResultOutputSolver"));
+    assert!(deck.contains("Ascii Output = Logical True"));
+    assert!(!deck.contains(" REAL\n"));
+
+    let header = std::fs::read_to_string(dir.join("mesh").join("mesh.header")).unwrap();
+    let mut lines = header.lines();
+    let first = lines.next().unwrap().split_whitespace().collect::<Vec<_>>();
+    assert_eq!(first[0], mesh.nodes.len().to_string());
+    assert_eq!(first[1], mesh.tets.len().to_string());
+    assert_eq!(lines.next().unwrap().trim(), "2");
+    let elements = std::fs::read_to_string(dir.join("mesh").join("mesh.elements")).unwrap();
+    assert_eq!(elements.lines().count(), mesh.tets.len());
+    assert!(elements.lines().all(|l| l.split_whitespace().nth(2) == Some("504")));
+    let boundary = std::fs::read_to_string(dir.join("mesh").join("mesh.boundary")).unwrap();
+    assert_eq!(boundary.lines().count(), mesh.boundary_faces.len());
+    assert!(boundary.lines().all(|l| l.split_whitespace().nth(4) == Some("303")));
+    // Every boundary triangle carries at least one parent bulk element.
+    assert!(boundary.lines().all(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        f[2] != "0"
+    }));
+    assert!(std::fs::read_to_string(dir.join("mesh").join("mesh.names")).unwrap().contains('$'));
+}
+
+#[test]
+fn spatial_expr_translates_to_matc() {
+    let mut params = HashMap::new();
+    params.insert("Q0".into(), 4.0e7);
+    params.insert("Rq".into(), 0.016);
+    let ast = crate::expr::parse("Q0*exp(-(x^2+y^2)/(2*Rq^2))").unwrap();
+    assert!(uses_spatial_coords(&ast));
+    let matc = expr_to_matc(&ast, &params).unwrap();
+    assert!(matc.contains("tx(0)"));
+    assert!(matc.contains("tx(1)"));
+    assert!(matc.contains("exp("));
+    assert!(matc.contains("40000000"));
+    assert!(matc.contains("0.016"));
+
+    let ln_ast = crate::expr::parse("ln(x + 1)").unwrap();
+    assert_eq!(expr_to_matc(&ln_ast, &params).unwrap(), "log((tx(0) + 1))");
+
+    let log_ast = crate::expr::parse("log(x + 1)").unwrap();
+    assert_eq!(
+        expr_to_matc(&log_ast, &params).unwrap(),
+        "(log((tx(0) + 1)) / log(10))"
+    );
+
+    let log2_ast = crate::expr::parse("log2(x + 1)").unwrap();
+    assert_eq!(
+        expr_to_matc(&log2_ast, &params).unwrap(),
+        "(log((tx(0) + 1)) / log(2))"
+    );
+
+    let step_ast = crate::expr::parse("step(x)").unwrap();
+    assert_eq!(
+        expr_to_matc(&step_ast, &params).unwrap(),
+        "(if (tx(0) >= 0) 1; else 0;)"
+    );
+}
+
+#[test]
+fn unsupported_spatial_source_returns_error() {
+    let (mut project, params, mesh) = demo_case();
+    project.physics.heat.domain_sources[0].expression = "min(x, 1)".into();
+    let dir = std::env::temp_dir().join("physiccraft_elmer_unsupported_src");
+    let err = write_elmer_case(&project, &params, &mesh, &dir).unwrap_err();
+    assert!(err.contains("MATC"));
+}
+
+#[test]
+fn elmer_export_electrostatics_generates_statelec_sif() {
+    use crate::model::{DomainCondition, ElectroBc, ElectroBcKind};
+    let (mut project, params, mesh) = demo_case();
+    project.physics.kind = PhysicsKind::Electrostatics;
+    project.physics.electro.domain_sources = vec![DomainCondition {
+        domain: 0,
+        expression: "1e-6 * (1 + x)".into(),
+    }];
+    project.physics.electro.boundaries = vec![
+        ElectroBc {
+            id: 1,
+            boundary: 1,
+            kind: ElectroBcKind::Ground,
+            value: "0".into(),
+            selection: None,
+        },
+        ElectroBc {
+            id: 2,
+            boundary: 2,
+            kind: ElectroBcKind::Potential,
+            value: "12.5 + 2*y".into(),
+            selection: None,
+        },
+        ElectroBc {
+            id: 3,
+            boundary: 3,
+            kind: ElectroBcKind::SurfaceCharge,
+            value: "1e-9".into(),
+            selection: None,
+        },
+    ];
+    let dir = std::env::temp_dir().join("physiccraft_elmer_export_es");
+    let _ = std::fs::remove_dir_all(&dir);
+    let sif_path = write_elmer_case(&project, &params, &mesh, &dir).unwrap();
+    let deck = std::fs::read_to_string(&sif_path).unwrap();
+    assert!(deck.contains("Constants"));
+    assert!(deck.contains("Permittivity of Vacuum = Real 8.8541878128e-12"));
+    assert!(deck.contains("Relative Permittivity = Real "));
+    assert!(deck.contains("Procedure = \"StatElecSolve\" \"StatElecSolver\""));
+    assert!(deck.contains("Variable = Potential"));
+    assert!(deck.contains("Calculate Electric Field = Logical True"));
+    assert!(deck.contains("Charge Density = Variable Coordinate"));
+    let ic_start = deck.find("Initial Condition 1").expect("Initial Condition 1 missing");
+    let ic_end = deck[ic_start..].find("
+End
+").expect("IC End missing") + ic_start;
+    let ic_block = &deck[ic_start..ic_end];
+    assert!(
+        ic_block.contains("Potential = Real 0.0") && !ic_block.contains("Variable Coordinate"),
+        "body-wide Initial Condition must use Real 0.0 instead of spatial BC expression: {ic_block}"
+    );
+    assert!(deck.contains("Potential = Variable Coordinate"));
+    assert!(deck.contains("Surface Charge Density = Real 1.0000000000e-9"));
+    assert!(deck.contains("! Default zero charge"));
+}
+
+#[test]
+fn elmer_export_electric_currents_generates_statcurrent_sif() {
+    use crate::model::{CurrentBc, CurrentBcKind, DomainCondition};
+    let (mut project, params, mesh) = demo_case();
+    project.physics.kind = PhysicsKind::ElectricCurrents;
+    project.physics.current.boundaries = vec![
+        CurrentBc {
+            id: 1,
+            boundary: 1,
+            kind: CurrentBcKind::Ground,
+            value: "0".into(),
+            selection: None,
+        },
+        CurrentBc {
+            id: 2,
+            boundary: 2,
+            kind: CurrentBcKind::Potential,
+            value: "3.3".into(),
+            selection: None,
+        },
+        CurrentBc {
+            id: 3,
+            boundary: 3,
+            kind: CurrentBcKind::NormalCurrentDensity,
+            value: "1.5e4".into(),
+            selection: None,
+        },
+    ];
+    // Auto mode with PhysicsKind::ElectricCurrents resolves directly to StatCurrentSolve.
+    let deck = build_sif(&project, &params, &mesh).unwrap();
+    assert!(deck.contains("Procedure = \"StatCurrentSolve\" \"StatCurrentSolver\""));
+    assert!(deck.contains("Electric Conductivity = Real "));
+    assert!(deck.contains("Calculate Volume Current = Logical True"));
+    assert!(deck.contains("Calculate Joule Heating = Logical True"));
+    assert!(deck.contains("Potential = Real 3.300000000"));
+    assert!(deck.contains("Current Density = Real 15000.000000000"));
+    assert!(!deck.contains("Body Force 1"));
+
+    // Non-zero volumetric current source emits Body Force with Current Source.
+    project.physics.current.domain_sources = vec![DomainCondition {
+        domain: 0,
+        expression: "2500".into(),
+    }];
+    let deck_src = build_sif(&project, &params, &mesh).unwrap();
+    assert!(deck_src.contains("Body Force 1"));
+    assert!(deck_src.contains("Current Source = Real 2500.000000000"));
+
+    // Conflicting Dirichlet + NormalCurrentDensity on same boundary must be rejected.
+    project.physics.current.boundaries.push(CurrentBc {
+        id: 4,
+        boundary: 2,
+        kind: CurrentBcKind::NormalCurrentDensity,
+        value: "100".into(),
+        selection: None,
+    });
+    assert!(build_sif(&project, &params, &mesh).is_err());
+
+    // Blank configured volumetric current source must fail loudly.
+    project.physics.current.boundaries.pop();
+    project.physics.current.domain_sources = vec![DomainCondition {
+        domain: 0,
+        expression: "   ".into(),
+    }];
+    let blank_err = build_sif(&project, &params, &mesh).unwrap_err();
+    assert!(blank_err.contains("体电流源"), "unexpected err: {blank_err}");
+    project.physics.current.domain_sources.clear();
+
+    // Conflicting Dirichlet values on adjacent boundaries sharing an edge must be rejected.
+    project.physics.current.boundaries = vec![
+        CurrentBc {
+            id: 1,
+            boundary: 1,
+            kind: CurrentBcKind::Ground,
+            value: "0".into(),
+            selection: None,
+        },
+        CurrentBc {
+            id: 2,
+            boundary: 3,
+            kind: CurrentBcKind::Potential,
+            value: "5.0".into(),
+            selection: None,
+        },
+    ];
+    let conflict_err = build_sif(&project, &params, &mesh).unwrap_err();
+    assert!(conflict_err.contains("冲突"), "unexpected err: {conflict_err}");
+
+    // Electrical export with no Ground/Potential Dirichlet BC must be rejected.
+    project.physics.current.boundaries.clear();
+    assert!(build_sif(&project, &params, &mesh).is_err());
+
+    // Disconnected two-block model with only one block grounded must be rejected.
+    let mut p_disc = Project::demo();
+    p_disc.physics.kind = PhysicsKind::ElectricCurrents;
+    p_disc.mesh.preset = MeshPreset::Coarser;
+    p_disc.geometry = vec![
+        crate::model::GeometryFeature {
+            name: "块1".into(),
+            material: 0,
+            kind: crate::model::GeometryKind::Box {
+                width: "0.04".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.0".into(), "0.0".into(), "0.0".into()],
+        },
+        crate::model::GeometryFeature {
+            name: "块2".into(),
+            material: 0,
+            kind: crate::model::GeometryKind::Box {
+                width: "0.04".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.12".into(), "0.0".into(), "0.0".into()],
+        },
+    ];
+    p_disc.physics.current.domain_sources.clear();
+    let params_disc = p_disc.param_map();
+    let mesh_disc = generate_mesh(&p_disc, &params_disc).unwrap();
+    let b1 = mesh_disc
+        .boundaries
+        .iter()
+        .find(|b| b.domain == 0)
+        .unwrap()
+        .id;
+    p_disc.physics.current.boundaries = vec![CurrentBc {
+        id: 1,
+        boundary: b1,
+        kind: CurrentBcKind::Ground,
+        value: "0".into(),
+        selection: None,
+    }];
+    let float_err = build_sif(&p_disc, &params_disc, &mesh_disc).unwrap_err();
+    assert!(float_err.contains("连通域"), "unexpected err: {float_err}");
+}
+
+#[test]
+fn elmer_export_joule_heating_couples_solvers_and_merges_bcs() {
+    use crate::model::{CurrentBc, CurrentBcKind, HeatBc, HeatBcKind};
+    let (mut project, params, mesh) = demo_case();
+    // Boundary 1 carries BOTH electrical ground and thermal convection.
+    project.physics.current.boundaries = vec![
+        CurrentBc {
+            id: 1,
+            boundary: 1,
+            kind: CurrentBcKind::Ground,
+            value: "0".into(),
+            selection: None,
+        },
+        CurrentBc {
+            id: 2,
+            boundary: 2,
+            kind: CurrentBcKind::Potential,
+            value: "5.0".into(),
+            selection: None,
+        },
+    ];
+    project.physics.heat.boundaries = vec![HeatBc {
+        id: 1,
+        boundary: 1,
+        kind: HeatBcKind::Convection,
+        value: "0".into(),
+        h: "25".into(),
+        t_inf: "293.15".into(),
+        selection: None,
+    }];
+    let opts = ElmerExportOptions {
+        mode: ElmerPhysicsMode::JouleHeating,
+        time: ElmerTimeMode::SteadyState,
+    };
+    let deck = build_sif_with_options(&project, &params, &mesh, &opts).unwrap();
+    assert!(deck.contains("Active Solvers(2) = 1 2"));
+    assert!(deck.contains("Solver 1\n  Equation = Static Current"));
+    assert!(deck.contains("Solver 2\n  Equation = Heat"));
+    assert!(deck.contains("Solver 3\n  Exec Solver = After Saving"));
+    assert!(deck.contains("Joule Heat = Logical True"));
+    assert!(deck.contains("Electric Conductivity = Real "));
+    assert!(deck.contains("Heat Conductivity = Real "));
+    assert!(deck.contains("Potential = Real 5.000000000\n  Temperature = Real 293.150000000"));
+
+    // Verify boundary 1 merged both Potential = Real 0.0 and Heat Transfer Coefficient in one BC block.
+    let bc_pos = deck.find("Target Boundaries(1) = 1\n").expect("boundary 1 BC");
+    let bc_end = deck[bc_pos..].find("End\n").unwrap() + bc_pos;
+    let bc_block = &deck[bc_pos..bc_end];
+    assert!(bc_block.contains("Potential = Real 0.0"));
+    assert!(bc_block.contains("Heat Transfer Coefficient = Real 25.000000000"));
+    assert!(bc_block.contains("External Temperature = Real 293.150000000"));
+}
+
+#[test]
+fn elmer_export_transient_bdf_and_validation() {
+    let (mut project, params, mesh) = demo_case();
+    let transient_heat = ElmerExportOptions {
+        mode: ElmerPhysicsMode::HeatTransfer,
+        time: ElmerTimeMode::Transient {
+            timestep_size: 0.25,
+            timestep_intervals: 40,
+            output_interval: 2,
+            bdf_order: 2,
+        },
+    };
+    let deck = build_sif_with_options(&project, &params, &mesh, &transient_heat).unwrap();
+    assert!(deck.contains("Simulation Type = Transient"));
+    assert!(deck.contains("Timestepping Method = BDF"));
+    assert!(deck.contains("BDF Order = 2"));
+    assert!(deck.contains("Timestep Sizes(1) = 0.250000000"));
+    assert!(deck.contains("Timestep Intervals(1) = 40"));
+    assert!(deck.contains("Output Intervals(1) = 2"));
+    assert!(deck.contains("Steady State Max Iterations = 1"));
+
+    // Transient on pure Electrostatics must be rejected.
+    let transient_es = ElmerExportOptions {
+        mode: ElmerPhysicsMode::Electrostatics,
+        time: transient_heat.time,
+    };
+    assert!(build_sif_with_options(&project, &params, &mesh, &transient_es).is_err());
+
+    // Non-positive dt must be rejected.
+    let bad_dt = ElmerExportOptions {
+        mode: ElmerPhysicsMode::HeatTransfer,
+        time: ElmerTimeMode::Transient {
+            timestep_size: 0.0,
+            timestep_intervals: 10,
+            output_interval: 1,
+            bdf_order: 2,
+        },
+    };
+    assert!(build_sif_with_options(&project, &params, &mesh, &bad_dt).is_err());
+
+    // Non-positive sigma in JouleHeating must be rejected.
+    let mid = mesh.domains[0].material; project.materials[mid].sigma = "0".into();
+    let jh = ElmerExportOptions {
+        mode: ElmerPhysicsMode::JouleHeating,
+        time: ElmerTimeMode::SteadyState,
+    };
+    assert!(build_sif_with_options(&project, &params, &mesh, &jh).is_err());
+}
+
+#[test]
+fn elmer_export_electrostatics_and_joule_mortar_bc() {
+    use crate::mesh::generate_mesh;
+    use crate::model::{
+        ElectroBc, ElectroBcKind, GeometryFeature, GeometryFinalization, GeometryKind,
+        HeatBc, HeatBcKind,
+    };
+    let mut p = Project::demo();
+    p.geometry_finalization = GeometryFinalization::FormAssembly;
+    p.geometry = vec![
+        GeometryFeature {
+            name: "左块".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.05".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.0".into(), "0.0".into(), "0.0".into()],
+        },
+        GeometryFeature {
+            name: "右块".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.05".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.05".into(), "0.0".into(), "0.0".into()],
+        },
+    ];
+    p.physics.electro.boundaries = vec![
+        ElectroBc {
+            id: 1,
+            boundary: 1,
+            kind: ElectroBcKind::Ground,
+            value: "0".into(),
+            selection: None,
+        },
+        ElectroBc {
+            id: 2,
+            boundary: 8,
+            kind: ElectroBcKind::Potential,
+            value: "10".into(),
+            selection: None,
+        },
+    ];
+    p.physics.current.boundaries = vec![
+        crate::model::CurrentBc {
+            id: 1,
+            boundary: 1,
+            kind: CurrentBcKind::Ground,
+            value: "0".into(),
+            selection: None,
+        },
+        crate::model::CurrentBc {
+            id: 2,
+            boundary: 8,
+            kind: CurrentBcKind::Potential,
+            value: "10".into(),
+            selection: None,
+        },
+    ];
+    p.physics.heat.boundaries = vec![HeatBc {
+        id: 1,
+        boundary: 1,
+        kind: HeatBcKind::Temperature,
+        value: "300".into(),
+        h: "0".into(),
+        t_inf: "300".into(),
+        selection: None,
+    }];
+    p.mesh.preset = MeshPreset::Coarser;
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    assert_eq!(mesh.identity_pairs.len(), 1);
+    p.sync_identity_pairs(mesh.identity_pairs.clone());
+
+    let es_sif = build_sif_with_options(
+        &p,
+        &params,
+        mesh.as_ref(),
+        &ElmerExportOptions {
+            mode: ElmerPhysicsMode::Electrostatics,
+            time: ElmerTimeMode::SteadyState,
+        },
+    )
+    .unwrap();
+    assert_eq!(es_sif.matches("Apply Mortar BCs = Logical True").count(), 1);
+    assert!(es_sif.contains("Mortar BC = Integer "));
+
+    let jh_sif = build_sif_with_options(
+        &p,
+        &params,
+        mesh.as_ref(),
+        &ElmerExportOptions {
+            mode: ElmerPhysicsMode::JouleHeating,
+            time: ElmerTimeMode::SteadyState,
+        },
+    )
+    .unwrap();
+    // Both StatCurrentSolver (Solver 1) and HeatSolver (Solver 2) enable Mortar BCs.
+    assert_eq!(jh_sif.matches("Apply Mortar BCs = Logical True").count(), 2);
+    assert!(jh_sif.contains("Mortar BC = Integer "));
+
+    // Setting a thermal BC on only one field of a JouleHeating contact face must fail loudly.
+    let contact_bid = mesh.identity_pairs[0].source_boundaries[0];
+    p.physics.heat.boundaries.push(HeatBc {
+        id: 2,
+        boundary: contact_bid,
+        kind: HeatBcKind::Temperature,
+        value: "350".into(),
+        h: "0".into(),
+        t_inf: "300".into(),
+        selection: None,
+    });
+    assert!(build_sif_with_options(
+        &p,
+        &params,
+        mesh.as_ref(),
+        &ElmerExportOptions {
+            mode: ElmerPhysicsMode::JouleHeating,
+            time: ElmerTimeMode::SteadyState,
+        },
+    )
+    .is_err());
+}
+
+#[test]
+fn elmer_export_strict_validation_and_multi_bc_merging() {
+    use crate::model::{ElectroBc, ElectroBcKind, HeatBc, HeatBcKind};
+    let (mut project, params, mesh) = demo_case();
+
+    // 1. Multiple HeatFlux + Convection BCs on the same boundary must all be preserved.
+    project.physics.heat.boundaries = vec![
+        HeatBc {
+            id: 1,
+            boundary: 1,
+            kind: HeatBcKind::Temperature,
+            value: "320 + 10*x".into(),
+            h: "0".into(),
+            t_inf: "293.15".into(),
+            selection: None,
+        },
+        HeatBc {
+            id: 2,
+            boundary: 2,
+            kind: HeatBcKind::HeatFlux,
+            value: "100".into(),
+            h: "0".into(),
+            t_inf: "293.15".into(),
+            selection: None,
+        },
+        HeatBc {
+            id: 3,
+            boundary: 2,
+            kind: HeatBcKind::HeatFlux,
+            value: "50".into(),
+            h: "0".into(),
+            t_inf: "293.15".into(),
+            selection: None,
+        },
+        HeatBc {
+            id: 4,
+            boundary: 2,
+            kind: HeatBcKind::Convection,
+            value: "0".into(),
+            h: "20".into(),
+            t_inf: "300".into(),
+            selection: None,
+        },
+    ];
+    let deck = build_sif(&project, &params, &mesh).unwrap();
+    // Spatial initial temperature must be preserved via MATC, not substituted with 293.15.
+    assert!(deck.contains("Initial Condition 1\n  Temperature = Variable Coordinate"));
+    let bc2_pos = deck.find("Target Boundaries(1) = 2\n").unwrap();
+    let bc2_end = deck[bc2_pos..].find("End\n").unwrap() + bc2_pos;
+    let bc2 = &deck[bc2_pos..bc2_end];
+    assert!(bc2.contains("Heat Flux = Real 150.000000000"));
+    assert!(bc2.contains("Heat Transfer Coefficient = Real 20.000000000"));
+
+    // 2. Multiple SurfaceCharge BCs on one boundary accumulate in Electrostatics.
+    project.physics.kind = PhysicsKind::Electrostatics;
+    project.physics.electro.boundaries = vec![
+        ElectroBc { id: 1, boundary: 1, kind: ElectroBcKind::Ground, value: "0".into(), selection: None },
+        ElectroBc { id: 2, boundary: 2, kind: ElectroBcKind::SurfaceCharge, value: "1e-9".into(), selection: None },
+        ElectroBc { id: 3, boundary: 2, kind: ElectroBcKind::SurfaceCharge, value: "2e-9".into(), selection: None },
+    ];
+    let es_deck = build_sif(&project, &params, &mesh).unwrap();
+    assert!(es_deck.contains("Surface Charge Density = Real 3.0000000000e-9"));
+
+    // 3. Spatial material expression must be rejected instead of falling back to 1.0.
+    let mid = mesh.domains[0].material;
+    project.materials[mid].eps_r = "2 + x".into();
+    assert!(build_sif(&project, &params, &mesh).is_err());
+    project.materials[mid].eps_r = "1.0".into();
+
+    // 4. Undefined parameter in non-spatial BC must fail instead of falling back to default.
+    project.physics.electro.boundaries[1].value = "missing_param".into();
+    assert!(build_sif(&project, &params, &mesh).is_err());
+
+    // 5. Spatial remainder (%) must be rejected because MATC lacks a valid inline signed-rem expression.
+    let rem_ast = crate::expr::parse("(x - 1) % 2").unwrap();
+    assert!(expr_to_matc(&rem_ast, &params).is_err());
+
+    // 6. Negative convection coefficient must be rejected.
+    project.physics.kind = PhysicsKind::HeatTransfer;
+    project.physics.heat.boundaries = vec![HeatBc {
+        id: 1,
+        boundary: 1,
+        kind: HeatBcKind::Convection,
+        value: "0".into(),
+        h: "-10".into(),
+        t_inf: "300".into(),
+        selection: None,
+    }];
+    assert!(build_sif(&project, &params, &mesh).is_err());
+
+    // 7. Combining a spatial flux with an unevaluable scalar flux (1 / 0) must be rejected.
+    project.physics.heat.boundaries = vec![
+        HeatBc {
+            id: 1,
+            boundary: 1,
+            kind: HeatBcKind::HeatFlux,
+            value: "10*x".into(),
+            h: "0".into(),
+            t_inf: "300".into(),
+            selection: None,
+        },
+        HeatBc {
+            id: 2,
+            boundary: 1,
+            kind: HeatBcKind::HeatFlux,
+            value: "1 / 0".into(),
+            h: "0".into(),
+            t_inf: "300".into(),
+            selection: None,
+        },
+    ];
+    assert!(build_sif(&project, &params, &mesh).is_err());
+
+    // 8. Mixing Dirichlet Temperature + HeatFlux on the same boundary must be rejected.
+    project.physics.heat.boundaries = vec![
+        HeatBc {
+            id: 1,
+            boundary: 1,
+            kind: HeatBcKind::Temperature,
+            value: "300".into(),
+            h: "0".into(),
+            t_inf: "300".into(),
+            selection: None,
+        },
+        HeatBc {
+            id: 2,
+            boundary: 1,
+            kind: HeatBcKind::HeatFlux,
+            value: "50".into(),
+            h: "0".into(),
+            t_inf: "300".into(),
+            selection: None,
+        },
+    ];
+    assert!(build_sif(&project, &params, &mesh).is_err());
+
+    // 9. Spatial convection coefficient with built-in constant (pi) must succeed,
+    //    while one evaluating negative on the boundary must be rejected.
+    project.physics.heat.boundaries = vec![HeatBc {
+        id: 1,
+        boundary: 1,
+        kind: HeatBcKind::Convection,
+        value: "0".into(),
+        h: "10 + sin(pi*x)".into(),
+        t_inf: "300".into(),
+        selection: None,
+    }];
+    assert!(build_sif(&project, &params, &mesh).is_ok());
+
+    project.physics.heat.boundaries[0].h = "-10 + 0*x".into();
+    assert!(build_sif(&project, &params, &mesh).is_err());
+
+    // 10. Overflowing sum of finite boundary loads must be rejected.
+    project.physics.heat.boundaries = vec![
+        HeatBc {
+            id: 1,
+            boundary: 1,
+            kind: HeatBcKind::HeatFlux,
+            value: "1e308".into(),
+            h: "0".into(),
+            t_inf: "300".into(),
+            selection: None,
+        },
+        HeatBc {
+            id: 2,
+            boundary: 1,
+            kind: HeatBcKind::HeatFlux,
+            value: "1e308".into(),
+            h: "0".into(),
+            t_inf: "300".into(),
+            selection: None,
+        },
+    ];
+    assert!(build_sif(&project, &params, &mesh).is_err());
+}
+
+#[test]
+fn scalar_results_are_parsed() {
+    let dir = std::env::temp_dir().join("physiccraft_elmer_scalars");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("scalar_results");
+    std::fs::write(&p, "Temperature 301.25\nMaxTemperature 344.7\n").unwrap();
+    let parsed = parse_elmer_scalar_results(&p).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(
+        parsed[0],
+        ElmerScalar { name: "Temperature".into(), value: 301.25 }
+    );
+    assert!(std::fs::remove_file(&p).is_ok());
+    assert!(parse_elmer_scalar_results(&p).is_none());
+}
+
+#[test]
+fn residual_and_iteration_lines_are_parsed() {
+    assert_eq!(
+        parse_elmer_line("    10   1.23456E-04"),
+        Some(ElmerLine::Residual(10, 1.23456e-4))
+    );
+    assert_eq!(parse_elmer_line("MAIN: Steady state iteration: 3"), Some(ElmerLine::Iteration(3)));
+    assert_eq!(
+        parse_elmer_line("MAIN: Time:   1/20   1.0000000E-01"),
+        Some(ElmerLine::TimeStep("1/20   1.0000000E-01".into()))
+    );
+    assert!(matches!(parse_elmer_line("random text"), Some(ElmerLine::Other(_))));
+    assert_eq!(parse_elmer_line("   "), None);
+    assert_eq!(parse_elmer_line("1 2 3"), Some(ElmerLine::Other("1 2 3".into())));
+}
+
+#[test]
+fn ascii_vtu_scalar_is_read() {
+    let dir = std::env::temp_dir().join("physiccraft_vtu");
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("case_t0001.vtu");
+    std::fs::write(
+        &p,
+        r#"<VTKFile type="UnstructuredGrid">
+ <UnstructuredGrid>
+  <Piece NumberOfPoints="3">
+   <PointData Scalars="temperature">
+<DataArray Name="Temperature" type="Float64" format="ascii">300.0 310.5 320.25</DataArray>
+   </PointData>
+  </Piece>
+ </UnstructuredGrid>
+</VTKFile>"#,
+    )
+    .unwrap();
+    let v = read_vtu_scalar(&p, "temperature", 3).unwrap();
+    assert_eq!(v, vec![300.0, 310.5, 320.25]);
+    assert!(read_vtu_scalar(&p, "velocity", 3).is_err());
+    assert!(read_vtu_scalar(&p, "temperature", 2).is_err());
+}
+
+#[test]
+fn latest_vtu_is_found() {
+    let dir = std::env::temp_dir().join("physiccraft_vtu_pick");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for n in ["case_t0001.vtu", "case_t0010.vtu", "case.sif"] {
+        std::fs::write(dir.join(n), b"x").unwrap();
+    }
+    let found = find_latest_vtu(&dir, "case").unwrap();
+    assert!(found.to_string_lossy().ends_with("case_t0010.vtu"));
+    assert!(find_latest_vtu(&dir, "other").is_none());
+}
+
+fn require_elmer_solver() -> Option<String> {
+    match find_elmer_solver() {
+        Ok(s) => Some(s),
+        Err(e) => {
+            let required = std::env::var("REQUIRE_ELMER")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if required {
+                panic!("REQUIRE_ELMER is set but ElmerSolver was not found: {e}");
+            }
+            eprintln!("skip: {e} (set REQUIRE_ELMER=1 to fail instead of skipping)");
+            None
+        }
+    }
+}
+
+fn run_elmer_and_internal(project: &Project, tag: &str) -> Option<(f64, f64, f64, f64)> {
+    let solver = require_elmer_solver()?;
+    use crate::fem::solve_case;
+    use crate::geometry::resolve_features;
+    use crate::mesh::generate_mesh;
+    let params = project.param_map();
+    let features = resolve_features(project, &params).unwrap();
+    let mesh = generate_mesh(project, &params).unwrap();
+    let dir = std::env::temp_dir().join(format!("physiccraft_elmer_{tag}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_elmer_case(project, &params, mesh.as_ref(), &dir).unwrap();
+    let status = std::process::Command::new(&solver)
+        .arg("case.sif")
+        .current_dir(&dir)
+        .output()
+        .expect("run ElmerSolver");
+    assert!(
+        status.status.success(),
+        "ElmerSolver failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let vtu = find_latest_vtu(&dir, "case")
+        .or_else(|| find_latest_vtu(&dir.join("mesh"), "case"))
+        .expect("ResultOutputSolver wrote a VTU");
+    let elmer = read_vtu_scalar(&vtu, "temperature", mesh.nodes.len()).expect("read Temperature");
+    let internal = solve_case(
+        project,
+        &params,
+        mesh.as_ref(),
+        &features,
+        &std::sync::atomic::AtomicBool::new(false),
+        &mut |_, _, _| {},
+    )
+    .expect("internal solve");
+    let (min_e, max_e) = elmer
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
+    Some((min_e, max_e, internal.0.min, internal.0.max))
+}
+
+/// Run a constant-source case through ElmerSolver and assert tight (< 1e-3 K)
+/// agreement with the internal solver (exact quadrature match on linear tets).
+#[test]
+fn elmer_solver_matches_internal_constant_source() {
+    let mut project = Project::demo();
+    project.mesh.preset = MeshPreset::Coarser;
+    project.physics.heat.domain_sources[0].expression = "Q0 * 0.1".into();
+    let Some((min_e, max_e, min_i, max_i)) = run_elmer_and_internal(&project, "const") else {
+        return;
+    };
+    assert!(max_e > min_e + 0.5, "Elmer returned a flat field: {min_e}..{max_e}");
+    assert!(
+        (min_e - min_i).abs() < 1e-3 && (max_e - max_i).abs() < 1e-3,
+        "constant-source min/max differ: elmer {min_e}/{max_e} vs internal {min_i}/{max_i}"
+    );
+}
+
+/// Run the spatial Gaussian demo case through ElmerSolver. Because the
+/// internal solver integrates `Q(x,y,z)` at tet centroids while Elmer uses
+/// higher-order Gauss quadrature, a coarser mesh exhibits a small quadrature
+/// delta on the peak temperature.
+#[test]
+fn elmer_solver_matches_the_internal_solve() {
+    let mut project = Project::demo();
+    project.mesh.preset = MeshPreset::Coarser;
+    let Some((min_e, max_e, min_i, max_i)) = run_elmer_and_internal(&project, "demo") else {
+        return;
+    };
+    let delta_i = (max_i - min_i).max(1.0);
+    assert!(max_e > min_e + 0.5, "Elmer returned a flat field: {min_e}..{max_e}");
+    assert!(
+        (min_e - min_i).abs() < 1e-3 && (max_e - max_i).abs() / delta_i < 0.05,
+        "spatial demo min/max differ: elmer {min_e}/{max_e} vs internal {min_i}/{max_i}"
+    );
+}
+
+#[test]
+fn elmer_export_emits_mortar_bc_for_enabled_identity_pair() {
+    use crate::mesh::generate_mesh;
+    use crate::model::{
+        GeometryFeature, GeometryFinalization, GeometryKind, HeatBc, HeatBcKind,
+    };
+    let mut p = Project::demo();
+    p.geometry_finalization = GeometryFinalization::FormAssembly;
+    p.geometry = vec![
+        GeometryFeature {
+            name: "左块".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.05".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.0".into(), "0.0".into(), "0.0".into()],
+        },
+        GeometryFeature {
+            name: "右块".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.05".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.05".into(), "0.0".into(), "0.0".into()],
+        },
+    ];
+    p.physics.heat.boundaries = vec![
+        HeatBc {
+            id: 1,
+            selection: None,
+            boundary: 1,
+            kind: HeatBcKind::Temperature,
+            value: "300".into(),
+            h: "0".into(),
+            t_inf: "300".into(),
+        },
+        HeatBc {
+            id: 2,
+            selection: None,
+            boundary: 8,
+            kind: HeatBcKind::Temperature,
+            value: "400".into(),
+            h: "0".into(),
+            t_inf: "300".into(),
+        },
+    ];
+    p.mesh.preset = MeshPreset::Coarser;
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    assert_eq!(mesh.identity_pairs.len(), 1);
+    p.sync_identity_pairs(mesh.identity_pairs.clone());
+
+    let sif_on = build_sif(&p, &params, mesh.as_ref()).unwrap();
+    assert!(sif_on.contains("Apply Mortar BCs = Logical True"));
+    assert!(sif_on.contains(r#"Name = "ap1 destination""#));
+    assert!(sif_on.contains(r#"Name = "ap1 source""#));
+    assert!(sif_on.contains("Mortar BC = Integer "));
+
+    // Disabled pair must emit neither Apply Mortar BCs nor Mortar BC.
+    p.identity_pairs[0].enabled = false;
+    let sif_off = build_sif(&p, &params, mesh.as_ref()).unwrap();
+    assert!(!sif_off.contains("Apply Mortar BCs"));
+    assert!(!sif_off.contains("Mortar BC"));
+}
+
+#[test]
+fn elmer_export_preserves_multiple_contacts_on_shared_boundary() {
+    use crate::mesh::generate_mesh;
+    use crate::model::{
+        GeometryFeature, GeometryFinalization, GeometryKind, HeatBc, HeatBcKind,
+    };
+    let mut p = Project::demo();
+    p.geometry_finalization = GeometryFinalization::FormAssembly;
+    // Large block A (+X face = boundary 2) touched by two separated blocks B and C.
+    p.geometry = vec![
+        GeometryFeature {
+            name: "母块A".into(),
+            material: 0,
+            kind: GeometryKind::Box { width: "0.05".into(), depth: "0.12".into(), height: "0.04".into() },
+            position: ["0.0".into(), "0.0".into(), "0.0".into()],
+        },
+        GeometryFeature {
+            name: "子块B".into(),
+            material: 0,
+            kind: GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0.05".into(), "-0.04".into(), "0.0".into()],
+        },
+        GeometryFeature {
+            name: "子块C".into(),
+            material: 0,
+            kind: GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0.05".into(), "0.04".into(), "0.0".into()],
+        },
+    ];
+    p.physics.heat.boundaries = vec![
+        HeatBc {
+            id: 1,
+            boundary: 1,
+            selection: None,
+            kind: HeatBcKind::Temperature,
+            value: "300".into(),
+            h: "0".into(),
+            t_inf: "300".into(),
+        },
+    ];
+    p.mesh.preset = MeshPreset::Coarser;
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    assert_eq!(mesh.identity_pairs.len(), 2, "expected 2 pairs sharing A's +X boundary");
+    p.sync_identity_pairs(mesh.identity_pairs.clone());
+
+    let sif = build_sif(&p, &params, mesh.as_ref()).unwrap();
+    assert!(sif.contains("Apply Mortar BCs = Logical True"));
+    assert!(sif.contains(r#"Name = "ap1 destination""#));
+    assert!(sif.contains(r#"Name = "ap1 source""#));
+    assert!(sif.contains(r#"Name = "ap2 destination""#));
+    assert!(sif.contains(r#"Name = "ap2 source""#));
+    assert_eq!(sif.matches("Mortar BC = Integer ").count(), 2);
+}
+
+#[test]
+fn joule_heating_physics_auto_emits_coupled_elmer_solvers() {
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::JouleHeating;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.physics.current.boundaries = vec![
+        crate::model::CurrentBc {
+            id: 1,
+            boundary: 1,
+            selection: None,
+            kind: crate::model::CurrentBcKind::Ground,
+            value: "0".into(),
+        },
+        crate::model::CurrentBc {
+            id: 2,
+            boundary: 2,
+            selection: None,
+            kind: crate::model::CurrentBcKind::Potential,
+            value: "5".into(),
+        },
+    ];
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let sif = build_sif(&p, &params, mesh.as_ref()).unwrap();
+    assert!(sif.contains("StatCurrentSolve"), "missing StatCurrentSolve in JouleHeating SIF");
+    assert!(sif.contains("HeatSolve"), "missing HeatSolve in JouleHeating SIF");
+    assert!(sif.contains("Joule Heating = Logical True"), "missing Joule Heating flag in SIF");
+
+    // Transient export preserves project.study.initial_temp.
+    p.study.initial_temp = "315.5".into();
+    let trans_opts = ElmerExportOptions {
+        mode: ElmerPhysicsMode::Auto,
+        time: ElmerTimeMode::Transient {
+            timestep_size: 0.5,
+            timestep_intervals: 5,
+            output_interval: 1,
+            bdf_order: 1,
+        },
+    };
+    let trans_sif = build_sif_with_options(&p, &params, mesh.as_ref(), &trans_opts).unwrap();
+    assert!(trans_sif.contains("Temperature = Real 315.500000000"), "transient SIF must use study.initial_temp");
+
+    // Scalar variable named `x` must be evaluated as a scalar parameter, not MATC coordinate tx(0).
+    p.study.initial_temp = "x".into();
+    assert!(build_sif_with_options(&p, &params, mesh.as_ref(), &trans_opts).is_err());
+    let mut params_with_x = params.clone();
+    params_with_x.insert("x".into(), 315.0);
+    let trans_sif_x = build_sif_with_options(&p, &params_with_x, mesh.as_ref(), &trans_opts).unwrap();
+    assert!(trans_sif_x.contains("Temperature = Real 315.000000000"));
+    assert!(!trans_sif_x.contains("Temperature = Variable Coordinate"));
+
+    // Blank additional heat source in JouleHeating must be rejected like internal FEM.
+    p.physics.heat.domain_sources = vec![crate::model::DomainCondition {
+        domain: 0,
+        expression: "   ".into(),
+    }];
+    assert!(build_sif(&p, &params, mesh.as_ref()).is_err());
+}
+
+#[test]
+fn elmer_export_solid_mechanics_generates_stress_solve_sif() {
+    use crate::model::{
+        DomainCondition, GeometryFeature, GeometryFinalization, GeometryKind, SolidBc,
+        SolidBcKind,
+    };
+
+    let mk_bc = |id, boundary, kind, values: [&str; 3]| SolidBc {
+        id,
+        boundary,
+        selection: None,
+        kind,
+        values: [values[0].into(), values[1].into(), values[2].into()],
+        mask: [true; 3],
+    };
+
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::SolidMechanics;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry = vec![GeometryFeature {
+        name: "结构件".into(),
+        material: 6,
+        kind: GeometryKind::Box { width: "0.10".into(), depth: "0.04".into(), height: "0.04".into() },
+        position: ["0.05".into(), "0.0".into(), "0.0".into()],
+    }];
+    p.physics.solid.domain_sources = vec![DomainCondition {
+        domain: 0,
+        expression: "0, 0, -1000*(1 + z)".into(),
+    }];
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bid = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+    p.physics.solid.boundaries = vec![
+        mk_bc(1, bid("-X"), SolidBcKind::FixedConstraint, ["0", "0", "0"]),
+        mk_bc(2, bid("+X"), SolidBcKind::BoundaryLoad, ["0", "0", "-1e6"]),
+        mk_bc(3, bid("+X"), SolidBcKind::BoundaryLoad, ["0", "0", "-2e6"]),
+        mk_bc(4, bid("-Y"), SolidBcKind::Roller, ["0", "0", "0"]),
+    ];
+
+    let deck = build_sif(&p, &params, mesh.as_ref()).unwrap();
+    assert!(deck.contains("Procedure = \"StressSolve\" \"StressSolver\""));
+    assert!(deck.contains("Variable = -dofs 3 Displacement"));
+    assert!(deck.contains("Variable DOFs = 3"));
+    assert!(deck.contains("Calculate Stresses = Logical True"));
+    assert!(deck.contains("Youngs modulus = Real "));
+    assert!(deck.contains("Poisson ratio = Real "));
+    assert!(deck.contains("Stress Bodyforce 3 = Variable Coordinate"));
+    assert!(deck.contains("Displacement 1 = Real 0.0"));
+    assert!(deck.contains("Displacement 2 = Real 0.0"));
+    assert!(deck.contains("Force 3 = Real -3000000"));
+    assert_eq!(deck.matches("Force 3 =").count(), 1);
+
+    // Zero Poisson ratio (valid in (-0.99, 0.4999)) must succeed, while 0.5 must fail.
+    p.materials[6].poisson_ratio = "0.0".into();
+    assert!(build_sif(&p, &params, mesh.as_ref()).is_ok());
+    p.materials[6].poisson_ratio = "0.5".into();
+    assert!(build_sif(&p, &params, mesh.as_ref()).is_err());
+    p.materials[6].poisson_ratio = "0.30".into();
+
+    // Malformed body force must fail instead of silently zeroing.
+    p.physics.solid.domain_sources[0].expression = "0, bad_param".into();
+    assert!(build_sif(&p, &params, mesh.as_ref()).is_err());
+
+    // 3-component VTU displacement parsing.
+    let dir = std::env::temp_dir().join("physiccraft_vtu_vec3");
+    std::fs::create_dir_all(&dir).unwrap();
+    let vp = dir.join("solid_t0001.vtu");
+    std::fs::write(
+        &vp,
+        r#"<VTKFile type="UnstructuredGrid"><UnstructuredGrid><Piece NumberOfPoints="2"><PointData><DataArray Name="displacement" NumberOfComponents="3" type="Float64" format="ascii">1.0 2.0 3.0 4.0 5.0 6.0</DataArray></PointData></Piece></UnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+    let disp_vtu = read_vtu_vector3(&vp, "displacement", 2).unwrap();
+    assert_eq!(disp_vtu, vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+
+    // FormAssembly solid mechanics Mortar BC + explicit BC exclusion on contact face.
+    let mut pa = Project::demo();
+    pa.physics.kind = PhysicsKind::SolidMechanics;
+    pa.geometry_finalization = GeometryFinalization::FormAssembly;
+    pa.mesh.preset = MeshPreset::Coarser;
+    pa.geometry = vec![
+        GeometryFeature {
+            name: "左块".into(),
+            material: 6,
+            kind: GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0.025".into(), "0.0".into(), "0.0".into()],
+        },
+        GeometryFeature {
+            name: "右块".into(),
+            material: 6,
+            kind: GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0.075".into(), "0.0".into(), "0.0".into()],
+        },
+    ];
+    pa.physics.solid.domain_sources.clear();
+    let params_a = pa.param_map();
+    let mesh_a = generate_mesh(&pa, &params_a).unwrap();
+    pa.sync_identity_pairs(mesh_a.identity_pairs.clone());
+    let lx = mesh_a.boundaries.iter().find(|b| b.domain == 0 && b.name.contains("-X")).unwrap().id;
+    let rx = mesh_a.boundaries.iter().find(|b| b.domain == 1 && b.name.contains("+X")).unwrap().id;
+    pa.physics.solid.boundaries = vec![
+        mk_bc(1, lx, SolidBcKind::FixedConstraint, ["0", "0", "0"]),
+        mk_bc(2, rx, SolidBcKind::BoundaryLoad, ["1e7", "0", "0"]),
+    ];
+    let deck_a = build_sif(&pa, &params_a, mesh_a.as_ref()).unwrap();
+    assert!(deck_a.contains("Apply Mortar BCs = Logical True"));
+    assert!(deck_a.contains("Mortar BC = Integer "));
+}
+
+#[test]
+fn elmer_export_thermal_stress_electro_thermal_and_eigenfrequency() {
+    use crate::model::{CurrentBc, CurrentBcKind, HeatBc, HeatBcKind, SolidBc, SolidBcKind, StudyKind};
+
+    let mut p = Project::demo();
+    p.mesh.preset = MeshPreset::Coarser;
+    p.physics.kind = PhysicsKind::ThermalStress;
+    p.physics.solid.ref_temperature = "293.15".into();
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = mesh.boundaries.iter().find(|b| b.name.contains("-X")).unwrap().id;
+    let bx1 = mesh.boundaries.iter().find(|b| b.name.contains("+X")).unwrap().id;
+
+    p.physics.heat.boundaries = vec![HeatBc {
+        id: 1,
+        boundary: bx0,
+        kind: HeatBcKind::Temperature,
+        value: "350".into(),
+        h: "10".into(),
+        t_inf: "293.15".into(),
+        selection: None,
+    }];
+    p.physics.solid.boundaries = vec![SolidBc {
+        id: 1,
+        boundary: bx0,
+        kind: SolidBcKind::FixedConstraint,
+        values: ["0".into(), "0".into(), "0".into()],
+        mask: [true, true, true],
+        selection: None,
+    }];
+    let deck_ts = build_sif(&p, &params, mesh.as_ref()).unwrap();
+    assert!(deck_ts.contains("Active Solvers(2) = 1 2"));
+    assert!(deck_ts.contains("Procedure = \"HeatSolve\" \"HeatSolver\""));
+    assert!(deck_ts.contains("Procedure = \"StressSolve\" \"StressSolver\""));
+    assert!(deck_ts.contains("Heat Expansion Coefficient = Real "));
+    assert!(deck_ts.contains("Reference Temperature = Real 293.15"));
+    assert!(deck_ts.contains("Displacement 1 = Real 0.0"));
+    assert!(deck_ts.contains("Temperature = Real 350"));
+
+    // ElectroThermalStress (3-way coupling)
+    p.physics.kind = PhysicsKind::ElectroThermalStress;
+    p.physics.current.boundaries = vec![
+        CurrentBc { id: 1, boundary: bx0, kind: CurrentBcKind::Ground, value: "0".into(), selection: None },
+        CurrentBc { id: 2, boundary: bx1, kind: CurrentBcKind::Potential, value: "1.0".into(), selection: None },
+    ];
+    let deck_ets = build_sif(&p, &params, mesh.as_ref()).unwrap();
+    assert!(deck_ets.contains("Active Solvers(3) = 1 2 3"));
+    assert!(deck_ets.contains("Procedure = \"StatCurrentSolve\" \"StatCurrentSolver\""));
+    assert!(deck_ets.contains("Joule Heat = Logical True"));
+
+    // Eigenfrequency study
+    p.physics.kind = PhysicsKind::SolidMechanics;
+    p.study.kind = StudyKind::Eigenfrequency;
+    p.study.eigen_modes = 5;
+    p.study.eigen_shift_hz = "50.0".into();
+    let deck_eig = build_sif(&p, &params, mesh.as_ref()).unwrap();
+    assert!(deck_eig.contains("Eigen Analysis = Logical True"));
+    assert!(deck_eig.contains("Eigen System Values = Integer 5"));
+    assert!(deck_eig.contains("Eigen System Select = Smallest Magnitude"));
+    assert!(deck_eig.contains("Eigen System Shift = Real "));
+    assert!(!deck_eig.contains("Quasi Stationary = Logical True"));
+
+    // Invalid / negative eigen_shift_hz must fail instead of silently dropping shift
+    p.study.eigen_shift_hz = "-10.0".into();
+    assert!(build_sif(&p, &params, mesh.as_ref()).is_err());
+    p.study.eigen_shift_hz = "undefined_f0".into();
+    assert!(build_sif(&p, &params, mesh.as_ref()).is_err());
+    p.study.eigen_shift_hz = "0.0".into();
+    let deck_eig0 = build_sif(&p, &params, mesh.as_ref()).unwrap();
+    assert!(!deck_eig0.contains("Eigen System Shift ="));
+
+    // Coupled ThermalStress in Eigenfrequency resolves to structural-only modal export
+    // without requiring heat/current BCs.
+    p.physics.kind = PhysicsKind::ThermalStress;
+    p.physics.heat.boundaries.clear();
+    p.physics.current.boundaries.clear();
+    let deck_coupled_eig = build_sif(&p, &params, mesh.as_ref()).unwrap();
+    assert!(deck_coupled_eig.contains("Active Solvers(1) = 1"));
+    assert!(deck_coupled_eig.contains("Eigen Analysis = Logical True"));
+    assert!(!deck_coupled_eig.contains("HeatSolve"));
+
+    // Transient ThermalStress emits Quasi Stationary = Logical True on StressSolver
+    p.study.kind = StudyKind::Stationary;
+    p.physics.heat.boundaries = vec![HeatBc {
+        id: 1,
+        boundary: bx0,
+        kind: HeatBcKind::Temperature,
+        value: "350".into(),
+        h: "10".into(),
+        t_inf: "293.15".into(),
+        selection: None,
+    }];
+    let transient_opts = ElmerExportOptions {
+        mode: ElmerPhysicsMode::Auto,
+        time: ElmerTimeMode::Transient {
+            timestep_size: 1.0,
+            timestep_intervals: 5,
+            output_interval: 1,
+            bdf_order: 2,
+        },
+    };
+    let deck_tr = build_sif_with_options(&p, &params, mesh.as_ref(), &transient_opts).unwrap();
+    assert!(deck_tr.contains("Quasi Stationary = Logical True"));
+
+    // Spatial thermal expansion must use Variable Coordinate / MATC even if a global
+    // variable shares a coordinate name like `x`.
+    let mut params_with_x = params.clone();
+    params_with_x.insert("x".into(), 2.0);
+    p.materials[mesh.domains[0].material].thermal_expansion = "1e-5*(1 + x)".into();
+    let deck_spatial_cte = build_sif(&p, &params_with_x, mesh.as_ref()).unwrap();
+    assert!(deck_spatial_cte.contains("Heat Expansion Coefficient = Variable Coordinate"));
+}
+
+#[test]
+fn elmer_export_laminar_flow_conjugate_heat_and_frequency_domain() {
+    use crate::model::{FluidBc, FluidBcKind, HeatBc, HeatBcKind, SolidBc, SolidBcKind, StudyKind};
+
+    let mut p = Project::demo();
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = mesh.boundaries.iter().find(|b| b.name.contains("-X")).unwrap().id;
+    let bx1 = mesh.boundaries.iter().find(|b| b.name.contains("+X")).unwrap().id;
+
+    // 1. LaminarFlow SIF
+    p.physics.kind = PhysicsKind::LaminarFlow;
+    p.study.kind = StudyKind::Stationary;
+    p.physics.fluid.boundaries = vec![
+        FluidBc { id: 1, boundary: bx0, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.05".into(), "0".into(), "0".into()], pressure: "0".into() },
+        FluidBc { id: 2, boundary: bx1, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+    ];
+    let deck_flow = build_sif(&p, &params, mesh.as_ref()).unwrap();
+    assert!(deck_flow.contains("Procedure = \"FlowSolve\" \"FlowSolver\""));
+    assert!(deck_flow.contains("Viscosity = Real "));
+    assert!(deck_flow.contains("Velocity 1 = Real 0.05"));
+    assert!(deck_flow.contains("Pressure = Real 0"));
+    assert!(deck_flow.contains("Noslip wall BC = Logical True"));
+
+    // 2. ConjugateHeatTransfer SIF
+    p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
+    p.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bx0, selection: None, kind: HeatBcKind::Temperature, value: "350".into(), h: "10".into(), t_inf: "293.15".into() },
+    ];
+    let deck_cht = build_sif(&p, &params, mesh.as_ref()).unwrap();
+    assert!(deck_cht.contains("Active Solvers(2) = 1 2"));
+    assert!(deck_cht.contains("Procedure = \"FlowSolve\" \"FlowSolver\""));
+    assert!(deck_cht.contains("Procedure = \"HeatSolve\" \"HeatSolver\""));
+    assert!(deck_cht.contains("Convection = Computed"));
+
+    // 3. FrequencyDomain SIF (single-frequency supported; multi-frequency rejected; negative damping rejected)
+    p.physics.kind = PhysicsKind::SolidMechanics;
+    p.study.kind = StudyKind::FrequencyDomain;
+    p.study.freq_start_hz = "120".into();
+    p.study.freq_end_hz = "500".into();
+    p.study.freq_steps = 5;
+    p.study.damping_alpha = "0.5".into();
+    p.study.damping_beta = "1e-5".into();
+    p.physics.solid.boundaries = vec![
+        SolidBc { id: 1, boundary: bx0, selection: None, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
+        SolidBc { id: 2, boundary: bx1, selection: None, kind: SolidBcKind::BoundaryLoad, values: ["1e5".into(), "0".into(), "0".into()], mask: [true; 3] },
+    ];
+    assert!(build_sif(&p, &params, mesh.as_ref()).is_err(), "multi-point freq sweep should error on Elmer export");
+    p.study.freq_steps = 1;
+    let deck_freq = build_sif(&p, &params, mesh.as_ref()).unwrap();
+    assert!(deck_freq.contains("Harmonic Analysis = Logical True"));
+    assert!(deck_freq.contains("Frequency = Real 120"));
+    assert!(deck_freq.contains("Rayleigh Damping = Logical True"));
+    assert!(deck_freq.contains("Rayleigh Damping Alpha = Real 0.5"));
+    assert!(deck_freq.contains("Rayleigh Damping Beta = Real 1.0000000000e-5"));
+
+    p.study.damping_alpha = "-0.1".into();
+    assert!(build_sif(&p, &params, mesh.as_ref()).is_err(), "negative damping should error");
+    p.study.damping_alpha = "0.5".into();
+
+    // 4. QuadraticP2 solid export rejected
+    p.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+    assert!(build_sif(&p, &params, mesh.as_ref()).is_err(), "QuadraticP2 should error on Elmer export");
+}
+
+#[test]
+fn elmer_export_rejects_buckling_and_validates_j2_yield_stress() {
+    let mut p = Project::demo_cantilever_frf();
+    p.mesh.element_order = crate::model::ElementOrder::LinearP1;
+    p.physics.kind = PhysicsKind::SolidMechanics;
+    p.mesh.preset = crate::model::MeshPreset::Coarser;
+    let params = crate::model::evaluate_project_parameters(&p).0;
+    let mesh = crate::mesh::generate_mesh(&p, &params).unwrap();
+    let tmp = std::env::temp_dir().join("physiccraft_sif_buckling_j2_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 1. LinearBuckling must be rejected.
+    p.study.kind = crate::model::StudyKind::LinearBuckling;
+    let err_buck = write_elmer_case_with_options(&p, &params, &mesh, &tmp, &ElmerExportOptions::default()).unwrap_err();
+    assert!(err_buck.contains("线性屈曲"), "expected buckling rejection, got: {err_buck}");
+
+    let mat_idx = mesh.domains[0].material;
+
+    // 2. Positive yield_stress must be rejected on solid export.
+    p.study.kind = crate::model::StudyKind::Stationary;
+    p.materials[mat_idx].yield_stress = "250e6".into();
+    let err_pos = write_elmer_case_with_options(&p, &params, &mesh, &tmp, &ElmerExportOptions::default()).unwrap_err();
+    assert!(err_pos.contains("J2 弹塑性"), "expected J2 rejection, got: {err_pos}");
+
+    // 3. Negative yield_stress must be rejected as invalid.
+    p.materials[mat_idx].yield_stress = "-1".into();
+    let err_neg = write_elmer_case_with_options(&p, &params, &mesh, &tmp, &ElmerExportOptions::default()).unwrap_err();
+    assert!(err_neg.contains("非负"), "expected negative yield_stress rejection, got: {err_neg}");
+
+    // 4. Zero or blank yield_stress must succeed as linear elasticity.
+    p.materials[mat_idx].yield_stress = "0".into();
+    write_elmer_case_with_options(&p, &params, &mesh, &tmp, &ElmerExportOptions::default()).unwrap();
+    p.materials[mat_idx].yield_stress.clear();
+    write_elmer_case_with_options(&p, &params, &mesh, &tmp, &ElmerExportOptions::default()).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

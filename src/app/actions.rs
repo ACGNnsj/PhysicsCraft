@@ -1,0 +1,1086 @@
+//! Project, geometry, material, and physics user actions for WorkbenchApp.
+
+use super::*;
+
+impl WorkbenchApp {
+    pub fn load_project(&mut self, mut project: Project, path: Option<PathBuf>) {
+        self.cancel_background();
+        self.project_rev = self.project_rev.wrapping_add(1);
+        self.gmsh_bnds_need_review = false;
+        project.results.active_case = 0;
+        project.results.ensure_defaults();
+        self.project = project;
+        self.project_path = path;
+        self.mesh = None;
+            self.amr_mesh_override = None;
+        self.mesh_stale = false;
+        self.solution = None;
+        self.features.clear();
+        self.preview = None;
+        self.params.clear();
+        self.param_evals.clear();
+        self.geometry_error = None;
+        self.selected_boundary = None;
+        self.selected_domain = None;
+        self.live_convergence.clear();
+        self.sweep_plot.clear();
+        self.dataset_eval_cache = None;
+        self.derived_eval_cache = None;
+        self.plot_eval_error = None;
+        self.active_solve_sweep_param = None;
+        self.solving = false;
+        self.solve_is_external = false;
+        self.expanded = default_expanded();
+        self.selection = Selection::Parameters;
+        self.active_ribbon = RibbonTab::Home;
+        self.camera = OrbitCamera::default();
+        self.recompute_model(true);
+        self.fit_view();
+        self.invalidate_results();
+    }
+
+    pub fn action_new_project(&mut self) {
+        self.load_project(Project::blank(), None);
+        self.push_log(LogLevel::Success, "已新建空白工程（金属块稳态传热）");
+    }
+
+    pub(super) fn action_load_template(&mut self, project: Project, desc: &str) {
+        self.load_project(project, None);
+        self.push_log(LogLevel::Success, format!("已加载工程模板：{desc}"));
+    }
+
+    pub fn action_load_demo(&mut self) {
+        self.load_project(Project::demo(), None);
+        self.push_log(
+            LogLevel::Success,
+            "已加载演示案例：带局部热源与对流散热的 3D 金属散热块（铝，L×W×H = 120×80×20 mm）",
+        );
+    }
+
+    pub fn action_open_project(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("多物理场工程 (*.json)", &["json"])
+            .pick_file();
+        if let Some(path) = picked {
+            match std::fs::read_to_string(&path)
+                .map_err(|e| format!("无法读取文件: {e}"))
+                .and_then(|t| Project::from_json(&t))
+            {
+                Ok(p) => {
+                    self.load_project(p, Some(path.clone()));
+                    self.push_log(LogLevel::Success, format!("已打开工程: {}", path.display()));
+                }
+                Err(e) => self.push_log(LogLevel::Error, format!("打开工程失败: {e}")),
+            }
+        }
+    }
+
+    pub fn action_save_project(&mut self, save_as: bool) {
+        let path = if !save_as {
+            self.project_path.clone()
+        } else {
+            None
+        };
+        let path = match path {
+            Some(p) => p,
+            None => {
+                let default_name = format!("{}.json", sanitize_filename(&self.project.name));
+                match rfd::FileDialog::new()
+                    .add_filter("多物理场工程 (*.json)", &["json"])
+                    .set_file_name(default_name)
+                    .save_file()
+                {
+                    Some(p) => {
+                        let mut p = p;
+                        if p.extension().is_none() {
+                            p.set_extension("json");
+                        }
+                        p
+                    }
+                    None => return,
+                }
+            }
+        };
+        self.project.results.active_case = self
+            .solution
+            .as_ref()
+            .map(|s| s.active_case)
+            .unwrap_or(0);
+        match self.project.to_json() {
+            Ok(text) => match std::fs::write(&path, text) {
+                Ok(()) => {
+                    self.project_path = Some(path.clone());
+                    self.push_log(LogLevel::Success, format!("工程已保存: {}", path.display()));
+                }
+                Err(e) => self.push_log(LogLevel::Error, format!("保存工程失败: {e}")),
+            },
+            Err(e) => self.push_log(LogLevel::Error, e),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Geometry actions
+    // -----------------------------------------------------------------------
+
+    pub(super) fn next_feature_name(&self, base: &str) -> String {
+        let mut n = self.project.geometry.len() + 1;
+        loop {
+            let name = format!("{base} {n}");
+            if !self.project.geometry.iter().any(|g| g.name == name) {
+                return name;
+            }
+            n += 1;
+        }
+    }
+
+    pub(super) fn next_free_x(&self, half_width: f64) -> f64 {
+        let b = features_bbox(&self.features);
+        if b.is_empty() {
+            0.0
+        } else {
+            b.max.x + 0.01 + half_width
+        }
+    }
+
+    pub fn action_add_box(&mut self) {
+        let idx = self.project.geometry.len();
+        let half = 0.02;
+        let x = self.next_free_x(half);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y };
+        let z = if self.features.is_empty() { 0.02 } else { features_bbox(&self.features).center().z };
+        let mat = if self.project.materials.len() > 1 { 1 } else { 0 };
+        let feat = GeometryFeature {
+            name: self.next_feature_name("长方体"),
+            kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
+            material: mat,
+        };
+        self.project.geometry.push(feat);
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已添加参数化长方体（域 {}）", idx + 1));
+    }
+
+    pub fn action_add_cylinder(&mut self) {
+        let idx = self.project.geometry.len();
+        let half = 0.025;
+        let x = self.next_free_x(half);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y };
+        let z = if self.features.is_empty() { 0.03 } else { features_bbox(&self.features).center().z };
+        let mat = if self.project.materials.len() > 1 { 1 } else { 0 };
+        let feat = GeometryFeature {
+            name: self.next_feature_name("圆柱体"),
+            kind: GeometryKind::Cylinder { radius: "0.025".into(), height: "0.06".into() },
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
+            material: mat,
+        };
+        self.project.geometry.push(feat);
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已添加参数化圆柱体（域 {}）", idx + 1));
+    }
+
+    pub fn action_add_sphere(&mut self) {
+        let idx = self.project.geometry.len();
+        let half = 0.03;
+        let x = self.next_free_x(half);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y };
+        let z = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().z };
+        let mat = if self.project.materials.len() > 1 { 1 } else { 0 };
+        let feat = GeometryFeature {
+            name: self.next_feature_name("球体"),
+            kind: GeometryKind::Sphere { radius: "0.03".into() },
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
+            material: mat,
+        };
+        self.project.geometry.push(feat);
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已添加参数化球体（域 {}）", idx + 1));
+    }
+
+    pub fn action_add_cone(&mut self) {
+        let idx = self.project.geometry.len();
+        let x = self.next_free_x(0.03);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y };
+        let z = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().z };
+        self.project.geometry.push(GeometryFeature {
+            name: self.next_feature_name("圆台"),
+            kind: GeometryKind::Cone {
+                bottom_radius: "0.03".into(),
+                top_radius: "0.012".into(),
+                height: "0.06".into(),
+            },
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
+            material: 0,
+        });
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已添加参数化圆台/圆锥（域 {}）", idx + 1));
+    }
+
+    pub fn action_add_torus(&mut self) {
+        let idx = self.project.geometry.len();
+        let x = self.next_free_x(0.045);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y };
+        let z = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().z };
+        self.project.geometry.push(GeometryFeature {
+            name: self.next_feature_name("圆环"),
+            kind: GeometryKind::Torus {
+                major_radius: "0.035".into(),
+                minor_radius: "0.01".into(),
+            },
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
+            material: 0,
+        });
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已添加参数化圆环（域 {}）", idx + 1));
+    }
+
+    pub fn action_add_extrude2d(&mut self) {
+        let idx = self.project.geometry.len();
+        let x = self.next_free_x(0.0);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y - 0.03 };
+        let z = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().z };
+        self.project.geometry.push(GeometryFeature {
+            name: self.next_feature_name("2D 拉伸"),
+            kind: GeometryKind::Extrude2D {
+                polygon: "0,0; 0.06,0; 0.06,0.02; 0.02,0.02; 0.02,0.06; 0,0.06".into(),
+                height: "0.03".into(),
+            },
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
+            material: 0,
+        });
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已添加 L 形 2D 拉伸图元（域 {}）", idx + 1));
+    }
+
+    pub fn action_export_vtu_pvd(&mut self) {
+        let Some(sol) = self.solution.as_ref() else {
+            self.push_log(LogLevel::Warn, "请先完成求解后再导出 VTU/PVD 文件".to_owned());
+            return;
+        };
+        if sol.cases.len() <= 1 {
+            let Some(case) = self.active_case().cloned() else { return };
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("导出 ParaView VTU 文件")
+                .add_filter("VTK UnstructuredGrid", &["vtu"])
+                .set_file_name("solution.vtu")
+                .save_file()
+            else {
+                return;
+            };
+            match crate::vtu_export::export_case_vtu(&path, &case) {
+                Ok(()) => self.push_log(LogLevel::Success, format!("已导出 VTU 文件：{}", path.display())),
+                Err(e) => self.push_log(LogLevel::Error, format!("导出 VTU 失败：{e}")),
+            }
+        } else {
+            let cases = sol.cases.clone();
+            let Some(dir) = rfd::FileDialog::new()
+                .set_title("选择 ParaView PVD + VTU 序列输出目录")
+                .pick_folder()
+            else {
+                return;
+            };
+            match crate::vtu_export::export_solution_pvd(&dir, &self.project.name, &cases) {
+                Ok(pvd) => self.push_log(
+                    LogLevel::Success,
+                    format!("已导出 {} 个工况的 VTU 序列与索引：{}", cases.len(), pvd.display()),
+                ),
+                Err(e) => self.push_log(LogLevel::Error, format!("导出 PVD/VTU 失败：{e}")),
+            }
+        }
+    }
+
+    pub fn action_export_cutline_svg(&mut self, series: &[(String, Vec<[f64; 2]>)], xlabel: &str, ylabel: &str) {
+        if series.is_empty() || series.iter().all(|(_, pts)| pts.is_empty()) {
+            self.push_log(LogLevel::Warn, "当前无剖线数据可导出 SVG".to_owned());
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("导出 1D 曲线为 SVG 矢量图")
+            .add_filter("SVG 矢量图", &["svg"])
+            .set_file_name("cutline_plot.svg")
+            .save_file()
+        else {
+            return;
+        };
+        let (mut xmin, mut xmax) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (_, pts) in series {
+            for &[x, y] in pts {
+                if x.is_finite() && y.is_finite() {
+                    xmin = xmin.min(x);
+                    xmax = xmax.max(x);
+                    ymin = ymin.min(y);
+                    ymax = ymax.max(y);
+                }
+            }
+        }
+        let dx = (xmax - xmin).max(1e-12);
+        let dy = (ymax - ymin).max(1e-12);
+        let (w, h, ml, mr, mt, mb) = (720.0f64, 400.0f64, 68.0, 24.0, 30.0, 48.0);
+        let pw = w - ml - mr;
+        let ph = h - mt - mb;
+        let colors = ["#2563eb", "#dc2626", "#16a34a", "#d97706", "#7c3aed", "#0891b2"];
+        let mut svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="none" stroke="#cbd5e1"/>
+"##
+        );
+        for (si, (name, pts)) in series.iter().enumerate() {
+            let color = colors[si % colors.len()];
+            let mut poly = String::new();
+            for &[x, y] in pts {
+                let sx = ml + ((x - xmin) / dx) * pw;
+                let sy = mt + ph - ((y - ymin) / dy) * ph;
+                poly.push_str(&format!("{sx:.2},{sy:.2} "));
+            }
+            svg.push_str(&format!(
+                r##"<polyline fill="none" stroke="{color}" stroke-width="2" points="{poly}"/>
+"##
+            ));
+            let ly = mt + 16.0 + si as f64 * 16.0;
+            let safe_name = name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            svg.push_str(&format!(
+                r##"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{color}" stroke-width="2.5"/><text x="{:.1}" y="{:.1}" font-size="11" fill="#1e293b">{safe_name}</text>
+"##,
+                ml + 10.0, ly - 4.0, ml + 28.0, ly - 4.0, ml + 34.0, ly
+            ));
+        }
+        // Numeric axis ticks (min, mid, max) for both X and Y axes
+        for (ti, frac) in [0.0f64, 0.5, 1.0].iter().enumerate() {
+            let xv = xmin + frac * (xmax - xmin);
+            let sx = ml + frac * pw;
+            let anchor = match ti { 0 => "start", 2 => "end", _ => "middle" };
+            svg.push_str(&format!(
+                r##"<line x1="{sx:.1}" y1="{:.1}" x2="{sx:.1}" y2="{:.1}" stroke="#94a3b8"/>
+<text x="{sx:.1}" y="{:.1}" text-anchor="{anchor}" font-size="10" fill="#475569">{}</text>
+"##,
+                mt + ph, mt + ph + 4.0, mt + ph + 16.0, crate::results::fmt_smart(xv)
+            ));
+            let yv = ymin + frac * (ymax - ymin);
+            let sy = mt + ph - frac * ph;
+            svg.push_str(&format!(
+                r##"<line x1="{:.1}" y1="{sy:.1}" x2="{ml:.1}" y2="{sy:.1}" stroke="#94a3b8"/>
+<text x="{:.1}" y="{:.1}" text-anchor="end" font-size="10" fill="#475569">{}</text>
+"##,
+                ml - 4.0, ml - 7.0, sy + 3.5, crate::results::fmt_smart(yv)
+            ));
+        }
+        let safe_xl = xlabel.replace('&', "&amp;").replace('<', "&lt;");
+        let safe_yl = ylabel.replace('&', "&amp;").replace('<', "&lt;");
+        svg.push_str(&format!(
+            r##"<text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12" fill="#334155">{safe_xl}</text>
+<text x="14" y="{:.1}" transform="rotate(-90 14,{:.1})" text-anchor="middle" font-size="12" fill="#334155">{safe_yl}</text>
+</svg>
+"##,
+            ml + pw * 0.5, h - 8.0, mt + ph * 0.5, mt + ph * 0.5
+        ));
+        match std::fs::write(&path, svg) {
+            Ok(()) => self.push_log(LogLevel::Success, format!("已导出 SVG 矢量曲线图：{}", path.display())),
+            Err(e) => self.push_log(LogLevel::Error, format!("导出 SVG 失败：{e}")),
+        }
+    }
+
+    pub fn action_import_geometry(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("网格文件 (*.stl, *.obj)", &["stl", "obj"])
+            .pick_file();
+        let Some(path) = picked else { return };
+        match import_mesh_file(&path) {
+            Ok((source, triangles)) => {
+                let idx = self.project.geometry.len();
+                let mat = if self.project.materials.len() > 1 { 1 } else { 0 };
+                let feat = GeometryFeature {
+                    name: format!("导入: {source}"),
+                    kind: GeometryKind::Imported { source, triangles: triangles.clone() },
+                    position: ["0".into(), "0".into(), "0".into()],
+                    material: mat,
+                };
+                self.project.geometry.push(feat);
+                self.project.add_domain_defaults(idx);
+                self.selection = Selection::GeometryFeature(idx);
+                self.active_ribbon = RibbonTab::Geometry;
+                self.recompute_model(true);
+                self.fit_view();
+                self.push_log(
+                    LogLevel::Success,
+                    format!("已导入 {}（{} 个三角形）。体积网格采用体素化剖分，建议使用“较粗/标准”预设。", path.display(), triangles.len()),
+                );
+            }
+            Err(e) => self.push_log(LogLevel::Error, format!("导入网格失败: {e}")),
+        }
+    }
+
+    pub fn action_delete_feature(&mut self, idx: usize) {
+        if idx >= self.project.geometry.len() {
+            return;
+        }
+        let name = self.project.geometry[idx].name.clone();
+        self.project.remove_domain(idx);
+        self.project.geometry.remove(idx);
+        self.selected_boundary = None;
+        self.selected_domain = None;
+        self.selection = Selection::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已删除几何图元: {name}"));
+    }
+
+    pub fn action_assign_material(&mut self, mat_idx: usize) {
+        if self.project.materials.is_empty() {
+            return;
+        }
+        let mat_idx = mat_idx.min(self.project.materials.len() - 1);
+        let domain = match self.selection {
+            Selection::GeometryFeature(i) => i,
+            _ => self.selected_domain.unwrap_or(0),
+        };
+        let Some(feat) = self.project.geometry.get_mut(domain) else {
+            self.push_log(LogLevel::Warn, "没有可指派材料的几何域，请先添加几何图元");
+            return;
+        };
+        feat.material = mat_idx;
+        let mat_name = self.project.materials[mat_idx].name.clone();
+        self.recompute_model(false);
+        self.push_log(
+            LogLevel::Success,
+            format!("已为域 {} 指派材料: {mat_name}", domain + 1),
+        );
+    }
+
+    pub fn action_add_parameter(&mut self) {
+        let mut n = self.project.parameters.len() + 1;
+        let name = loop {
+            let candidate = format!("p{n}");
+            if !self.project.parameters.iter().any(|p| p.name == candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.project.parameters.push(Parameter {
+            name,
+            expression: "1".into(),
+            description: "新参数".into(),
+        });
+        self.selection = Selection::Parameters;
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(false);
+    }
+
+    pub fn action_add_function(&mut self) {
+        let mut n = self.project.functions.len() + 1;
+        let name = loop {
+            let candidate = format!("f{n}");
+            if !self
+                .project
+                .functions
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case(&candidate))
+            {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.project
+            .functions
+            .push(FunctionDef::new(&name, &["x"], "x", "新函数"));
+        self.selection = Selection::Functions;
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(false);
+    }
+
+    pub fn action_add_variable(&mut self) {
+        let mut n = self.project.variables.len() + 1;
+        let name = loop {
+            let candidate = format!("v{n}");
+            if !self
+                .project
+                .variables
+                .iter()
+                .any(|v| v.name.eq_ignore_ascii_case(&candidate))
+            {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.project
+            .variables
+            .push(VariableDef::new(&name, "1", "新变量"));
+        self.selection = Selection::Variables;
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(false);
+    }
+
+    pub fn action_add_csys(&mut self) {
+        let mut n = self.project.coord_systems.len() + 1;
+        let name = loop {
+            let candidate = format!("csys{n}");
+            if !self
+                .project
+                .coord_systems
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(&candidate))
+            {
+                break candidate;
+            }
+            n += 1;
+        };
+        self.project
+            .coord_systems
+            .push(CoordSystem::new(&name, "0", "0", "0", "0", "新坐标系"));
+        self.selection = Selection::CoordSystems;
+        self.active_ribbon = RibbonTab::Definitions;
+    }
+
+    /// Definitions › 测量: measure the current geometry preview (bounding box,
+    /// surface area, volume) and show the result window.
+    pub fn action_measure(&mut self) {
+        match &self.preview {
+            Some(p) => {
+                let m = measure_preview(p);
+                self.push_log(
+                    LogLevel::Info,
+                    format!(
+                        "测量: 包围盒 {:.4} × {:.4} × {:.4} m，表面积 {:.6e} m²，体积 {:.6e} m³（{} 个域，{} 个边界）",
+                        m.size.x, m.size.y, m.size.z, m.surface_area, m.volume, m.domains, m.boundaries
+                    ),
+                );
+                self.measure = Some(m);
+            }
+            None => {
+                self.measure = None;
+                self.push_log(LogLevel::Warn, "测量: 当前没有可测量的几何，请先在“几何”中添加图元。".to_owned());
+            }
+        }
+        self.show_measure = true;
+    }
+
+    /// Definitions › 查询: list each domain with its material, bounding box,
+    /// surface area and volume.
+    pub fn action_query(&mut self) {
+        match &self.preview {
+            Some(p) => {
+                let rows = measure_domains(p);
+                self.push_log(
+                    LogLevel::Info,
+                    format!("查询: 共 {} 个域", rows.len()),
+                );
+                for r in &rows {
+                    let name = self
+                        .features
+                        .iter()
+                        .find(|f| f.index == r.domain as usize)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_else(|| format!("域 {}", r.domain));
+                    self.push_log(
+                        LogLevel::Info,
+                        format!(
+                            "  域 {} ({}) · 表面积 {:.6e} m² · 体积 {:.6e} m³",
+                            r.domain, name, r.area, r.volume
+                        ),
+                    );
+                }
+                self.query_domains = rows;
+            }
+            None => {
+                self.query_domains.clear();
+                self.push_log(LogLevel::Warn, "查询: 当前没有几何域。".to_owned());
+            }
+        }
+        self.show_query = true;
+    }
+
+    /// Definitions › 阵列: duplicate the source feature (the selected geometry
+    /// feature, or the first one) into an nx × ny × nz array with the given
+    /// spacing. Each copy becomes its own geometry domain.
+    pub fn action_array(&mut self, nx: usize, ny: usize, nz: usize, dx: &str, dy: &str, dz: &str, rot_deg: f64) {
+        if self.project.geometry.is_empty() {
+            self.push_log(LogLevel::Warn, "阵列: 当前没有可复制的几何图元。".to_owned());
+            return;
+        }
+        let src = match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => i,
+            _ => 0,
+        };
+        let nx = nx.max(1);
+        let ny = ny.max(1);
+        let nz = nz.max(1);
+        let total = nx.saturating_mul(ny).saturating_mul(nz);
+        if total <= 1 {
+            self.push_log(LogLevel::Warn, "阵列: 数量至少有一个方向大于 1。".to_owned());
+            return;
+        }
+        if total > 13 {
+            self.push_log(LogLevel::Warn, format!("阵列: 共 {total} 个副本，超过上限 13；请减少数量。"));
+            return;
+        }
+        let base = self.project.geometry[src].clone();
+        let mut added = 0usize;
+        let deg = format!("{rot_deg}");
+        let cos_t = format!("cos(({deg})*pi/180)");
+        let sin_t = format!("sin(({deg})*pi/180)");
+        for k in 0..nx {
+            for j in 0..ny {
+                for l in 0..nz {
+                    if k == 0 && j == 0 && l == 0 {
+                        continue;
+                    }
+                    let mut copy = base.clone();
+                    copy.name = format!("{} ({},{},{})", base.name, k + 1, j + 1, l + 1);
+                    let mut px = base.position[0].clone();
+                    let mut py = base.position[1].clone();
+                    let mut pz = base.position[2].clone();
+                    if rot_deg == 0.0 {
+                        if k > 0 {
+                            px = format!("({px})+({dx})*{k}");
+                        }
+                        if j > 0 {
+                            py = format!("({py})+({dy})*{j}");
+                        }
+                    } else {
+                        if k > 0 {
+                            px = format!("({px})+({dx})*{k}*{cos_t}");
+                            py = format!("({py})+({dx})*{k}*{sin_t}");
+                        }
+                        if j > 0 {
+                            px = format!("({px})+(-({dy})*{j}*{sin_t})");
+                            py = format!("({py})+({dy})*{j}*{cos_t}");
+                        }
+                    }
+                    if l > 0 {
+                        pz = format!("({pz})+({dz})*{l}");
+                    }
+                    copy.position = [px, py, pz];
+                    let idx = self.project.geometry.len();
+                    self.project.geometry.push(copy);
+                    self.project.add_domain_defaults(idx);
+                    added += 1;
+                }
+            }
+        }
+        self.selection = Selection::Geometry;
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(
+            LogLevel::Success,
+            format!("阵列: 由“{}”生成了 {added} 个副本（共 {} 个域）", base.name, self.project.geometry.len()),
+        );
+    }
+
+    /// Definitions › 分割: split the selected box feature into nx × ny × nz
+    /// sub-boxes (replacing the original; each sub-box is its own domain).
+    pub fn action_split(&mut self, nx: usize, ny: usize, nz: usize) {
+        let src = match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => i,
+            _ => {
+                self.push_log(LogLevel::Warn, "分割: 请先在模型树或几何中选择一个长方体图元。".to_owned());
+                return;
+            }
+        };
+        let nx = nx.max(1);
+        let ny = ny.max(1);
+        let nz = nz.max(1);
+        let total = nx.saturating_mul(ny).saturating_mul(nz);
+        if total <= 1 {
+            self.push_log(LogLevel::Warn, "分割: 至少一个方向的分段数要大于 1。".to_owned());
+            return;
+        }
+        if total > 27 {
+            self.push_log(LogLevel::Warn, format!("分割: 共 {total} 个子块，超过上限 27；请减少分段数。"));
+            return;
+        }
+        let base = self.project.geometry[src].clone();
+        let GeometryKind::Box { width, depth, height } = base.kind.clone() else {
+            self.push_log(LogLevel::Warn, "分割: 目前只支持长方体（圆柱、球、导入网格暂不支持分割）。".to_owned());
+            return;
+        };
+        let name = base.name.clone();
+        let pos = base.position.clone();
+        let mat = base.material;
+        self.project.remove_domain(src);
+        self.project.geometry.remove(src);
+        let mut added = 0usize;
+        for k in 0..nx {
+            for j in 0..ny {
+                for l in 0..nz {
+                    let feat = GeometryFeature {
+                        name: format!("{name} ({},{},{})", k + 1, j + 1, l + 1),
+                        kind: GeometryKind::Box {
+                            width: format!("({width})/({nx})"),
+                            depth: format!("({depth})/({ny})"),
+                            height: format!("({height})/({nz})"),
+                        },
+                        position: [
+                            format!("({})+(({width})/({nx}))*({k} + 0.5 - ({nx})/2.0)", pos[0]),
+                            format!("({})+(({depth})/({ny}))*({j} + 0.5 - ({ny})/2.0)", pos[1]),
+                            format!("({})+(({height})/({nz}))*({l} + 0.5 - ({nz})/2.0)", pos[2]),
+                        ],
+                        material: mat,
+                    };
+                    let idx = self.project.geometry.len();
+                    self.project.geometry.push(feat);
+                    self.project.add_domain_defaults(idx);
+                    added += 1;
+                }
+            }
+        }
+        self.selection = Selection::Geometry;
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(
+            LogLevel::Success,
+            format!("分割: “{name}”已分成 {added} 个子块（共 {} 个域）", self.project.geometry.len()),
+        );
+    }
+
+    /// Definitions › 变换 › 镜像: add a mirrored copy of the selected feature
+    /// across the plane X = 0, Y = 0 or Z = 0.
+    pub fn action_mirror(&mut self, axis: usize) {
+        let src = match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => i,
+            _ => {
+                self.push_log(LogLevel::Warn, "镜像: 请先在模型树或几何中选择一个几何图元。".to_owned());
+                return;
+            }
+        };
+        let axis = axis.min(2);
+        let base = self.project.geometry[src].clone();
+        let label = ["X", "Y", "Z"][axis];
+        let is_symmetric_on_axis = matches!(
+            base.kind,
+            GeometryKind::Box { .. }
+                | GeometryKind::Cylinder { .. }
+                | GeometryKind::Sphere { .. }
+                | GeometryKind::Torus { .. }
+        ) || (matches!(base.kind, GeometryKind::Cone { .. }) && axis != 2);
+        let copy = if is_symmetric_on_axis {
+            let mut c = base.clone();
+            c.name = format!("{} (镜像 {label})", base.name);
+            c.position[axis] = format!("-({})", base.position[axis]);
+            c
+        } else {
+            let mirror_axis = match axis {
+                0 => crate::model::MirrorAxis::X,
+                1 => crate::model::MirrorAxis::Y,
+                _ => crate::model::MirrorAxis::Z,
+            };
+            GeometryFeature {
+                name: format!("{} (镜像 {label})", base.name),
+                position: ["0".to_owned(), "0".to_owned(), "0".to_owned()],
+                material: base.material,
+                kind: GeometryKind::Mirror {
+                    source: Box::new(base.clone()),
+                    axis: mirror_axis,
+                    offset: "0".to_owned(),
+                },
+            }
+        };
+        let idx = self.project.geometry.len();
+        self.project.geometry.push(copy);
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(
+            LogLevel::Success,
+            format!("镜像: 已添加“{}”关于 {label} = 0 平面的镜像副本（域 {}）", base.name, idx + 1),
+        );
+    }
+
+    /// Definitions › 变换 › 缩放: add a copy of the selected feature scaled by
+    /// the given factor about the origin (position, size and radius scale).
+    pub fn action_scale(&mut self, factor: &str) {
+        let src = match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => i,
+            _ => {
+                self.push_log(LogLevel::Warn, "缩放: 请先在模型树或几何中选择一个几何图元。".to_owned());
+                return;
+            }
+        };
+        let f = factor.trim();
+        if f.is_empty() {
+            self.push_log(LogLevel::Warn, "缩放: 缩放因子不能为空。".to_owned());
+            return;
+        }
+        match crate::expr::eval(f, &self.params) {
+            Ok(v) if v > 0.0 => {}
+            Ok(_) => {
+                self.push_log(LogLevel::Warn, "缩放: 缩放因子必须为正数。".to_owned());
+                return;
+            }
+            Err(e) => {
+                self.push_log(LogLevel::Warn, format!("缩放: 缩放因子表达式错误: {e}"));
+                return;
+            }
+        }
+        fn scale_feature_rec(feat: &mut GeometryFeature, f: &str) -> bool {
+            let ok = match &mut feat.kind {
+                GeometryKind::Box { width, depth, height } => {
+                    *width = format!("({width})*({f})");
+                    *depth = format!("({depth})*({f})");
+                    *height = format!("({height})*({f})");
+                    true
+                }
+                GeometryKind::Cylinder { radius, height } => {
+                    *radius = format!("({radius})*({f})");
+                    *height = format!("({height})*({f})");
+                    true
+                }
+                GeometryKind::Sphere { radius } => {
+                    *radius = format!("({radius})*({f})");
+                    true
+                }
+                GeometryKind::Cone { bottom_radius, top_radius, height } => {
+                    *bottom_radius = format!("({bottom_radius})*({f})");
+                    *top_radius = format!("({top_radius})*({f})");
+                    *height = format!("({height})*({f})");
+                    true
+                }
+                GeometryKind::Torus { major_radius, minor_radius } => {
+                    *major_radius = format!("({major_radius})*({f})");
+                    *minor_radius = format!("({minor_radius})*({f})");
+                    true
+                }
+                GeometryKind::Mirror { source, offset, .. } => {
+                    *offset = format!("({offset})*({f})");
+                    scale_feature_rec(source, f)
+                }
+                GeometryKind::Extrude2D { .. } | GeometryKind::Imported { .. } | GeometryKind::Boolean { .. } => false,
+            };
+            if ok {
+                for p in &mut feat.position {
+                    *p = format!("({p})*({f})");
+                }
+            }
+            ok
+        }
+        let base = self.project.geometry[src].clone();
+        let mut copy = base.clone();
+        copy.name = format!("{} (缩放 {f})", base.name);
+        if !scale_feature_rec(&mut copy, f) {
+            self.push_log(LogLevel::Warn, "缩放: 目前支持长方体、圆柱体、球体、圆台、圆环及其镜像（2D拉伸、导入网格与布尔体暂不支持直接缩放）。".to_owned());
+            return;
+        }
+        let idx = self.project.geometry.len();
+        self.project.geometry.push(copy);
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Definitions;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(
+            LogLevel::Success,
+            format!("缩放: 已添加“{}”按因子 {f} 缩放并关于原点缩放的副本（域 {}）", base.name, idx + 1),
+        );
+    }
+
+    /// Definitions › 更多 › 删除图元: delete the selected geometry feature.
+    pub fn action_delete_selected_feature(&mut self) {
+        match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => self.action_delete_feature(i),
+            _ => self.push_log(LogLevel::Warn, "删除图元: 请先在模型树或几何中选择一个几何图元。".to_owned()),
+        }
+    }
+
+    pub fn action_set_physics(&mut self, kind: PhysicsKind) {
+        if self.project.physics.kind != kind {
+            self.project.physics.kind = kind;
+            if !PlotQuantity::available_for(kind).contains(&self.project.results.plot_quantity) {
+                self.project.results.plot_quantity = PlotQuantity::Primary;
+            }
+            self.solution = None;
+            self.live_convergence.clear();
+            self.invalidate_results();
+            self.push_log(
+                LogLevel::Success,
+                format!("已切换物理场接口: {}（物理场与材料表达式已联动）", kind.label()),
+            );
+        }
+        self.selection = Selection::Physics;
+        self.active_ribbon = RibbonTab::Physics;
+    }
+
+    pub fn action_toggle_theme(&mut self, ctx: &egui::Context) {
+        self.theme_mode = self.theme_mode.toggled();
+        self.pal = apply_theme(ctx, self.theme_mode);
+        self.invalidate_results();
+    }
+
+    pub fn action_reset_layout(&mut self) {
+        self.dock = build_dock();
+        self.ribbon_minimized = false;
+    }
+
+
+    pub(super) fn action_set_finalization(&mut self, mode: crate::model::GeometryFinalization) {
+        if self.project.geometry_finalization != mode {
+            self.project_rev = self.project_rev.wrapping_add(1);
+            self.project.geometry_finalization = mode;
+            if mode == crate::model::GeometryFinalization::FormUnion {
+                self.project.identity_pairs.clear();
+            } else {
+                self.project.identity_pairs_initialized = true;
+            }
+            if self.mesh.is_some() {
+                self.mesh_stale = true;
+            }
+            self.invalidate_results();
+            self.push_log(
+                LogLevel::Info,
+                format!("几何完成方式已切换为“{}”：{}。请重新生成网格以生效。", mode.label(), mode.short_desc()),
+            );
+        }
+    }
+
+    pub(super) fn action_apply_boolean(&mut self) {
+        let n = self.project.geometry.len();
+        let a = self.boolean_a;
+        let b = self.boolean_b;
+        if a >= n || b >= n || a == b {
+            self.push_log(LogLevel::Warn, "布尔运算: 请选择两个不同的几何对象。".to_owned());
+            return;
+        }
+        let op = self.boolean_op;
+        let fa = self.project.geometry[a].clone();
+        let fb = self.project.geometry[b].clone();
+        let diff_mat = fa.material != fb.material;
+        let composite = GeometryFeature {
+            name: format!("{} {} {}", fa.name, op.symbol(), fb.name),
+            material: fa.material,
+            kind: GeometryKind::Boolean {
+                op,
+                a: Box::new(fa),
+                b: Box::new(fb),
+            },
+            position: ["0".to_owned(), "0".to_owned(), "0".to_owned()],
+        };
+        if let Err(err) = crate::geometry::validate_feature(&composite, &self.params, self.project.materials.len()) {
+            self.push_log(LogLevel::Error, format!("布尔{}失败: {err}", op.label()));
+            return;
+        }
+        if !self.boolean_keep_inputs {
+            let hi = a.max(b);
+            let lo = a.min(b);
+            self.project.geometry.remove(hi);
+            self.project.remove_domain(hi);
+            self.project.geometry.remove(lo);
+            self.project.remove_domain(lo);
+            self.selected_boundary = None;
+        }
+        let idx = self.project.geometry.len();
+        let name = composite.name.clone();
+        self.project.geometry.push(composite);
+        self.project.add_domain_defaults(idx);
+        self.selected_domain = Some(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        if diff_mat && op == crate::model::BooleanOp::Union {
+            self.push_log(
+                LogLevel::Warn,
+                format!("布尔{}: 两个对象材料不同，已采用对象 A 的材料；如需保留不同材料域请改用“形成联合体”。", op.label()),
+            );
+        }
+        self.push_log(LogLevel::Info, format!("布尔{}: 已生成复合几何体“{name}”。", op.label()));
+    }
+
+    pub(super) fn action_apply_combine(&mut self) {
+        let n = self.project.geometry.len();
+        let mut indices: Vec<usize> = self
+            .combine_selected
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &sel)| (sel && i < n).then_some(i))
+            .collect();
+        if indices.len() < 2 {
+            self.push_log(LogLevel::Warn, "组合: 请至少勾选 2 个几何对象。".to_owned());
+            return;
+        }
+        let first_mat = self.project.geometry[indices[0]].material;
+        let diff_mat = indices.iter().any(|&i| self.project.geometry[i].material != first_mat);
+        let count = indices.len();
+        // Build a balanced binary union tree so nesting depth stays O(log N) for JSON roundtrip.
+        let mut level: Vec<GeometryFeature> = indices
+            .iter()
+            .map(|&i| self.project.geometry[i].clone())
+            .collect();
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut iter = level.into_iter();
+            while let Some(lhs) = iter.next() {
+                if let Some(rhs) = iter.next() {
+                    next.push(GeometryFeature {
+                        name: format!("{} ∪ {}", lhs.name, rhs.name),
+                        material: first_mat,
+                        kind: GeometryKind::Boolean {
+                            op: crate::model::BooleanOp::Union,
+                            a: Box::new(lhs),
+                            b: Box::new(rhs),
+                        },
+                        position: ["0".to_owned(), "0".to_owned(), "0".to_owned()],
+                    });
+                } else {
+                    next.push(lhs);
+                }
+            }
+            level = next;
+        }
+        let mut acc = level.into_iter().next().unwrap();
+        acc.name = format!("组合 ({count} 个对象)");
+        if let Err(err) = crate::geometry::validate_feature(&acc, &self.params, self.project.materials.len()) {
+            self.push_log(LogLevel::Error, format!("组合失败: {err}"));
+            return;
+        }
+        if !self.combine_keep_inputs {
+            indices.sort_unstable();
+            for idx in indices.into_iter().rev() {
+                self.project.geometry.remove(idx);
+                self.project.remove_domain(idx);
+            }
+            self.selected_boundary = None;
+        }
+        let new_idx = self.project.geometry.len();
+        let name = acc.name.clone();
+        self.project.geometry.push(acc);
+        self.project.add_domain_defaults(new_idx);
+        self.selected_domain = Some(new_idx);
+        self.selection = Selection::GeometryFeature(new_idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        if diff_mat {
+            self.push_log(
+                LogLevel::Warn,
+                "组合: 选中对象材料不一致，已统一采用首个对象的材料；如需保留多材料域请改用“形成联合体”。".to_owned(),
+            );
+        }
+        self.push_log(LogLevel::Info, format!("组合: 已将 {count} 个对象合并为“{name}”。"));
+    }
+}

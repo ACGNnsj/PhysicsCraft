@@ -1,0 +1,994 @@
+//! Elmer FEM integration: write an ElmerSolver case directory (native Elmer
+//! mesh + `case.sif` + `ELMERSOLVER_STARTINFO`), run `ElmerSolver` in the
+//! background with live residual streaming and cancellation, and read back the
+//! ASCII `.vtu` nodal scalar field into `CaseSolution`.
+//!
+//! The layout follows what a working Elmer install expects:
+//! * a native Elmer mesh inside `mesh/` (`mesh.header` / `mesh.nodes` /
+//!   `mesh.elements` / `mesh.boundary` / `mesh.names`) rather than a Gmsh file,
+//!   so ElmerGrid is not needed; bulk tets carry the domain as body id and type
+//!   504, boundary triangles type 303 with parent bulk elements computed via an
+//!   O(N) face map;
+//! * `case.sif` with the standard `HeatSolve`/`HeatSolver` steady-state setup,
+//!   MATC spatial heat sources (`Variable Coordinate`), native Robin convection
+//!   (`Heat Transfer Coefficient` + `External Temperature`), and
+//!   `ResultOutputSolver` configured for ASCII VTU;
+//! * `ELMERSOLVER_STARTINFO` pointing to `case.sif`.
+//!
+//! Reference for the on-disk formats and the SIF keyword set: the ElmerSolver
+//! Manual and ElmerGrid Manual.
+
+use crate::expr::{BinOp, Expr};
+use crate::external::{
+    spawn_piped_command, spawn_stderr_forwarder, wait_child_cancellable, ChildOutcome,
+};
+use crate::fem::{CaseSolution, ConvergencePoint, FieldResult, SolveStats, SolverMsg};
+use crate::geometry::ResolvedFeature;
+use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, MeshData, UniformGrid3D};
+use crate::model::{CurrentBcKind, ElectroBcKind, FluidBcKind, HeatBcKind, PhysicsKind, Project, SolidBcKind};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// One parsed line of Elmer's `scalar_results` summary: `<name> <value>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElmerScalar {
+    pub name: String,
+    pub value: f64,
+}
+
+/// The pinned ElmerSolver command, resolved through `ELMER_HOME`, PATH and the
+/// usual install folders. Returns the program and a human-readable reason when
+/// nothing was found.
+pub fn find_elmer_solver() -> Result<String, String> {
+    if let Ok(home) = std::env::var("ELMER_HOME") {
+        let p = Path::new(&home).join(if cfg!(windows) { "bin\\ElmerSolver.exe" } else { "bin/ElmerSolver" });
+        if p.is_file() {
+            return Ok(p.to_string_lossy().into_owned());
+        }
+    }
+    // The solver may be installed beside the app or anywhere on PATH; both the
+    // Chocolatey shim folder and the usual Elmer install folders are checked.
+    let exe = if cfg!(windows) { "ElmerSolver.exe" } else { "ElmerSolver" };
+    let roots = [
+        std::env::var("ELMER_HOME").unwrap_or_default(),
+        std::env::var("ProgramData").unwrap_or_default(),
+        std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()),
+        std::env::var("ProgramFiles(x86)").unwrap_or_default(),
+        std::env::var("LOCALAPPDATA").unwrap_or_default(),
+    ];
+    for root in roots {
+        if root.is_empty() {
+            continue;
+        }
+        let root = Path::new(&root);
+        let candidates = [
+            root.join(exe),
+            root.join("bin").join(exe),
+            root.join("chocolatey").join("bin").join(exe),
+            root.join("Elmer").join("bin").join(exe),
+            root.join("Elmer").join("bin").join("ElmerSolver.exe"),
+        ];
+        for cand in candidates {
+            if cand.is_file() {
+                return Ok(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if let Some(path) = which(exe) {
+        return Ok(path);
+    }
+    Err("未找到 ElmerSolver：请安装 Elmer 并设置 ELMER_HOME，或把它加入 PATH".to_owned())
+}
+
+fn which(program: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join(program);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+/// Vacuum permittivity ε₀ [F/m], written to Elmer's `Constants` section.
+const EPS0_ELMER: f64 = 8.8541878128e-12;
+
+/// Physics mode for Elmer SIF export and execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ElmerPhysicsMode {
+    /// Follow the project's active `PhysicsKind` (`HeatTransfer` → `HeatSolve`,
+    /// `Electrostatics` → `StatElecSolve`, `ElectricCurrents` → `StatCurrentSolve`).
+    #[default]
+    Auto,
+    /// Steady or transient solid heat transfer (`HeatSolve` / `HeatSolver`).
+    HeatTransfer,
+    /// Dielectric electrostatics (`StatElecSolve` / `StatElecSolver`).
+    Electrostatics,
+    /// Steady conduction currents (`StatCurrentSolve` / `StatCurrentSolver`).
+    ElectricCurrents,
+    /// Coupled Joule heating (`StatCurrentSolve` + `HeatSolve`, `Joule Heat = Logical True`).
+    JouleHeating,
+    /// Linear elastic solid mechanics (`StressSolve` / `StressSolver`).
+    SolidMechanics,
+    /// Coupled thermal stress (`HeatSolve` + `StressSolve`).
+    ThermalStress,
+    /// Coupled electro-thermal stress (`StatCurrentSolve` + `HeatSolve` + `StressSolve`).
+    ElectroThermalStress,
+    /// Incompressible steady laminar flow (`FlowSolve` / `FlowSolver`).
+    LaminarFlow,
+    /// Coupled laminar flow + heat transfer (`FlowSolve` + `HeatSolve` with `Convection = Computed`).
+    ConjugateHeatTransfer,
+}
+
+impl ElmerPhysicsMode {
+    pub const ALL: [ElmerPhysicsMode; 10] = [
+        ElmerPhysicsMode::Auto,
+        ElmerPhysicsMode::HeatTransfer,
+        ElmerPhysicsMode::Electrostatics,
+        ElmerPhysicsMode::ElectricCurrents,
+        ElmerPhysicsMode::JouleHeating,
+        ElmerPhysicsMode::SolidMechanics,
+        ElmerPhysicsMode::ThermalStress,
+        ElmerPhysicsMode::ElectroThermalStress,
+        ElmerPhysicsMode::LaminarFlow,
+        ElmerPhysicsMode::ConjugateHeatTransfer,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ElmerPhysicsMode::Auto => "自动（跟随当前物理场）",
+            ElmerPhysicsMode::HeatTransfer => "固体传热 (HeatSolve)",
+            ElmerPhysicsMode::Electrostatics => "静电场 (StatElecSolve)",
+            ElmerPhysicsMode::ElectricCurrents => "静电流场 (StatCurrentSolve)",
+            ElmerPhysicsMode::JouleHeating => "焦耳热耦合 (StatCurrent + HeatSolve)",
+            ElmerPhysicsMode::SolidMechanics => "固体力学 (StressSolve)",
+            ElmerPhysicsMode::ThermalStress => "热应力耦合 (HeatSolve + StressSolve)",
+            ElmerPhysicsMode::ElectroThermalStress => "电热力耦合 (StatCurrent + Heat + Stress)",
+            ElmerPhysicsMode::LaminarFlow => "层流 (FlowSolve)",
+            ElmerPhysicsMode::ConjugateHeatTransfer => "共轭传热 (FlowSolve + HeatSolve)",
+        }
+    }
+
+    pub fn resolve(self, project_kind: PhysicsKind) -> ResolvedElmerPhysics {
+        match self {
+            ElmerPhysicsMode::Auto => match project_kind {
+                PhysicsKind::HeatTransfer => ResolvedElmerPhysics::HeatTransfer,
+                PhysicsKind::Electrostatics => ResolvedElmerPhysics::Electrostatics,
+                PhysicsKind::ElectricCurrents => ResolvedElmerPhysics::ElectricCurrents,
+                PhysicsKind::JouleHeating => ResolvedElmerPhysics::JouleHeating,
+                PhysicsKind::SolidMechanics => ResolvedElmerPhysics::SolidMechanics,
+                PhysicsKind::ThermalStress => ResolvedElmerPhysics::ThermalStress,
+                PhysicsKind::ElectroThermalStress => ResolvedElmerPhysics::ElectroThermalStress,
+                PhysicsKind::LaminarFlow => ResolvedElmerPhysics::LaminarFlow,
+                PhysicsKind::ConjugateHeatTransfer => ResolvedElmerPhysics::ConjugateHeatTransfer,
+            },
+            ElmerPhysicsMode::HeatTransfer => ResolvedElmerPhysics::HeatTransfer,
+            ElmerPhysicsMode::Electrostatics => ResolvedElmerPhysics::Electrostatics,
+            ElmerPhysicsMode::ElectricCurrents => ResolvedElmerPhysics::ElectricCurrents,
+            ElmerPhysicsMode::JouleHeating => ResolvedElmerPhysics::JouleHeating,
+            ElmerPhysicsMode::SolidMechanics => ResolvedElmerPhysics::SolidMechanics,
+            ElmerPhysicsMode::ThermalStress => ResolvedElmerPhysics::ThermalStress,
+            ElmerPhysicsMode::ElectroThermalStress => ResolvedElmerPhysics::ElectroThermalStress,
+            ElmerPhysicsMode::LaminarFlow => ResolvedElmerPhysics::LaminarFlow,
+            ElmerPhysicsMode::ConjugateHeatTransfer => ResolvedElmerPhysics::ConjugateHeatTransfer,
+        }
+    }
+}
+
+/// Concrete Elmer physics configuration resolved from [`ElmerPhysicsMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedElmerPhysics {
+    HeatTransfer,
+    Electrostatics,
+    ElectricCurrents,
+    JouleHeating,
+    SolidMechanics,
+    ThermalStress,
+    ElectroThermalStress,
+    LaminarFlow,
+    ConjugateHeatTransfer,
+}
+
+impl ResolvedElmerPhysics {
+    pub fn uses_heat(self) -> bool {
+        matches!(
+            self,
+            Self::HeatTransfer
+                | Self::JouleHeating
+                | Self::ThermalStress
+                | Self::ElectroThermalStress
+                | Self::ConjugateHeatTransfer
+        )
+    }
+
+    pub fn uses_fluid(self) -> bool {
+        matches!(self, Self::LaminarFlow | Self::ConjugateHeatTransfer)
+    }
+
+    pub fn uses_electro(self) -> bool {
+        matches!(
+            self,
+            Self::Electrostatics | Self::ElectricCurrents | Self::JouleHeating | Self::ElectroThermalStress
+        )
+    }
+
+    pub fn uses_current(self) -> bool {
+        matches!(
+            self,
+            Self::ElectricCurrents | Self::JouleHeating | Self::ElectroThermalStress
+        )
+    }
+
+    pub fn uses_solid(self) -> bool {
+        matches!(
+            self,
+            Self::SolidMechanics | Self::ThermalStress | Self::ElectroThermalStress
+        )
+    }
+
+    pub fn supports_transient(self) -> bool {
+        self.uses_heat()
+    }
+
+    /// Primary VTU nodal scalar field name to read back into the 3D viewport.
+    pub fn vtu_field_name(self) -> &'static str {
+        match self {
+            Self::HeatTransfer | Self::JouleHeating | Self::ConjugateHeatTransfer => "temperature",
+            Self::Electrostatics | Self::ElectricCurrents => "potential",
+            Self::SolidMechanics | Self::ThermalStress | Self::ElectroThermalStress => "displacement",
+            Self::LaminarFlow => "velocity",
+        }
+    }
+
+    /// Matching [`PhysicsKind`] metadata (unit / symbol) for displaying the VTU scalar.
+    pub fn display_physics(self) -> PhysicsKind {
+        match self {
+            Self::HeatTransfer | Self::JouleHeating => PhysicsKind::HeatTransfer,
+            Self::Electrostatics => PhysicsKind::Electrostatics,
+            Self::ElectricCurrents => PhysicsKind::ElectricCurrents,
+            Self::SolidMechanics => PhysicsKind::SolidMechanics,
+            Self::ThermalStress => PhysicsKind::ThermalStress,
+            Self::ElectroThermalStress => PhysicsKind::ElectroThermalStress,
+            Self::LaminarFlow => PhysicsKind::LaminarFlow,
+            Self::ConjugateHeatTransfer => PhysicsKind::ConjugateHeatTransfer,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::HeatTransfer => "固体传热",
+            Self::Electrostatics => "静电场",
+            Self::ElectricCurrents => "静电流场",
+            Self::JouleHeating => "焦耳热耦合",
+            Self::SolidMechanics => "固体力学",
+            Self::ThermalStress => "热应力耦合",
+            Self::ElectroThermalStress => "电热力耦合",
+            Self::LaminarFlow => "层流",
+            Self::ConjugateHeatTransfer => "共轭传热",
+        }
+    }
+}
+
+/// Time-stepping mode for Elmer SIF export.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ElmerTimeMode {
+    #[default]
+    SteadyState,
+    Transient {
+        timestep_size: f64,
+        timestep_intervals: u32,
+        output_interval: u32,
+        bdf_order: u32,
+    },
+}
+
+/// Complete options for Elmer SIF export and execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ElmerExportOptions {
+    pub mode: ElmerPhysicsMode,
+    pub time: ElmerTimeMode,
+}
+
+impl ElmerExportOptions {
+    pub fn validate(&self, project_kind: PhysicsKind) -> Result<ResolvedElmerPhysics, String> {
+        let resolved = self.mode.resolve(project_kind);
+        if let ElmerTimeMode::Transient {
+            timestep_size,
+            timestep_intervals,
+            output_interval,
+            bdf_order,
+        } = self.time
+        {
+            if !resolved.supports_transient() {
+                return Err(format!(
+                    "瞬态时间步仅支持固体传热或焦耳热耦合模式（{}为稳态方程）",
+                    resolved.short_label()
+                ));
+            }
+            if !timestep_size.is_finite() || timestep_size <= 0.0 {
+                return Err("瞬态时间步长 Δt 必须为大于 0 的有限数值".to_owned());
+            }
+            if timestep_intervals == 0 {
+                return Err("瞬态总步数必须至少为 1".to_owned());
+            }
+            if output_interval == 0 {
+                return Err("瞬态输出间隔必须至少为 1".to_owned());
+            }
+            if !(1..=5).contains(&bdf_order) {
+                return Err("BDF 阶数必须在 1 到 5 之间".to_owned());
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// Resolve effective Elmer physics for a given study kind.
+    /// Structural eigenfrequency studies on coupled physics (ThermalStress / ElectroThermalStress)
+    /// assemble only the elastic stiffness and mass matrices, matching the internal modal solver.
+    pub fn resolve_for_study(
+        &self,
+        project_kind: PhysicsKind,
+        study_kind: crate::model::StudyKind,
+    ) -> Result<ResolvedElmerPhysics, String> {
+        if study_kind == crate::model::StudyKind::LinearBuckling {
+            return Err("Elmer SIF 导出暂不支持线性屈曲特征值研究，请使用内置求解器".to_owned());
+        }
+        if study_kind == crate::model::StudyKind::TopologyOptimization {
+            return Err("Elmer SIF 导出暂不支持 SIMP 拓扑优化研究，请使用内置求解器".to_owned());
+        }
+        if matches!(
+            study_kind,
+            crate::model::StudyKind::Eigenfrequency | crate::model::StudyKind::FrequencyDomain
+        ) {
+            let kind_name = if study_kind == crate::model::StudyKind::Eigenfrequency {
+                "特征频率模态分析"
+            } else {
+                "频域谐响应分析"
+            };
+            let raw = self.mode.resolve(project_kind);
+            if !raw.uses_solid() {
+                return Err(format!(
+                    "{kind_name}仅支持包含固体力学的物理场（当前为{}）",
+                    raw.short_label()
+                ));
+            }
+            if matches!(self.time, ElmerTimeMode::Transient { .. }) {
+                return Err(format!("{kind_name}不支持瞬态时间步，请切换为稳态模式导出"));
+            }
+            return Ok(ResolvedElmerPhysics::SolidMechanics);
+        }
+        self.validate(project_kind)
+    }
+}
+
+/// Format a mesh coordinate: enough precision to round-trip without exponent noise.
+fn fmt(v: f64) -> String {
+    format!("{v:.9}")
+}
+
+/// Format a physical scalar for SIF keywords, switching to scientific notation
+/// for very small or very large magnitudes (e.g. `sigma = 1e-12` or `eps0`) so
+/// values never underflow to `0.000000000`.
+fn fmt_sif(v: f64) -> String {
+    if v == 0.0 {
+        "0.0".to_owned()
+    } else if v.abs() >= 1e-4 && v.abs() < 1e9 {
+        format!("{v:.9}")
+    } else {
+        format!("{v:.10e}")
+    }
+}
+
+/// Write `case.sif`, `ELMERSOLVER_STARTINFO`, and the native Elmer mesh into
+/// `dir` using default options (auto-detecting the active physics, steady state).
+pub fn write_elmer_case(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    dir: &Path,
+) -> Result<PathBuf, String> {
+    write_elmer_case_with_options(project, params, mesh, dir, &ElmerExportOptions::default())
+}
+
+/// Write `case.sif`, `ELMERSOLVER_STARTINFO`, and the native Elmer mesh into
+/// `dir` with explicit multiphysics and time-stepping options; returns the path
+/// to `case.sif`.
+pub fn write_elmer_case_with_options(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    dir: &Path,
+    options: &ElmerExportOptions,
+) -> Result<PathBuf, String> {
+    let resolved = options.resolve_for_study(project.physics.kind, project.study.kind)?;
+    if mesh.nodes.is_empty() || mesh.tets.is_empty() {
+        return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
+    }
+    for dom in &mesh.domains {
+        if let Some(mat) = project.materials.get(dom.material) {
+            let has_ak = project.physics.kind.uses_heat()
+                && !mat.k_temp_coeff.trim().is_empty()
+                && crate::expr::eval(&mat.k_temp_coeff, params).map(|v| v.abs() > 0.0).unwrap_or(true);
+            let has_as = matches!(
+                project.physics.kind,
+                PhysicsKind::JouleHeating | PhysicsKind::ElectroThermalStress
+            ) && !mat.sigma_temp_coeff.trim().is_empty()
+                && crate::expr::eval(&mat.sigma_temp_coeff, params).map(|v| v.abs() > 0.0).unwrap_or(true);
+            let has_bmu = project.physics.kind == PhysicsKind::ConjugateHeatTransfer
+                && !mat.mu_temp_coeff.trim().is_empty()
+                && crate::expr::eval(&mat.mu_temp_coeff, params).map(|v| v.abs() > 0.0).unwrap_or(true);
+            if has_ak || has_as || has_bmu {
+                return Err(format!(
+                    "Elmer SIF 导出暂不支持材料 '{}' 的温度相关非线性物性（α_k/α_σ/β_μ），请改用内置求解器或清空温度系数",
+                    mat.name
+                ));
+            }
+            if resolved.uses_solid() && !mat.yield_stress.trim().is_empty() {
+                let sy = crate::expr::eval(&mat.yield_stress, params).map_err(|e| {
+                    format!("材料 '{}' 的屈服应力 σ_y '{}' 求值失败: {e}", mat.name, mat.yield_stress)
+                })?;
+                if !sy.is_finite() || sy < 0.0 {
+                    return Err(format!(
+                        "材料 '{}' 的屈服应力 σ_y 必须为非负有限数值（当前 {sy}）",
+                        mat.name
+                    ));
+                }
+                if sy > 0.0 {
+                    return Err(format!(
+                        "Elmer SIF 导出暂不支持材料 '{}' 的 J2 弹塑性屈服模型（σ_y = {sy} Pa），请改用内置求解器或清空屈服应力",
+                        mat.name
+                    ));
+                }
+            }
+        }
+    }
+    for pair in project.active_identity_pairs(&mesh.identity_pairs) {
+        if project.physics.kind.uses_heat() && !pair.thermal_conductance.trim().is_empty() {
+            return Err(format!(
+                "Elmer SIF 导出暂不支持一致对 '{}' 的有限热接触导率 hc（当前仅导出理想连续 Mortar BC），请改用内置求解器",
+                pair.name
+            ));
+        }
+        if project.physics.kind.is_structural() && !pair.contact_stiffness.trim().is_empty() {
+            return Err(format!(
+                "Elmer SIF 导出暂不支持一致对 '{}' 的法向罚接触刚度 kn（当前仅导出绑定连续 Mortar BC），请改用内置求解器",
+                pair.name
+            ));
+        }
+    }
+    let mortar_plan = plan_elmer_mortar(project, mesh, resolved)?;
+    let sif = build_sif_with_plan(project, params, mesh, &mortar_plan, options, resolved)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("无法创建导出目录: {e}"))?;
+    write_elmer_mesh(mesh, &mortar_plan, dir)?;
+    let sif_path = dir.join("case.sif");
+    std::fs::write(&sif_path, sif).map_err(|e| format!("写入 case.sif 失败: {e}"))?;
+    std::fs::write(dir.join("ELMERSOLVER_STARTINFO"), "case.sif\n")
+        .map_err(|e| format!("写入 ELMERSOLVER_STARTINFO 失败: {e}"))?;
+    Ok(sif_path)
+}
+
+/// Write the native Elmer mesh under `dir/mesh/`: `mesh.header`, `mesh.nodes`,
+/// `mesh.elements`, `mesh.boundary` (with parent bulk elements) and `mesh.names`.
+fn write_elmer_mesh(mesh: &MeshData, mortar_plan: &ElmerMortarPlan, dir: &Path) -> Result<(), String> {
+    // Faces of a linear tetrahedron (node indices are 0-based here; the writer
+    // adds 1).
+    let faces = [[0u32, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
+    // Bulk elements: 1-based ids, body = domain + 1, type 504 (tet, 4 corners).
+    let mut bulk = String::with_capacity(mesh.tets.len() * 48);
+    let face_of = |tri: [u32; 3]| -> [u32; 3] {
+        let mut k = tri;
+        k.sort_unstable();
+        k
+    };
+    let mut face_parents: HashMap<[u32; 3], [usize; 2]> = HashMap::with_capacity(mesh.tets.len() * 2);
+    for (i, t) in mesh.tets.iter().enumerate() {
+        let elem_id = i + 1;
+        let domain = mesh.tet_domain.get(i).copied().unwrap_or(0);
+        bulk.push_str(&format!(
+            "{} {} 504 {} {} {} {}\n",
+            elem_id,
+            domain + 1,
+            t[0] + 1,
+            t[1] + 1,
+            t[2] + 1,
+            t[3] + 1
+        ));
+        for f in faces.iter() {
+            let key = face_of([t[f[0] as usize], t[f[1] as usize], t[f[2] as usize]]);
+            let entry = face_parents.entry(key).or_insert([0, 0]);
+            if entry[0] == 0 {
+                entry[0] = elem_id;
+            } else if entry[1] == 0 {
+                entry[1] = elem_id;
+            }
+        }
+    }
+    // Boundary elements: ids continue after the bulk ones, parents via O(1) map
+    // lookup. Node indices are 1-based everywhere in the Elmer mesh format.
+    let mut boundary = String::with_capacity(mesh.boundary_faces.len() * 64);
+    for (i, f) in mesh.boundary_faces.iter().enumerate() {
+        let key = face_of(f.tri);
+        let parents = face_parents.get(&key).copied().unwrap_or([0, 0]);
+        boundary.push_str(&format!(
+            "{} {} {} {} 303 {} {} {}\n",
+            mesh.tets.len() as u64 + i as u64 + 1,
+            mortar_plan.face_boundary_ids[i],
+            parents[0],
+            parents[1],
+            f.tri[0] + 1,
+            f.tri[1] + 1,
+            f.tri[2] + 1
+        ));
+    }
+    let n_bulk = mesh.tets.len();
+    let n_bnd = mesh.boundary_faces.len();
+    let mut nodes = String::with_capacity(mesh.nodes.len() * 48);
+    for (i, p) in mesh.nodes.iter().enumerate() {
+        nodes.push_str(&format!(
+            "{} -1 {} {} {}\n",
+            i + 1,
+            fmt(p[0]),
+            fmt(p[1]),
+            fmt(p[2])
+        ));
+    }
+    let mut named = String::from("! ----- names for bodies -----\n");
+    for (i, d) in mesh.domains.iter().enumerate() {
+        named.push_str(&format!("$ {} = {}\n", d.name, i + 1));
+    }
+    named.push_str("! ----- names for boundaries -----\n");
+    for b in &mesh.boundaries {
+        named.push_str(&format!("$ {} = {}\n", b.name, b.id));
+    }
+    for (bid, name) in &mortar_plan.extra_names {
+        named.push_str(&format!("$ {name} = {bid}\n"));
+    }
+    let header = if n_bnd > 0 {
+        format!(
+            "{} {} {}\n2\n504 {}\n303 {}\n",
+            mesh.nodes.len(),
+            n_bulk,
+            n_bnd,
+            n_bulk,
+            n_bnd
+        )
+    } else {
+        format!("{} {} 0\n1\n504 {}\n", mesh.nodes.len(), n_bulk, n_bulk)
+    };
+    let mesh_dir = dir.join("mesh");
+    std::fs::create_dir_all(&mesh_dir).map_err(|e| format!("无法创建 mesh 目录: {e}"))?;
+    std::fs::write(mesh_dir.join("mesh.header"), header)
+        .map_err(|e| format!("写入 mesh.header 失败: {e}"))?;
+    std::fs::write(mesh_dir.join("mesh.nodes"), nodes)
+        .map_err(|e| format!("写入 mesh.nodes 失败: {e}"))?;
+    std::fs::write(mesh_dir.join("mesh.elements"), bulk)
+        .map_err(|e| format!("写入 mesh.elements 失败: {e}"))?;
+    std::fs::write(mesh_dir.join("mesh.boundary"), boundary)
+        .map_err(|e| format!("写入 mesh.boundary 失败: {e}"))?;
+    std::fs::write(mesh_dir.join("mesh.names"), named)
+        .map_err(|e| format!("写入 mesh.names 失败: {e}"))?;
+    Ok(())
+}
+
+/// Returns true if an expression AST references spatial coordinates `x`, `y`, or `z`.
+fn uses_spatial_coords(ast: &Expr) -> bool {
+    match ast {
+        Expr::Num(_) => false,
+        Expr::Var(name) => matches!(name.as_str(), "x" | "y" | "z"),
+        Expr::Neg(inner) => uses_spatial_coords(inner),
+        Expr::Bin(_, a, b) => uses_spatial_coords(a) || uses_spatial_coords(b),
+        Expr::Call(_, args) => args.iter().any(uses_spatial_coords),
+    }
+}
+
+fn fmt_matc_num(v: f64) -> String {
+    if v < 0.0 {
+        format!("({v})")
+    } else {
+        format!("{v}")
+    }
+}
+
+/// Translate an `Expr` AST into an Elmer MATC expression string, substituting
+/// model parameters/constants and mapping `x, y, z` to `tx(0), tx(1), tx(2)`.
+pub fn expr_to_matc(ast: &Expr, params: &HashMap<String, f64>) -> Result<String, String> {
+    match ast {
+        Expr::Num(v) => {
+            if !v.is_finite() {
+                return Err("表达式包含非有限数值".to_owned());
+            }
+            Ok(fmt_matc_num(*v))
+        }
+        Expr::Var(name) => match name.as_str() {
+            "x" => Ok("tx(0)".to_owned()),
+            "y" => Ok("tx(1)".to_owned()),
+            "z" => Ok("tx(2)".to_owned()),
+            other => {
+                if let Some(&v) = params.get(other) {
+                    Ok(fmt_matc_num(v))
+                } else if let Some(v) = crate::expr::builtin_constant(other) {
+                    Ok(fmt_matc_num(v))
+                } else {
+                    Err(format!("未知参数: {other}"))
+                }
+            }
+        },
+        Expr::Neg(inner) => Ok(format!("(-({}))", expr_to_matc(inner, params)?)),
+        Expr::Bin(op, a, b) => {
+            let ma = expr_to_matc(a, params)?;
+            let mb = expr_to_matc(b, params)?;
+            let out = match op {
+                BinOp::Add => format!("({ma} + {mb})"),
+                BinOp::Sub => format!("({ma} - {mb})"),
+                BinOp::Mul => format!("({ma} * {mb})"),
+                BinOp::Div => format!("({ma} / {mb})"),
+                BinOp::Pow => format!("({ma} ^ {mb})"),
+                BinOp::Rem => return Err("MATC 空间表达式暂不支持取余运算 (%)".to_owned()),
+            };
+            Ok(out)
+        }
+        Expr::Call(name, args) => {
+            let mut margs = Vec::with_capacity(args.len());
+            for a in args {
+                margs.push(expr_to_matc(a, params)?);
+            }
+            let lname = name.to_ascii_lowercase();
+            match lname.as_str() {
+                "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh"
+                | "exp" | "sqrt" | "abs" | "floor" | "ceil" if margs.len() == 1 => {
+                    Ok(format!("{lname}({})", margs[0]))
+                }
+                // In Elmer MATC, `log(x)` is the natural logarithm (`ln` does not exist).
+                // In crate::expr, `ln` is natural log while `log`/`log10` are base-10.
+                "ln" if margs.len() == 1 => Ok(format!("log({})", margs[0])),
+                "exp2" if margs.len() == 1 => Ok(format!("(2 ^ ({}))", margs[0])),
+                "log" | "log10" if margs.len() == 1 => Ok(format!("(log({}) / log(10))", margs[0])),
+                "log2" if margs.len() == 1 => Ok(format!("(log({}) / log(2))", margs[0])),
+                "pow" if margs.len() == 2 => Ok(format!("(({}) ^ ({}))", margs[0], margs[1])),
+                "hypot" if margs.len() == 2 => {
+                    Ok(format!("sqrt((({}) ^ 2) + (({}) ^ 2))", margs[0], margs[1]))
+                }
+                "gauss" if margs.len() == 2 => Ok(format!(
+                    "exp((-((({}) ^ 2) / (2 * (({}) ^ 2)))))",
+                    margs[0], margs[1]
+                )),
+                "step" if margs.len() == 1 => Ok(format!("(if ({} >= 0) 1; else 0;)", margs[0])),
+                _ => Err(format!("MATC 暂不支持函数 {name}({} args)", margs.len())),
+            }
+        }
+    }
+}
+
+/// Format a scalar expression into an Elmer SIF keyword clause, automatically
+/// emitting `Variable Coordinate` + `Real MATC "..."` when the expression
+/// references `x`, `y`, or `z`. Optional `scale_denom` divides the value (e.g.
+/// `rho` to convert volumetric heat source `Q [W/m³]` into specific `W/kg`).
+/// Empty, unparseable, or unevaluable expressions return a contextual Chinese
+/// error instead of silently substituting defaults.
+fn format_scalar_sif_clause(
+    keyword: &str,
+    expr_str: &str,
+    params: &HashMap<String, f64>,
+    scale_denom: Option<f64>,
+    label: &str,
+) -> Result<String, String> {
+    let trimmed = expr_str.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label}表达式为空"));
+    }
+    let ast = crate::expr::parse(trimmed).map_err(|e| format!("{label}表达式解析失败: {e}"))?;
+    if uses_spatial_coords(&ast) {
+        let matc = expr_to_matc(&ast, params)
+            .map_err(|e| format!("{label} MATC 转换失败: {e}"))?;
+        let final_expr = match scale_denom {
+            Some(d) if d.abs() > 0.0 => format!("({matc}) / {}", fmt_sif(d)),
+            _ => matc,
+        };
+        return Ok(format!(
+            "  {keyword} = Variable Coordinate\n    Real MATC \"{final_expr}\"\n"
+        ));
+    }
+    let val = crate::expr::eval(trimmed, params)
+        .map_err(|e| format!("{label}表达式求值失败: {e}"))?;
+    if !val.is_finite() {
+        return Err(format!("{label}表达式结果非有限数值"));
+    }
+    let scaled = match scale_denom {
+        Some(d) if d.abs() > 0.0 => val / d,
+        _ => val,
+    };
+    Ok(format!("  {keyword} = Real {}\n", fmt_sif(scaled)))
+}
+
+/// Evaluate a positive scalar material property expression, propagating parse,
+/// spatial, evaluation, and positivity errors with contextual Chinese messages.
+fn eval_material_prop(
+    mat_name: &str,
+    prop_label: &str,
+    expr_str: &str,
+    params: &HashMap<String, f64>,
+) -> Result<f64, String> {
+    let trimmed = expr_str.trim();
+    if trimmed.is_empty() {
+        return Err(format!("材料「{mat_name}」的{prop_label}表达式为空"));
+    }
+    let ast = crate::expr::parse(trimmed)
+        .map_err(|e| format!("材料「{mat_name}」的{prop_label}表达式解析失败: {e}"))?;
+    if uses_spatial_coords(&ast) {
+        return Err(format!(
+            "材料「{mat_name}」的{prop_label}表达式（{trimmed}）包含空间坐标，当前 Elmer 导出仅支持常数或参数材料物性"
+        ));
+    }
+    let val = crate::expr::eval(trimmed, params)
+        .map_err(|e| format!("材料「{mat_name}」的{prop_label}表达式求值失败: {e}"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!(
+            "材料「{mat_name}」的{prop_label}必须大于 0（当前为 {val}）"
+        ));
+    }
+    Ok(val)
+}
+
+/// Per-face boundary ID remapping for Elmer Mortar BCs so each active FormAssembly identity pair
+/// targets only its exact contacting triangles (preserving exposed partial-face triangles and
+/// allowing multiple pairs to touch disjoint patches of the same face bin).
+struct ElmerMortarPlan {
+    face_boundary_ids: Vec<u32>,
+    extra_names: Vec<(u32, String)>,
+    /// `(pair_id, src_patch_bid, dst_patch_bid)` for every active mortar pair.
+    pairs: Vec<(u32, u32, u32)>,
+    /// Node pairs from actual coplanar overlapping mortar face pairs for connectivity checks.
+    coupled_edges: Vec<(u32, u32)>,
+}
+
+fn plan_elmer_mortar(
+    project: &Project,
+    mesh: &MeshData,
+    resolved: ResolvedElmerPhysics,
+) -> Result<ElmerMortarPlan, String> {
+    let mut face_boundary_ids: Vec<u32> = mesh.boundary_faces.iter().map(|f| f.boundary_id).collect();
+    let active = project.active_identity_pairs(&mesh.identity_pairs);
+    if active.is_empty() {
+        return Ok(ElmerMortarPlan {
+            face_boundary_ids,
+            extra_names: Vec::new(),
+            pairs: Vec::new(),
+            coupled_edges: Vec::new(),
+        });
+    }
+
+    let heat_bnds: std::collections::HashSet<u32> = project
+        .physics
+        .heat
+        .boundaries
+        .iter()
+        .map(|bc| bc.boundary)
+        .collect();
+    let electro_bnds: std::collections::HashSet<u32> = project
+        .physics
+        .electro
+        .boundaries
+        .iter()
+        .map(|bc| bc.boundary)
+        .collect();
+    let current_bnds: std::collections::HashSet<u32> = project
+        .physics
+        .current
+        .boundaries
+        .iter()
+        .map(|bc| bc.boundary)
+        .collect();
+    let solid_bnds: std::collections::HashSet<u32> = project
+        .physics
+        .solid
+        .boundaries
+        .iter()
+        .map(|bc| bc.boundary)
+        .collect();
+    let fluid_bnds: std::collections::HashSet<u32> = project
+        .physics
+        .fluid
+        .boundaries
+        .iter()
+        .map(|bc| bc.boundary)
+        .collect();
+    let active_fields_count = usize::from(resolved.uses_heat())
+        + usize::from(resolved.uses_current())
+        + usize::from(resolved.uses_solid())
+        + usize::from(resolved.uses_fluid());
+    if active_fields_count >= 2 {
+        for pair in &active {
+            for &bid in pair
+                .source_boundaries
+                .iter()
+                .chain(pair.destination_boundaries.iter())
+            {
+                let mut present = Vec::new();
+                let mut absent = Vec::new();
+                if resolved.uses_heat() {
+                    if heat_bnds.contains(&bid) { present.push("热学"); } else { absent.push("热学"); }
+                }
+                if resolved.uses_current() {
+                    if current_bnds.contains(&bid) { present.push("电学"); } else { absent.push("电学"); }
+                }
+                if resolved.uses_solid() {
+                    if solid_bnds.contains(&bid) { present.push("结构"); } else { absent.push("结构"); }
+                }
+                if resolved.uses_fluid() {
+                    if fluid_bnds.contains(&bid) { present.push("流体"); } else { absent.push("流体"); }
+                }
+                if !present.is_empty() && !absent.is_empty() {
+                    return Err(format!(
+                        "{}模式下，一致对 ap{} 的接触边界 {bid} 仅设置了{}边界条件（未设置{}边界条件）；Elmer 的共享 Mortar BC 无法在单一接触面上仅断开部分物理场而保持其他物理场连续，请移除该接触面上的显式边界条件或禁用此一致对。",
+                        resolved.short_label(),
+                        pair.id,
+                        present.join("/"),
+                        absent.join("/"),
+                    ));
+                }
+            }
+        }
+    }
+    let mut explicit_bnds: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    if resolved.uses_heat() {
+        explicit_bnds.extend(&heat_bnds);
+    }
+    if resolved == ResolvedElmerPhysics::Electrostatics {
+        explicit_bnds.extend(&electro_bnds);
+    }
+    if resolved.uses_current() {
+        explicit_bnds.extend(&current_bnds);
+    }
+    if resolved.uses_solid() {
+        explicit_bnds.extend(&solid_bnds);
+    }
+    if resolved.uses_fluid() {
+        explicit_bnds.extend(&fluid_bnds);
+    }
+    let normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
+    let tol = mesh.contact_tol;
+    let pad = glam::DVec3::splat(tol);
+
+    let mut next_bid = mesh
+        .boundaries
+        .iter()
+        .map(|b| b.id)
+        .chain(mesh.boundary_faces.iter().map(|f| f.boundary_id))
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let mut claimed_face: Vec<Option<u32>> = vec![None; mesh.boundary_faces.len()];
+    let mut extra_names = Vec::new();
+    let mut pairs = Vec::new();
+    let mut coupled_edges = Vec::new();
+
+    struct FaceItem {
+        face_idx: usize,
+        pts: [glam::DVec3; 3],
+        outward: glam::DVec3,
+        mn: glam::DVec3,
+        mx: glam::DVec3,
+    }
+
+    let collect_side = |dom: usize, bnds: &[u32]| -> Vec<FaceItem> {
+        let mut out = Vec::new();
+        for (fi, (f, opt_n)) in mesh.boundary_faces.iter().zip(&normals).enumerate() {
+            let Some(outward) = *opt_n else {
+                continue;
+            };
+            if f.domain as usize != dom
+                || !bnds.contains(&f.boundary_id)
+                || explicit_bnds.contains(&f.boundary_id)
+            {
+                continue;
+            }
+            let p0 = glam::DVec3::from_array(mesh.nodes[f.tri[0] as usize]);
+            let p1 = glam::DVec3::from_array(mesh.nodes[f.tri[1] as usize]);
+            let p2 = glam::DVec3::from_array(mesh.nodes[f.tri[2] as usize]);
+            out.push(FaceItem {
+                face_idx: fi,
+                pts: [p0, p1, p2],
+                outward,
+                mn: p0.min(p1).min(p2),
+                mx: p0.max(p1).max(p2),
+            });
+        }
+        out
+    };
+
+    for pair in active {
+        let src_items = collect_side(pair.domain_a, &pair.source_boundaries);
+        let dst_items = collect_side(pair.domain_b, &pair.destination_boundaries);
+        if src_items.is_empty() || dst_items.is_empty() {
+            continue;
+        }
+        let mut c_min = glam::DVec3::splat(f64::INFINITY);
+        let mut c_max = glam::DVec3::splat(f64::NEG_INFINITY);
+        for it in src_items.iter().chain(dst_items.iter()) {
+            c_min = c_min.min(it.mn);
+            c_max = c_max.max(it.mx);
+        }
+        let mut grid = UniformGrid3D::new(c_min - pad, c_max + pad, dst_items.len(), 24);
+        for (ti, it) in dst_items.iter().enumerate() {
+            grid.insert(it.mn - pad, it.mx + pad, ti);
+        }
+        let mut visited = vec![0u32; dst_items.len()];
+        let mut stamp = 0u32;
+        let mut src_hits: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut dst_hits: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut pair_edges: Vec<(u32, u32)> = Vec::new();
+        for s in &src_items {
+            grid.query_unique(s.mn - pad, s.mx + pad, &mut visited, &mut stamp, |ti| {
+                let d = &dst_items[ti];
+                if s.outward.dot(d.outward) > -0.7 {
+                    return false;
+                }
+                if coplanar_triangle_overlap(s.pts, d.pts, tol).is_some() {
+                    src_hits.insert(s.face_idx);
+                    dst_hits.insert(d.face_idx);
+                    pair_edges.push((
+                        mesh.boundary_faces[s.face_idx].tri[0],
+                        mesh.boundary_faces[d.face_idx].tri[0],
+                    ));
+                }
+                false
+            });
+        }
+        if src_hits.is_empty() || dst_hits.is_empty() {
+            continue;
+        }
+        for &fi in src_hits.iter().chain(dst_hits.iter()) {
+            if let Some(prev_pair) = claimed_face[fi] {
+                return Err(format!(
+                    "Elmer 导出失败：域 {} 的同一边界三角形同时参与一致对 ap{prev_pair} 与 ap{} 的接触，无法在单一边界 ID 上表示多个 Mortar BC；请细化网格或切换为“形成联合体”。",
+                    mesh.boundary_faces[fi].domain + 1,
+                    pair.id
+                ));
+            }
+        }
+        let dst_bid = next_bid;
+        next_bid += 1;
+        let src_bid = next_bid;
+        next_bid += 1;
+        for &fi in &dst_hits {
+            claimed_face[fi] = Some(pair.id);
+            face_boundary_ids[fi] = dst_bid;
+        }
+        for &fi in &src_hits {
+            claimed_face[fi] = Some(pair.id);
+            face_boundary_ids[fi] = src_bid;
+        }
+        extra_names.push((dst_bid, format!("ap{}_destination", pair.id)));
+        extra_names.push((src_bid, format!("ap{}_source", pair.id)));
+        pairs.push((pair.id, src_bid, dst_bid));
+        coupled_edges.extend(pair_edges);
+    }
+
+    Ok(ElmerMortarPlan {
+        face_boundary_ids,
+        extra_names,
+        pairs,
+        coupled_edges,
+    })
+}
+
+
+mod builder;
+mod runner;
+#[allow(unused_imports)]
+use builder::*;
+pub use runner::{
+    find_latest_vtu, parse_elmer_line, parse_elmer_scalar_results, read_vtu_scalar,
+    read_vtu_vector3, spawn_elmer_solver, ElmerLine,
+};
+#[cfg(test)]
+#[allow(unused_imports)]
+use runner::*;
+
+#[cfg(test)]
+mod tests;

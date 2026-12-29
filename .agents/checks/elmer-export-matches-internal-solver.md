@@ -1,13 +1,14 @@
 ---
 files:
-  - "src/sif.rs"
+  - "src/sif/**/*.rs"
   - "src/fem.rs"
+  - "src/fem/**/*.rs"
   - "src/expr.rs"
 ---
 
 # Elmer SIF 导出必须与内置求解器的模型等价，不能静默替换用户输入
 
-`src/sif.rs` 把同一个 `Project` 翻译成 ElmerSolver 算例（SIF + 网格），并用
+`src/sif/`（`mod.rs` / `builder.rs`）把同一个 `Project` 翻译成 ElmerSolver 算例（SIF + 网格），并用
 `elmer_solver_matches_*` 测试与 `src/fem.rs` 的内置求解结果对比。两条路径必须求解同一个物理问题。
 只要导出值与内置求解器不一致，Elmer 就会得到一个看似合理、但实际错误的温度场，而且不会有任何报错。
 
@@ -30,7 +31,7 @@ files:
 
 导出端对每个用户输入要么写出与内置求解器等价的值或 MATC 表达式，要么让 `build_sif` / `write_elmer_case`
 返回带上下文的中文错误信息（与 `src/fem.rs` 中 `parse_ctx` 的报错风格一致）。改变翻译语义时，在
-`src/sif.rs` 的测试中补充断言（例如 `spatial_expr_translates_to_matc`、`unsupported_spatial_source_returns_error`）。
+`src/sif/tests.rs` 的测试中补充断言（例如 `spatial_expr_translates_to_matc`、`unsupported_spatial_source_returns_error`）。
 
 ## 示例
 

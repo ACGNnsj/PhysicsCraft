@@ -1,0 +1,744 @@
+use super::*;
+use crate::fem::solve_case;
+use crate::geometry::resolve_features;
+use crate::mesh::generate_mesh;
+use crate::model::{MeshPreset, Project};
+use std::sync::atomic::AtomicBool;
+
+#[test]
+fn colormap_stops_match_comsol_tables() {
+    let close = |a: [f32; 3], b: [f32; 3]| {
+        (0..3).all(|k| (a[k] - b[k]).abs() < 1e-5)
+    };
+    // data/colortables/Viridis.txt first and last rows.
+    assert!(close(colormap_rgb(ColormapKind::Viridis, 0.0), [0.26700, 0.00487, 0.32942]));
+    assert!(close(colormap_rgb(ColormapKind::Viridis, 1.0), [0.99325, 0.90616, 0.14394]));
+    // data/colortables/Rainbow.txt weighted stops (first, middle, terminal).
+    assert!(close(colormap_rgb(ColormapKind::Rainbow, 0.0), [0.10010, 0.09980, 0.50040]));
+    assert!(close(colormap_rgb(ColormapKind::Rainbow, 0.5), [0.51981, 1.00000, 0.50000]));
+    assert!(close(colormap_rgb(ColormapKind::Rainbow, 1.0), [0.46040, 0.00000, 0.00000]));
+    for kind in ColormapKind::ALL {
+        for i in 0..=32 {
+            let c = colormap_rgb(kind, i as f32 / 32.0);
+            assert!(c.iter().all(|v| (0.0..=1.0).contains(v)), "{kind:?} {c:?}");
+        }
+    }
+}
+
+#[test]
+fn slice_and_probe_work_on_demo() {
+    let mut project = Project::demo();
+    project.mesh.preset = MeshPreset::Coarser;
+    let params = project.param_map();
+    let features = resolve_features(&project, &params).unwrap();
+    let mesh = generate_mesh(&project, &params).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (res, _, _) = solve_case(&project, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+    let slice = build_slice_tris(&mesh, &res.values, ClipAxis::X, 0.0);
+    assert!(!slice.is_empty());
+    assert!(slice.iter().all(|t| t.boundary_id == 0));
+    let probes = evaluate_probes(&project.results.probes, &params, Some(&mesh), Some(&res.values));
+    assert_eq!(probes.len(), 1);
+    assert!(probes[0].value.is_some(), "{:?}", probes[0]);
+    let cut = compute_cut_line(&project.results.cut_line, &params, Some(&mesh), Some(&res.values));
+    assert!(cut.points.len() > 20, "{:?}", cut.message);
+    assert!(cut.max.unwrap() > 293.15);
+
+    // Exports: CSV, cut-line CSV and legacy VTK.
+    let dir = std::env::temp_dir().join("comsolui_export_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let csv = dir.join("field.csv");
+    let cut_csv = dir.join("cutline.csv");
+    let vtk = dir.join("result.vtk");
+    export_field_csv(&csv, &mesh, &res).unwrap();
+    export_cutline_csv(&cut_csv, &cut, "K").unwrap();
+    export_vtk(&vtk, &mesh, &res).unwrap();
+    let csv_text = std::fs::read_to_string(&csv).unwrap();
+    assert!(csv_text.contains("x,y,z,T_K"));
+    assert_eq!(csv_text.lines().filter(|l| !l.starts_with('#')).count(), mesh.nodes.len() + 1);
+    let cut_text = std::fs::read_to_string(&cut_csv).unwrap();
+    assert!(cut_text.contains("arc_length_m,value_K"));
+    let vtk_text = std::fs::read_to_string(&vtk).unwrap();
+    assert!(vtk_text.contains("DATASET UNSTRUCTURED_GRID"));
+    assert!(vtk_text.contains(&format!("POINTS {} double", mesh.nodes.len())));
+    assert!(vtk_text.contains(&format!("CELLS {} {}", mesh.tets.len(), mesh.tets.len() * 5)));
+    assert!(vtk_text.contains("SCALARS T double 1"));
+}
+
+#[test]
+fn dataset_and_plot_group_decoupling_works() {
+    use crate::fem::CaseSolution;
+    use crate::model::{DatasetDef, DatasetKind, PlotGroupDef, PlotGroupKind};
+
+    let mut project = Project::demo();
+    project.mesh.preset = MeshPreset::Coarser;
+    project.results.ensure_defaults();
+    let params = project.param_map();
+    let features = resolve_features(&project, &params).unwrap();
+    let mesh = generate_mesh(&project, &params).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (res, stats, conv) =
+        solve_case(&project, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+    let case = Arc::new(CaseSolution {
+        mesh: mesh.clone(),
+        features: Arc::new(features),
+        result: res,
+        stats,
+        convergence: conv,
+        param_value: None,
+        physics: project.physics.kind,
+        case_label: "稳态".into(),
+    });
+    let cases = vec![case];
+    let source = DatasetSource {
+        cases: &cases,
+        fallback_mesh: Some(mesh.as_ref()),
+        sweep_parameter: None,
+    };
+
+    // Add an independent Y-axis cut plane dataset and bind a new slice plot group to it.
+    project.results.datasets.push(DatasetDef {
+        id: "cpl2".into(),
+        name: "Y 截面".into(),
+        kind: DatasetKind::CutPlane {
+            source: "dset1".into(),
+            axis: ClipAxis::Y,
+            offset: 0.25,
+        },
+    });
+    project.results.plot_groups.push(PlotGroupDef {
+        id: "pg5".into(),
+        name: "自定义 Y 剖切图".into(),
+        dataset_id: "cpl2".into(),
+        kind: PlotGroupKind::Slice3D {
+            colormap: ColormapKind::Rainbow,
+            colorbar: true,
+        },
+    });
+
+    let pg1 = evaluate_plot_group("pg1", &project.results, &source, &params).unwrap();
+    assert_eq!(pg1.mode, DisplayMode::SurfaceContour);
+    assert!(matches!(pg1.dataset, ResolvedDataset::Volume { .. }));
+
+    let pg5 = evaluate_plot_group("pg5", &project.results, &source, &params).unwrap();
+    assert_eq!(pg5.mode, DisplayMode::SliceContour);
+    assert_eq!(pg5.colormap, ColormapKind::Rainbow);
+    match &pg5.dataset {
+        ResolvedDataset::Slice { axis, tris, .. } => {
+            assert_eq!(*axis, ClipAxis::Y);
+            assert!(!tris.is_empty());
+        }
+        other => panic!("expected Slice dataset, got {other:?}"),
+    }
+
+    // Cycle detection on dataset sources.
+    let cyclic = vec![
+        DatasetDef {
+            id: "a".into(),
+            name: "A".into(),
+            kind: DatasetKind::CutPlane { source: "b".into(), axis: ClipAxis::X, offset: 0.0 },
+        },
+        DatasetDef {
+            id: "b".into(),
+            name: "B".into(),
+            kind: DatasetKind::CutPlane { source: "a".into(), axis: ClipAxis::Y, offset: 0.0 },
+        },
+    ];
+    assert!(evaluate_dataset("a", &cyclic, &source, &params).is_err());
+    assert!(evaluate_dataset("missing", &project.results.datasets, &source, &params).is_err());
+
+    // Cycle error must not be swallowed when no solution cases exist.
+    let empty_source = DatasetSource {
+        cases: &[],
+        fallback_mesh: Some(mesh.as_ref()),
+        sweep_parameter: None,
+    };
+    let cyclic_line = vec![
+        DatasetDef {
+            id: "cln_bad".into(),
+            name: "Bad Line".into(),
+            kind: DatasetKind::CutLine3D {
+                source: "cpl_bad".into(),
+                cut_line: project.results.cut_line.clone(),
+            },
+        },
+        DatasetDef {
+            id: "cpl_bad".into(),
+            name: "Bad Plane".into(),
+            kind: DatasetKind::CutPlane {
+                source: "cln_bad".into(),
+                axis: ClipAxis::Z,
+                offset: 0.0,
+            },
+        },
+    ];
+    assert!(evaluate_dataset("cln_bad", &cyclic_line, &empty_source, &params).is_err());
+
+    // Out-of-range solution case must error instead of silently clamping.
+    let oob_ds = vec![DatasetDef {
+        id: "dset_oob".into(),
+        name: "OOB".into(),
+        kind: DatasetKind::Solution { case_index: 5 },
+    }];
+    assert!(evaluate_dataset("dset_oob", &oob_ds, &source, &params).is_err());
+
+    // Incompatible plot group -> dataset binding must error.
+    project.results.plot_groups.push(PlotGroupDef {
+        id: "pg_bad".into(),
+        name: "Bad Line".into(),
+        dataset_id: "dset1".into(),
+        kind: PlotGroupKind::LineGraph1D,
+    });
+    assert!(evaluate_plot_group("pg_bad", &project.results, &source, &params).is_err());
+    assert_eq!(csv_escape("probe,1"), "\"probe,1\"");
+}
+
+#[test]
+fn derived_values_volume_surface_flux_and_csv_match_analytical() {
+    use crate::fem::CaseSolution;
+    use crate::model::{
+        CurrentBc, CurrentBcKind, DerivedValueDef, DerivedValueKind, GeometryFeature,
+        GeometryKind, PhysicsKind,
+    };
+
+    // 1. Electric Currents: 0.1 x 0.04 x 0.04 m copper block (sigma = 5.96e7 S/m)
+    // V(0) = 0, V(0.1) = 10 V -> V(x) = 100*x, E_x = -100 V/m, J_x = -5.96e9 A/m^2.
+    // Cross-section A = 0.04 * 0.04 = 1.6e-3 m^2, Volume = 1.6e-4 m^3.
+    // Total current exiting x = 0 (-X face, bid 1, outward n = -x) = +J_x * (-1) * A = +9.536e6 A.
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::ElectricCurrents;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry = vec![GeometryFeature {
+        name: "铜块".into(),
+        material: 0,
+        kind: GeometryKind::Box {
+            width: "0.1".into(),
+            depth: "0.04".into(),
+            height: "0.04".into(),
+        },
+        position: ["0.05".into(), "0.0".into(), "0.0".into()],
+    }];
+    p.physics.current.domain_sources.clear();
+    p.physics.current.boundaries = vec![
+        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+        CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+    ];
+    let params = p.param_map();
+    let features = resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (res, stats, conv) =
+        solve_case(&p, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+    let case = Arc::new(CaseSolution {
+        mesh: mesh.clone(),
+        features: Arc::new(features),
+        result: res,
+        stats,
+        convergence: conv,
+        param_value: None,
+        physics: PhysicsKind::ElectricCurrents,
+        case_label: "稳态".into(),
+    });
+
+    let defs = vec![
+        DerivedValueDef {
+            id: "dv1".into(),
+            name: "体平均电势".into(),
+            kind: DerivedValueKind::VolumeAverage,
+            domain: Some(0),
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+        },
+        DerivedValueDef {
+            id: "dv2".into(),
+            name: "体电势积分".into(),
+            kind: DerivedValueKind::VolumeIntegral,
+            domain: None,
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+        },
+        DerivedValueDef {
+            id: "dv3".into(),
+            name: "右端面平均电势".into(),
+            kind: DerivedValueKind::SurfaceAverage,
+            domain: None,
+            boundary: Some(2),
+            point: ["0".into(), "0".into(), "0".into()],
+        },
+        DerivedValueDef {
+            id: "dv4".into(),
+            name: "左端面流出电流".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            domain: None,
+            boundary: Some(1),
+            point: ["0".into(), "0".into(), "0".into()],
+        },
+        DerivedValueDef {
+            id: "dv5".into(),
+            name: "中心点电势".into(),
+            kind: DerivedValueKind::PointProbe,
+            domain: None,
+            boundary: None,
+            point: ["0.05".into(), "0".into(), "0".into()],
+        },
+    ];
+
+    let evals = evaluate_derived_values(&defs, &p, &params, &case);
+    assert_eq!(evals.len(), 5);
+    // Volume average of V(x) = 100*x on [0, 0.1] is 5.0 V.
+    assert!((evals[0].value.unwrap() - 5.0).abs() < 1e-3, "vol avg = {:?}", evals[0]);
+    assert!((evals[0].measure.unwrap() - 1.6e-4).abs() < 1e-7);
+    // Volume integral = 5.0 * 1.6e-4 = 8.0e-4 V*m^3.
+    assert!((evals[1].value.unwrap() - 8.0e-4).abs() < 1e-6, "vol int = {:?}", evals[1]);
+    assert_eq!(evals[1].unit, "V·m³");
+    // Surface average on x = 0.1 (bid 2) is 10.0 V.
+    assert!((evals[2].value.unwrap() - 10.0).abs() < 1e-3, "surf avg = {:?}", evals[2]);
+    assert!((evals[2].measure.unwrap() - 1.6e-3).abs() < 1e-6);
+    // Outward current at x = 0 (bid 1): I = sigma * (10 / 0.1) * 1.6e-3 = 9.536e6 A.
+    let exact_i = 5.96e7 * 100.0 * 1.6e-3;
+    let rel_err = (evals[3].value.unwrap() - exact_i).abs() / exact_i;
+    assert!(rel_err < 1e-3, "flux I = {:?}, exact = {exact_i}", evals[3]);
+    assert_eq!(evals[3].unit, "A");
+    // Point probe at x = 0.05 is 5.0 V.
+    assert!((evals[4].value.unwrap() - 5.0).abs() < 1e-3, "probe = {:?}", evals[4]);
+
+    // CSV export (single-case and multi-case sweep) via in-memory writer.
+    let single_rows = evaluate_derived_values_sweep(&defs, &p, &params, &[case.clone()], None);
+    let mut single_buf = Vec::new();
+    write_derived_values_csv(&mut single_buf, &single_rows).unwrap();
+    let single_text = String::from_utf8(single_buf).unwrap();
+    assert!(single_text.contains("id,name,kind,scope,value,unit,measure"));
+    assert!(single_text.contains("左端面流出电流"));
+
+    let sweep_rows =
+        evaluate_derived_values_sweep(&defs, &p, &params, &[case.clone(), case], Some("V0"));
+    let mut sweep_buf = Vec::new();
+    write_derived_values_csv(&mut sweep_buf, &sweep_rows).unwrap();
+    let sweep_text = String::from_utf8(sweep_buf).unwrap();
+    assert!(sweep_text.starts_with("case,param_value,"));
+    assert_eq!(sweep_text.lines().count(), 3);
+}
+
+#[test]
+fn derived_values_form_assembly_excludes_internal_contact_faces() {
+    use crate::fem::CaseSolution;
+    use crate::model::{
+        CurrentBc, CurrentBcKind, DerivedValueDef, DerivedValueKind, GeometryFeature,
+        GeometryFinalization, GeometryKind, PhysicsKind,
+    };
+
+    // Two touching 0.05 x 0.04 x 0.04 m blocks forming a 0.1 x 0.04 x 0.04 m bar.
+    // True exterior area = 2*(0.04*0.04) + 4*(0.1*0.04) = 0.0032 + 0.016 = 0.0192 m^2.
+    // If internal contact faces were included, area would be 0.0192 + 2*(0.0016) = 0.0224 m^2.
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::ElectricCurrents;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry_finalization = GeometryFinalization::FormAssembly;
+    p.geometry = vec![
+        GeometryFeature {
+            name: "左块".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.05".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.025".into(), "0.0".into(), "0.0".into()],
+        },
+        GeometryFeature {
+            name: "右块".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.05".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.075".into(), "0.0".into(), "0.0".into()],
+        },
+    ];
+    p.physics.current.domain_sources.clear();
+    let params = p.param_map();
+    let features = resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    p.sync_identity_pairs(mesh.identity_pairs.clone());
+    assert!(!p.active_identity_pairs(&mesh.identity_pairs).is_empty());
+
+    let left_bid = mesh
+        .boundaries
+        .iter()
+        .find(|b| b.domain == 0 && b.name.contains("-X"))
+        .unwrap()
+        .id;
+    let right_bid = mesh
+        .boundaries
+        .iter()
+        .find(|b| b.domain == 1 && b.name.contains("+X"))
+        .unwrap()
+        .id;
+    p.physics.current.boundaries = vec![
+        CurrentBc { id: 1, boundary: left_bid, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+        CurrentBc { id: 2, boundary: right_bid, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+    ];
+    let cancel = AtomicBool::new(false);
+    let (res, stats, conv) =
+        solve_case(&p, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+    let case = Arc::new(CaseSolution {
+        mesh: mesh.clone(),
+        features: Arc::new(features),
+        result: res,
+        stats,
+        convergence: conv,
+        param_value: None,
+        physics: PhysicsKind::ElectricCurrents,
+        case_label: "稳态".into(),
+    });
+
+    let defs = vec![DerivedValueDef {
+        id: "dv_ext".into(),
+        name: "外表面平均电势".into(),
+        kind: DerivedValueKind::SurfaceAverage,
+        domain: None,
+        boundary: None,
+        point: ["0".into(), "0".into(), "0".into()],
+    }];
+    let evals = evaluate_derived_values(&defs, &p, &params, &case);
+    let area = evals[0].measure.unwrap();
+    assert!(
+        (area - 0.0192).abs() < 1e-5,
+        "expected exterior area ~0.0192 m^2 (excluding internal contact seam), got {area}"
+    );
+
+    // Partial contact: small 0.02 x 0.02 x 0.02 m block touching part of a 0.05 x 0.04 x 0.04 m block.
+    // Total surface area of big block = 2*(0.05*0.04 + 0.05*0.04 + 0.04*0.04) = 0.0112 m^2.
+    // Total surface area of small block = 6*(0.02*0.02) = 0.0024 m^2.
+    // Contact area = 0.02*0.02 = 0.0004 m^2 (removed from BOTH sides -> 2*0.0004 = 0.0008 m^2).
+    // True exterior area = 0.0112 + 0.0024 - 0.0008 = 0.0128 m^2.
+    let mut p2 = Project::demo();
+    p2.physics.kind = PhysicsKind::ElectricCurrents;
+    p2.mesh.preset = MeshPreset::Coarser;
+    p2.geometry_finalization = GeometryFinalization::FormAssembly;
+    p2.geometry = vec![
+        GeometryFeature {
+            name: "大块".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.05".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.025".into(), "0.0".into(), "0.0".into()],
+        },
+        GeometryFeature {
+            name: "小块".into(),
+            material: 0,
+            kind: GeometryKind::Box {
+                width: "0.02".into(),
+                depth: "0.02".into(),
+                height: "0.02".into(),
+            },
+            position: ["0.06".into(), "0.0".into(), "0.0".into()],
+        },
+    ];
+    p2.physics.current.domain_sources.clear();
+    let params2 = p2.param_map();
+    let features2 = resolve_features(&p2, &params2).unwrap();
+    let mesh2 = generate_mesh(&p2, &params2).unwrap();
+    p2.sync_identity_pairs(mesh2.identity_pairs.clone());
+    let left_bid2 = mesh2
+        .boundaries
+        .iter()
+        .find(|b| b.domain == 0 && b.name.contains("-X"))
+        .unwrap()
+        .id;
+    let right_bid2 = mesh2
+        .boundaries
+        .iter()
+        .find(|b| b.domain == 1 && b.name.contains("+X"))
+        .unwrap()
+        .id;
+    p2.physics.current.boundaries = vec![
+        CurrentBc { id: 1, boundary: left_bid2, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+        CurrentBc { id: 2, boundary: right_bid2, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+    ];
+    let (res2, stats2, conv2) =
+        solve_case(&p2, &params2, &mesh2, &features2, &cancel, &mut |_, _, _| {}).unwrap();
+    let case2 = Arc::new(CaseSolution {
+        mesh: mesh2.clone(),
+        features: Arc::new(features2),
+        result: res2,
+        stats: stats2,
+        convergence: conv2,
+        param_value: None,
+        physics: PhysicsKind::ElectricCurrents,
+        case_label: "稳态".into(),
+    });
+    let evals2 = evaluate_derived_values(&defs, &p2, &params2, &case2);
+    let area2 = evals2[0].measure.unwrap();
+    assert!(
+        (area2 - 0.0128).abs() < 1e-4,
+        "expected partial-contact exterior area ~0.0128 m^2, got {area2}"
+    );
+
+    // Verify covered triangle vertex is excluded from exposed SurfaceMax/SurfaceMin.
+    let tri = [
+        DVec3::new(0.0, 0.0, 0.0),
+        DVec3::new(1.0, 0.0, 0.0),
+        DVec3::new(0.0, 1.0, 0.0),
+    ];
+    // Contact covers the corner around (0,0) with u=10 up to x+y <= 0.5; max on exposed part is 5.0.
+    let contact = vec![
+        DVec3::new(0.0, 0.0, 0.0),
+        DVec3::new(0.5, 0.0, 0.0),
+        DVec3::new(0.0, 0.5, 0.0),
+    ];
+    let (exp_a, _exp_i, exp_min, exp_max) =
+        exposed_triangle_contribution(tri, [10.0, 0.0, 0.0], 0.5, &[contact], 1e-9).unwrap();
+    assert!((exp_a - 0.375).abs() < 1e-9, "exp_a={exp_a}");
+    assert!((exp_min - 0.0).abs() < 1e-9, "exp_min={exp_min}");
+    assert!((exp_max - 5.0).abs() < 1e-9, "exp_max={exp_max}");
+}
+
+#[test]
+fn derived_nodal_flux_and_vector_arrows_match_analytical() {
+    use crate::fem::CaseSolution;
+    use crate::model::{
+        CurrentBc, CurrentBcKind, GeometryFeature, GeometryKind, HeatBc, HeatBcKind,
+        PhysicsKind, PlotQuantity,
+    };
+
+    // 0.1 x 0.04 x 0.04 m copper block, JouleHeating:
+    // V(0) = 0, V(0.1) = 1.0 V -> |∇V| = 10 V/m.
+    // T(0) = 300 K, T(0.1) = 400 K -> linear T gradient + small Joule heating.
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::JouleHeating;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry = vec![GeometryFeature {
+        name: "铜块".into(),
+        material: 0,
+        kind: GeometryKind::Box {
+            width: "0.1".into(),
+            depth: "0.04".into(),
+            height: "0.04".into(),
+        },
+        position: ["0.05".into(), "0.0".into(), "0.0".into()],
+    }];
+    p.physics.heat.domain_sources.clear();
+    p.physics.current.domain_sources.clear();
+    p.physics.current.boundaries = vec![
+        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+        CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "0.001".into() },
+    ];
+    p.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: 1, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "10".into(), t_inf: "293.15".into() },
+        HeatBc { id: 2, boundary: 2, selection: None, kind: HeatBcKind::Temperature, value: "400".into(), h: "10".into(), t_inf: "293.15".into() },
+    ];
+    let params = p.param_map();
+    let features = resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let cancel = AtomicBool::new(false);
+    let (res, stats, conv) =
+        solve_case(&p, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+    let case = CaseSolution {
+        mesh: mesh.clone(),
+        features: Arc::new(features),
+        result: res,
+        stats,
+        convergence: conv,
+        param_value: None,
+        physics: PhysicsKind::JouleHeating,
+        case_label: "稳态".into(),
+    };
+
+    let (v_vals, v_lbl, v_unit) =
+        compute_plot_nodal_values(&case, &p, &params, PlotQuantity::ElectricPotential).unwrap();
+    assert_eq!(v_vals.len(), mesh.nodes.len());
+    assert_eq!(v_unit, "V");
+    assert!(v_lbl.contains("电势"));
+    assert!((v_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max) - 0.001).abs() < 1e-5);
+
+    let (g_vals, _, g_unit) =
+        compute_plot_nodal_values(&case, &p, &params, PlotQuantity::GradientMagnitude).unwrap();
+    assert_eq!(g_unit, "K/m");
+    let avg_g = g_vals.iter().sum::<f64>() / g_vals.len() as f64;
+    assert!((avg_g - 1000.0).abs() / 1000.0 < 0.05, "avg |∇T| = {avg_g}");
+
+    let (f_vals, _, f_unit) =
+        compute_plot_nodal_values(&case, &p, &params, PlotQuantity::FluxMagnitude).unwrap();
+    assert_eq!(f_unit, "W/m²");
+    let avg_f = f_vals.iter().sum::<f64>() / f_vals.len() as f64;
+    // Copper k = 400 W/(m*K), |q| ~ 400 * 1000 = 4.0e5 W/m^2.
+    assert!((avg_f - 4.0e5).abs() / 4.0e5 < 0.05, "avg |q| = {avg_f}");
+
+    let arrows = build_vector_arrows(&case, &p, &params, 1.0, 200).unwrap();
+    assert!(!arrows.is_empty());
+    assert_eq!(arrows.len() % 3, 0);
+    // Heat flows from x=0.1 (400K) to x=0 (300K), so shaft dx < 0.
+    let shaft = arrows[0];
+    assert!(shaft.1[0] < shaft.0[0], "expected -X heat flux arrow, got {shaft:?}");
+}
+
+#[test]
+fn deformed_mesh_solid_quantities_and_surface_traction_work() {
+    use crate::fem::CaseSolution;
+    use crate::model::{
+        DerivedValueDef, DerivedValueKind, GeometryFeature, GeometryKind, PhysicsKind,
+        PlotQuantity, SolidBc, SolidBcKind,
+    };
+
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::SolidMechanics;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry = vec![GeometryFeature {
+        name: "悬臂梁".into(),
+        material: 6,
+        kind: GeometryKind::Box { width: "0.10".into(), depth: "0.02".into(), height: "0.02".into() },
+        position: ["0.05".into(), "0.0".into(), "0.0".into()],
+    }];
+    p.physics.solid.domain_sources.clear();
+    let params = p.param_map();
+    let features = resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bid = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+    p.physics.solid.boundaries = vec![
+        SolidBc { id: 1, boundary: bid("-X"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
+        SolidBc { id: 2, boundary: bid("-Y"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
+        SolidBc { id: 3, boundary: bid("-Z"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
+        SolidBc { id: 4, boundary: bid("+X"), selection: None, kind: SolidBcKind::BoundaryLoad, values: ["1e8".into(), "0".into(), "0".into()], mask: [true; 3] },
+    ];
+    let cancel = AtomicBool::new(false);
+    let (res, stats, conv) =
+        solve_case(&p, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+    let disp = res.displacement.as_ref().unwrap().clone();
+    let scale = compute_auto_deform_scale(&mesh, &disp);
+    assert!(scale > 1.0 && scale.is_finite());
+    assert_eq!(resolve_deform_scale(&mesh, &disp, 0.0), scale);
+    assert_eq!(resolve_deform_scale(&mesh, &disp, 25.0), 25.0);
+
+    let orig_tris = mesh.surface_tris(&features, Some(&res.values));
+    let def_tris = build_deformed_surface_tris(&mesh, &features, &res.values, &disp, scale);
+    assert_eq!(orig_tris.len(), def_tris.len());
+    let max_shift = orig_tris
+        .iter()
+        .zip(def_tris.iter())
+        .flat_map(|(a, b)| (0..3).map(move |k| (a.p[k], b.p[k])))
+        .map(|(va, vb)| ((vb[0] - va[0]).powi(2) + (vb[1] - va[1]).powi(2) + (vb[2] - va[2]).powi(2)).sqrt())
+        .fold(0.0_f32, f32::max);
+    assert!(max_shift > 1e-4);
+    assert_eq!(build_deformed_wire_segments(&mesh, &disp, scale).len(), mesh.edges.len());
+
+    let case = CaseSolution {
+        mesh: mesh.clone(),
+        features: Arc::new(features),
+        result: res,
+        stats,
+        convergence: conv,
+        param_value: None,
+        physics: PhysicsKind::SolidMechanics,
+        case_label: "稳态".into(),
+    };
+    let (vm_vals, vm_lbl, vm_unit) =
+        compute_plot_nodal_values(&case, &p, &params, PlotQuantity::VonMisesStress).unwrap();
+    assert_eq!(vm_vals.len(), mesh.nodes.len());
+    assert_eq!(vm_unit, "Pa");
+    assert!(vm_lbl.contains("Mises"));
+
+    let (ux_vals, _, ux_unit) =
+        compute_plot_nodal_values(&case, &p, &params, PlotQuantity::DisplacementX).unwrap();
+    assert_eq!(ux_unit, "m");
+    assert!(ux_vals.iter().copied().fold(0.0_f64, f64::max) > 1e-5);
+
+    let dv = vec![DerivedValueDef {
+        id: "fn".into(),
+        name: "右端面法向拉力".into(),
+        kind: DerivedValueKind::SurfaceFluxIntegral,
+        domain: None,
+        boundary: Some(bid("+X")),
+        point: ["0".into(), "0".into(), "0".into()],
+    }];
+    let evals = evaluate_derived_values(&dv, &p, &params, &case);
+    let f_n = evals[0].value.unwrap();
+    assert!((f_n - 4.0e4).abs() / 4.0e4 < 1e-2, "expected F_n ~ 40000 N, got {f_n}");
+
+    let sl = build_streamline_segments(&case, &p, &params, ColormapKind::Rainbow, 12, 40).unwrap();
+    assert!(!sl.is_empty());
+    assert!(sl.iter().all(|(a, b, c)| {
+        a.iter().all(|v| v.is_finite())
+            && b.iter().all(|v| v.is_finite())
+            && c.iter().all(|v| (0.0..=1.0).contains(v))
+    }));
+}
+
+#[test]
+fn isosurface_marching_tetrahedra_and_thin_plate_streamlines_work() {
+    use crate::fem::CaseSolution;
+    use crate::model::{GeometryFeature, GeometryKind, HeatBc, HeatBcKind, PhysicsKind};
+
+    let mut p = Project::demo();
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry = vec![GeometryFeature {
+        name: "测试块".into(),
+        material: 0,
+        kind: GeometryKind::Box { width: "0.10".into(), depth: "0.04".into(), height: "0.04".into() },
+        position: ["0.05".into(), "0.0".into(), "0.0".into()],
+    }];
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let linear_x: Vec<f64> = mesh.nodes.iter().map(|pt| pt[0]).collect();
+
+    let levels = compute_auto_iso_levels(&linear_x, 3);
+    assert_eq!(levels.len(), 3);
+    assert!(levels[0] > 0.0 && levels[0] < levels[1] && levels[1] < levels[2] && levels[2] < 0.10);
+
+    let tris = build_isosurface_tris(&mesh, &linear_x, &[0.05], None);
+    assert!(!tris.is_empty());
+    let mut total_area = 0.0_f64;
+    for t in &tris {
+        for v in &t.p {
+            assert!((v[0] as f64 - 0.05).abs() < 1e-5);
+        }
+        let a = DVec3::new(t.p[0][0] as f64, t.p[0][1] as f64, t.p[0][2] as f64);
+        let b = DVec3::new(t.p[1][0] as f64, t.p[1][1] as f64, t.p[1][2] as f64);
+        let c = DVec3::new(t.p[2][0] as f64, t.p[2][1] as f64, t.p[2][2] as f64);
+        total_area += 0.5 * (b - a).cross(c - a).length();
+    }
+    assert!((total_area - 0.0016).abs() < 1e-5, "area={total_area}");
+
+    let shift_disp = vec![[0.01_f64, 0.0, 0.0]; mesh.nodes.len()];
+    let def_tris = build_isosurface_tris(&mesh, &linear_x, &[0.05], Some((&shift_disp, 2.0)));
+    assert_eq!(def_tris.len(), tris.len());
+    assert!(def_tris.iter().all(|t| t.p.iter().all(|v| (v[0] as f64 - 0.07).abs() < 1e-5)));
+
+    let mut thin = Project::demo();
+    thin.mesh.preset = MeshPreset::Coarser;
+    thin.geometry = vec![GeometryFeature {
+        name: "薄板".into(),
+        material: 0,
+        kind: GeometryKind::Box { width: "0.10".into(), depth: "0.10".into(), height: "0.002".into() },
+        position: ["0.0".into(), "0.0".into(), "0.0".into()],
+    }];
+    thin.physics.heat.domain_sources.clear();
+    let tparams = thin.param_map();
+    let tfeatures = resolve_features(&thin, &tparams).unwrap();
+    let tmesh = generate_mesh(&thin, &tparams).unwrap();
+    let bz_lo = tmesh.boundaries.iter().find(|b| b.name.contains("-Z")).unwrap().id;
+    let bz_hi = tmesh.boundaries.iter().find(|b| b.name.contains("+Z")).unwrap().id;
+    thin.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bz_lo, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into() },
+        HeatBc { id: 2, boundary: bz_hi, selection: None, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "300".into() },
+    ];
+    let cancel = AtomicBool::new(false);
+    let (tres, tstats, tconv) =
+        solve_case(&thin, &tparams, &tmesh, &tfeatures, &cancel, &mut |_, _, _| {}).unwrap();
+    let tcase = CaseSolution {
+        mesh: tmesh,
+        features: Arc::new(tfeatures),
+        result: tres,
+        stats: tstats,
+        convergence: tconv,
+        param_value: None,
+        physics: PhysicsKind::HeatTransfer,
+        case_label: "稳态".into(),
+    };
+    let thin_sl = build_streamline_segments(&tcase, &thin, &tparams, ColormapKind::Viridis, 12, 40).unwrap();
+    assert!(!thin_sl.is_empty(), "expected non-empty streamlines in thin plate");
+}
