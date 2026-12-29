@@ -507,6 +507,8 @@ pub struct WorkbenchApp {
     pub gmsh_running: bool,
     pub gmsh_rx: Option<std::sync::mpsc::Receiver<Result<(Arc<MeshData>, std::path::PathBuf, Vec<String>), String>>>,
     pub gmsh_cancel: Arc<AtomicBool>,
+    pub gmsh_launch_rev: u64,
+    pub gmsh_launched_parametric: bool,
 }
 
 impl WorkbenchApp {
@@ -671,6 +673,8 @@ impl WorkbenchApp {
             gmsh_running: false,
             gmsh_rx: None,
             gmsh_cancel: Arc::new(AtomicBool::new(false)),
+            gmsh_launch_rev: 0,
+            gmsh_launched_parametric: false,
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -1623,6 +1627,12 @@ impl WorkbenchApp {
             self.solving = false;
             self.solver_rx = None;
             self.cancel = Arc::new(AtomicBool::new(false));
+        }
+        if self.gmsh_running {
+            self.gmsh_cancel.store(true, Ordering::Relaxed);
+            self.gmsh_running = false;
+            self.gmsh_rx = None;
+            self.gmsh_cancel = Arc::new(AtomicBool::new(false));
         }
     }
 
@@ -2612,6 +2622,10 @@ impl WorkbenchApp {
     }
 
     pub fn start_internal_solve(&mut self, ctx: &egui::Context) {
+        if self.gmsh_running {
+            self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
+            return;
+        }
         if self.solving {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
             return;
@@ -2760,6 +2774,10 @@ impl WorkbenchApp {
     }
 
     pub fn start_elmer_solve(&mut self, ctx: &egui::Context) {
+        if self.gmsh_running {
+            self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
+            return;
+        }
         if self.solving {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
             return;
@@ -2844,6 +2862,10 @@ impl WorkbenchApp {
     }
 
     pub fn start_calculix_solve(&mut self, ctx: &egui::Context) {
+        if self.gmsh_running {
+            self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
+            return;
+        }
         if self.solving {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
             return;
@@ -2914,6 +2936,10 @@ impl WorkbenchApp {
     }
 
     pub fn start_openfoam_solve(&mut self, ctx: &egui::Context) {
+        if self.gmsh_running {
+            self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
+            return;
+        }
         if self.solving {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
             return;
@@ -3083,21 +3109,43 @@ impl WorkbenchApp {
         if let Some(res) = finished {
             self.gmsh_running = false;
             self.gmsh_rx = None;
+            let was_cancelled = self.gmsh_cancel.load(Ordering::Relaxed);
+            if was_cancelled {
+                self.gmsh_log.push("已取消 Gmsh 网格划分，未修改当前网格。".to_owned());
+                self.push_log(LogLevel::Info, "Gmsh 网格划分已取消");
+                return;
+            }
+            if self.solving || self.scene_rev != self.gmsh_launch_rev {
+                self.gmsh_log.push("当前工程已变更或正在求解，已丢弃过期的 Gmsh 网格结果。".to_owned());
+                self.push_log(LogLevel::Warn, "Gmsh 网格划分完成但工程状态已变更，已忽略过期结果");
+                return;
+            }
             match res {
                 Ok((mesh, msh_path, logs)) => {
                     let n_nodes = mesh.nodes.len();
                     let n_tets = mesh.tets.len();
+                    let n_bnds = mesh.boundaries.len();
                     self.mesh = Some(mesh);
                     self.mesh_stale = false;
                     self.amr_mesh_override = None;
+                    self.solution = None;
+                    self.live_convergence.clear();
+                    self.selected_boundary = None;
                     self.project.mesh.imported_mesh_path = msh_path.to_string_lossy().into_owned();
                     self.invalidate_results();
                     self.gmsh_log = logs;
-                    self.gmsh_log.push(format!("已加载 Gmsh 网格: {n_nodes} 节点 / {n_tets} 四面体"));
+                    self.gmsh_log.push(format!("已加载 Gmsh 网格: {n_nodes} 节点 / {n_tets} 四面体 / {n_bnds} 边界面组"));
                     self.push_log(
                         LogLevel::Success,
                         format!("Gmsh 网格划分完成并加载: {n_nodes} 节点 / {n_tets} 四面体"),
                     );
+                    if self.gmsh_launched_parametric {
+                        let warn_msg = format!(
+                            "提示：Gmsh 网格已按特征角重新分组边界（共 {n_bnds} 个边界面组，编号 1..={n_bnds}），求解前请核对物理场边界条件编号。"
+                        );
+                        self.gmsh_log.push(warn_msg.clone());
+                        self.push_log(LogLevel::Warn, warn_msg);
+                    }
                 }
                 Err(e) => {
                     self.gmsh_log = vec![format!("网格划分失败: {e}")];

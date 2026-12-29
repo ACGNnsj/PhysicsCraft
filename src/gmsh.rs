@@ -196,7 +196,7 @@ impl<'a> GeoBuilder<'a> {
                 let vid = self.alloc();
                 let _ = writeln!(
                     self.buf,
-                    "Box({vid}) = {{{:.10e}, {:.10e}, {:.10e}, {:.10e}, {:.10e}, {:.10e}}};",
+                    "v_{vid} = newv; Box(v_{vid}) = {{{:.10e}, {:.10e}, {:.10e}, {:.10e}, {:.10e}, {:.10e}}};",
                     cx - 0.5 * w,
                     cy - 0.5 * d,
                     cz - 0.5 * h,
@@ -204,7 +204,7 @@ impl<'a> GeoBuilder<'a> {
                     d,
                     h
                 );
-                Ok(vid.to_string())
+                Ok(format!("v_{vid}"))
             }
             GeometryKind::Cylinder { radius, height } => {
                 let r = eval_f64(radius, self.params, &format!("{} radius", feat.name))?;
@@ -216,14 +216,14 @@ impl<'a> GeoBuilder<'a> {
                 let vid = self.alloc();
                 let _ = writeln!(
                     self.buf,
-                    "Cylinder({vid}) = {{{:.10e}, {:.10e}, {:.10e}, 0, 0, {:.10e}, {:.10e}}};",
+                    "v_{vid} = newv; Cylinder(v_{vid}) = {{{:.10e}, {:.10e}, {:.10e}, 0, 0, {:.10e}, {:.10e}}};",
                     cx,
                     cy,
                     cz - 0.5 * h,
                     h,
                     r
                 );
-                Ok(vid.to_string())
+                Ok(format!("v_{vid}"))
             }
             GeometryKind::Sphere { radius } => {
                 let r = eval_f64(radius, self.params, &format!("{} radius", feat.name))?;
@@ -234,10 +234,10 @@ impl<'a> GeoBuilder<'a> {
                 let vid = self.alloc();
                 let _ = writeln!(
                     self.buf,
-                    "Sphere({vid}) = {{{:.10e}, {:.10e}, {:.10e}, {:.10e}}};",
+                    "v_{vid} = newv; Sphere(v_{vid}) = {{{:.10e}, {:.10e}, {:.10e}, {:.10e}}};",
                     cx, cy, cz, r
                 );
-                Ok(vid.to_string())
+                Ok(format!("v_{vid}"))
             }
             GeometryKind::Cone {
                 bottom_radius,
@@ -254,7 +254,7 @@ impl<'a> GeoBuilder<'a> {
                 let vid = self.alloc();
                 let _ = writeln!(
                     self.buf,
-                    "Cone({vid}) = {{{:.10e}, {:.10e}, {:.10e}, 0, 0, {:.10e}, {:.10e}, {:.10e}}};",
+                    "v_{vid} = newv; Cone(v_{vid}) = {{{:.10e}, {:.10e}, {:.10e}, 0, 0, {:.10e}, {:.10e}, {:.10e}}};",
                     cx,
                     cy,
                     cz - 0.5 * h,
@@ -262,7 +262,7 @@ impl<'a> GeoBuilder<'a> {
                     rb,
                     rt
                 );
-                Ok(vid.to_string())
+                Ok(format!("v_{vid}"))
             }
             GeometryKind::Torus {
                 major_radius,
@@ -277,10 +277,10 @@ impl<'a> GeoBuilder<'a> {
                 let vid = self.alloc();
                 let _ = writeln!(
                     self.buf,
-                    "Torus({vid}) = {{{:.10e}, {:.10e}, {:.10e}, {:.10e}, {:.10e}}};",
+                    "v_{vid} = newv; Torus(v_{vid}) = {{{:.10e}, {:.10e}, {:.10e}, {:.10e}, {:.10e}}};",
                     cx, cy, cz, r1, r2
                 );
-                Ok(vid.to_string())
+                Ok(format!("v_{vid}"))
             }
             GeometryKind::Extrude2D { polygon, height } => {
                 let h = eval_f64(height, self.params, &format!("{} height", feat.name))?;
@@ -306,7 +306,7 @@ impl<'a> GeoBuilder<'a> {
                 let mut pids = Vec::with_capacity(pts.len());
                 for (x, y) in &pts {
                     let pid = self.alloc();
-                    let _ = writeln!(self.buf, "Point({pid}) = {{{x:.10e}, {y:.10e}, {z0:.10e}}};");
+                    let _ = writeln!(self.buf, "p_{pid} = newp; Point(p_{pid}) = {{{x:.10e}, {y:.10e}, {z0:.10e}}};");
                     pids.push(pid);
                 }
                 let mut lids = Vec::with_capacity(pids.len());
@@ -314,18 +314,18 @@ impl<'a> GeoBuilder<'a> {
                     let lid = self.alloc();
                     let p0 = pids[i];
                     let p1 = pids[(i + 1) % pids.len()];
-                    let _ = writeln!(self.buf, "Line({lid}) = {{{p0}, {p1}}};");
+                    let _ = writeln!(self.buf, "l_{lid} = newl; Line(l_{lid}) = {{p_{p0}, p_{p1}}};");
                     lids.push(lid);
                 }
                 let clid = self.alloc();
-                let line_list = lids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
-                let _ = writeln!(self.buf, "Curve Loop({clid}) = {{{line_list}}};");
+                let line_list = lids.iter().map(|i| format!("l_{i}")).collect::<Vec<_>>().join(", ");
+                let _ = writeln!(self.buf, "cl_{clid} = newcl; Curve Loop(cl_{clid}) = {{{line_list}}};");
                 let sid = self.alloc();
-                let _ = writeln!(self.buf, "Plane Surface({sid}) = {{{clid}}};");
+                let _ = writeln!(self.buf, "s_{sid} = news; Plane Surface(s_{sid}) = {{cl_{clid}}};");
                 let vid = self.alloc();
                 let _ = writeln!(
                     self.buf,
-                    "ext_{vid}[] = Extrude {{0, 0, {h:.10e}}} {{ Surface{{{sid}}}; }};"
+                    "ext_{vid}[] = Extrude {{0, 0, {h:.10e}}} {{ Surface{{s_{sid}}}; }};"
                 );
                 let _ = writeln!(self.buf, "vol_{vid} = ext_{vid}[1];");
                 self.extent_hint = self.extent_hint.max(h);
@@ -413,7 +413,7 @@ pub fn build_gmsh_geo(
             buf.push_str("Geometry.OCCTargetUnit = \"M\";\n");
             let _ = writeln!(buf, "v[] = ShapeFromFile(\"{escaped}\");");
             if project.geometry_finalization == GeometryFinalization::FormUnion {
-                buf.push_str("If (#v[] > 1)\n  BooleanFragments{ Volume{:}; Delete; }{}\nEndIf\n");
+                buf.push_str("vols[] = Volume{:};\nIf (#vols[] > 1)\n  BooleanFragments{ Volume{:}; Delete; }{}\nEndIf\n");
             }
             buf.push_str("Physical Volume(\"CAD_Domain\") = {Volume{:}};\n");
             if let Some(h) = options.target_size {
@@ -622,7 +622,13 @@ pub fn run_gmsh_mesher_cancellable(
         ));
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消 Gmsh 网格划分".to_owned());
+    }
     let imported = import_mesh_file(&msh_path, project.mesh.preset, options.feature_angle_deg)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消 Gmsh 网格划分".to_owned());
+    }
     let mut mesh_owned = imported;
     // Preserve current parametric material assignments when meshing project.geometry
     if matches!(options.source, GmshSource::ParametricGeometry) {
@@ -634,6 +640,13 @@ pub fn run_gmsh_mesher_cancellable(
                 dom.material = shared_mat;
             }
         } else {
+            if mesh_owned.domains.len() != project.geometry.len() {
+                return Err(format!(
+                    "Gmsh 导出的物理域数量 ({}) 与当前参数化几何图元数量 ({}) 不一致，已阻止导入以避免材料映射错位。",
+                    mesh_owned.domains.len(),
+                    project.geometry.len()
+                ));
+            }
             for dom in &mut mesh_owned.domains {
                 if let Some(feat) = project.geometry.get(dom.index) {
                     dom.name = feat.name.clone();
@@ -677,8 +690,8 @@ mod tests {
         let geo = build_gmsh_geo(&p, &params, &GmshOptions::default()).unwrap();
 
         assert!(geo.contains("SetFactory(\"OpenCASCADE\");"));
-        assert!(geo.contains("Box(1)"));
-        assert!(geo.contains("Cylinder(2)"));
+        assert!(geo.contains("v_1 = newv; Box(v_1)"));
+        assert!(geo.contains("v_2 = newv; Cylinder(v_2)"));
         assert!(geo.contains("frag[] = BooleanFragments{ Volume{:}; Delete; }{};"));
         assert!(geo.contains("Physical Volume(1) = {Volume{:}};"));
         assert!(geo.contains("Mesh.MshFileVersion = 4.1;"));
@@ -694,12 +707,12 @@ mod tests {
             target_size: Some(0.01),
             ..GmshOptions::default()
         }).unwrap();
-        assert!(geo_asm.contains("Physical Volume(1) = {1};"));
-        assert!(geo_asm.contains("Physical Volume(2) = {2};"));
+        assert!(geo_asm.contains("Physical Volume(1) = {v_1};"));
+        assert!(geo_asm.contains("Physical Volume(2) = {v_2};"));
         assert!(geo_asm.contains("Mesh.CharacteristicLengthMin = 3.50000000e-4;"));
         assert!(geo_asm.contains("Mesh.CharacteristicLengthMax = 2.50000000e-2;"));
-        assert!(geo_asm.contains("Characteristic Length { PointsOf{ Volume{1}; } } = 1.00000000e-3;"));
-        assert!(geo_asm.contains("Characteristic Length { PointsOf{ Volume{2}; } } = 2.50000000e-2;"));
+        assert!(geo_asm.contains("Characteristic Length { PointsOf{ Volume{v_1}; } } = 1.00000000e-3;"));
+        assert!(geo_asm.contains("Characteristic Length { PointsOf{ Volume{v_2}; } } = 2.50000000e-2;"));
     }
 
     #[test]
@@ -731,6 +744,7 @@ mod tests {
         let unit_pos = geo.find("Geometry.OCCTargetUnit = \"M\";").expect("missing OCCTargetUnit");
         let shape_pos = geo.find("ShapeFromFile(\"/tmp/bracket.step\")").expect("missing ShapeFromFile");
         assert!(unit_pos < shape_pos);
+        assert!(geo.contains("vols[] = Volume{:};\nIf (#vols[] > 1)"));
         assert!(geo.contains("Mesh.CharacteristicLengthMax = 5.00000000e-3;"));
 
         let opts_bad = GmshOptions {
@@ -754,8 +768,8 @@ mod tests {
         }];
         let params = p.param_map();
         let geo = build_gmsh_geo(&p, &params, &GmshOptions::default()).unwrap();
-        assert!(geo.contains("Point(2) = {2.0000000000e-2, 0.0000000000e0"));
-        assert!(geo.contains("Point(3) = {0.0000000000e0, 2.0000000000e-2"));
+        assert!(geo.contains("p_2 = newp; Point(p_2) = {2.0000000000e-2, 0.0000000000e0"));
+        assert!(geo.contains("p_3 = newp; Point(p_3) = {0.0000000000e0, 2.0000000000e-2"));
     }
 
     #[test]
@@ -805,9 +819,9 @@ mod tests {
         let params = p.param_map();
         let geo = build_gmsh_geo(&p, &params, &GmshOptions::default()).unwrap();
         // Boolean propagated its 0.1 X offset into operand A (0.1 + 0.01 - 0.02 = 0.09)
-        assert!(geo.contains("Box(1) = {9.0000000000e-2,"));
+        assert!(geo.contains("v_1 = newv; Box(v_1) = {9.0000000000e-2,"));
         // Multi-body array preserved without [0] truncation
-        assert!(geo.contains("bool_3[] = BooleanDifference{ Volume{1}; Delete; }{ Volume{2}; Delete; };"));
+        assert!(geo.contains("bool_3[] = BooleanDifference{ Volume{v_1}; Delete; }{ Volume{v_2}; Delete; };"));
         assert!(geo.contains("mir_4[] = Symmetry {1, 0, 0, -0.0000000000e0} { Duplicata { Volume{bool_3[]}; } };"));
         // Mirror translates after reflection by its own position (0.2, 0.05, 0)
         assert!(geo.contains("Translate {2.0000000000e-1, 5.0000000000e-2, 0.0000000000e0} { Volume{mir_4[]}; }"));

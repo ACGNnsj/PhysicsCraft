@@ -408,14 +408,35 @@ fn resolve_fluid_properties(
     params: &HashMap<String, f64>,
     mesh: &MeshData,
 ) -> Result<(f64, f64, f64, f64, f64, f64), String> {
+    let max_mat = project.materials.len().saturating_sub(1);
+    let mut distinct_mat: Option<usize> = None;
+    for d in &mesh.domains {
+        let m_idx = project
+            .geometry
+            .get(d.index)
+            .map(|f| f.material)
+            .unwrap_or(d.material)
+            .min(max_mat);
+        if let Some(prev) = distinct_mat {
+            if prev != m_idx {
+                return Err(
+                    "OpenFOAM 单区求解器暂不支持多流体域使用不同材料；请统一所有流体域材料，或使用内置求解器 / Elmer。"
+                        .to_owned(),
+                );
+            }
+        } else {
+            distinct_mat = Some(m_idx);
+        }
+    }
     let fluid_dom = project.physics.fluid.fluid_domains.first().copied().unwrap_or(0);
-    let mat_idx = project
-        .geometry
-        .get(fluid_dom)
-        .map(|f| f.material)
-        .or_else(|| mesh.domains.iter().find(|d| d.index == fluid_dom).map(|d| d.material))
-        .unwrap_or(0)
-        .min(project.materials.len().saturating_sub(1));
+    let mat_idx = distinct_mat.unwrap_or_else(|| {
+        project
+            .geometry
+            .get(fluid_dom)
+            .map(|f| f.material)
+            .unwrap_or(0)
+            .min(max_mat)
+    });
     let mat = project
         .materials
         .get(mat_idx)
@@ -444,7 +465,8 @@ fn reject_unsupported_domain_sources(
     params: &HashMap<String, f64>,
     mesh: &MeshData,
 ) -> Result<(), String> {
-    for dom in 0..mesh.domains.len() {
+    for d in &mesh.domains {
+        let dom = d.index;
         let f_raw = project.domain_condition_expr(PhysicsKind::LaminarFlow, dom);
         let f_parts = crate::fem::split_vec3_expr(f_raw, &format!("域 #{} 流体体积力", dom + 1))?;
         for part in &f_parts {
@@ -472,9 +494,17 @@ fn reject_unsupported_domain_sources(
     Ok(())
 }
 
-/// Remove stale numeric time directories (> 0) from `case_dir` so old results cannot pollute new runs.
+const OPENFOAM_CASE_MARKER: &str = ".physiccraft_openfoam_case";
+
+/// Remove stale numeric time directories (> 0) ONLY if `case_dir` is already an OpenFOAM case directory.
 pub fn clean_old_time_dirs(case_dir: &Path) -> Result<(), String> {
     if !case_dir.is_dir() {
+        return Ok(());
+    }
+    let is_known_case = case_dir.join(OPENFOAM_CASE_MARKER).is_file()
+        || (case_dir.join("system").join("controlDict").is_file()
+            && case_dir.join("constant").join("polyMesh").is_dir());
+    if !is_known_case {
         return Ok(());
     }
     for (_, path) in find_openfoam_time_dirs(case_dir)? {
@@ -506,9 +536,12 @@ pub fn write_openfoam_case(
     let study = project.study.kind;
     let solver_name = openfoam_solver_name(phys, study)?;
 
-    // Reject partial fluid_domains subsets for BOTH LaminarFlow and ConjugateHeatTransfer
+    // Reject partial fluid_domains subsets (by domain-index membership) for BOTH LaminarFlow and CHT
     if !project.physics.fluid.fluid_domains.is_empty()
-        && project.physics.fluid.fluid_domains.len() < mesh.domains.len()
+        && mesh
+            .domains
+            .iter()
+            .any(|d| !project.physics.fluid.fluid_domains.contains(&d.index))
     {
         return Err(
             "OpenFOAM 导出当前仅支持全部几何域均为流体域；含非流体/固体子域的多域模型请使用内置求解器或 Elmer。"
@@ -528,7 +561,36 @@ pub fn write_openfoam_case(
         293.15
     };
 
-    // Isolate this export/run from any earlier numeric time directories (> 0)
+    // Validate and build all case files in memory BEFORE touching disk or cleaning old time directories
+    let (u_file, p_file, p_rgh_file, t_file, u_ref) =
+        build_initial_fields(project, params, &poly.patches, rho, k_cond, is_cht, t_init)?;
+    let (control, max_steps) =
+        build_control_dict(project, params, solver_name, is_transient, options.max_iterations)?;
+    let fv_schemes = build_fv_schemes(is_transient, is_cht, options.turbulence);
+    let fv_solution = build_fv_solution(is_transient, is_cht, options.turbulence);
+
+    let pr = (mu * cp / k_cond).clamp(1e-3, 1e5);
+    let mut transport = foam_header("dictionary", "constant", "transportProperties");
+    transport.push_str("transportModel  Newtonian;\n");
+    let _ = writeln!(transport, "nu              [0 2 -1 0 0 0 0] {nu:.8e};");
+    if is_cht {
+        let _ = writeln!(transport, "beta            [0 0 0 -1 0 0 0] {beta:.8e};");
+        let _ = writeln!(transport, "TRef            [0 0 0 1 0 0 0] {t_init:.6};");
+        let _ = writeln!(transport, "Pr              [0 0 0 0 0 0 0] {pr:.6};");
+        transport.push_str("Prt             [0 0 0 0 0 0 0] 0.85;\n");
+    }
+
+    let mut turb = foam_header("dictionary", "constant", "turbulenceProperties");
+    if let Some(ras_model) = options.turbulence.ras_model_name() {
+        let _ = writeln!(
+            turb,
+            "simulationType  RAS;\n\nRAS\n{{\n    RASModel        {ras_model};\n    turbulence      on;\n    printCoeffs     on;\n}}"
+        );
+    } else {
+        turb.push_str("simulationType  laminar;\n");
+    }
+
+    // All validation passed; now safely clean old time directories (if already an OpenFOAM case) and write files
     clean_old_time_dirs(case_dir)?;
 
     let dir_0 = case_dir.join("0");
@@ -539,6 +601,7 @@ pub fn write_openfoam_case(
         std::fs::create_dir_all(d)
             .map_err(|e| format!("创建 OpenFOAM 目录失败 ({}): {e}", d.display()))?;
     }
+    write_file(&case_dir.join(OPENFOAM_CASE_MARKER), "physiccraft-openfoam\n")?;
 
     write_file(&dir_poly.join("points"), &poly.points)?;
     write_file(&dir_poly.join("faces"), &poly.faces)?;
@@ -546,8 +609,6 @@ pub fn write_openfoam_case(
     write_file(&dir_poly.join("neighbour"), &poly.neighbour)?;
     write_file(&dir_poly.join("boundary"), &poly.boundary)?;
 
-    let (u_file, p_file, p_rgh_file, t_file, u_ref) =
-        build_initial_fields(project, params, &poly.patches, rho, k_cond, is_cht, t_init)?;
     write_file(&dir_0.join("U"), &u_file)?;
     write_file(&dir_0.join("p"), &p_file)?;
     if is_cht {
@@ -560,27 +621,7 @@ pub fn write_openfoam_case(
         write_turbulence_fields(&dir_0, &poly.patches, u_ref, nu, ras_model)?;
     }
 
-    let pr = (mu * cp / k_cond).clamp(1e-3, 1e5);
-    let mut transport = foam_header("dictionary", "constant", "transportProperties");
-    transport.push_str("transportModel  Newtonian;\n");
-    let _ = writeln!(transport, "nu              [0 2 -1 0 0 0 0] {nu:.8e};");
-    if is_cht {
-        let _ = writeln!(transport, "beta            [0 0 0 -1 0 0 0] {beta:.8e};");
-        let _ = writeln!(transport, "TRef            [0 0 0 1 0 0 0] {t_init:.6};");
-        let _ = writeln!(transport, "Pr              [0 0 0 0 0 0 0] {pr:.6};");
-        transport.push_str("Prt             [0 0 0 0 0 0 0] 0.85;\n");
-    }
     write_file(&dir_const.join("transportProperties"), &transport)?;
-
-    let mut turb = foam_header("dictionary", "constant", "turbulenceProperties");
-    if let Some(ras_model) = options.turbulence.ras_model_name() {
-        let _ = writeln!(
-            turb,
-            "simulationType  RAS;\n\nRAS\n{{\n    RASModel        {ras_model};\n    turbulence      on;\n    printCoeffs     on;\n}}"
-        );
-    } else {
-        turb.push_str("simulationType  laminar;\n");
-    }
     write_file(&dir_const.join("turbulenceProperties"), &turb)?;
 
     if is_cht {
@@ -589,11 +630,9 @@ pub fn write_openfoam_case(
         write_file(&dir_const.join("g"), &g_file)?;
     }
 
-    let (control, max_steps) =
-        build_control_dict(project, params, solver_name, is_transient, options.max_iterations)?;
     write_file(&dir_sys.join("controlDict"), &control)?;
-    write_file(&dir_sys.join("fvSchemes"), &build_fv_schemes(is_transient, is_cht, options.turbulence))?;
-    write_file(&dir_sys.join("fvSolution"), &build_fv_solution(is_transient, is_cht, options.turbulence))?;
+    write_file(&dir_sys.join("fvSchemes"), &fv_schemes)?;
+    write_file(&dir_sys.join("fvSolution"), &fv_solution)?;
 
     Ok(OpenFoamCaseSummary {
         solver_name,
@@ -683,7 +722,7 @@ fn build_initial_fields(
                 // Gravity-aware static pressure boundary for p_rgh = p - rhok * (g & h)
                 let _ = writeln!(
                     prgh_buf,
-                    "    {}\n    {{\n        type            prghPressure;\n        p               uniform {p_kin:.8e};\n        value           uniform {p_kin:.8e};\n    }}",
+                    "    {}\n    {{\n        type            prghPressure;\n        rho             rhok;\n        p               uniform {p_kin:.8e};\n        value           uniform {p_kin:.8e};\n    }}",
                     patch.name
                 );
             }
@@ -1096,6 +1135,8 @@ pub fn read_openfoam_results(
     elapsed_ms: f64,
     verified_converged: bool,
     final_residual: f64,
+    step_count: usize,
+    max_iterations: usize,
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
     let mut time_dirs = find_openfoam_time_dirs(case_dir)?;
     if time_dirs.is_empty() {
@@ -1108,7 +1149,8 @@ pub fn read_openfoam_results(
 
     let n_cells = mesh.tets.len();
     let dof = mesh.nodes.len() * if physics == PhysicsKind::ConjugateHeatTransfer { 5 } else { 4 };
-    let mut out = Vec::with_capacity(time_dirs.len());
+    let n_snapshots = time_dirs.len();
+    let mut out = Vec::with_capacity(n_snapshots);
 
     for (idx, (t_val, tdir)) in time_dirs.into_iter().enumerate() {
         let u_text = std::fs::read_to_string(tdir.join("U"))
@@ -1162,8 +1204,19 @@ pub fn read_openfoam_results(
             format!("OpenFOAM 稳态求解 (iter {t_val:.0})")
         };
 
+        let iter_num = if study == StudyKind::Stationary {
+            if step_count > 0 {
+                step_count
+            } else {
+                (t_val.round() as usize).max(1)
+            }
+        } else if step_count > 0 && n_snapshots > 0 {
+            ((idx + 1).saturating_mul(step_count) / n_snapshots).max(idx + 1)
+        } else {
+            idx + 1
+        };
         let stats = SolveStats {
-            iterations: idx + 1,
+            iterations: iter_num,
             final_rel_residual: final_residual,
             initial_residual: final_residual,
             time_ms: elapsed_ms,
@@ -1171,7 +1224,7 @@ pub fn read_openfoam_results(
             nnz: 0,
             dirichlet_nodes: 0,
             converged: verified_converged,
-            max_iterations: 1,
+            max_iterations: max_iterations.max(iter_num) as u32,
             external: true,
         };
         out.push(Arc::new(CaseSolution {
@@ -1183,7 +1236,7 @@ pub fn read_openfoam_results(
             result: res,
             stats,
             convergence: vec![ConvergencePoint {
-                iter: 1,
+                iter: iter_num,
                 residual: final_residual,
                 rel_residual: final_residual,
             }],
@@ -1231,7 +1284,7 @@ pub fn spawn_openfoam_solver(
 
             let stdout_handle = child.stdout.take().map(|out| {
                 let tx_log = tx.clone();
-                std::thread::spawn(move || -> (bool, f64) {
+                std::thread::spawn(move || -> (bool, f64, usize) {
                     let reader = BufReader::new(out);
                     let mut step_count = 0usize;
                     let mut last_res = 1.0_f64;
@@ -1256,7 +1309,7 @@ pub fn spawn_openfoam_solver(
                             });
                         }
                     }
-                    (simple_converged, last_res)
+                    (simple_converged, last_res, step_count)
                 })
             });
 
@@ -1293,9 +1346,9 @@ pub fn spawn_openfoam_solver(
                 }
             };
 
-            let (simple_converged, final_res) = stdout_handle
+            let (simple_converged, final_res, step_count) = stdout_handle
                 .and_then(|h| h.join().ok())
-                .unwrap_or((false, 0.0));
+                .unwrap_or((false, 0.0, 0));
             let stderr_tail = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
             match exit_status {
@@ -1322,11 +1375,7 @@ pub fn spawn_openfoam_solver(
                 return;
             }
 
-            let verified_converged = if study == StudyKind::Stationary {
-                simple_converged
-            } else {
-                true
-            };
+            let verified_converged = study == StudyKind::Stationary && simple_converged;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             match read_openfoam_results(
                 &dir,
@@ -1338,6 +1387,8 @@ pub fn spawn_openfoam_solver(
                 elapsed_ms,
                 verified_converged,
                 final_res,
+                step_count,
+                step_budget as usize,
             ) {
                 Ok(cases) => {
                     if cancel.load(Ordering::Relaxed) {
@@ -1480,6 +1531,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         // Seed a stale time directory > 0 to verify export cleans it
         std::fs::create_dir_all(tmp.join("400")).unwrap();
+        std::fs::write(tmp.join(OPENFOAM_CASE_MARKER), "ok").unwrap();
 
         // 1. k-omega SST steady LaminarFlow -> simpleFoam + outlet zeroGradient + nut calculated + pRefCell
         let opts = OpenFoamOptions {
@@ -1534,6 +1586,7 @@ mod tests {
         let prgh_txt = std::fs::read_to_string(tmp_cht.join("0/p_rgh")).unwrap();
         assert!(prgh_txt.contains("fixedFluxPressure;"));
         assert!(prgh_txt.contains("prghPressure;"));
+        assert!(prgh_txt.contains("rho             rhok;"));
         let ctrl_txt = std::fs::read_to_string(tmp_cht.join("system/controlDict")).unwrap();
         assert!(ctrl_txt.contains("writeInterval   1;"));
 
@@ -1596,14 +1649,47 @@ mod tests {
             12.0,
             false,
             1e-3,
+            100,
+            400,
         )
         .unwrap();
+        assert_eq!(cases[0].stats.iterations, 100);
+        assert_eq!(cases[0].stats.max_iterations, 400);
         assert_eq!(cases.len(), 1);
         assert!(!cases[0].stats.converged);
         let res = &cases[0].result;
         assert!((res.values[0] - 5.0).abs() < 1e-9);
         let press = res.pressure.as_ref().unwrap();
         assert!((press[0] - 2500.0).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn openfoam_clean_old_time_dirs_preserves_unrelated_dirs_and_validates_before_touching_disk() {
+        let tmp = std::env::temp_dir().join(format!("physiccraft_of_safe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let unrelated = tmp.join("2025");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::write(unrelated.join("keep.txt"), "important").unwrap();
+
+        // Not an OpenFOAM case -> clean_old_time_dirs must leave 2025/ untouched
+        clean_old_time_dirs(&tmp).unwrap();
+        assert!(unrelated.join("keep.txt").is_file());
+
+        // Failed export (dt <= 0) must not create or delete anything in an existing case dir
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::LaminarFlow;
+        p.study.kind = StudyKind::Transient;
+        p.study.time_step = "-0.1".into();
+        p.mesh.preset = MeshPreset::Coarser;
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let existing_case = tmp.join("existing_case");
+        std::fs::create_dir_all(existing_case.join("10")).unwrap();
+        std::fs::write(existing_case.join(OPENFOAM_CASE_MARKER), "ok").unwrap();
+        assert!(write_openfoam_case(&p, &params, &mesh, &existing_case, &OpenFoamOptions::default()).is_err());
+        assert!(existing_case.join("10").is_dir(), "failed export must not delete old time dirs");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -585,7 +585,7 @@ impl WorkbenchApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(has_mesh && has_of && valid_project && !solving, egui::Button::new("用 OpenFOAM 求解"))
+                        .add_enabled(has_mesh && has_of && valid_project && !solving && !self.gmsh_running, egui::Button::new("用 OpenFOAM 求解"))
                         .clicked()
                     {
                         solve_clicked = true;
@@ -594,7 +594,7 @@ impl WorkbenchApp {
                         cancel_clicked = true;
                     }
                     if ui
-                        .add_enabled(has_mesh && valid_project && !solving, egui::Button::new("仅导出算例"))
+                        .add_enabled(has_mesh && valid_project && !solving && !self.gmsh_running, egui::Button::new("仅导出算例"))
                         .clicked()
                     {
                         export_clicked = true;
@@ -876,6 +876,8 @@ impl WorkbenchApp {
                     self.gmsh_cancel = cancel.clone();
                     self.gmsh_rx = Some(rx);
                     self.gmsh_running = true;
+                    self.gmsh_launch_rev = self.scene_rev;
+                    self.gmsh_launched_parametric = !self.gmsh_use_cad;
                     self.gmsh_log = vec!["正在后台运行 Gmsh 网格划分...".to_owned()];
                     std::thread::spawn(move || {
                         let res = crate::gmsh::run_gmsh_mesher_cancellable(
