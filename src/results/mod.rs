@@ -463,10 +463,18 @@ pub fn export_html_report(
         "特征频率"
     } else if case.result.frequency_hz.is_some() {
         "频域"
-    } else if case.case_label.starts_with("t =") {
-        "瞬态"
-    } else if case.param_value.is_some() {
+    } else if case.result.buckling_factor.is_some() {
+        "线性屈曲"
+    } else if case.result.topology_density.is_some() {
+        "拓扑优化"
+    } else if !case.stats.external && project.study.kind == crate::model::StudyKind::Parametric {
         "参数扫描"
+    } else if case.case_label.contains("稳态") {
+        "稳态"
+    } else if case.case_label.starts_with("t =") || case.case_label.contains("瞬态") {
+        "瞬态"
+    } else if project.study.kind == crate::model::StudyKind::Transient {
+        "瞬态"
     } else {
         "稳态"
     };

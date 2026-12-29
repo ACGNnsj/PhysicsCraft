@@ -49,7 +49,7 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StartupOptions {
     pub screenshot: Option<PathBuf>,
     pub open_project: Option<PathBuf>,

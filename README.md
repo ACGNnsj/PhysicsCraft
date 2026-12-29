@@ -14,10 +14,17 @@ cargo build --release
 
 Linux 构建前需安装 X11 / GTK / OpenGL 开发库（如 `libx11-dev libxkbcommon-dev libwayland-dev libgtk-3-dev libasound2-dev libgl1-mesa-dev`）。
 
-可选命令行参数：
+可选命令行参数与无头批处理模式（无需显示服务器或 GPU）：
 
 ```text
 physiccraft [--open <project.json>] [--screenshot <file.png>]
+physiccraft solve (<project.json> | --library <id>) [--backend internal|elmer|calculix|openfoam]
+                  [--param NAME=EXPR ...] [--export-vtu <f.vtu>] [--export-pvd <dir>]
+                  [--export-csv <f.csv>] [--export-derived-csv <f.csv>] [--export-report <f.html>]
+                  [--summary-json <f.json|->] [--json] [--strict-converge]
+physiccraft doctor [--json]
+physiccraft library list [--json]
+physiccraft library export <id> <output.json>
 ```
 
 - `--open <path>`：启动时打开 JSON 工程文件。支持读取通过校验的 `schema_version` 0–2 旧工程并自动迁移；`schema_version` 高于 2 的文件会被拒绝并提示升级 PhysicsCraft。
@@ -74,7 +81,8 @@ cargo test --all-targets
 
 ```text
 src/
-  main.rs                 CLI、窗口与 eframe 启动
+  main.rs                 CLI 分发、窗口与 eframe 启动
+  cli.rs                  无头批处理 CLI（solve / doctor / library / 结构化导出）
   expr.rs                 零依赖数学表达式解析与求值
   model/                  工程数据模型、schema_version 迁移、参数求值与演示案例
   geometry.rs             几何解析、布尔、边界命名、STL/OBJ 导入与预览三角化
