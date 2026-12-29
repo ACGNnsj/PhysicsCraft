@@ -1,0 +1,541 @@
+//! 2D Plane Stress, 2D Plane Strain, and 2D Axisymmetric (r-z) solid mechanics
+//! constitutive matrices, axisymmetric Gauss-quadrature element assembly, and
+//! analytical verification benchmarks.
+
+use super::solid::{lame_elasticity_matrix, tet_stress_voigt};
+use crate::mesh::MeshData;
+use crate::model::SolidFormulation;
+use glam::DVec3;
+use std::f64::consts::TAU;
+
+/// 6x6 Voigt elasticity matrix for 2D Plane Stress in the XY plane (`σ_zz = 0`).
+///
+/// Out-of-plane shear moduli `D[4][4] = D[5][5] = μ` are retained to keep
+/// `∂u_x/∂z = ∂u_y/∂z = 0` across thin 3D slab meshes without distorting
+/// any Z-independent 2D plane-stress field.
+pub(crate) fn plane_stress_elasticity_matrix(e: f64, nu: f64) -> Result<[[f64; 6]; 6], String> {
+    if !(e > 0.0 && e.is_finite()) {
+        return Err(format!("杨氏模量 E 必须为正有限数（当前 {e:.3e} Pa）"));
+    }
+    if !(nu > -0.99 && nu < 0.4999 && nu.is_finite()) {
+        return Err(format!("泊松比 ν 必须在 (-0.99, 0.4999) 范围内（当前 {nu:.4}）"));
+    }
+    let c = e / (1.0 - nu * nu);
+    let mu = e / (2.0 * (1.0 + nu));
+    let mut d = [[0.0f64; 6]; 6];
+    d[0][0] = c;
+    d[1][1] = c;
+    d[0][1] = c * nu;
+    d[1][0] = c * nu;
+    d[3][3] = mu;
+    // Out-of-plane shear stabilization (zero energy for Z-independent 2D fields).
+    d[4][4] = mu;
+    d[5][5] = mu;
+    Ok(d)
+}
+
+pub(crate) fn elasticity_matrix_for_formulation(
+    formulation: SolidFormulation,
+    e: f64,
+    nu: f64,
+) -> Result<[[f64; 6]; 6], String> {
+    match formulation {
+        SolidFormulation::PlaneStress => plane_stress_elasticity_matrix(e, nu),
+        SolidFormulation::Full3D
+        | SolidFormulation::PlaneStrain
+        | SolidFormulation::Axisymmetric2D => lame_elasticity_matrix(e, nu),
+    }
+}
+
+/// Apply automatic out-of-plane zero-displacement constraints for 2D formulations.
+/// - `PlaneStress` / `PlaneStrain` (XY plane): `u_z = 0` on all nodes.
+/// - `Axisymmetric2D` (XZ / r-z plane): `u_y = 0` on all nodes.
+pub(crate) fn apply_2d_out_of_plane_constraints(
+    formulation: SolidFormulation,
+    num_nodes: usize,
+    triplets: &mut Vec<(u32, u32, f64)>,
+    is_dirichlet: &mut [bool],
+    dir_value: &mut [f64],
+) {
+    let fixed_comp = match formulation {
+        SolidFormulation::Full3D => return,
+        SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain => 2,
+        SolidFormulation::Axisymmetric2D => 1,
+    };
+    for i in 0..num_nodes {
+        let dof = 3 * i + fixed_comp;
+        triplets.push((dof as u32, dof as u32, 1.0));
+        is_dirichlet[dof] = true;
+        dir_value[dof] = 0.0;
+    }
+}
+
+/// 4-point symmetric Gauss quadrature rule on a reference tetrahedron (exact for degree 2).
+const TET_GAUSS4_A: f64 = 0.5854101966249685; // (5 + 3*sqrt(5)) / 20
+const TET_GAUSS4_B: f64 = 0.1381966011250105; // (5 - sqrt(5)) / 20
+const TET_GAUSS4_N: [[f64; 4]; 4] = [
+    [TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_B],
+    [TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B],
+    [TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B],
+    [TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_A],
+];
+
+/// Assemble 12x12 element stiffness matrix and 12-entry load vector (body + thermal)
+/// for a tetrahedron in `Axisymmetric2D` mode (`r = x >= 0`, `z = z`, `u_y = 0`).
+///
+/// Voigt ordering `(r, θ, z, r-y stab, z-y stab, rz)` matches the 3D Lamé matrix:
+/// - `ε_rr = ∂u_r/∂r`
+/// - `ε_θθ = u_r / r`
+/// - `ε_zz = ∂u_z/∂z`
+/// - `γ_rz = ∂u_r/∂z + ∂u_z/∂r`
+/// - `γ_ry = ∂u_r/∂y`, `γ_zy = ∂u_z/∂y` (zero-energy stabilization for y-independent fields).
+///
+/// Integrand is weighted by `2πr dV` (canceling slab thickness `t_y` consistently with
+/// axisymmetric boundary tractions).
+pub(crate) fn tet_axisymmetric_ke_and_loads(
+    pts: [DVec3; 4],
+    grads: &[DVec3; 4],
+    d_mat: &[[f64; 6]; 6],
+    vol: f64,
+    body_load: [f64; 3],
+    eps_th: f64,
+) -> Result<([[f64; 12]; 12], [f64; 12]), String> {
+    for p in &pts {
+        if p.x < -1e-7 {
+            return Err(format!(
+                "2D 轴对称网格节点径向坐标 r = X 必须 >= 0（检测到 X = {:.4e} m）",
+                p.x
+            ));
+        }
+    }
+
+    let mut ke = [[0.0f64; 12]; 12];
+    let mut fe = [0.0f64; 12];
+    let sigma_th_iso = (d_mat[0][0] + d_mat[0][1] + d_mat[0][2]) * eps_th;
+    let w_tet = vol * 0.25;
+
+    for n_vals in &TET_GAUSS4_N {
+        let r_q = (n_vals[0] * pts[0].x
+            + n_vals[1] * pts[1].x
+            + n_vals[2] * pts[2].x
+            + n_vals[3] * pts[3].x)
+            .max(1e-12);
+        let weight = TAU * r_q * w_tet;
+
+        let mut b = [[0.0f64; 12]; 6];
+        for a in 0..4 {
+            let g = grads[a];
+            let c = 3 * a;
+            b[0][c] = g.x; // ε_rr
+            b[1][c] = n_vals[a] / r_q; // ε_θθ = u_r / r
+            b[2][c + 2] = g.z; // ε_zz
+            b[3][c] = g.y; // y-stabilization on u_r
+            b[4][c + 2] = g.y; // y-stabilization on u_z
+            b[5][c] = g.z; // γ_rz
+            b[5][c + 2] = g.x; // γ_rz
+        }
+
+        let mut db = [[0.0f64; 12]; 6];
+        for i in 0..6 {
+            for j in 0..12 {
+                let mut s = 0.0;
+                for k in 0..6 {
+                    s += d_mat[i][k] * b[k][j];
+                }
+                db[i][j] = s;
+            }
+        }
+        for i in 0..12 {
+            for j in i..12 {
+                let mut s = 0.0;
+                for k in 0..6 {
+                    s += b[k][i] * db[k][j];
+                }
+                let val = s * weight;
+                ke[i][j] += val;
+                if i != j {
+                    ke[j][i] += val;
+                }
+            }
+        }
+
+        // Body load (f_r, 0, f_z) weighted by 2πr
+        for a in 0..4 {
+            let base = 3 * a;
+            fe[base] += weight * n_vals[a] * body_load[0];
+            fe[base + 2] += weight * n_vals[a] * body_load[2];
+        }
+
+        // Isotropic thermal load: ∫ B^T D ε_th (2πr dV)
+        if sigma_th_iso != 0.0 {
+            for j in 0..12 {
+                let trace_b = b[0][j] + b[1][j] + b[2][j];
+                if trace_b != 0.0 {
+                    fe[j] += weight * sigma_th_iso * trace_b;
+                }
+            }
+        }
+    }
+
+    Ok((ke, fe))
+}
+
+/// Compute element Voigt stress `[σ_0, σ_1, σ_2, τ_01, τ_12, τ_02]` respecting `formulation`.
+pub(crate) fn tet_stress_voigt_for_formulation(
+    formulation: SolidFormulation,
+    mesh: &MeshData,
+    disp: &[[f64; 3]],
+    tet: [u32; 4],
+    d_mat: &[[f64; 6]; 6],
+    eps_th_iso: f64,
+) -> Option<(f64, [f64; 6])> {
+    if formulation != SolidFormulation::Axisymmetric2D {
+        let (vol, mut stress) = tet_stress_voigt(mesh, disp, tet, d_mat, eps_th_iso)?;
+        if formulation == SolidFormulation::PlaneStress {
+            stress[2] = 0.0;
+            stress[4] = 0.0;
+            stress[5] = 0.0;
+        }
+        return Some((vol, stress));
+    }
+
+    let p0 = mesh.node_vec(tet[0]);
+    let p1 = mesh.node_vec(tet[1]);
+    let p2 = mesh.node_vec(tet[2]);
+    let p3 = mesh.node_vec(tet[3]);
+    let j = glam::DMat3::from_cols(p1 - p0, p2 - p0, p3 - p0);
+    let vol = j.determinant().abs() / 6.0;
+    if vol < 1e-24 || !vol.is_finite() {
+        return None;
+    }
+    let inv_t = j.inverse().transpose();
+    let g1 = inv_t.x_axis;
+    let g2 = inv_t.y_axis;
+    let g3 = inv_t.z_axis;
+    let grads = [-(g1 + g2 + g3), g1, g2, g3];
+
+    let r_c = ((p0.x + p1.x + p2.x + p3.x) * 0.25).max(1e-12);
+    let mut eps_rr = 0.0;
+    let mut eps_zz = 0.0;
+    let mut gamma_rz = 0.0;
+    let mut ur_avg = 0.0;
+    for a in 0..4 {
+        let u = disp[tet[a] as usize];
+        let g = grads[a];
+        eps_rr += g.x * u[0];
+        eps_zz += g.z * u[2];
+        gamma_rz += g.z * u[0] + g.x * u[2];
+        ur_avg += 0.25 * u[0];
+    }
+    let eps_tt = ur_avg / r_c;
+    // Voigt order: (r, θ, z, 0, 0, rz)
+    let strain = [
+        eps_rr - eps_th_iso,
+        eps_tt - eps_th_iso,
+        eps_zz - eps_th_iso,
+        0.0,
+        0.0,
+        gamma_rz,
+    ];
+    let mut stress = [0.0f64; 6];
+    for i in 0..6 {
+        let mut s = 0.0;
+        for k in 0..6 {
+            s += d_mat[i][k] * strain[k];
+        }
+        stress[i] = s;
+    }
+    Some((vol * TAU * r_c, stress))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::fem::solve_case;
+    use crate::geometry::resolve_features;
+    use crate::mesh::generate_mesh;
+    use crate::model::{
+        GeometryFeature, GeometryKind, MeshPreset, PhysicsKind, Project, SolidBc, SolidBcKind,
+        SolidFormulation,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    fn make_slab_project(
+        formulation: SolidFormulation,
+        w: &str,
+        d: &str,
+        h: &str,
+        center: [&str; 3],
+        bcs: Vec<SolidBc>,
+    ) -> Project {
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::SolidMechanics;
+        p.physics.solid.formulation = formulation;
+        p.physics.solid.domain_sources.clear();
+        p.physics.solid.boundaries = bcs;
+        p.materials[0].youngs_modulus = "2.0e11".into();
+        p.materials[0].poisson_ratio = "0.3".into();
+        p.geometry = vec![GeometryFeature {
+            name: "2D 截面".into(),
+            kind: GeometryKind::Box {
+                width: w.into(),
+                depth: d.into(),
+                height: h.into(),
+            },
+            position: [center[0].into(), center[1].into(), center[2].into()],
+            material: 0,
+        }];
+        p.mesh.preset = MeshPreset::Coarser;
+        p
+    }
+
+    #[test]
+    fn plane_stress_uniaxial_tension_matches_analytical() {
+        let sigma0 = 1.0e7_f64;
+        let e = 2.0e11_f64;
+        let nu = 0.3_f64;
+        let l = 0.10_f64;
+        let h_y = 0.04_f64;
+        let p = make_slab_project(
+            SolidFormulation::PlaneStress,
+            "0.10",
+            "0.04",
+            "0.01",
+            ["0.05", "0.02", "0.005"],
+            vec![
+                // Left face (-X, bid=1): roller u_x = 0
+                SolidBc {
+                    id: 1,
+                    boundary: 1,
+                    kind: SolidBcKind::Roller,
+                    values: ["0".into(), "0".into(), "0".into()],
+                    mask: [true, false, false],
+                    selection: None,
+                },
+                // Bottom face (-Y, bid=3): roller u_y = 0
+                SolidBc {
+                    id: 2,
+                    boundary: 3,
+                    kind: SolidBcKind::Roller,
+                    values: ["0".into(), "0".into(), "0".into()],
+                    mask: [false, true, false],
+                    selection: None,
+                },
+                // Right face (+X, bid=2): uniform tensile traction sigma0
+                SolidBc {
+                    id: 3,
+                    boundary: 2,
+                    kind: SolidBcKind::BoundaryLoad,
+                    values: [format!("{sigma0}"), "0".into(), "0".into()],
+                    mask: [true, true, true],
+                    selection: None,
+                },
+            ],
+        );
+        let params = p.param_map();
+        let feats = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (field, _, _) = solve_case(&p, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).unwrap();
+        let disp = field.displacement.as_ref().unwrap();
+        let vm = field.von_mises.as_ref().unwrap();
+
+        let max_ux = disp.iter().map(|u| u[0]).fold(0.0_f64, f64::max);
+        let min_uy = disp.iter().map(|u| u[1]).fold(0.0_f64, f64::min);
+        let max_uz_abs = disp.iter().map(|u| u[2].abs()).fold(0.0_f64, f64::max);
+
+        let exact_ux = (sigma0 / e) * l;
+        let exact_uy = -(nu * sigma0 / e) * h_y;
+        assert!((max_ux - exact_ux).abs() / exact_ux < 1e-3, "ux={max_ux}, exact={exact_ux}");
+        assert!((min_uy - exact_uy).abs() / exact_uy.abs() < 1e-3, "uy={min_uy}, exact={exact_uy}");
+        assert!(max_uz_abs < 1e-15, "u_z must be zero in PlaneStress");
+
+        let avg_vm = vm.iter().sum::<f64>() / vm.len() as f64;
+        assert!((avg_vm - sigma0).abs() / sigma0 < 1e-3, "vm={avg_vm}, exact={sigma0}");
+    }
+
+    #[test]
+    fn plane_strain_uniaxial_tension_matches_analytical() {
+        let sigma0 = 1.0e7_f64;
+        let e = 2.0e11_f64;
+        let nu = 0.3_f64;
+        let l = 0.10_f64;
+        let h_y = 0.04_f64;
+        let p = make_slab_project(
+            SolidFormulation::PlaneStrain,
+            "0.10",
+            "0.04",
+            "0.01",
+            ["0.05", "0.02", "0.005"],
+            vec![
+                SolidBc {
+                    id: 1,
+                    boundary: 1,
+                    kind: SolidBcKind::Roller,
+                    values: ["0".into(), "0".into(), "0".into()],
+                    mask: [true, false, false],
+                    selection: None,
+                },
+                SolidBc {
+                    id: 2,
+                    boundary: 3,
+                    kind: SolidBcKind::Roller,
+                    values: ["0".into(), "0".into(), "0".into()],
+                    mask: [false, true, false],
+                    selection: None,
+                },
+                SolidBc {
+                    id: 3,
+                    boundary: 2,
+                    kind: SolidBcKind::BoundaryLoad,
+                    values: [format!("{sigma0}"), "0".into(), "0".into()],
+                    mask: [true, true, true],
+                    selection: None,
+                },
+            ],
+        );
+        let params = p.param_map();
+        let feats = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (field, _, _) = solve_case(&p, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).unwrap();
+        let disp = field.displacement.as_ref().unwrap();
+        let vm = field.von_mises.as_ref().unwrap();
+
+        let max_ux = disp.iter().map(|u| u[0]).fold(0.0_f64, f64::max);
+        let min_uy = disp.iter().map(|u| u[1]).fold(0.0_f64, f64::min);
+
+        let exact_ux = ((1.0 - nu * nu) * sigma0 / e) * l;
+        let exact_uy = -(nu * (1.0 + nu) * sigma0 / e) * h_y;
+        let exact_vm = sigma0 * (1.0 - nu + nu * nu).sqrt();
+        assert!((max_ux - exact_ux).abs() / exact_ux < 1e-3, "ux={max_ux}, exact={exact_ux}");
+        assert!((min_uy - exact_uy).abs() / exact_uy.abs() < 1e-3, "uy={min_uy}, exact={exact_uy}");
+
+        let avg_vm = vm.iter().sum::<f64>() / vm.len() as f64;
+        assert!((avg_vm - exact_vm).abs() / exact_vm < 1e-3, "vm={avg_vm}, exact={exact_vm}");
+    }
+
+    #[test]
+    fn axisymmetric_lame_thick_walled_cylinder_matches_analytical() {
+        // Thick-walled cylinder: inner radius a = 0.02 m, outer radius b = 0.04 m, height 0.04 m.
+        // Internal pressure p_i = 10 MPa on r = a (-X face, bid=1).
+        // Axial rollers on bottom (-Z, bid=5) and top (+Z, bid=6) -> plane-strain axial state ε_zz = 0.
+        let a = 0.02_f64;
+        let b = 0.04_f64;
+        let p_i = 1.0e7_f64;
+        let e = 2.0e11_f64;
+        let nu = 0.3_f64;
+
+        let mut p = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.02",
+            "0.004",
+            "0.04",
+            ["0.03", "0", "0.02"],
+            vec![
+                // Inner wall r = a (-X, bid=1): radial pressure +p_i along +r (+X)
+                SolidBc {
+                    id: 1,
+                    boundary: 1,
+                    kind: SolidBcKind::BoundaryLoad,
+                    values: [format!("{p_i}"), "0".into(), "0".into()],
+                    mask: [true, true, true],
+                    selection: None,
+                },
+                // Bottom face (-Z, bid=5): axial roller u_z = 0
+                SolidBc {
+                    id: 2,
+                    boundary: 5,
+                    kind: SolidBcKind::Roller,
+                    values: ["0".into(), "0".into(), "0".into()],
+                    mask: [false, false, true],
+                    selection: None,
+                },
+                // Top face (+Z, bid=6): axial roller u_z = 0
+                SolidBc {
+                    id: 3,
+                    boundary: 6,
+                    kind: SolidBcKind::Roller,
+                    values: ["0".into(), "0".into(), "0".into()],
+                    mask: [false, false, true],
+                    selection: None,
+                },
+            ],
+        );
+        p.mesh.preset = MeshPreset::Finer;
+        let params = p.param_map();
+        let feats = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let cancel = AtomicBool::new(false);
+        let (field, _, _) = solve_case(&p, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).unwrap();
+        let disp = field.displacement.as_ref().unwrap();
+
+        // Exact Lamé radial displacement for ε_zz = 0:
+        // u_r(r) = ((1 + nu) / E) * (p_i * a^2 / (b^2 - a^2)) * ((1 - 2*nu)*r + b^2 / r)
+        let coeff = ((1.0 + nu) / e) * (p_i * a * a / (b * b - a * a));
+        let exact_ur_a = coeff * ((1.0 - 2.0 * nu) * a + b * b / a);
+        let exact_ur_b = coeff * ((1.0 - 2.0 * nu) * b + b * b / b);
+
+        let mut inner_ur = Vec::new();
+        let mut outer_ur = Vec::new();
+        let mut max_uy_abs = 0.0_f64;
+        for (i, pos) in mesh.nodes.iter().enumerate() {
+            let r = pos[0] as f64;
+            max_uy_abs = max_uy_abs.max(disp[i][1].abs());
+            if (r - a).abs() < 1e-4 {
+                inner_ur.push(disp[i][0]);
+            } else if (r - b).abs() < 1e-4 {
+                outer_ur.push(disp[i][0]);
+            }
+        }
+        assert!(max_uy_abs < 1e-15, "u_y must be zero in Axisymmetric2D");
+        let avg_ur_a = inner_ur.iter().sum::<f64>() / inner_ur.len() as f64;
+        let avg_ur_b = outer_ur.iter().sum::<f64>() / outer_ur.len() as f64;
+        assert!(
+            (avg_ur_a - exact_ur_a).abs() / exact_ur_a < 0.03,
+            "inner u_r={avg_ur_a:.4e}, exact={exact_ur_a:.4e}"
+        );
+        assert!(
+            (avg_ur_b - exact_ur_b).abs() / exact_ur_b < 0.03,
+            "outer u_r={avg_ur_b:.4e}, exact={exact_ur_b:.4e}"
+        );
+    }
+
+    #[test]
+    fn axisymmetric_validation_rejects_negative_radius_and_unconstrained_z() {
+        // Negative X domain must fail
+        let p_neg = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.04",
+            "0.004",
+            "0.04",
+            ["0", "0", "0.02"],
+            vec![SolidBc {
+                id: 1,
+                boundary: 5,
+                kind: SolidBcKind::Roller,
+                values: ["0".into(), "0".into(), "0".into()],
+                mask: [false, false, true],
+                selection: None,
+            }],
+        );
+        let params = p_neg.param_map();
+        let feats = resolve_features(&p_neg, &params).unwrap();
+        let mesh = generate_mesh(&p_neg, &params).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(solve_case(&p_neg, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).is_err());
+
+        // Valid r > 0 but no axial Z constraint must fail
+        let p_no_z = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.02",
+            "0.004",
+            "0.04",
+            ["0.03", "0", "0.02"],
+            vec![],
+        );
+        let params2 = p_no_z.param_map();
+        let feats2 = resolve_features(&p_no_z, &params2).unwrap();
+        let mesh2 = generate_mesh(&p_no_z, &params2).unwrap();
+        assert!(solve_case(&p_no_z, &params2, &mesh2, &feats2, &cancel, &mut |_, _, _| {}).is_err());
+    }
+}

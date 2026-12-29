@@ -432,8 +432,8 @@ pub fn solve_frequency_domain_cases(
             )
         } else {
             (
-                compute_solid_von_mises(mesh, &disp_re, &mat_exprs, None, features, params)?,
-                compute_solid_von_mises(mesh, &disp_im, &mat_exprs, None, features, params)?,
+                compute_solid_von_mises(project.physics.solid.formulation, mesh, &disp_re, &mat_exprs, None, features, params)?,
+                compute_solid_von_mises(project.physics.solid.formulation, mesh, &disp_im, &mat_exprs, None, features, params)?,
             )
         };
         let vm: Vec<f64> = vm_re

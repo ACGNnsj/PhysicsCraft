@@ -187,6 +187,26 @@ pub(crate) fn eval_tet_elasticity(
     ti: usize,
     centroid: DVec3,
 ) -> Result<(f64, [[f64; 6]; 6]), String> {
+    eval_tet_elasticity_with_formulation(
+        SolidFormulation::Full3D,
+        mesh,
+        features,
+        mat_exprs,
+        params,
+        ti,
+        centroid,
+    )
+}
+
+pub(super) fn eval_tet_elasticity_with_formulation(
+    formulation: SolidFormulation,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    mat_exprs: &[(Expr, Expr)],
+    params: &HashMap<String, f64>,
+    ti: usize,
+    centroid: DVec3,
+) -> Result<(f64, [[f64; 6]; 6]), String> {
     let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
     let mat_idx = features
         .get(dom)
@@ -197,7 +217,7 @@ pub(crate) fn eval_tet_elasticity(
         .map_err(|e| format!("杨氏模量求值失败: {e}"))?;
     let nu_val = eval_spatial(&mat_exprs[mat_idx].1, params, centroid)
         .map_err(|e| format!("泊松比求值失败: {e}"))?;
-    let d_mat = lame_elasticity_matrix(e_val, nu_val)?;
+    let d_mat = solid_2d::elasticity_matrix_for_formulation(formulation, e_val, nu_val)?;
     Ok((e_val, d_mat))
 }
 
@@ -242,7 +262,9 @@ pub(crate) fn eval_tet_thermal_strain(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn assemble_solid_volume(
+    formulation: SolidFormulation,
     mesh: &MeshData,
     features: &[ResolvedFeature],
     mat_exprs: &[(Expr, Expr)],
@@ -279,50 +301,88 @@ pub(super) fn assemble_solid_volume(
 
         let centroid = (p0 + p1 + p2 + p3) * 0.25;
         let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
-        let (e_val, d_mat) = eval_tet_elasticity(mesh, features, mat_exprs, params, ti, centroid)?;
+        let (e_val, d_mat) = eval_tet_elasticity_with_formulation(
+            formulation,
+            mesh,
+            features,
+            mat_exprs,
+            params,
+            ti,
+            centroid,
+        )?;
         if let Some(slot) = dom_e.get_mut(dom) {
             *slot = slot.max(e_val);
         }
 
-        let ke = tet_elasticity_ke(&grads, &d_mat, vol);
+        let mut fvec = [0.0f64; 3];
+        if let Some(load_exprs) = dom_loads.get(dom) {
+            for c in 0..3 {
+                fvec[c] = eval_spatial(&load_exprs[c], params, centroid)
+                    .map_err(|e| format!("域 #{} 体积力求值失败: {e}", dom + 1))?;
+            }
+        }
+        let eps_th = if let Some((temp, t_ref, alpha_exprs)) = thermal {
+            eval_tet_thermal_strain(mesh, features, alpha_exprs, params, ti, *tet, centroid, temp, t_ref)?
+        } else {
+            0.0
+        };
+
         let dofs: [u32; 12] = [
             tet[0] * 3, tet[0] * 3 + 1, tet[0] * 3 + 2,
             tet[1] * 3, tet[1] * 3 + 1, tet[1] * 3 + 2,
             tet[2] * 3, tet[2] * 3 + 1, tet[2] * 3 + 2,
             tet[3] * 3, tet[3] * 3 + 1, tet[3] * 3 + 2,
         ];
-        for a in 0..12 {
-            for b in 0..12 {
-                let v = ke[a][b];
-                if v != 0.0 {
-                    triplets.push((dofs[a], dofs[b], v));
+
+        if formulation == SolidFormulation::Axisymmetric2D {
+            let (ke, fe) = solid_2d::tet_axisymmetric_ke_and_loads(
+                [p0, p1, p2, p3],
+                &grads,
+                &d_mat,
+                vol,
+                fvec,
+                eps_th,
+            )?;
+            for a in 0..12 {
+                if fe[a] != 0.0 {
+                    rhs[dofs[a] as usize] += fe[a];
+                }
+                for b in 0..12 {
+                    let v = ke[a][b];
+                    if v != 0.0 {
+                        triplets.push((dofs[a], dofs[b], v));
+                    }
                 }
             }
-        }
-
-        if let Some(load_exprs) = dom_loads.get(dom) {
-            let mut fvec = [0.0f64; 3];
-            for c in 0..3 {
-                fvec[c] = eval_spatial(&load_exprs[c], params, centroid)
-                    .map_err(|e| format!("域 #{} 体积力求值失败: {e}", dom + 1))?;
-            }
-            for &ni in tet {
-                for (c, &fc) in fvec.iter().enumerate() {
-                    rhs[ni as usize * 3 + c] += 0.25 * vol * fc;
+        } else {
+            let ke = tet_elasticity_ke(&grads, &d_mat, vol);
+            for a in 0..12 {
+                for b in 0..12 {
+                    let v = ke[a][b];
+                    if v != 0.0 {
+                        triplets.push((dofs[a], dofs[b], v));
+                    }
                 }
             }
-        }
-
-        if let Some((temp, t_ref, alpha_exprs)) = thermal {
-            let eps_th = eval_tet_thermal_strain(mesh, features, alpha_exprs, params, ti, *tet, centroid, temp, t_ref)?;
-            let sigma_th_iso = (d_mat[0][0] + d_mat[0][1] + d_mat[0][2]) * eps_th;
-            if sigma_th_iso != 0.0 {
-                for (a, &ni) in tet.iter().enumerate() {
-                    let g = grads[a];
-                    let base = ni as usize * 3;
-                    rhs[base] += vol * sigma_th_iso * g.x;
-                    rhs[base + 1] += vol * sigma_th_iso * g.y;
-                    rhs[base + 2] += vol * sigma_th_iso * g.z;
+            if dom_loads.get(dom).is_some() {
+                for &ni in tet {
+                    for (c, &fc) in fvec.iter().enumerate() {
+                        rhs[ni as usize * 3 + c] += 0.25 * vol * fc;
+                    }
+                }
+            }
+            if eps_th != 0.0 {
+                let sigma_th_iso = (d_mat[0][0] + d_mat[0][1] + d_mat[0][2]) * eps_th;
+                if sigma_th_iso != 0.0 {
+                    for (a, &ni) in tet.iter().enumerate() {
+                        let g = grads[a];
+                        let base = ni as usize * 3;
+                        rhs[base] += vol * sigma_th_iso * g.x;
+                        rhs[base + 1] += vol * sigma_th_iso * g.y;
+                        if formulation != SolidFormulation::PlaneStress {
+                            rhs[base + 2] += vol * sigma_th_iso * g.z;
+                        }
+                    }
                 }
             }
         }
@@ -463,9 +523,22 @@ pub(super) fn assemble_solid_bcs(
                         tvec[c] = eval_spatial(&exprs[c], params, fc)
                             .map_err(|err| format!("边界载荷求值失败: {err}"))?;
                     }
-                    for &ni in &face.tri {
-                        for (c, &tc) in tvec.iter().enumerate() {
-                            rhs[ni as usize * 3 + c] += (area / 3.0) * tc;
+                    if project.physics.solid.formulation == SolidFormulation::Axisymmetric2D {
+                        let r0 = (mesh.nodes[face.tri[0] as usize][0] as f64).max(0.0);
+                        let r1 = (mesh.nodes[face.tri[1] as usize][0] as f64).max(0.0);
+                        let r2 = (mesh.nodes[face.tri[2] as usize][0] as f64).max(0.0);
+                        let r_sum = r0 + r1 + r2;
+                        for (k, &ni) in face.tri.iter().enumerate() {
+                            let rk = [r0, r1, r2][k];
+                            let w = std::f64::consts::TAU * (area / 12.0) * (rk + r_sum);
+                            rhs[ni as usize * 3] += w * tvec[0];
+                            rhs[ni as usize * 3 + 2] += w * tvec[2];
+                        }
+                    } else {
+                        for &ni in &face.tri {
+                            for (c, &tc) in tvec.iter().enumerate() {
+                                rhs[ni as usize * 3 + c] += (area / 3.0) * tc;
+                            }
                         }
                     }
                 }
@@ -615,6 +688,7 @@ pub(super) fn solve_cg_block3(
 }
 
 pub(super) fn compute_solid_von_mises(
+    formulation: SolidFormulation,
     mesh: &MeshData,
     disp: &[[f64; 3]],
     mat_exprs: &[(Expr, Expr)],
@@ -632,13 +706,28 @@ pub(super) fn compute_solid_von_mises(
             + mesh.node_vec(tet[2])
             + mesh.node_vec(tet[3]))
             * 0.25;
-        let (_, d_mat) = eval_tet_elasticity(mesh, features, mat_exprs, params, ti, centroid)?;
+        let (_, d_mat) = eval_tet_elasticity_with_formulation(
+            formulation,
+            mesh,
+            features,
+            mat_exprs,
+            params,
+            ti,
+            centroid,
+        )?;
         let eps_th = if let Some((temp, t_ref, alpha_exprs)) = thermal {
             eval_tet_thermal_strain(mesh, features, alpha_exprs, params, ti, tet, centroid, temp, t_ref)?
         } else {
             0.0
         };
-        let Some((vol, stress)) = tet_stress_voigt(mesh, disp, tet, &d_mat, eps_th) else {
+        let Some((vol, stress)) = solid_2d::tet_stress_voigt_for_formulation(
+            formulation,
+            mesh,
+            disp,
+            tet,
+            &d_mat,
+            eps_th,
+        ) else {
             continue;
         };
         let d01 = stress[0] - stress[1];
@@ -751,6 +840,22 @@ pub(super) fn validate_solid_rigid_body_constraints(
     is_dirichlet: &[bool],
     oblique_rollers: &[(u32, DVec3)],
 ) -> Result<(), String> {
+    validate_solid_rigid_body_constraints_for_formulation(
+        SolidFormulation::Full3D,
+        mesh,
+        coupled_edges,
+        is_dirichlet,
+        oblique_rollers,
+    )
+}
+
+pub(super) fn validate_solid_rigid_body_constraints_for_formulation(
+    formulation: SolidFormulation,
+    mesh: &MeshData,
+    coupled_edges: &[(u32, u32)],
+    is_dirichlet: &[bool],
+    oblique_rollers: &[(u32, DVec3)],
+) -> Result<(), String> {
     let n = mesh.nodes.len();
     if n == 0 {
         return Ok(());
@@ -792,6 +897,21 @@ pub(super) fn validate_solid_rigid_body_constraints(
 
     let basis = [DVec3::X, DVec3::Y, DVec3::Z];
     for nodes in comp_nodes.values() {
+        if formulation == SolidFormulation::Axisymmetric2D {
+            let has_z_constraint = nodes.iter().any(|&i| {
+                is_dirichlet[3 * i + 2]
+                    || oblique_by_node
+                        .get(&i)
+                        .is_some_and(|nrms| nrms.iter().any(|n| n.z.abs() > 1e-3))
+            });
+            if !has_z_constraint {
+                return Err(
+                    "2D 轴对称固体力学约束不足：每个连通域需至少约束轴向 Z 平动（例如在底面/顶面施加辊支承或固定约束）。"
+                        .to_owned(),
+                );
+            }
+            continue;
+        }
         let inv_cnt = 1.0 / (nodes.len() as f64);
         let centroid = nodes.iter().fold(DVec3::ZERO, |acc, &i| acc + mesh.node_vec(i as u32)) * inv_cnt;
         let scale = nodes
@@ -845,8 +965,17 @@ pub(super) fn assemble_solid_system(
 ) -> Result<SolidAssembly, String> {
     let n = mesh.nodes.len();
     let dom_loads = eval_solid_body_loads(project, features)?;
-    let (mut triplets, mut rhs, dom_e) =
-        assemble_solid_volume(mesh, features, mat_exprs, &dom_loads, thermal, params, cancel)?;
+    let formulation = project.physics.solid.formulation;
+    let (mut triplets, mut rhs, dom_e) = assemble_solid_volume(
+        formulation,
+        mesh,
+        features,
+        mat_exprs,
+        &dom_loads,
+        thermal,
+        params,
+        cancel,
+    )?;
 
     let mut is_dirichlet = vec![false; 3 * n];
     let mut dir_value = vec![0.0f64; 3 * n];
@@ -877,6 +1006,8 @@ pub(super) fn assemble_solid_system(
             &mut coupled_edges,
         )?;
     }
+
+    solid_2d::apply_2d_out_of_plane_constraints(formulation, n, &mut triplets, &mut is_dirichlet, &mut dir_value);
 
     Ok(SolidAssembly {
         triplets,
@@ -964,7 +1095,11 @@ pub(super) fn solve_solid_steady(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    let formulation = project.physics.solid.formulation;
     if plasticity::has_plasticity(project, features, params)? {
+        if formulation.is_2d() {
+            return Err("2D 平面应力/平面应变/轴对称模式当前支持线性弹性与热应力求解，请关闭弹塑性或切换为 3D 实体".to_owned());
+        }
         if p2::uses_p2(project) {
             return Err("J2 弹塑性非线性求解当前仅支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
         }
@@ -980,6 +1115,9 @@ pub(super) fn solve_solid_steady(
         );
     }
     if p2::uses_p2(project) {
+        if formulation.is_2d() {
+            return Err("2D 平面应力/平面应变/轴对称模式当前支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
+        }
         return p2::solve_solid_p2_steady(
             project,
             params,
@@ -1020,7 +1158,8 @@ pub(super) fn solve_solid_steady(
         .map(|(t, tr, a)| (*t, *tr, a.as_slice()));
 
     let mut sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, thermal_ref, cancel)?;
-    validate_solid_rigid_body_constraints(
+    validate_solid_rigid_body_constraints_for_formulation(
+        formulation,
         mesh,
         &sys.coupled_edges,
         &sys.is_dirichlet,
@@ -1051,7 +1190,7 @@ pub(super) fn solve_solid_steady(
         mag.push((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
         disp.push(u);
     }
-    let vm = compute_solid_von_mises(mesh, &disp, &mat_exprs, thermal_ref, features, params)?;
+    let vm = compute_solid_von_mises(formulation, mesh, &disp, &mat_exprs, thermal_ref, features, params)?;
     let mut result = FieldResult::from_values(mag, project.physics.kind)?;
     result.displacement = Some(Arc::new(disp));
     result.von_mises = Some(Arc::new(vm));
@@ -1422,6 +1561,9 @@ pub fn solve_eigenfrequency_cases(
     cancel: &AtomicBool,
     mut on_mode: impl FnMut(usize, usize, Arc<CaseSolution>),
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
+    if project.physics.solid.formulation.is_2d() {
+        return Err("2D 平面应力/平面应变/轴对称模式当前支持稳态、热应力与参数扫描求解；特征频率分析请使用 3D 实体模式".to_owned());
+    }
     if !project.physics.kind.is_structural() {
         return Err("特征频率分析仅支持结构力学类物理场（固体力学、热应力、焦耳热应力）。".to_owned());
     }
@@ -1678,7 +1820,7 @@ pub fn solve_eigenfrequency_cases(
             let scaled_u: Vec<f64> = vec_m.iter().map(|&v| v * inv_max).collect();
             p2::compute_solid_p2_von_mises(mesh, p2_mesh, &scaled_u, &mat_exprs, None, features, params)?
         } else {
-            compute_solid_von_mises(mesh, &disp, &mat_exprs, None, features, params)?
+            compute_solid_von_mises(project.physics.solid.formulation, mesh, &disp, &mat_exprs, None, features, params)?
         };
         let mut result = FieldResult::from_values(mag, project.physics.kind)?;
         result.displacement = Some(Arc::new(disp));

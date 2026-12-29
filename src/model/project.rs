@@ -532,6 +532,7 @@ impl Project {
                     domain_sources: vec![DomainCondition { domain: 0, expression: "0, 0, 0".into() }],
                     boundaries: vec![],
                     ref_temperature: default_ref_temperature(),
+                    ..SolidPhysics::default()
                 },
                 fluid: FluidPhysics::default(),
             },
@@ -622,6 +623,7 @@ impl Project {
                     domain_sources: vec![DomainCondition { domain: 0, expression: "0, 0, 0".into() }],
                     boundaries: vec![],
                     ref_temperature: default_ref_temperature(),
+                    ..SolidPhysics::default()
                 },
                 fluid: FluidPhysics::default(),
             },

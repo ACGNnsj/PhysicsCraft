@@ -6,6 +6,7 @@ use crate::expr::{self, Expr};
 use crate::geometry::{resolve_features, ResolvedFeature};
 use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, generate_mesh, triangle_barycentric, MeshData, UniformGrid3D};
 use crate::model::{
+    SolidFormulation,
     evaluate_project_parameters, parse_sweep_values, CurrentBcKind, ElectroBcKind, HeatBcKind,
     PhysicsKind, Project, SolidBcKind, EPS0,
 };
@@ -26,6 +27,7 @@ pub(crate) use freq::parse_frequency_sweep;
 mod p2;
 pub mod plasticity;
 mod solid;
+mod solid_2d;
 mod solver;
 pub use solid::solve_eigenfrequency_cases;
 #[allow(unused_imports)]

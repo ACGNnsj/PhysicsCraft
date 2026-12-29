@@ -430,7 +430,7 @@ pub fn solve_linear_buckling_cases(
             mag.push((u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt());
             disp.push(u);
         }
-        let vm = compute_solid_von_mises(mesh, &disp, &mat_exprs, None, features, params)?;
+        let vm = compute_solid_von_mises(project.physics.solid.formulation, mesh, &disp, &mat_exprs, None, features, params)?;
         let mut result = FieldResult::from_values(mag, project.physics.kind)?;
         result.displacement = Some(Arc::new(disp));
         result.von_mises = Some(Arc::new(vm));
