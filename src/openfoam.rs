@@ -613,14 +613,21 @@ pub fn write_openfoam_case(
     std::fs::create_dir_all(parent_dir)
         .map_err(|e| format!("创建 OpenFOAM 父目录失败 ({}): {e}", parent_dir.display()))?;
     let base_name = case_dir.file_name().and_then(|n| n.to_str()).unwrap_or("openfoam_case");
-    let stage_dir = parent_dir.join(format!(
+    struct StageGuard(PathBuf);
+    impl Drop for StageGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let stage_guard = StageGuard(parent_dir.join(format!(
         ".{base_name}.stage_{}_{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0)
-    ));
+    )));
+    let stage_dir = &stage_guard.0;
     let populate_stage = || -> Result<(), String> {
         let dir_0 = stage_dir.join("0");
         let dir_const = stage_dir.join("constant");
@@ -659,10 +666,7 @@ pub fn write_openfoam_case(
         write_file(&dir_sys.join("fvSolution"), &fv_solution)?;
         Ok(())
     };
-    if let Err(e) = populate_stage() {
-        let _ = std::fs::remove_dir_all(&stage_dir);
-        return Err(e);
-    }
+    populate_stage()?;
 
     // All staged files succeeded; now clean old time directories & unmanaged case dirs and swap in staged dirs.
     clean_old_time_dirs(case_dir)?;
@@ -683,7 +687,6 @@ pub fn write_openfoam_case(
     }
     std::fs::rename(stage_dir.join(OPENFOAM_CASE_MARKER), &marker_dst)
         .map_err(|e| format!("提交 OpenFOAM 标记文件失败 ({}): {e}", marker_dst.display()))?;
-    let _ = std::fs::remove_dir_all(&stage_dir);
 
     Ok(OpenFoamCaseSummary {
         solver_name,
@@ -1406,7 +1409,12 @@ pub fn spawn_openfoam_solver(
                     #[cfg(unix)]
                     {
                         let pgid = format!("-{}", child.id());
-                        let _ = Command::new("kill").args(["-9", &pgid]).status();
+                        let _ = Command::new("kill").args(["-KILL", "--", &pgid]).status();
+                    }
+                    #[cfg(windows)]
+                    {
+                        let pid = child.id().to_string();
+                        let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &pid]).status();
                     }
                     let _ = child.kill();
                     let _ = child.wait();
