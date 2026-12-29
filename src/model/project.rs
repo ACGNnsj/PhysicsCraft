@@ -1015,6 +1015,10 @@ mod schema_tests {
         assert_eq!(p.study.kind, StudyKind::Stationary);
         assert_eq!(p.physics.kind, PhysicsKind::HeatTransfer);
         assert!(!p.results.datasets.is_empty(), "results defaults should be populated");
+        let empty_params = std::collections::HashMap::new();
+        for expr in p.results.cut_line.start.iter().chain(p.results.cut_line.end.iter()) {
+            assert!(crate::expr::eval(expr, &empty_params).is_ok(), "migrated cut_line expr `{expr}` should not depend on undefined parameters");
+        }
     }
 
     #[test]

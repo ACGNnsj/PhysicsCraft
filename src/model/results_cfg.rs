@@ -94,8 +94,8 @@ pub struct CutLineDef {
 impl Default for CutLineDef {
     fn default() -> Self {
         Self {
-            start: ["-L/2".into(), "0".into(), "H/2".into()],
-            end: ["L/2".into(), "0".into(), "H/2".into()],
+            start: ["-0.05".into(), "0".into(), "0".into()],
+            end: ["0.05".into(), "0".into(), "0".into()],
             samples: 40,
         }
     }
