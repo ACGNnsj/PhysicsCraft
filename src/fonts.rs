@@ -145,11 +145,20 @@ fn load_first_font(candidates: Vec<(PathBuf, u32)>) -> Option<(FontData, String)
     None
 }
 
+fn format_loaded_fonts_summary(cjk_path: Option<&str>, math_path: Option<&str>) -> String {
+    let primary = cjk_path.unwrap_or("未找到系统中文字体，使用内置字体");
+    match math_path {
+        Some(math) => format!("{primary} | 数学符号回退: {math}"),
+        None => primary.to_owned(),
+    }
+}
+
 /// Install the first readable CJK system font plus a Unicode math-symbol
 /// fallback font. Returns a short description of which font(s) were loaded.
 pub fn install_fonts(ctx: &egui::Context) -> String {
     let mut fonts = FontDefinitions::default();
-    let mut loaded: Vec<String> = Vec::new();
+    let mut cjk_path: Option<String> = None;
+    let mut math_path: Option<String> = None;
 
     if let Some((data, path)) = load_first_font(candidate_fonts()) {
         fonts.font_data.insert("cjk_system".to_owned(), Arc::new(data));
@@ -161,7 +170,7 @@ pub fn install_fonts(ctx: &egui::Context) -> String {
         } else {
             mono.insert(1, "cjk_system".to_owned());
         }
-        loaded.push(path);
+        cjk_path = Some(path);
     }
 
     if let Some((data, path)) = load_first_font(candidate_math_fallback_fonts()) {
@@ -178,15 +187,11 @@ pub fn install_fonts(ctx: &egui::Context) -> String {
             .entry(FontFamily::Monospace)
             .or_default()
             .push("math_symbol_fallback".to_owned());
-        loaded.push(format!("数学符号回退: {path}"));
+        math_path = Some(path);
     }
 
     ctx.set_fonts(fonts);
-    if loaded.is_empty() {
-        "未找到系统中文字体，使用内置字体".to_owned()
-    } else {
-        loaded.join(" | ")
-    }
+    format_loaded_fonts_summary(cjk_path.as_deref(), math_path.as_deref())
 }
 
 #[cfg(test)]
@@ -215,5 +220,28 @@ mod tests {
         assert!(is_valid_font_candidate(&ttc, 0));
         assert!(is_valid_font_candidate(&ttc, 1));
         assert!(!is_valid_font_candidate(&ttc, 2));
+    }
+
+    #[test]
+    fn loaded_fonts_summary_preserves_missing_cjk_diagnostic() {
+        assert_eq!(
+            format_loaded_fonts_summary(None, None),
+            "未找到系统中文字体，使用内置字体"
+        );
+        assert_eq!(
+            format_loaded_fonts_summary(None, Some("/usr/share/fonts/DejaVuSans.ttf")),
+            "未找到系统中文字体，使用内置字体 | 数学符号回退: /usr/share/fonts/DejaVuSans.ttf"
+        );
+        assert_eq!(
+            format_loaded_fonts_summary(Some("C:\\Windows\\Fonts\\msyh.ttc"), None),
+            "C:\\Windows\\Fonts\\msyh.ttc"
+        );
+        assert_eq!(
+            format_loaded_fonts_summary(
+                Some("C:\\Windows\\Fonts\\msyh.ttc"),
+                Some("C:\\Windows\\Fonts\\seguisym.ttf"),
+            ),
+            "C:\\Windows\\Fonts\\msyh.ttc | 数学符号回退: C:\\Windows\\Fonts\\seguisym.ttf"
+        );
     }
 }
