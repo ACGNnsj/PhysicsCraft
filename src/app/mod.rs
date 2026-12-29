@@ -2702,7 +2702,7 @@ impl WorkbenchApp {
         self.solving = true;
         self.solve_is_external = true;
         self.solve_started_at = Some(Instant::now());
-        self.active_solve_is_transient = false;
+        self.active_solve_is_transient = self.project.study.kind == StudyKind::Transient;
         self.transient_playing = false;
         self.solution = None;
         self.sweep_plot.clear();
@@ -2978,7 +2978,7 @@ impl WorkbenchApp {
             SolverMsg::CaseDone { index, solution } => {
                 let external = solution.stats.external;
                 let sweep_param = if external { None } else { self.active_solve_sweep_param.clone() };
-                let is_transient = !external && self.active_solve_is_transient;
+                let is_transient = self.active_solve_is_transient;
                 let mut sol = self.solution.take().unwrap_or(SolutionData {
                     generation: 0,
                     cases: Vec::new(),
@@ -2988,28 +2988,27 @@ impl WorkbenchApp {
                     sweep_parameter: sweep_param.clone(),
                     is_transient,
                 });
-                if external || sol.external {
+                if sol.external != external || (external && index == 0) {
                     sol = SolutionData {
-                        generation: next_solution_gen(),
-                        cases: vec![solution.clone()],
+                        generation: 0,
+                        cases: Vec::new(),
                         physics: solution.physics,
                         active_case: 0,
-                        external: true,
-                        sweep_parameter: None,
-                        is_transient: false,
+                        external,
+                        sweep_parameter: sweep_param.clone(),
+                        is_transient,
                     };
-                } else {
-                    sol.generation = next_solution_gen();
-                    sol.sweep_parameter = sweep_param;
-                    sol.is_transient = is_transient;
-                    if sol.cases.len() <= index {
-                        sol.cases.resize(index + 1, solution.clone());
-                    }
-                    sol.cases[index] = solution.clone();
-                    sol.active_case = index;
-                    sol.physics = solution.physics;
-                    sol.external = false;
                 }
+                sol.generation = next_solution_gen();
+                sol.sweep_parameter = sweep_param;
+                sol.is_transient = is_transient;
+                if sol.cases.len() <= index {
+                    sol.cases.resize(index + 1, solution.clone());
+                }
+                sol.cases[index] = solution.clone();
+                sol.active_case = index;
+                sol.physics = solution.physics;
+                sol.external = external;
                 let case_count = sol.cases.len();
                 self.solution = Some(sol);
                 if external || case_count <= 1 {

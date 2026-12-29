@@ -40,7 +40,14 @@ pub fn find_calculix_solver(override_path: &str) -> Result<String, String> {
     if !trimmed.is_empty() {
         let p = Path::new(trimmed);
         if p.is_file() {
-            return Ok(trimmed.to_owned());
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::fs::canonicalize(p)
+                    .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(p)))
+                    .unwrap_or_else(|_| p.to_path_buf())
+            };
+            return Ok(abs.to_string_lossy().into_owned());
         }
         return Err(format!("指定的 CalculiX 路径不存在或不是文件: {trimmed}"));
     }
@@ -87,6 +94,12 @@ pub fn validate_calculix_project(project: &Project) -> Result<(), String> {
                     "CalculiX 的「{}」研究仅支持固体力学或热应力物理场。",
                     project.study.kind.label()
                 ));
+            }
+            if project.study.kind == StudyKind::FrequencyDomain && project.study.freq_log_scale {
+                return Err(
+                    "CalculiX 的 *STEADY STATE DYNAMICS 不支持对数频率步长，请关闭「对数频率扫描」后重试，或使用内置求解器。"
+                        .to_owned(),
+                );
             }
             Ok(())
         }
@@ -241,7 +254,6 @@ pub fn build_calculix_inp(
     // Group boundary nodes and element faces per boundary_id
     let mut bnd_nodes: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
     let mut bnd_surf_faces: BTreeMap<u32, Vec<(usize, &'static str)>> = BTreeMap::new();
-    let mut bnd_avg_normal: HashMap<u32, DVec3> = HashMap::new();
     for bf in &mesh.boundary_faces {
         let entry = bnd_nodes.entry(bf.boundary_id).or_default();
         for &ni in &bf.tri {
@@ -263,11 +275,6 @@ pub fn build_calculix_inp(
         if let Some(&owner) = face_owner.get(&fkey) {
             bnd_surf_faces.entry(bf.boundary_id).or_default().push(owner);
         }
-        let pa = DVec3::from_array(mesh.nodes[bf.tri[0] as usize]);
-        let pb = DVec3::from_array(mesh.nodes[bf.tri[1] as usize]);
-        let pc = DVec3::from_array(mesh.nodes[bf.tri[2] as usize]);
-        let n_area = (pb - pa).cross(pc - pa);
-        *bnd_avg_normal.entry(bf.boundary_id).or_insert(DVec3::ZERO) += n_area;
     }
 
     let mut inp = String::with_capacity(nodes.len() * 48 + n_tets * 48);
@@ -450,12 +457,22 @@ pub fn build_calculix_inp(
         } else {
             eval_f64(&pair.thermal_conductance, params, &format!("{} 接触热导", pair.name))?.max(0.0)
         };
-        if kn > 0.0 || hc > 0.0 {
+        if kn == 0.0 && hc > 0.0 {
+            return Err(format!(
+                "CalculiX 接触对「{}」设置了有限接触热导 (hc={hc:.3e})，但接触刚度为 0；CalculiX 需同时设置正的接触刚度以生成 *SURFACE BEHAVIOR 与 *GAP CONDUCTANCE。",
+                pair.name
+            ));
+        }
+        if kn > 0.0 && hc == 0.0 && matches!(phys, PhysicsKind::HeatTransfer | PhysicsKind::ThermalStress) {
+            return Err(format!(
+                "CalculiX 接触对「{}」在传热/热应力物理场下设置了接触刚度 (kn={kn:.3e}) 但接触热导为 0；请同时设置正的接触热导以建立热传递路径，或清空两者以使用 *TIE 绑定。",
+                pair.name
+            ));
+        }
+        if kn > 0.0 {
             let _ = writeln!(inp, "*SURFACE INTERACTION, NAME=INT_{pi}");
-            if kn > 0.0 {
-                let _ = writeln!(inp, "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR");
-                let _ = writeln!(inp, "{kn:.8e}");
-            }
+            let _ = writeln!(inp, "*SURFACE BEHAVIOR, PRESSURE-OVERCLOSURE=LINEAR");
+            let _ = writeln!(inp, "{kn:.8e}");
             if hc > 0.0 && matches!(phys, PhysicsKind::HeatTransfer | PhysicsKind::ThermalStress) {
                 let _ = writeln!(inp, "*GAP CONDUCTANCE");
                 let _ = writeln!(inp, "{hc:.8e}");
@@ -591,18 +608,51 @@ pub fn build_calculix_inp(
                     }
                 }
                 SolidBcKind::Roller => {
-                    let n = bnd_avg_normal
-                        .get(&bc.boundary)
-                        .copied()
-                        .unwrap_or(DVec3::Z)
-                        .abs();
-                    let dof = if n.x >= n.y && n.x >= n.z {
-                        1
-                    } else if n.y >= n.z {
-                        2
-                    } else {
-                        3
-                    };
+                    let mut axis_dof: Option<usize> = None;
+                    let mut face_count = 0usize;
+                    for bf in mesh.boundary_faces.iter().filter(|f| f.boundary_id == bc.boundary) {
+                        let pa = DVec3::from_array(mesh.nodes[bf.tri[0] as usize]);
+                        let pb = DVec3::from_array(mesh.nodes[bf.tri[1] as usize]);
+                        let pc = DVec3::from_array(mesh.nodes[bf.tri[2] as usize]);
+                        let n = (pb - pa).cross(pc - pa);
+                        let len = n.length();
+                        if len <= 1e-18 {
+                            continue;
+                        }
+                        face_count += 1;
+                        let u = (n / len).abs();
+                        let face_dof = if u.x >= 1.0 - 1e-3 && u.y <= 1e-3 && u.z <= 1e-3 {
+                            Some(1)
+                        } else if u.y >= 1.0 - 1e-3 && u.x <= 1e-3 && u.z <= 1e-3 {
+                            Some(2)
+                        } else if u.z >= 1.0 - 1e-3 && u.x <= 1e-3 && u.y <= 1e-3 {
+                            Some(3)
+                        } else {
+                            None
+                        };
+                        match (axis_dof, face_dof) {
+                            (_, None) => {
+                                return Err(format!(
+                                    "CalculiX 导出暂不支持倾斜或曲面辊支承边界 (边界 #{})，请改用坐标轴对齐平面或内置求解器。",
+                                    bc.boundary
+                                ));
+                            }
+                            (None, Some(d)) => axis_dof = Some(d),
+                            (Some(prev), Some(d)) if prev != d => {
+                                return Err(format!(
+                                    "CalculiX 导出暂不支持多法向/曲面辊支承边界 (边界 #{})，请改用单一坐标轴对齐平面或内置求解器。",
+                                    bc.boundary
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let dof = axis_dof.ok_or_else(|| {
+                        format!(
+                            "CalculiX 导出失败: 辊支承边界 #{} 无有效面片 (face_count={face_count})。",
+                            bc.boundary
+                        )
+                    })?;
                     bc_lines.push(format!("BND_{}, {dof}, {dof}, 0.0", bc.boundary));
                 }
                 SolidBcKind::BoundaryLoad if include_loads => {
@@ -775,7 +825,11 @@ pub fn build_calculix_inp(
                     let _ = writeln!(inp, "*NODE FILE");
                     let _ = writeln!(inp, "U");
                     let _ = writeln!(inp, "*EL FILE");
-                    let _ = writeln!(inp, "S");
+                    if has_any_plasticity {
+                        let _ = writeln!(inp, "S, PEEQ");
+                    } else {
+                        let _ = writeln!(inp, "S");
+                    }
                 }
                 PhysicsKind::ThermalStress => {
                     let _ = writeln!(inp, "*COUPLED TEMPERATURE-DISPLACEMENT, DIRECT");
@@ -785,7 +839,11 @@ pub fn build_calculix_inp(
                     let _ = writeln!(inp, "*NODE FILE");
                     let _ = writeln!(inp, "U, NT");
                     let _ = writeln!(inp, "*EL FILE");
-                    let _ = writeln!(inp, "S");
+                    if has_any_plasticity {
+                        let _ = writeln!(inp, "S, PEEQ");
+                    } else {
+                        let _ = writeln!(inp, "S");
+                    }
                 }
                 _ => unreachable!(),
             }
@@ -803,15 +861,12 @@ pub fn build_calculix_inp(
         }
         StudyKind::LinearBuckling => {
             let modes = project.study.buckling_modes.clamp(1, 20);
-            // Step 1: Static preload
+            // CalculiX *BUCKLE clears prior loads upon entry and computes the internal
+            // preload from the BCs and reference loads defined inside the *BUCKLE step.
             let _ = writeln!(inp, "*STEP{nlgeom_tag}");
-            let _ = writeln!(inp, "*STATIC");
-            emit_solid_bcs_and_loads(&mut inp, true)?;
-            let _ = writeln!(inp, "*END STEP");
-            // Step 2: Eigenvalue buckling
-            let _ = writeln!(inp, "*STEP");
             let _ = writeln!(inp, "*BUCKLE");
             let _ = writeln!(inp, "{modes}");
+            emit_solid_bcs_and_loads(&mut inp, true)?;
             let _ = writeln!(inp, "*NODE FILE");
             let _ = writeln!(inp, "U");
             let _ = writeln!(inp, "*END STEP");
@@ -876,6 +931,7 @@ pub struct FrdStepData {
     pub step_index: usize,
     pub step_value: f64,
     pub displacement: Option<Vec<[f64; 3]>>,
+    pub displacement_imag: Option<Vec<[f64; 3]>>,
     pub temperature: Option<Vec<f64>>,
     pub von_mises: Option<Vec<f64>>,
     pub plastic_strain: Option<Vec<f64>>,
@@ -959,6 +1015,7 @@ pub fn parse_calculix_frd_str(text: &str, expected_corner_nodes: usize) -> Resul
             let name = line[3..].split_whitespace().next().unwrap_or("");
             let block_kind = match name {
                 "DISP" => Some("DISP"),
+                "DISPI" => Some("DISPI"),
                 "NDTEMP" => Some("NDTEMP"),
                 "STRESS" => Some("STRESS"),
                 "PE" | "PEEQ" => Some("PEEQ"),
@@ -974,6 +1031,7 @@ pub fn parse_calculix_frd_str(text: &str, expected_corner_nodes: usize) -> Resul
                         let same_val = (last.step_value - cur_step_val).abs() <= 1e-12 * cur_step_val.abs().max(1.0);
                         let occupied = match bk {
                             "DISP" => last.displacement.is_some(),
+                            "DISPI" => last.displacement_imag.is_some(),
                             "NDTEMP" => last.temperature.is_some(),
                             "STRESS" => last.von_mises.is_some(),
                             "PEEQ" => last.plastic_strain.is_some(),
@@ -993,6 +1051,7 @@ pub fn parse_calculix_frd_str(text: &str, expected_corner_nodes: usize) -> Resul
                 let st = steps.last_mut().unwrap();
                 match bk {
                     "DISP" => st.displacement = Some(vec![[0.0; 3]; expected_corner_nodes]),
+                    "DISPI" => st.displacement_imag = Some(vec![[0.0; 3]; expected_corner_nodes]),
                     "NDTEMP" => st.temperature = Some(vec![0.0; expected_corner_nodes]),
                     "STRESS" => st.von_mises = Some(vec![0.0; expected_corner_nodes]),
                     "PEEQ" => st.plastic_strain = Some(vec![0.0; expected_corner_nodes]),
@@ -1013,6 +1072,15 @@ pub fn parse_calculix_frd_str(text: &str, expected_corner_nodes: usize) -> Resul
                         if let Some((nid, vals)) = parse_frd_node_line(line, 3) {
                             if nid >= 1 && nid <= expected_corner_nodes {
                                 if let Some(arr) = st.displacement.as_mut() {
+                                    arr[nid - 1] = [vals[0], vals[1], vals[2]];
+                                }
+                            }
+                        }
+                    }
+                    "DISPI" => {
+                        if let Some((nid, vals)) = parse_frd_node_line(line, 3) {
+                            if nid >= 1 && nid <= expected_corner_nodes {
+                                if let Some(arr) = st.displacement_imag.as_mut() {
                                     arr[nid - 1] = [vals[0], vals[1], vals[2]];
                                 }
                             }
@@ -1127,9 +1195,24 @@ pub fn build_solutions_from_frd(
                 .ok_or_else(|| "CalculiX .frd 缺少温度场 (NDTEMP)".to_owned())?,
             PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress => {
                 if let Some(disp) = &st.displacement {
-                    disp.iter()
-                        .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
-                        .collect()
+                    if let Some(disp_im) = &st.displacement_imag {
+                        disp.iter()
+                            .zip(disp_im.iter())
+                            .map(|(re, im)| {
+                                (re[0] * re[0]
+                                    + re[1] * re[1]
+                                    + re[2] * re[2]
+                                    + im[0] * im[0]
+                                    + im[1] * im[1]
+                                    + im[2] * im[2])
+                                    .sqrt()
+                            })
+                            .collect()
+                    } else {
+                        disp.iter()
+                            .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+                            .collect()
+                    }
                 } else if let Some(temp) = &st.temperature {
                     temp.clone()
                 } else {
@@ -1142,6 +1225,9 @@ pub fn build_solutions_from_frd(
         let mut field_res = FieldResult::from_values(primary_values, physics)?;
         if let Some(disp) = st.displacement {
             field_res.displacement = Some(Arc::new(disp));
+        }
+        if let Some(disp_im) = st.displacement_imag {
+            field_res.displacement_imag = Some(Arc::new(disp_im));
         }
         if let Some(temp) = st.temperature {
             field_res.temperature = Some(Arc::new(temp));
@@ -1359,6 +1445,10 @@ pub fn spawn_calculix_solver(
                     return;
                 }
             };
+            if cancel.load(Ordering::Relaxed) {
+                let _ = tx.send(SolverMsg::Cancelled);
+                return;
+            }
             let total = cases.len();
             for (ci, case) in cases.into_iter().enumerate() {
                 let _ = tx.send(SolverMsg::CaseDone {
@@ -1453,8 +1543,9 @@ mod tests {
 
         p.study.kind = StudyKind::LinearBuckling;
         let inp_buck = build_calculix_inp(&p, &params, &mesh, &opts).unwrap();
-        assert!(inp_buck.contains("*STATIC"));
         assert!(inp_buck.contains("*BUCKLE"));
+        let buckle_pos = inp_buck.find("*BUCKLE").unwrap();
+        assert!(inp_buck[buckle_pos..].contains("*CLOAD"));
 
         p.study.kind = StudyKind::Eigenfrequency;
         let inp_eig = build_calculix_inp(&p, &params, &mesh, &opts).unwrap();
@@ -1493,6 +1584,13 @@ mod tests {
         p.physics.kind = PhysicsKind::HeatTransfer;
         p.study.kind = StudyKind::LinearBuckling;
         assert!(validate_calculix_project(&p).is_err());
+
+        p.physics.kind = PhysicsKind::SolidMechanics;
+        p.study.kind = StudyKind::FrequencyDomain;
+        p.study.freq_log_scale = true;
+        assert!(validate_calculix_project(&p).is_err());
+        p.study.freq_log_scale = false;
+        assert!(validate_calculix_project(&p).is_ok());
     }
 
     #[test]
@@ -1507,6 +1605,10 @@ mod tests {
  -5  ALL         1    2    0    0    1ALL
  -1         1 1.00000E-03-2.00000E-03 3.00000E-03
  -1         2-4.00000E-03 5.00000E-03-6.00000E-03
+ -3
+ -4  DISPI       4    1
+ -1         1 4.00000E-03 0.00000E+00 0.00000E+00
+ -1         2 0.00000E+00 0.00000E+00 0.00000E+00
  -3
  -4  STRESS      6    1
  -1         1 1.00000E+08 0.00000E+00 0.00000E+00 0.00000E+00 0.00000E+00 0.00000E+00
@@ -1528,6 +1630,9 @@ mod tests {
         assert!((disp[0][0] - 1e-3).abs() < 1e-12);
         assert!((disp[0][1] + 2e-3).abs() < 1e-12);
         assert!((disp[1][2] + 6e-3).abs() < 1e-12);
+        let disp_im = s0.displacement_imag.as_ref().unwrap();
+        assert!((disp_im[0][0] - 4e-3).abs() < 1e-12);
+        assert!((disp_im[1][0]).abs() < 1e-12);
         let vm = s0.von_mises.as_ref().unwrap();
         assert!((vm[0] - 1e8).abs() < 1e-3);
         assert!((vm[1] - 2e8).abs() < 1e-3);
@@ -1560,5 +1665,68 @@ mod tests {
         assert_eq!(buck.len(), 2);
         assert!((buck[0] - 2.456789).abs() < 1e-6);
         assert!((buck[1] - 5.123456).abs() < 1e-6);
+    }
+
+    #[test]
+    fn calculix_rejects_oblique_roller_and_invalid_contact_pairs() {
+        let mut p = Project::demo();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.physics.kind = PhysicsKind::SolidMechanics;
+        p.study.kind = StudyKind::Stationary;
+        let params = p.param_map();
+        let mut mesh = (*generate_mesh(&p, &params).unwrap()).clone();
+        // Tilt one boundary face normal on boundary 1 so it is no longer axis-aligned
+        if let Some(bf) = mesh.boundary_faces.iter().find(|f| f.boundary_id == 1) {
+            let n0 = bf.tri[0] as usize;
+            mesh.nodes[n0][0] += 0.17;
+            mesh.nodes[n0][1] += 0.13;
+            mesh.nodes[n0][2] += 0.11;
+        }
+        p.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: 1,
+            kind: SolidBcKind::Roller,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        }];
+        let err = build_calculix_inp(&p, &params, &mesh, &CalculixOptions::default()).unwrap_err();
+        assert!(err.contains("辊支承"), "unexpected err: {err}");
+
+        // Invalid IdentityPair combinations: hc > 0 with kn == 0, and kn > 0 with hc == 0 in ThermalStress
+        let mut p2 = Project::demo();
+        p2.mesh.preset = MeshPreset::Coarser;
+        p2.physics.kind = PhysicsKind::ThermalStress;
+        p2.study.kind = StudyKind::Stationary;
+        p2.geometry_finalization = crate::model::GeometryFinalization::FormAssembly;
+        p2.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: 1,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        }];
+        let mut mesh2 = (*generate_mesh(&p2, &params).unwrap()).clone();
+        p2.identity_pairs = vec![crate::model::IdentityPair {
+            id: 1,
+            key: "0-0".to_owned(),
+            name: "Pair 1".to_owned(),
+            enabled: true,
+            domain_a: 0,
+            domain_b: 0,
+            source_boundaries: vec![1],
+            destination_boundaries: vec![2],
+            contact_stiffness: "0".to_owned(),
+            thermal_conductance: "1e4".to_owned(),
+        }];
+        mesh2.identity_pairs = p2.identity_pairs.clone();
+        let err_hc = build_calculix_inp(&p2, &params, &mesh2, &CalculixOptions::default()).unwrap_err();
+        assert!(err_hc.contains("接触刚度"), "unexpected err: {err_hc}");
+
+        p2.identity_pairs[0].contact_stiffness = "1e10".to_owned();
+        p2.identity_pairs[0].thermal_conductance = "0".to_owned();
+        let err_kn = build_calculix_inp(&p2, &params, &mesh2, &CalculixOptions::default()).unwrap_err();
+        assert!(err_kn.contains("接触热导"), "unexpected err: {err_kn}");
     }
 }

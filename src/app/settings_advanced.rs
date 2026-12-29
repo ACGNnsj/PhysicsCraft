@@ -403,8 +403,10 @@ impl WorkbenchApp {
             self.start_calculix_solve(ctx);
         }
         if export_clicked {
-            let dir = self.calculix_dir.trim().to_owned();
-            if let Some(mesh) = &self.mesh {
+            if (self.mesh.is_none() || self.mesh_stale) && !self.do_generate_mesh() {
+                self.calculix_log = vec!["导出失败: 网格已过期且重新生成失败".to_owned()];
+            } else if let Some(mesh) = &self.mesh {
+                let dir = self.calculix_dir.trim().to_owned();
                 let out = std::path::Path::new(if dir.is_empty() { "physiccraft_calculix" } else { &dir });
                 let opts = crate::calculix::CalculixOptions {
                     nlgeom: self.calculix_nlgeom,
@@ -412,9 +414,19 @@ impl WorkbenchApp {
                 };
                 match crate::calculix::write_calculix_case(&self.project, &self.params, mesh, out, &opts) {
                     Ok(inp_path) => {
+                        let quote_arg = |raw: &str| format!("'{}'", raw.replace('\'', "'\\''"));
+                        let ccx_bin = crate::calculix::find_calculix_solver(&self.calculix_bin).unwrap_or_else(|_| {
+                            let trimmed = self.calculix_bin.trim();
+                            if trimmed.is_empty() {
+                                "ccx".to_owned()
+                            } else {
+                                trimmed.to_owned()
+                            }
+                        });
+                        let dir_s = out.display().to_string();
                         self.calculix_log = vec![
                             format!("已写出 {}", inp_path.display()),
-                            format!("运行命令: cd {} && ccx -i case", out.display()),
+                            format!("运行命令: cd {} && {} -i case", quote_arg(&dir_s), quote_arg(&ccx_bin)),
                         ];
                         self.push_log(super::LogLevel::Success, format!("已导出 CalculiX 案例: {}", inp_path.display()));
                     }
