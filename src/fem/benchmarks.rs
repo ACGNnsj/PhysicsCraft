@@ -7,7 +7,7 @@
 //! 4. 3D Euler column linear buckling vs analytical P_cr = pi^2 E I / (4 L^2) + E-scaling
 //! 5. 3D J2 elastoplastic uniaxial bar (free Poisson contraction) vs exact analytical elastic + plastic regimes
 //! 6. 3D Poiseuille laminar duct flow (mass conservation, peak velocity ratio, creeping-flow viscosity scaling)
-//! 7. 3D SIMP topology optimization (monotonic compliance reduction + volume fraction conservation)
+//! 7. 3D SIMP topology optimization (compliance reduction + volume-weighted fraction conservation)
 //! 8. Geometric unit-scaling invariance (m vs mm-scaled heat & elasticity problems)
 
 use super::*;
@@ -132,6 +132,54 @@ fn benchmark_heat_1d_source_robin_analytical_and_mesh_convergence() {
             assert!(
                 conv_rel_err < 0.015,
                 "convective outflow mismatch: num={q_conv_num:.4} W vs exact={q_conv_exact:.4} W (Q_gen={q_gen:.4} W)"
+            );
+
+            // Independently integrate conductive heat outflow across the fixed-T (-X) face:
+            // q_base = integral_{-X} (-k * grad(T) . n_out) dA, with n_out = (-1, 0, 0).
+            let mut face_to_tet: HashMap<[u32; 3], usize> = HashMap::new();
+            for (ti, tet) in mesh.tets.iter().enumerate() {
+                let faces = [
+                    [tet[0], tet[1], tet[2]],
+                    [tet[0], tet[1], tet[3]],
+                    [tet[0], tet[2], tet[3]],
+                    [tet[1], tet[2], tet[3]],
+                ];
+                for mut f in faces {
+                    f.sort_unstable();
+                    face_to_tet.insert(f, ti);
+                }
+            }
+            let n_base = DVec3::new(-1.0, 0.0, 0.0);
+            let mut q_base_num = 0.0;
+            for tri in &mesh.boundary_faces {
+                if tri.boundary_id == bx0 {
+                    let mut key = tri.tri;
+                    key.sort_unstable();
+                    let ti = *face_to_tet.get(&key).expect("boundary face must belong to a tet");
+                    let tet = mesh.tets[ti];
+                    let pts = [
+                        DVec3::from_array(mesh.nodes[tet[0] as usize]),
+                        DVec3::from_array(mesh.nodes[tet[1] as usize]),
+                        DVec3::from_array(mesh.nodes[tet[2] as usize]),
+                        DVec3::from_array(mesh.nodes[tet[3] as usize]),
+                    ];
+                    let (_, grads) = tet_shape_grads(pts).expect("non-degenerate tet");
+                    let grad_t = grads[0] * res.values[tet[0] as usize]
+                        + grads[1] * res.values[tet[1] as usize]
+                        + grads[2] * res.values[tet[2] as usize]
+                        + grads[3] * res.values[tet[3] as usize];
+                    let a = DVec3::from_array(mesh.nodes[tri.tri[0] as usize]);
+                    let b = DVec3::from_array(mesh.nodes[tri.tri[1] as usize]);
+                    let c = DVec3::from_array(mesh.nodes[tri.tri[2] as usize]);
+                    let tri_area = 0.5 * (b - a).cross(c - a).length();
+                    q_base_num += (-k * grad_t.dot(n_base)) * tri_area;
+                }
+            }
+            let balance_err = ((q_base_num + q_conv_num) - q_gen).abs() / q_gen;
+            assert!(
+                balance_err < 0.03,
+                "global energy balance mismatch: q_base={q_base_num:.4} + q_conv={q_conv_num:.4} vs Q_gen={q_gen:.4} W (err={:.2}%)",
+                balance_err * 100.0
             );
         }
     }
@@ -321,7 +369,7 @@ fn benchmark_solid_p2_cantilever_timoshenko_and_linear_scaling() {
 fn benchmark_euler_buckling_analytical_and_modulus_scaling() {
     // Cantilever column L = 0.5 m, b = h = 0.03 m, compressive traction p0 = 1e6 Pa (P_applied = 900 N).
     // Analytical Euler critical load: P_cr = pi^2 E I / (4 L^2).
-    let (l, b, h) = (0.50f64, 0.03f64, 0.03f64);
+    let (l, b, h) = (0.40f64, 0.05f64, 0.05f64);
     let (e_val, p_trac) = (200e9f64, 1.0e6f64);
     let i_min = b * h.powi(3) / 12.0;
     let p_euler = std::f64::consts::PI.powi(2) * e_val * i_min / (4.0 * l * l);
@@ -329,7 +377,7 @@ fn benchmark_euler_buckling_analytical_and_modulus_scaling() {
     let lam_euler = p_euler / p_applied;
 
     let run_lam = |e_str: &str, preset: MeshPreset| -> f64 {
-        let mut p = box_project("0.50", "0.03", "0.03", PhysicsKind::SolidMechanics, preset);
+        let mut p = box_project("0.40", "0.05", "0.05", PhysicsKind::SolidMechanics, preset);
         p.study.kind = StudyKind::LinearBuckling;
         p.study.buckling_modes = 2;
         p.mesh.element_order = ElementOrder::LinearP1;
@@ -370,14 +418,20 @@ fn benchmark_euler_buckling_analytical_and_modulus_scaling() {
         modes[0].result.buckling_factor.unwrap()
     };
 
-    let lam_coarse = run_lam("200e9", MeshPreset::ExtremelyCoarse);
-    let lam_finer = run_lam("200e9", MeshPreset::Coarser);
-    let lam_2e = run_lam("400e9", MeshPreset::ExtremelyCoarse);
+    let lam_coarse = run_lam("200e9", MeshPreset::Coarser);
+    let lam_finer = run_lam("200e9", MeshPreset::Normal);
+    let lam_2e = run_lam("400e9", MeshPreset::Coarser);
 
-    // Conforming P1 FEM approaches Euler load from above as mesh refines
+    // Conforming P1 FEM approaches Euler load from above as mesh refines:
+    // enforce strict refinement reduction AND an explicit upper bound against lam_euler.
     assert!(
-        lam_finer >= lam_euler * 0.90 && lam_finer <= lam_coarse * 1.01,
-        "buckling factor should refine toward Euler analytical {lam_euler:.2}: coarse={lam_coarse:.2}, finer={lam_finer:.2}"
+        lam_finer < lam_coarse,
+        "buckling factor must strictly decrease under mesh refinement: coarse={lam_coarse:.2}, finer={lam_finer:.2} (euler={lam_euler:.2})"
+    );
+    assert!(
+        lam_finer >= lam_euler * 0.95 && lam_finer <= lam_euler * 1.80,
+        "buckling factor {lam_finer:.2} out of bounded range relative to Euler analytical {lam_euler:.2} (ratio={:.3})",
+        lam_finer / lam_euler
     );
     assert!(
         ((lam_2e / lam_coarse) - 2.0).abs() < 1e-3,
@@ -677,20 +731,44 @@ fn benchmark_simp_topology_compliance_reduction_and_volume_balance() {
             _ => {}
         }
     }
+    assert!(!cases.is_empty(), "SIMP should emit a final CaseSolution");
     let sol = &cases[0];
     assert!(sol.convergence.len() >= 3, "expected multiple SIMP iterations");
     let c_first = sol.convergence.first().unwrap().residual;
-    let c_last = sol.convergence.last().unwrap().residual;
+    let c_final = sol.param_value.expect("SIMP CaseSolution.param_value should store final compliance");
     assert!(
-        c_last < c_first,
-        "SIMP compliance must decrease from initial uniform density: first={c_first:.4e}, last={c_last:.4e}"
+        c_final < c_first,
+        "returned SIMP design compliance must improve over initial uniform density: first={c_first:.4e}, final={c_final:.4e}"
     );
+    for w in sol.convergence.windows(2) {
+        assert!(
+            w[1].residual <= w[0].residual * 1.02,
+            "SIMP compliance increased excessively between iterations {} ({:.4e}) and {} ({:.4e})",
+            w[0].iter, w[0].residual, w[1].iter, w[1].residual
+        );
+    }
     let dens = sol.result.topology_density.as_ref().unwrap();
     assert!(dens.iter().all(|&d| d.is_finite() && d >= 0.0 && d <= 1.0 + 1e-9));
-    let mean_d = dens.iter().sum::<f64>() / dens.len() as f64;
+    // Compute tetrahedron volume-weighted mean density across the mesh
+    let (mut vol_dens, mut total_vol) = (0.0, 0.0);
+    for tet in &sol.mesh.tets {
+        let p0 = DVec3::from_array(sol.mesh.nodes[tet[0] as usize]);
+        let p1 = DVec3::from_array(sol.mesh.nodes[tet[1] as usize]);
+        let p2 = DVec3::from_array(sol.mesh.nodes[tet[2] as usize]);
+        let p3 = DVec3::from_array(sol.mesh.nodes[tet[3] as usize]);
+        let v = ((p1 - p0).cross(p2 - p0).dot(p3 - p0)).abs() / 6.0;
+        let rho_e = 0.25
+            * (dens[tet[0] as usize]
+                + dens[tet[1] as usize]
+                + dens[tet[2] as usize]
+                + dens[tet[3] as usize]);
+        vol_dens += v * rho_e;
+        total_vol += v;
+    }
+    let mean_d_vol = vol_dens / total_vol.max(1e-18);
     assert!(
-        (mean_d - 0.5).abs() < 0.15,
-        "mean nodal density {mean_d:.3} drifted too far from target volume fraction 0.5"
+        (mean_d_vol - 0.5).abs() < 0.05,
+        "volume-weighted SIMP density {mean_d_vol:.4} drifted from target volume fraction 0.5"
     );
 }
 
@@ -701,8 +779,8 @@ fn benchmark_geometric_unit_scaling_m_vs_mm_invariance() {
     // - Solid: same E and traction preserves identical strain u(x/s) / s
     let s = 1000.0f64;
 
-    // 1. Heat scaling invariance
-    let solve_heat = |scale: f64| -> (f64, f64) {
+    // 1. Heat scaling invariance (node-by-node field L2 comparison)
+    let solve_heat = |scale: f64| -> (Vec<[f64; 3]>, Vec<f64>) {
         let l = 0.10 * scale;
         let w = 0.03 * scale;
         let mut p = box_project(
@@ -742,17 +820,28 @@ fn benchmark_geometric_unit_scaling_m_vs_mm_invariance() {
         let (res, stats, _) =
             solve_case(&p, &params, &mesh, &features, &no_cancel(), &mut |_, _, _| {}).unwrap();
         assert!(stats.converged);
-        (res.max, res.avg)
+        (mesh.nodes.clone(), res.values)
     };
-    let (tmax_m, tavg_m) = solve_heat(1.0);
-    let (tmax_mm, tavg_mm) = solve_heat(s);
+    let (h_nodes_m, t_m) = solve_heat(1.0);
+    let (h_nodes_mm, t_mm) = solve_heat(s);
+    assert_eq!(h_nodes_m.len(), h_nodes_mm.len(), "scaled heat meshes must have identical node count");
+    let (mut t_sq_err, mut t_sq_ref) = (0.0, 0.0);
+    for i in 0..h_nodes_m.len() {
+        let pm = DVec3::from_array(h_nodes_m[i]);
+        let pmm = DVec3::from_array(h_nodes_mm[i]) / s;
+        assert!((pm - pmm).length() < 1e-9, "heat node {i} normalized coords mismatch");
+        let dt = t_mm[i] - t_m[i];
+        t_sq_err += dt * dt;
+        t_sq_ref += t_m[i] * t_m[i];
+    }
+    let t_rel_l2 = (t_sq_err / t_sq_ref.max(1e-12)).sqrt();
     assert!(
-        ((tmax_m - tmax_mm) / tmax_m).abs() < 1e-5 && ((tavg_m - tavg_mm) / tavg_m).abs() < 1e-5,
-        "heat unit scaling mismatch: m=({tmax_m:.6}, {tavg_m:.6}) vs mm=({tmax_mm:.6}, {tavg_mm:.6})"
+        t_rel_l2 < 1e-5,
+        "heat unit-scaling nodal L2 mismatch: {t_rel_l2:.3e}"
     );
 
-    // 2. Solid elasticity scaling invariance
-    let solve_solid_strain = |scale: f64| -> f64 {
+    // 2. Solid elasticity scaling invariance (node-by-node normalized displacement vector L2 comparison)
+    let solve_solid = |scale: f64| -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
         let l = 0.20 * scale;
         let w = 0.04 * scale;
         let mut p = box_project(
@@ -790,12 +879,24 @@ fn benchmark_geometric_unit_scaling_m_vs_mm_invariance() {
         let (res, stats, _) =
             solve_case(&p, &params, &mesh, &features, &no_cancel(), &mut |_, _, _| {}).unwrap();
         assert!(stats.converged);
-        res.max / l // dimensionless maximum displacement / L
+        (mesh.nodes.clone(), res.displacement.expect("solid displacement field").to_vec())
     };
-    let eps_m = solve_solid_strain(1.0);
-    let eps_mm = solve_solid_strain(s);
+    let (s_nodes_m, u_m) = solve_solid(1.0);
+    let (s_nodes_mm, u_mm) = solve_solid(s);
+    assert_eq!(s_nodes_m.len(), s_nodes_mm.len(), "scaled solid meshes must have identical node count");
+    let (mut u_sq_err, mut u_sq_ref) = (0.0, 0.0);
+    for i in 0..s_nodes_m.len() {
+        let pm = DVec3::from_array(s_nodes_m[i]);
+        let pmm = DVec3::from_array(s_nodes_mm[i]) / s;
+        assert!((pm - pmm).length() < 1e-9, "solid node {i} normalized coords mismatch");
+        let um = DVec3::from_array(u_m[i]);
+        let umm = DVec3::from_array(u_mm[i]) / s;
+        u_sq_err += (umm - um).length_squared();
+        u_sq_ref += um.length_squared();
+    }
+    let u_rel_l2 = (u_sq_err / u_sq_ref.max(1e-24)).sqrt();
     assert!(
-        ((eps_m - eps_mm) / eps_m).abs() < 1e-5,
-        "solid unit scaling mismatch: eps_m={eps_m:.8e} vs eps_mm={eps_mm:.8e}"
+        u_rel_l2 < 1e-5,
+        "solid unit-scaling nodal displacement vector L2 mismatch: {u_rel_l2:.3e}"
     );
 }
