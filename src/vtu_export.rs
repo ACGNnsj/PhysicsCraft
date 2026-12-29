@@ -14,7 +14,12 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn append_scalar_array(buf: &mut String, name: &str, values: &[f64]) {
+fn append_scalar_array(buf: &mut String, name: &str, values: &[f64]) -> Result<(), String> {
+    for (i, &v) in values.iter().enumerate() {
+        if !v.is_finite() {
+            return Err(format!("导出 VTU 失败：场 '{name}' 在节点 #{i} 处包含非有限数值 ({v})"));
+        }
+    }
     let _ = writeln!(
         buf,
         "        <DataArray type=\"Float64\" Name=\"{}\" NumberOfComponents=\"1\" format=\"ascii\">",
@@ -28,25 +33,28 @@ fn append_scalar_array(buf: &mut String, name: &str, values: &[f64]) {
                 buf.push_str("          ");
             }
         }
-        let val = if v.is_finite() { v } else { 0.0 };
-        let _ = write!(buf, "{val:.8e}");
+        let _ = write!(buf, "{v:.8e}");
     }
     buf.push_str("\n        </DataArray>\n");
+    Ok(())
 }
 
-fn append_vector_array(buf: &mut String, name: &str, vectors: &[[f64; 3]]) {
+fn append_vector_array(buf: &mut String, name: &str, vectors: &[[f64; 3]]) -> Result<(), String> {
+    for (i, v) in vectors.iter().enumerate() {
+        if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
+            return Err(format!("导出 VTU 失败：矢量场 '{name}' 在节点 #{i} 处包含非有限数值"));
+        }
+    }
     let _ = writeln!(
         buf,
         "        <DataArray type=\"Float64\" Name=\"{}\" NumberOfComponents=\"3\" format=\"ascii\">",
         xml_escape(name)
     );
     for v in vectors {
-        let x = if v[0].is_finite() { v[0] } else { 0.0 };
-        let y = if v[1].is_finite() { v[1] } else { 0.0 };
-        let z = if v[2].is_finite() { v[2] } else { 0.0 };
-        let _ = writeln!(buf, "          {x:.8e} {y:.8e} {z:.8e}");
+        let _ = writeln!(buf, "          {:.8e} {:.8e} {:.8e}", v[0], v[1], v[2]);
     }
     buf.push_str("        </DataArray>\n");
+    Ok(())
 }
 
 /// Build the ASCII XML `.vtu` payload for a single solved case.
@@ -86,51 +94,51 @@ pub fn build_case_vtu_string(case: &CaseSolution) -> Result<String, String> {
         "      <PointData Scalars=\"{}\">",
         xml_escape(primary_name)
     );
-    append_scalar_array(&mut out, primary_name, &res.values);
+    append_scalar_array(&mut out, primary_name, &res.values)?;
 
     if let Some(sec) = &res.secondary_values {
         if sec.len() == n_pts {
-            append_scalar_array(&mut out, "ElectricPotential", sec);
+            append_scalar_array(&mut out, "ElectricPotential", sec)?;
         }
     }
     if let Some(temp) = &res.temperature {
         if temp.len() == n_pts {
-            append_scalar_array(&mut out, "Temperature", temp);
+            append_scalar_array(&mut out, "Temperature", temp)?;
         }
     }
     if let Some(disp) = &res.displacement {
         if disp.len() == n_pts {
-            append_vector_array(&mut out, "Displacement", disp);
+            append_vector_array(&mut out, "Displacement", disp)?;
         }
     }
     if let Some(disp_im) = &res.displacement_imag {
         if disp_im.len() == n_pts {
-            append_vector_array(&mut out, "DisplacementImag", disp_im);
+            append_vector_array(&mut out, "DisplacementImag", disp_im)?;
         }
     }
     if let Some(vm) = &res.von_mises {
         if vm.len() == n_pts {
-            append_scalar_array(&mut out, "VonMisesStress", vm);
+            append_scalar_array(&mut out, "VonMisesStress", vm)?;
         }
     }
     if let Some(ep) = &res.plastic_strain {
         if ep.len() == n_pts {
-            append_scalar_array(&mut out, "PlasticStrain", ep);
+            append_scalar_array(&mut out, "PlasticStrain", ep)?;
         }
     }
     if let Some(rho) = &res.topology_density {
         if rho.len() == n_pts {
-            append_scalar_array(&mut out, "TopologyDensity", rho);
+            append_scalar_array(&mut out, "TopologyDensity", rho)?;
         }
     }
     if let Some(vel) = &res.velocity {
         if vel.len() == n_pts {
-            append_vector_array(&mut out, "Velocity", vel);
+            append_vector_array(&mut out, "Velocity", vel)?;
         }
     }
     if let Some(p) = &res.pressure {
         if p.len() == n_pts {
-            append_scalar_array(&mut out, "Pressure", p);
+            append_scalar_array(&mut out, "Pressure", p)?;
         }
     }
     out.push_str("      </PointData>\n");
@@ -272,6 +280,37 @@ pub fn export_solution_pvd(
     pvd.push_str("</VTKFile>\n");
 
     let pvd_path = dir.join(format!("{safe_stem}.pvd"));
+    let prev_owned_vtus: Vec<PathBuf> = std::fs::read_to_string(&pvd_path)
+        .ok()
+        .map(|old_xml| {
+            let prefix = format!("{safe_stem}_");
+            old_xml
+                .lines()
+                .filter_map(|line| {
+                    let pos = line.find("file=\"")?;
+                    let rest = &line[pos + 6..];
+                    let end = rest.find('"')?;
+                    let fname = &rest[..end];
+                    // Only clean up exporter-owned `{safe_stem}_{hex}_{idx:04}.vtu` in `dir`
+                    if fname.contains('/') || fname.contains('\\') || !fname.ends_with(".vtu") {
+                        return None;
+                    }
+                    let inner = fname.strip_prefix(&prefix)?.strip_suffix(".vtu")?;
+                    let (hex_part, idx_part) = inner.rsplit_once('_')?;
+                    if !hex_part.is_empty()
+                        && hex_part.chars().all(|c| c.is_ascii_hexdigit())
+                        && idx_part.len() == 4
+                        && idx_part.chars().all(|c| c.is_ascii_digit())
+                    {
+                        Some(dir.join(fname))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let tmp_pvd = dir.join(format!(".{safe_stem}.pvd.tmp.{gen_tag:x}"));
     if let Err(e) = std::fs::write(&tmp_pvd, pvd) {
         for p in &created_vtus {
@@ -285,6 +324,11 @@ pub fn export_solution_pvd(
             let _ = std::fs::remove_file(p);
         }
         return Err(format!("提交 PVD 索引文件失败 ({}): {e}", pvd_path.display()));
+    }
+    for old_vtu in prev_owned_vtus {
+        if !created_vtus.contains(&old_vtu) {
+            let _ = std::fs::remove_file(old_vtu);
+        }
     }
     Ok(pvd_path)
 }
@@ -319,8 +363,12 @@ mod tests {
         export_case_vtu(&vtu_path, case).unwrap();
         let xml = std::fs::read_to_string(&vtu_path).unwrap();
         assert!(xml.contains("<VTKFile type=\"UnstructuredGrid\""));
-        assert!(xml.contains("Name=\"types\""));
-        assert!(xml.contains("10"));
+        let types_marker = "Name=\"types\" format=\"ascii\">";
+        let t_start = xml.find(types_marker).expect("missing types DataArray") + types_marker.len();
+        let t_end = xml[t_start..].find("</DataArray>").expect("unterminated types DataArray") + t_start;
+        let types_tokens: Vec<&str> = xml[t_start..t_end].split_whitespace().collect();
+        assert_eq!(types_tokens.len(), case.mesh.tets.len());
+        assert!(types_tokens.iter().all(|&t| t == "10"));
 
         let n_nodes = case.mesh.nodes.len();
         let read_back = crate::sif::read_vtu_scalar(&vtu_path, &case.result.field, n_nodes)

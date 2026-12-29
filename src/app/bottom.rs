@@ -420,7 +420,7 @@ impl WorkbenchApp {
             .unwrap_or_else(|| self.project.results.cut_line.clone());
 
         let mut overlay_series: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
-        if self.cutline_overlay_multi && multi_cases {
+        if self.cutline_overlay_multi && multi_cases && self.plot_eval_error.is_none() {
             if let Some(sol) = &self.solution {
                 let step = (sol.cases.len() / 6).max(1);
                 for (ci, case) in sol.cases.iter().enumerate() {

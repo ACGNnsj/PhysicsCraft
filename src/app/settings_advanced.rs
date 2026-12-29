@@ -220,18 +220,39 @@ impl WorkbenchApp {
                 1.0,
                 "3.0",
             );
-            expr_field(
-                ui,
-                pal,
-                "滤波半径 r_min",
-                "topo_rmin",
-                &mut self.project.study.topo_filter_radius,
-                &params_snap,
-                None,
-                "m",
-                1.0,
-                "留空自动 1.8h",
-            );
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
+                ui.painter().text(
+                    Pos2::new(r.left(), r.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "滤波半径 r_min",
+                    egui::FontId::proportional(12.5),
+                    pal.text_muted,
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.project.study.topo_filter_radius)
+                        .id_salt("topo_rmin")
+                        .hint_text("留空自动 1.8h")
+                        .desired_width(110.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+                let trimmed = self.project.study.topo_filter_radius.trim();
+                if trimmed.is_empty() {
+                    ui.label(RichText::new("自动 (1.8·h)").size(11.0).color(pal.text_muted));
+                } else {
+                    match crate::expr::eval(trimmed, &params_snap) {
+                        Ok(v) if v.is_finite() && v > 0.0 => {
+                            ui.label(RichText::new(format!("= {} m", fmt_smart(v))).size(11.0).color(pal.success));
+                        }
+                        Ok(_) => {
+                            ui.label(RichText::new("× 需为正数").size(11.0).color(pal.error));
+                        }
+                        Err(_) => {
+                            ui.label(RichText::new("× 表达式无效").size(11.0).color(pal.error));
+                        }
+                    }
+                }
+            });
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
                 ui.painter().text(

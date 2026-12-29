@@ -425,7 +425,7 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
     let min_box_factor = features
         .iter()
         .enumerate()
-        .filter(|(_, f)| matches!(f.shape, Shape::Box { .. }))
+        .filter(|(_, f)| matches!(unwrap_mirrored_shape(&f.shape), Shape::Box { .. }))
         .map(|(d, _)| project.mesh.domain_factor(d))
         .fold(f64::INFINITY, f64::min);
     let box_factor = if min_box_factor.is_finite() { min_box_factor } else { 1.0 };
@@ -470,6 +470,11 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
                 |p| point_in_closed_mesh(p, triangles),
                 "无法在导入网格内部生成体素，请确认它是封闭表面或尝试更粗/更细的网格预设",
             )?,
+            Shape::Mirror { .. } if matches!(unwrap_mirrored_shape(&feat.shape), Shape::Box { .. }) => {
+                let mut box_feat = feat.clone();
+                box_feat.center = feat.bbox.center();
+                mesh_box(&mut b, &box_feat, feat.bbox.extents() * 0.5, h_dom, box_grid.as_ref());
+            }
             Shape::Boolean { .. } | Shape::Cone { .. } | Shape::Torus { .. } | Shape::Extrude2D { .. } | Shape::Mirror { .. } => mesh_voxel_predicate(
                 &mut b,
                 feat,
@@ -601,13 +606,21 @@ fn subdivide_planes(mut planes: Vec<f64>, h: f64, tol: f64, max_total: usize) ->
     coords
 }
 
+fn unwrap_mirrored_shape(shape: &Shape) -> &Shape {
+    let mut cur = shape;
+    while let Shape::Mirror { source, .. } = cur {
+        cur = &source.shape;
+    }
+    cur
+}
+
 fn build_conforming_box_grid(features: &[ResolvedFeature], h: f64) -> Option<ConformingBoxGrid> {
     let mut px = Vec::new();
     let mut py = Vec::new();
     let mut pz = Vec::new();
     let mut box_count = 0usize;
     for feat in features {
-        if matches!(feat.shape, Shape::Box { .. }) {
+        if matches!(unwrap_mirrored_shape(&feat.shape), Shape::Box { .. }) {
             box_count += 1;
             px.push(feat.bbox.min.x);
             px.push(feat.bbox.max.x);
@@ -990,7 +1003,7 @@ fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
     let domain = feat.index;
     let bbox = feat.bbox;
     let ext = bbox.extents().max(DVec3::splat(1e-9));
-    let (eff_h, max_div, max_cells, require_connected) = match &feat.shape {
+    let (eff_h, max_div, max_cells, require_connected) = match unwrap_mirrored_shape(&feat.shape) {
         Shape::Torus { minor_radius, .. } => (
             h.min((minor_radius * 0.75).max(1e-9)),
             44usize,

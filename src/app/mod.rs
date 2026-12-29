@@ -1916,14 +1916,34 @@ impl WorkbenchApp {
                 ml + 10.0, ly - 4.0, ml + 28.0, ly - 4.0, ml + 34.0, ly
             ));
         }
+        // Numeric axis ticks (min, mid, max) for both X and Y axes
+        for (ti, frac) in [0.0f64, 0.5, 1.0].iter().enumerate() {
+            let xv = xmin + frac * (xmax - xmin);
+            let sx = ml + frac * pw;
+            let anchor = match ti { 0 => "start", 2 => "end", _ => "middle" };
+            svg.push_str(&format!(
+                r##"<line x1="{sx:.1}" y1="{:.1}" x2="{sx:.1}" y2="{:.1}" stroke="#94a3b8"/>
+<text x="{sx:.1}" y="{:.1}" text-anchor="{anchor}" font-size="10" fill="#475569">{}</text>
+"##,
+                mt + ph, mt + ph + 4.0, mt + ph + 16.0, crate::results::fmt_smart(xv)
+            ));
+            let yv = ymin + frac * (ymax - ymin);
+            let sy = mt + ph - frac * ph;
+            svg.push_str(&format!(
+                r##"<line x1="{:.1}" y1="{sy:.1}" x2="{ml:.1}" y2="{sy:.1}" stroke="#94a3b8"/>
+<text x="{:.1}" y="{:.1}" text-anchor="end" font-size="10" fill="#475569">{}</text>
+"##,
+                ml - 4.0, ml - 7.0, sy + 3.5, crate::results::fmt_smart(yv)
+            ));
+        }
         let safe_xl = xlabel.replace('&', "&amp;").replace('<', "&lt;");
         let safe_yl = ylabel.replace('&', "&amp;").replace('<', "&lt;");
         svg.push_str(&format!(
             r##"<text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12" fill="#334155">{safe_xl}</text>
-<text x="16" y="{:.1}" transform="rotate(-90 16,{:.1})" text-anchor="middle" font-size="12" fill="#334155">{safe_yl}</text>
+<text x="14" y="{:.1}" transform="rotate(-90 14,{:.1})" text-anchor="middle" font-size="12" fill="#334155">{safe_yl}</text>
 </svg>
 "##,
-            ml + pw * 0.5, h - 12.0, mt + ph * 0.5, mt + ph * 0.5
+            ml + pw * 0.5, h - 8.0, mt + ph * 0.5, mt + ph * 0.5
         ));
         match std::fs::write(&path, svg) {
             Ok(()) => self.push_log(LogLevel::Success, format!("已导出 SVG 矢量曲线图：{}", path.display())),
@@ -2298,20 +2318,34 @@ impl WorkbenchApp {
         let axis = axis.min(2);
         let base = self.project.geometry[src].clone();
         let label = ["X", "Y", "Z"][axis];
-        let mirror_axis = match axis {
-            0 => crate::model::MirrorAxis::X,
-            1 => crate::model::MirrorAxis::Y,
-            _ => crate::model::MirrorAxis::Z,
-        };
-        let copy = GeometryFeature {
-            name: format!("{} (镜像 {label})", base.name),
-            position: ["0".to_owned(), "0".to_owned(), "0".to_owned()],
-            material: base.material,
-            kind: GeometryKind::Mirror {
-                source: Box::new(base.clone()),
-                axis: mirror_axis,
-                offset: "0".to_owned(),
-            },
+        let is_symmetric_on_axis = matches!(
+            base.kind,
+            GeometryKind::Box { .. }
+                | GeometryKind::Cylinder { .. }
+                | GeometryKind::Sphere { .. }
+                | GeometryKind::Torus { .. }
+        ) || (matches!(base.kind, GeometryKind::Cone { .. }) && axis != 2);
+        let copy = if is_symmetric_on_axis {
+            let mut c = base.clone();
+            c.name = format!("{} (镜像 {label})", base.name);
+            c.position[axis] = format!("-({})", base.position[axis]);
+            c
+        } else {
+            let mirror_axis = match axis {
+                0 => crate::model::MirrorAxis::X,
+                1 => crate::model::MirrorAxis::Y,
+                _ => crate::model::MirrorAxis::Z,
+            };
+            GeometryFeature {
+                name: format!("{} (镜像 {label})", base.name),
+                position: ["0".to_owned(), "0".to_owned(), "0".to_owned()],
+                material: base.material,
+                kind: GeometryKind::Mirror {
+                    source: Box::new(base.clone()),
+                    axis: mirror_axis,
+                    offset: "0".to_owned(),
+                },
+            }
         };
         let idx = self.project.geometry.len();
         self.project.geometry.push(copy);
@@ -2352,41 +2386,54 @@ impl WorkbenchApp {
                 return;
             }
         }
+        fn scale_feature_rec(feat: &mut GeometryFeature, f: &str) -> bool {
+            let ok = match &mut feat.kind {
+                GeometryKind::Box { width, depth, height } => {
+                    *width = format!("({width})*({f})");
+                    *depth = format!("({depth})*({f})");
+                    *height = format!("({height})*({f})");
+                    true
+                }
+                GeometryKind::Cylinder { radius, height } => {
+                    *radius = format!("({radius})*({f})");
+                    *height = format!("({height})*({f})");
+                    true
+                }
+                GeometryKind::Sphere { radius } => {
+                    *radius = format!("({radius})*({f})");
+                    true
+                }
+                GeometryKind::Cone { bottom_radius, top_radius, height } => {
+                    *bottom_radius = format!("({bottom_radius})*({f})");
+                    *top_radius = format!("({top_radius})*({f})");
+                    *height = format!("({height})*({f})");
+                    true
+                }
+                GeometryKind::Torus { major_radius, minor_radius } => {
+                    *major_radius = format!("({major_radius})*({f})");
+                    *minor_radius = format!("({minor_radius})*({f})");
+                    true
+                }
+                GeometryKind::Mirror { source, offset, .. } => {
+                    *offset = format!("({offset})*({f})");
+                    scale_feature_rec(source, f)
+                }
+                GeometryKind::Extrude2D { .. } | GeometryKind::Imported { .. } | GeometryKind::Boolean { .. } => false,
+            };
+            if ok {
+                for p in &mut feat.position {
+                    *p = format!("({p})*({f})");
+                }
+            }
+            ok
+        }
         let base = self.project.geometry[src].clone();
         let mut copy = base.clone();
         copy.name = format!("{} (缩放 {f})", base.name);
-        match &mut copy.kind {
-            GeometryKind::Box { width, depth, height } => {
-                *width = format!("({width})*({f})");
-                *depth = format!("({depth})*({f})");
-                *height = format!("({height})*({f})");
-            }
-            GeometryKind::Cylinder { radius, height } => {
-                *radius = format!("({radius})*({f})");
-                *height = format!("({height})*({f})");
-            }
-            GeometryKind::Sphere { radius } => {
-                *radius = format!("({radius})*({f})");
-            }
-            GeometryKind::Cone { bottom_radius, top_radius, height } => {
-                *bottom_radius = format!("({bottom_radius})*({f})");
-                *top_radius = format!("({top_radius})*({f})");
-                *height = format!("({height})*({f})");
-            }
-            GeometryKind::Torus { major_radius, minor_radius } => {
-                *major_radius = format!("({major_radius})*({f})");
-                *minor_radius = format!("({minor_radius})*({f})");
-            }
-            GeometryKind::Extrude2D { .. } | GeometryKind::Mirror { .. } | GeometryKind::Imported { .. } | GeometryKind::Boolean { .. } => {
-                self.push_log(LogLevel::Warn, "缩放: 目前支持长方体、圆柱体、球体、圆台与圆环（2D拉伸、镜像、导入网格与布尔体暂不支持直接缩放）。".to_owned());
-                return;
-            }
+        if !scale_feature_rec(&mut copy, f) {
+            self.push_log(LogLevel::Warn, "缩放: 目前支持长方体、圆柱体、球体、圆台、圆环及其镜像（2D拉伸、导入网格与布尔体暂不支持直接缩放）。".to_owned());
+            return;
         }
-        copy.position = [
-            format!("({})*({f})", base.position[0]),
-            format!("({})*({f})", base.position[1]),
-            format!("({})*({f})", base.position[2]),
-        ];
         let idx = self.project.geometry.len();
         self.project.geometry.push(copy);
         self.project.add_domain_defaults(idx);

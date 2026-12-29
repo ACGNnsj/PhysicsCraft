@@ -1564,7 +1564,7 @@ pub(self) fn solve_linear_symmetric(
                         residual: res,
                         rel_residual: rel,
                     }],
-                    rel.is_finite() && rel <= tol.max(1e-6),
+                    rel.is_finite() && rel <= tol,
                 ));
             }
             Err(e) => {
@@ -3130,7 +3130,7 @@ pub(self) fn solve_linear_solid_symmetric(
                         residual: res,
                         rel_residual: rel,
                     }],
-                    rel <= tol.max(1e-6),
+                    rel <= tol,
                 ));
             }
             Err(e) => {

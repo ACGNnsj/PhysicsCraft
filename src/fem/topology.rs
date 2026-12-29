@@ -298,30 +298,38 @@ pub fn solve_topology_optimization(
     super::validate_solid_rigid_body_constraints(mesh, &coupled_edges, &is_dirichlet, &oblique_rollers)?;
 
     // Precompute spatial hash for O(N_tet) cone sensitivity filter neighbors.
+    // Subtract a local origin and use i64 checked keys so far-from-origin models never overflow.
     let cell_size = r_min.max(1e-6);
-    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+    let origin = tets_data[0].centroid;
+    let quantize = |p: DVec3| -> (i64, i64, i64) {
+        let rel = p - origin;
+        (
+            (rel.x / cell_size).floor() as i64,
+            (rel.y / cell_size).floor() as i64,
+            (rel.z / cell_size).floor() as i64,
+        )
+    };
+    let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
     for (ei, td) in tets_data.iter().enumerate() {
-        let key = (
-            (td.centroid.x / cell_size).floor() as i32,
-            (td.centroid.y / cell_size).floor() as i32,
-            (td.centroid.z / cell_size).floor() as i32,
-        );
-        grid.entry(key).or_default().push(ei);
+        grid.entry(quantize(td.centroid)).or_default().push(ei);
     }
     const MAX_FILTER_PAIRS: usize = 4_000_000;
     let mut total_filter_pairs = 0usize;
     let mut filter_nbrs: Vec<Vec<(usize, f64)>> = Vec::with_capacity(tets_data.len());
     let mut filter_wsum: Vec<f64> = Vec::with_capacity(tets_data.len());
     for (ei, td) in tets_data.iter().enumerate() {
-        let cx = (td.centroid.x / cell_size).floor() as i32;
-        let cy = (td.centroid.y / cell_size).floor() as i32;
-        let cz = (td.centroid.z / cell_size).floor() as i32;
+        let (cx, cy, cz) = quantize(td.centroid);
         let mut nbrs = Vec::new();
         let mut wsum = 0.0f64;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+        for dx in -1i64..=1 {
+            for dy in -1i64..=1 {
+                for dz in -1i64..=1 {
+                    let (Some(kx), Some(ky), Some(kz)) =
+                        (cx.checked_add(dx), cy.checked_add(dy), cz.checked_add(dz))
+                    else {
+                        continue;
+                    };
+                    if let Some(bucket) = grid.get(&(kx, ky, kz)) {
                         for &fj in bucket {
                             let dist = (td.centroid - tets_data[fj].centroid).length();
                             if dist < r_min {
@@ -398,15 +406,15 @@ pub fn solve_topology_optimization(
             dc[ei] = -penalty * (1.0 - E_MIN_RATIO) * rho[ei].powf(penalty - 1.0) * ce0;
         }
 
-        // 4. Mesh-independent sensitivity filter:
-        //    dc_hat_e = (1 / (ρ_e * ∑ H_ef)) * ∑ H_ef * ρ_f * dc_f
+        // 4. Mesh-independent sensitivity filter (volume-normalized to avoid size bias):
+        //    dc_hat_e = V_e * (1 / (ρ_e * ∑ H_ef V_f)) * ∑ (H_ef V_f) * ρ_f * (dc_f / V_f)
         let mut dc_filt = vec![0.0f64; n_elem];
         for ei in 0..n_elem {
             let mut num = 0.0;
             for &(fj, w) in &filter_nbrs[ei] {
-                num += w * rho[fj] * dc[fj];
+                num += w * rho[fj] * (dc[fj] / tets_data[fj].vol.max(1e-30));
             }
-            dc_filt[ei] = num / (rho[ei].max(1e-6) * filter_wsum[ei]);
+            dc_filt[ei] = (num / (rho[ei].max(1e-6) * filter_wsum[ei])) * tets_data[ei].vol;
         }
 
         // 5. Optimality Criteria (OC) update with sensitivity-scaled bisection on λ
