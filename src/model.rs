@@ -380,11 +380,49 @@ pub enum GeometryKind {
         source: String,
         triangles: Vec<[[f32; 3]; 3]>,
     },
+    Cone {
+        bottom_radius: String,
+        top_radius: String,
+        height: String,
+    },
+    Torus {
+        major_radius: String,
+        minor_radius: String,
+    },
+    Extrude2D {
+        /// Semicolon-separated 2D vertices `x0,y0; x1,y1; ...` (each coordinate may be a parameter expression).
+        polygon: String,
+        height: String,
+    },
+    Mirror {
+        source: Box<GeometryFeature>,
+        axis: MirrorAxis,
+        /// Coordinate of the mirror plane along `axis` (e.g. "0" for x = 0).
+        offset: String,
+    },
     Boolean {
         op: BooleanOp,
         a: Box<GeometryFeature>,
         b: Box<GeometryFeature>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MirrorAxis {
+    #[default]
+    X,
+    Y,
+    Z,
+}
+
+impl MirrorAxis {
+    pub fn label(self) -> &'static str {
+        match self {
+            MirrorAxis::X => "YZ 平面 (X 镜像)",
+            MirrorAxis::Y => "XZ 平面 (Y 镜像)",
+            MirrorAxis::Z => "XY 平面 (Z 镜像)",
+        }
+    }
 }
 
 impl GeometryKind {
@@ -393,6 +431,10 @@ impl GeometryKind {
             GeometryKind::Box { .. } => "长方体",
             GeometryKind::Cylinder { .. } => "圆柱体",
             GeometryKind::Sphere { .. } => "球体",
+            GeometryKind::Cone { .. } => "圆台/圆锥",
+            GeometryKind::Torus { .. } => "圆环",
+            GeometryKind::Extrude2D { .. } => "2D 拉伸",
+            GeometryKind::Mirror { .. } => "镜像体",
             GeometryKind::Imported { .. } => "导入网格",
             GeometryKind::Boolean { op, .. } => op.label(),
         }
@@ -1148,6 +1190,7 @@ pub enum StudyKind {
     Eigenfrequency,
     FrequencyDomain,
     LinearBuckling,
+    TopologyOptimization,
 }
 
 impl StudyKind {
@@ -1159,8 +1202,39 @@ impl StudyKind {
             StudyKind::Eigenfrequency => "特征频率",
             StudyKind::FrequencyDomain => "频域",
             StudyKind::LinearBuckling => "线性屈曲",
+            StudyKind::TopologyOptimization => "拓扑优化",
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LinearSolverKind {
+    #[default]
+    IterativeCg,
+    DirectLdlt,
+    Auto,
+}
+
+impl LinearSolverKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            LinearSolverKind::IterativeCg => "迭代法 (Jacobi-CG)",
+            LinearSolverKind::DirectLdlt => "稀疏直接求解器 (RCM + LDLᵀ)",
+            LinearSolverKind::Auto => "自动 (DOF ≤ 2500 直接法)",
+        }
+    }
+}
+
+fn default_topo_vol_frac() -> String {
+    "0.4".into()
+}
+
+fn default_topo_penalty() -> String {
+    "3.0".into()
+}
+
+fn default_topo_max_iter() -> u32 {
+    20
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1278,6 +1352,21 @@ pub struct StudyConfig {
     /// Number of critical buckling modes to compute in LinearBuckling study.
     #[serde(default = "default_buckling_modes")]
     pub buckling_modes: u32,
+    /// Linear solver selection for symmetric positive/indefinite FEM systems.
+    #[serde(default)]
+    pub linear_solver: LinearSolverKind,
+    /// Target material volume fraction (0.05..0.99) for SIMP topology optimization.
+    #[serde(default = "default_topo_vol_frac")]
+    pub topo_vol_frac: String,
+    /// SIMP penalization exponent p (typically 3.0).
+    #[serde(default = "default_topo_penalty")]
+    pub topo_penalty: String,
+    /// Sensitivity filter radius [m] (empty = auto 1.8 * avg edge length).
+    #[serde(default)]
+    pub topo_filter_radius: String,
+    /// Maximum OC iterations for SIMP topology optimization.
+    #[serde(default = "default_topo_max_iter")]
+    pub topo_max_iter: u32,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1529,6 +1618,7 @@ pub enum PlotQuantity {
     FluxMagnitude,
     VonMisesStress,
     PlasticStrain,
+    TopologyDensity,
     DisplacementX,
     DisplacementY,
     DisplacementZ,
@@ -1556,6 +1646,7 @@ impl PlotQuantity {
             (PlotQuantity::FluxMagnitude, p) if p.is_structural() => "位移模长 |u| [m]",
             (PlotQuantity::VonMisesStress, _) => "von Mises 应力 σ_vM [Pa]",
             (PlotQuantity::PlasticStrain, _) => "等效塑性应变 ε_p [-]",
+            (PlotQuantity::TopologyDensity, _) => "拓扑密度 ρ [-]",
             (PlotQuantity::DisplacementX, _) => "X 向位移 u_x [m]",
             (PlotQuantity::DisplacementY, _) => "Y 向位移 u_y [m]",
             (PlotQuantity::DisplacementZ, _) => "Z 向位移 u_z [m]",
@@ -1575,6 +1666,7 @@ impl PlotQuantity {
                 PlotQuantity::Primary,
                 PlotQuantity::VonMisesStress,
                 PlotQuantity::PlasticStrain,
+                PlotQuantity::TopologyDensity,
                 PlotQuantity::DisplacementX,
                 PlotQuantity::DisplacementY,
                 PlotQuantity::DisplacementZ,
@@ -1583,6 +1675,7 @@ impl PlotQuantity {
                 PlotQuantity::Primary,
                 PlotQuantity::VonMisesStress,
                 PlotQuantity::PlasticStrain,
+                PlotQuantity::TopologyDensity,
                 PlotQuantity::Temperature,
                 PlotQuantity::DisplacementX,
                 PlotQuantity::DisplacementY,
@@ -1592,6 +1685,7 @@ impl PlotQuantity {
                 PlotQuantity::Primary,
                 PlotQuantity::VonMisesStress,
                 PlotQuantity::PlasticStrain,
+                PlotQuantity::TopologyDensity,
                 PlotQuantity::Temperature,
                 PlotQuantity::ElectricPotential,
                 PlotQuantity::DisplacementX,
@@ -2549,6 +2643,11 @@ impl Project {
                 adaptive_time_step: false,
                 time_tol: default_time_tol(),
                 buckling_modes: default_buckling_modes(),
+                linear_solver: LinearSolverKind::IterativeCg,
+                topo_vol_frac: default_topo_vol_frac(),
+                topo_penalty: default_topo_penalty(),
+                topo_filter_radius: String::new(),
+                topo_max_iter: default_topo_max_iter(),
             },
             results: ResultsConfig {
                 mode: DisplayMode::SurfaceContour,
@@ -2688,6 +2787,11 @@ impl Project {
                 adaptive_time_step: false,
                 time_tol: default_time_tol(),
                 buckling_modes: default_buckling_modes(),
+                linear_solver: LinearSolverKind::IterativeCg,
+                topo_vol_frac: default_topo_vol_frac(),
+                topo_penalty: default_topo_penalty(),
+                topo_filter_radius: String::new(),
+                topo_max_iter: default_topo_max_iter(),
             },
             results: ResultsConfig {
                 mode: DisplayMode::SurfaceContour,

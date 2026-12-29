@@ -2,7 +2,7 @@
 //! STL/OBJ import.
 
 use crate::expr;
-use crate::model::{BooleanOp, GeometryFeature, GeometryKind, Project};
+use crate::model::{BooleanOp, GeometryFeature, GeometryKind, MirrorAxis, Project};
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -87,6 +87,28 @@ pub enum Shape {
     /// Cylinder along Z, centred at the feature position.
     Cylinder { radius: f64, half_height: f64 },
     Sphere { radius: f64 },
+    /// Frustum / Cone along Z, centred at the feature position.
+    Cone {
+        bottom_radius: f64,
+        top_radius: f64,
+        half_height: f64,
+    },
+    /// Torus in the XY plane (axis along Z), centred at the feature position.
+    Torus {
+        major_radius: f64,
+        minor_radius: f64,
+    },
+    /// 2D closed polygon extruded along Z (centered at feature position).
+    Extrude2D {
+        vertices: Vec<[f64; 2]>,
+        half_height: f64,
+    },
+    /// Planar mirror of a resolved feature across `axis = offset`.
+    Mirror {
+        source: Box<ResolvedFeature>,
+        axis: MirrorAxis,
+        offset: f64,
+    },
     /// World-space triangles (position offset already applied).
     Imported { triangles: Vec<[[f32; 3]; 3]> },
     /// Constructive solid geometry (CSG) boolean combination of two resolved features.
@@ -103,6 +125,10 @@ impl Shape {
             Shape::Box { .. } => "长方体",
             Shape::Cylinder { .. } => "圆柱体",
             Shape::Sphere { .. } => "球体",
+            Shape::Cone { .. } => "圆台/圆锥",
+            Shape::Torus { .. } => "圆环",
+            Shape::Extrude2D { .. } => "2D 拉伸",
+            Shape::Mirror { .. } => "镜像体",
             Shape::Imported { .. } => "导入网格",
             Shape::Boolean { op, .. } => op.label(),
         }
@@ -232,6 +258,137 @@ impl Default for Bounds {
     }
 }
 
+fn normal_to_bin(n: DVec3) -> usize {
+    let ax = n.x.abs();
+    let ay = n.y.abs();
+    let az = n.z.abs();
+    if ax >= ay && ax >= az {
+        if n.x < 0.0 { 0 } else { 1 }
+    } else if ay >= az {
+        if n.y < 0.0 { 2 } else { 3 }
+    } else if n.z < 0.0 {
+        4
+    } else {
+        5
+    }
+}
+
+/// Split a `"x,y"` coordinate pair at its single top-level comma, ignoring commas inside `(...)`.
+fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    let mut split_idx = None;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            ',' if depth == 0 => {
+                if split_idx.is_some() {
+                    return None;
+                }
+                split_idx = Some(i);
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let idx = split_idx?;
+    Some((&s[..idx], &s[idx + 1..]))
+}
+
+/// Shared geometric boundary bin classifier used by both 3D preview and voxel meshing
+/// so boundary IDs assigned on preview faces match the FEM boundary faces.
+pub fn classify_shape_boundary_bin(feat: &ResolvedFeature, pos: DVec3, face_normal: DVec3) -> usize {
+    match &feat.shape {
+        Shape::Cone { bottom_radius, top_radius, half_height } => {
+            let local = pos - feat.center;
+            let eps = (half_height * 0.08).max(1e-6);
+            if *bottom_radius > 1e-9 && (local.z + half_height).abs() <= eps && face_normal.z < -0.5 {
+                return 4;
+            }
+            if *top_radius > 1e-9 && (local.z - half_height).abs() <= eps && face_normal.z > 0.5 {
+                return 5;
+            }
+            // Side surface: classify by horizontal radial direction so flat cones
+            // never collide with top/bottom cap IDs.
+            let radial = DVec3::new(local.x, local.y, 0.0);
+            if radial.length_squared() > 1e-24 {
+                normal_to_bin(radial)
+            } else {
+                normal_to_bin(DVec3::new(face_normal.x, face_normal.y, 0.0))
+            }
+        }
+        Shape::Torus { major_radius, .. } => {
+            let local = pos - feat.center;
+            let r_xy = (local.x * local.x + local.y * local.y).sqrt();
+            if r_xy > 1e-12 {
+                let cx = major_radius * local.x / r_xy;
+                let cy = major_radius * local.y / r_xy;
+                let analytic_n = DVec3::new(local.x - cx, local.y - cy, local.z).normalize_or_zero();
+                if analytic_n.length_squared() > 0.5 {
+                    return normal_to_bin(analytic_n);
+                }
+            }
+            normal_to_bin(face_normal)
+        }
+        Shape::Extrude2D { vertices, half_height } => {
+            let local = pos - feat.center;
+            let eps = (half_height * 0.08).max(1e-6);
+            if (local.z + half_height).abs() <= eps && face_normal.z < -0.5 {
+                4
+            } else if (local.z - half_height).abs() <= eps && face_normal.z > 0.5 {
+                5
+            } else {
+                let mut best_d2 = f64::INFINITY;
+                let mut best_n = DVec3::new(face_normal.x, face_normal.y, 0.0);
+                let n = vertices.len();
+                for i in 0..n {
+                    let a = vertices[i];
+                    let b = vertices[(i + 1) % n];
+                    let ex = b[0] - a[0];
+                    let ey = b[1] - a[1];
+                    let len2 = ex * ex + ey * ey;
+                    if len2 <= 1e-30 {
+                        continue;
+                    }
+                    let t = (((local.x - a[0]) * ex + (local.y - a[1]) * ey) / len2).clamp(0.0, 1.0);
+                    let dx = local.x - (a[0] + t * ex);
+                    let dy = local.y - (a[1] + t * ey);
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_n = DVec3::new(ey, -ex, 0.0);
+                    }
+                }
+                normal_to_bin(best_n)
+            }
+        }
+        Shape::Mirror { source, axis, offset } => {
+            let src_pos = mirror_point(pos - feat.center, *axis, *offset);
+            let src_n = match axis {
+                MirrorAxis::X => DVec3::new(-face_normal.x, face_normal.y, face_normal.z),
+                MirrorAxis::Y => DVec3::new(face_normal.x, -face_normal.y, face_normal.z),
+                MirrorAxis::Z => DVec3::new(face_normal.x, face_normal.y, -face_normal.z),
+            };
+            let src_bin = classify_shape_boundary_bin(source, src_pos, src_n);
+            let bn = bin_normal(src_bin);
+            let refl_n = match axis {
+                MirrorAxis::X => DVec3::new(-bn.x, bn.y, bn.z),
+                MirrorAxis::Y => DVec3::new(bn.x, -bn.y, bn.z),
+                MirrorAxis::Z => DVec3::new(bn.x, bn.y, -bn.z),
+            };
+            normal_to_bin(refl_n)
+        }
+        _ => normal_to_bin(face_normal),
+    }
+}
+
 pub fn bin_normal(bin: usize) -> DVec3 {
     let n = BIN_NORMALS[bin.min(5)];
     DVec3::new(n[0], n[1], n[2])
@@ -282,6 +439,18 @@ pub fn boundary_name(shape: &Shape, domain: usize, bin: usize) -> String {
         }
         Shape::Sphere { .. } => {
             ["球面 -X 区", "球面 +X 区", "球面 -Y 区", "球面 +Y 区", "球面 -Z 区", "球面 +Z 区"][bin.min(5)]
+        }
+        Shape::Cone { .. } => {
+            ["锥侧面 -X 区", "锥侧面 +X 区", "锥侧面 -Y 区", "锥侧面 +Y 区", "底面 (-Z)", "顶面 (+Z)"][bin.min(5)]
+        }
+        Shape::Torus { .. } => {
+            ["环面 -X 区", "环面 +X 区", "环面 -Y 区", "环面 +Y 区", "环面 -Z 区", "环面 +Z 区"][bin.min(5)]
+        }
+        Shape::Extrude2D { .. } => {
+            ["拉伸侧面 -X", "拉伸侧面 +X", "拉伸侧面 -Y", "拉伸侧面 +Y", "底面 (-Z)", "顶面 (+Z)"][bin.min(5)]
+        }
+        Shape::Mirror { .. } => {
+            ["镜像面 -X", "镜像面 +X", "镜像面 -Y", "镜像面 +Y", "镜像面 -Z", "镜像面 +Z"][bin.min(5)]
         }
         Shape::Imported { .. } => {
             ["外表面 -X 区", "外表面 +X 区", "外表面 -Y 区", "外表面 +Y 区", "外表面 -Z 区", "外表面 +Z 区"][bin.min(5)]
@@ -355,6 +524,121 @@ fn resolve_single_feature(
             (
                 Shape::Sphere { radius: r },
                 Bounds::from_min_max(center - ext, center + ext),
+            )
+        }
+        GeometryKind::Cone { bottom_radius, top_radius, height } => {
+            let rb = eval_geom(bottom_radius, params, "底半径 bottom_radius").map_err(|e| format!("[{label}] {e}"))?;
+            let rt = eval_geom(top_radius, params, "顶半径 top_radius").map_err(|e| format!("[{label}] {e}"))?;
+            let h = eval_geom(height, params, "高度 height").map_err(|e| format!("[{label}] {e}"))?;
+            if rb < 0.0 || rt < 0.0 || (rb <= 0.0 && rt <= 0.0) || h <= 0.0 {
+                return Err(format!("[{label}] 圆台/圆锥半径必须非负（至少一端为正）且高度为正"));
+            }
+            let r_max = rb.max(rt);
+            let half_height = h * 0.5;
+            let ext = DVec3::new(r_max, r_max, half_height);
+            (
+                Shape::Cone { bottom_radius: rb, top_radius: rt, half_height },
+                Bounds::from_min_max(center - ext, center + ext),
+            )
+        }
+        GeometryKind::Torus { major_radius, minor_radius } => {
+            let r_maj = eval_geom(major_radius, params, "主半径 major_radius").map_err(|e| format!("[{label}] {e}"))?;
+            let r_min = eval_geom(minor_radius, params, "管半径 minor_radius").map_err(|e| format!("[{label}] {e}"))?;
+            if r_maj <= 0.0 || r_min <= 0.0 || r_min >= r_maj {
+                return Err(format!("[{label}] 圆环要求 0 < 管半径 < 主半径（当前 {r_min:.4}, {r_maj:.4}）"));
+            }
+            let ext = DVec3::new(r_maj + r_min, r_maj + r_min, r_min);
+            (
+                Shape::Torus { major_radius: r_maj, minor_radius: r_min },
+                Bounds::from_min_max(center - ext, center + ext),
+            )
+        }
+        GeometryKind::Extrude2D { polygon, height } => {
+            let h = eval_geom(height, params, "拉伸高度 height").map_err(|e| format!("[{label}] {e}"))?;
+            if h <= 0.0 {
+                return Err(format!("[{label}] 2D 拉伸高度必须为正数"));
+            }
+            let mut verts: Vec<[f64; 2]> = Vec::new();
+            for (pi, seg) in polygon.split(';').enumerate() {
+                let seg = seg.trim();
+                if seg.is_empty() {
+                    continue;
+                }
+                let Some((xs, ys)) = split_top_level_comma(seg) else {
+                    return Err(format!("[{label}] 多边形第 {} 个顶点 '{seg}' 格式应为 x,y", pi + 1));
+                };
+                let x = eval_geom(xs, params, "多边形 X").map_err(|e| format!("[{label}] {e}"))?;
+                let y = eval_geom(ys, params, "多边形 Y").map_err(|e| format!("[{label}] {e}"))?;
+                if let Some(prev) = verts.last() {
+                    if (prev[0] - x).hypot(prev[1] - y) <= 1e-12 {
+                        continue;
+                    }
+                }
+                verts.push([x, y]);
+            }
+            while verts.len() >= 2 {
+                let first = verts[0];
+                let last = *verts.last().unwrap();
+                if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-12 {
+                    verts.pop();
+                } else {
+                    break;
+                }
+            }
+            if verts.len() < 3 {
+                return Err(format!("[{label}] 2D 拉伸多边形至少需要 3 个不重合顶点"));
+            }
+            // Ensure counter-clockwise winding for consistent outward normals.
+            let mut signed_area2 = 0.0f64;
+            for i in 0..verts.len() {
+                let a = verts[i];
+                let b = verts[(i + 1) % verts.len()];
+                signed_area2 += a[0] * b[1] - b[0] * a[1];
+            }
+            if signed_area2.abs() <= 1e-18 {
+                return Err(format!("[{label}] 2D 拉伸多边形面积为零"));
+            }
+            if signed_area2 < 0.0 {
+                verts.reverse();
+            }
+            if polygon_has_self_intersection(&verts)
+                || ear_clip_2d(&verts).len() != verts.len().saturating_sub(2)
+            {
+                return Err(format!("[{label}] 2D 拉伸多边形存在自交或退化边，无法完成三角剖分"));
+            }
+            let half_height = h * 0.5;
+            let mut bbox = Bounds::empty();
+            for &[x, y] in &verts {
+                bbox.union_point(center + DVec3::new(x, y, -half_height));
+                bbox.union_point(center + DVec3::new(x, y, half_height));
+            }
+            (Shape::Extrude2D { vertices: verts, half_height }, bbox)
+        }
+        GeometryKind::Mirror { source, axis, offset: plane_off } => {
+            let off_val = eval_geom(plane_off, params, "镜像平面坐标").map_err(|e| format!("[{label}] {e}"))?;
+            // Resolve source without parent offset, then compose parent translation AFTER reflection.
+            let rsrc = resolve_single_feature(source, idx, DVec3::ZERO, params, material_count)?;
+            let mut bbox = Bounds::empty();
+            let corners = [
+                DVec3::new(rsrc.bbox.min.x, rsrc.bbox.min.y, rsrc.bbox.min.z),
+                DVec3::new(rsrc.bbox.max.x, rsrc.bbox.min.y, rsrc.bbox.min.z),
+                DVec3::new(rsrc.bbox.min.x, rsrc.bbox.max.y, rsrc.bbox.min.z),
+                DVec3::new(rsrc.bbox.max.x, rsrc.bbox.max.y, rsrc.bbox.min.z),
+                DVec3::new(rsrc.bbox.min.x, rsrc.bbox.min.y, rsrc.bbox.max.z),
+                DVec3::new(rsrc.bbox.max.x, rsrc.bbox.min.y, rsrc.bbox.max.z),
+                DVec3::new(rsrc.bbox.min.x, rsrc.bbox.max.y, rsrc.bbox.max.z),
+                DVec3::new(rsrc.bbox.max.x, rsrc.bbox.max.y, rsrc.bbox.max.z),
+            ];
+            for c in corners {
+                bbox.union_point(mirror_point(c, *axis, off_val) + center);
+            }
+            (
+                Shape::Mirror {
+                    source: Box::new(rsrc),
+                    axis: *axis,
+                    offset: off_val,
+                },
+                bbox,
             )
         }
         GeometryKind::Imported { triangles, .. } => {
@@ -600,6 +884,28 @@ pub fn shape_contains_point(feat: &ResolvedFeature, p: DVec3) -> bool {
             (d.x * d.x + d.y * d.y) <= (radius + EPS) * (radius + EPS) && d.z.abs() <= half_height + EPS
         }
         Shape::Sphere { radius } => (p - feat.center).length_squared() <= (radius + EPS) * (radius + EPS),
+        Shape::Cone { bottom_radius, top_radius, half_height } => {
+            let d = p - feat.center;
+            if d.z.abs() > half_height + EPS {
+                false
+            } else {
+                let t = ((d.z + half_height) / (2.0 * half_height).max(1e-12)).clamp(0.0, 1.0);
+                let r_at_z = bottom_radius + t * (top_radius - bottom_radius);
+                (d.x * d.x + d.y * d.y) <= (r_at_z + EPS) * (r_at_z + EPS)
+            }
+        }
+        Shape::Torus { major_radius, minor_radius } => {
+            let d = p - feat.center;
+            let q = (d.x * d.x + d.y * d.y).sqrt() - major_radius;
+            q * q + d.z * d.z <= (minor_radius + EPS) * (minor_radius + EPS)
+        }
+        Shape::Extrude2D { vertices, half_height } => {
+            let d = p - feat.center;
+            d.z.abs() <= half_height + EPS && point_in_polygon_2d(d.x, d.y, vertices)
+        }
+        Shape::Mirror { source, axis, offset } => {
+            shape_contains_point(source, mirror_point(p - feat.center, *axis, *offset))
+        }
         Shape::Imported { triangles } => point_in_closed_mesh(p, triangles),
         Shape::Boolean { op, a, b } => match op {
             BooleanOp::Union => shape_contains_point(a, p) || shape_contains_point(b, p),
@@ -637,6 +943,32 @@ fn push_feature_signature(sig: &mut Vec<u64>, f: &ResolvedFeature) {
         Shape::Sphere { radius } => {
             sig.push(3);
             sig.push(radius.to_bits());
+        }
+        Shape::Cone { bottom_radius, top_radius, half_height } => {
+            sig.push(6);
+            sig.push(bottom_radius.to_bits());
+            sig.push(top_radius.to_bits());
+            sig.push(half_height.to_bits());
+        }
+        Shape::Torus { major_radius, minor_radius } => {
+            sig.push(7);
+            sig.push(major_radius.to_bits());
+            sig.push(minor_radius.to_bits());
+        }
+        Shape::Extrude2D { vertices, half_height } => {
+            sig.push(8);
+            sig.push(half_height.to_bits());
+            sig.push(vertices.len() as u64);
+            for v in vertices {
+                sig.push(v[0].to_bits());
+                sig.push(v[1].to_bits());
+            }
+        }
+        Shape::Mirror { source, axis, offset } => {
+            sig.push(9);
+            sig.push(*axis as u64);
+            sig.push(offset.to_bits());
+            push_feature_signature(sig, source);
         }
         Shape::Imported { triangles } => {
             sig.push(4);
@@ -696,6 +1028,18 @@ pub fn build_preview(features: &[ResolvedFeature]) -> PreviewScene {
                 preview_cylinder(feat, *radius, *half_height, &mut tris, &mut wire)
             }
             Shape::Sphere { radius } => preview_sphere(feat, *radius, &mut tris, &mut wire),
+            Shape::Cone { bottom_radius, top_radius, half_height } => {
+                preview_cone(feat, *bottom_radius, *top_radius, *half_height, &mut tris, &mut wire)
+            }
+            Shape::Torus { major_radius, minor_radius } => {
+                preview_torus(feat, *major_radius, *minor_radius, &mut tris, &mut wire)
+            }
+            Shape::Extrude2D { vertices, half_height } => {
+                preview_extrude2d(feat, vertices, *half_height, &mut tris, &mut wire)
+            }
+            Shape::Mirror { source, axis, offset } => {
+                preview_mirror(feat, source, *axis, *offset, &mut tris, &mut wire)
+            }
             Shape::Imported { triangles } => preview_imported(feat, triangles, &mut tris, &mut wire),
             Shape::Boolean { .. } => preview_boolean(feat, &mut tris, &mut wire),
         }
@@ -1192,4 +1536,349 @@ pub fn point_in_closed_mesh(p: DVec3, triangles: &[[[f32; 3]; 3]]) -> bool {
         }
     }
     crossings % 2 == 1
+}
+
+
+pub fn mirror_point(p: DVec3, axis: MirrorAxis, offset: f64) -> DVec3 {
+    match axis {
+        MirrorAxis::X => DVec3::new(2.0 * offset - p.x, p.y, p.z),
+        MirrorAxis::Y => DVec3::new(p.x, 2.0 * offset - p.y, p.z),
+        MirrorAxis::Z => DVec3::new(p.x, p.y, 2.0 * offset - p.z),
+    }
+}
+
+/// Two-point geometric distance measurement helper: returns (distance, delta_vec).
+pub fn measure_two_points(a: DVec3, b: DVec3) -> (f64, DVec3) {
+    let delta = b - a;
+    (delta.length(), delta)
+}
+
+fn point_in_polygon_2d(px: f64, py: f64, verts: &[[f64; 2]]) -> bool {
+    let n = verts.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (verts[i][0], verts[i][1]);
+        let (xj, yj) = (verts[j][0], verts[j][1]);
+        // Boundary tolerance check
+        let dx = xj - xi;
+        let dy = yj - yi;
+        let len_sq = dx * dx + dy * dy;
+        if len_sq > 1e-24 {
+            let t = (((px - xi) * dx + (py - yi) * dy) / len_sq).clamp(0.0, 1.0);
+            let ex = xi + t * dx - px;
+            let ey = yi + t * dy - py;
+            if ex * ex + ey * ey <= 1e-18 {
+                return true;
+            }
+        }
+        let intersect = ((yi > py) != (yj > py))
+            && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
+        if intersect {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn preview_cone(
+    feat: &ResolvedFeature,
+    rb: f64,
+    rt: f64,
+    hh: f64,
+    tris: &mut Vec<SurfaceTri>,
+    wire: &mut Vec<([f32; 3], [f32; 3])>,
+) {
+    let segs = 36usize;
+    let c = feat.center;
+    let z0 = (c.z - hh) as f32;
+    let z1 = (c.z + hh) as f32;
+    let slope_z = (rb - rt) / (2.0 * hh).max(1e-9);
+    let mut bot_ring = Vec::with_capacity(segs);
+    let mut top_ring = Vec::with_capacity(segs);
+    for i in 0..segs {
+        let a = (i as f64 / segs as f64) * std::f64::consts::TAU;
+        let (ca, sa) = (a.cos(), a.sin());
+        bot_ring.push([(c.x + rb * ca) as f32, (c.y + rb * sa) as f32, z0]);
+        top_ring.push([(c.x + rt * ca) as f32, (c.y + rt * sa) as f32, z1]);
+    }
+    let bot_c = [c.x as f32, c.y as f32, z0];
+    let top_c = [c.x as f32, c.y as f32, z1];
+    let bid_bot = boundary_id(feat.index, 4);
+    let bid_top = boundary_id(feat.index, 5);
+    for i in 0..segs {
+        let j = (i + 1) % segs;
+        let a_mid = ((i as f64 + 0.5) / segs as f64) * std::f64::consts::TAU;
+        let n_side = DVec3::new(a_mid.cos(), a_mid.sin(), slope_z).normalize();
+        let nf = [n_side.x as f32, n_side.y as f32, n_side.z as f32];
+        let bid_side = boundary_id(feat.index, normal_to_bin(DVec3::new(a_mid.cos(), a_mid.sin(), 0.0)));
+        if rb > 1e-9 {
+            push_tri(tris, [bot_ring[i], bot_ring[j], top_ring[j]], [nf; 3], bid_side, feat.index, feat.color);
+            push_tri(tris, [bot_c, bot_ring[j], bot_ring[i]], [[0.0, 0.0, -1.0]; 3], bid_bot, feat.index, feat.color);
+            wire.push((bot_ring[i], bot_ring[j]));
+        }
+        if rt > 1e-9 {
+            push_tri(tris, [bot_ring[i], top_ring[j], top_ring[i]], [nf; 3], bid_side, feat.index, feat.color);
+            push_tri(tris, [top_c, top_ring[i], top_ring[j]], [[0.0, 0.0, 1.0]; 3], bid_top, feat.index, feat.color);
+            wire.push((top_ring[i], top_ring[j]));
+        }
+    }
+}
+
+fn preview_torus(
+    feat: &ResolvedFeature,
+    r_maj: f64,
+    r_min: f64,
+    tris: &mut Vec<SurfaceTri>,
+    wire: &mut Vec<([f32; 3], [f32; 3])>,
+) {
+    let seg_u = 32usize;
+    let seg_v = 18usize;
+    let c = feat.center;
+    let pt = |u: f64, v: f64| -> ([f32; 3], DVec3) {
+        let (cu, su) = (u.cos(), u.sin());
+        let (cv, sv) = (v.cos(), v.sin());
+        let r = r_maj + r_min * cv;
+        let p = [
+            (c.x + r * cu) as f32,
+            (c.y + r * su) as f32,
+            (c.z + r_min * sv) as f32,
+        ];
+        let n = DVec3::new(cv * cu, cv * su, sv).normalize();
+        (p, n)
+    };
+    for iu in 0..seg_u {
+        let u0 = (iu as f64 / seg_u as f64) * std::f64::consts::TAU;
+        let u1 = ((iu + 1) as f64 / seg_u as f64) * std::f64::consts::TAU;
+        for iv in 0..seg_v {
+            let v0 = (iv as f64 / seg_v as f64) * std::f64::consts::TAU;
+            let v1 = ((iv + 1) as f64 / seg_v as f64) * std::f64::consts::TAU;
+            let (p00, n00) = pt(u0, v0);
+            let (p10, n10) = pt(u1, v0);
+            let (p11, n11) = pt(u1, v1);
+            let (p01, n01) = pt(u0, v1);
+            let nm = (n00 + n10 + n11 + n01).normalize_or_zero();
+            let bid = boundary_id(feat.index, normal_to_bin(nm));
+            let nf = |n: DVec3| [n.x as f32, n.y as f32, n.z as f32];
+            push_tri(tris, [p00, p10, p11], [nf(n00), nf(n10), nf(n11)], bid, feat.index, feat.color);
+            push_tri(tris, [p00, p11, p01], [nf(n00), nf(n11), nf(n01)], bid, feat.index, feat.color);
+            if iv == 0 {
+                wire.push((p00, p10));
+            }
+        }
+    }
+}
+
+fn segments_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], eps2: f64) -> bool {
+    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> f64 {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let on_seg = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> bool {
+        let tol = eps2.sqrt();
+        r[0] >= p[0].min(q[0]) - tol
+            && r[0] <= p[0].max(q[0]) + tol
+            && r[1] >= p[1].min(q[1]) - tol
+            && r[1] <= p[1].max(q[1]) + tol
+    };
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    if ((o1 > eps2 && o2 < -eps2) || (o1 < -eps2 && o2 > eps2))
+        && ((o3 > eps2 && o4 < -eps2) || (o3 < -eps2 && o4 > eps2))
+    {
+        return true;
+    }
+    if o1.abs() <= eps2 && on_seg(a, b, c) {
+        return true;
+    }
+    if o2.abs() <= eps2 && on_seg(a, b, d) {
+        return true;
+    }
+    if o3.abs() <= eps2 && on_seg(c, d, a) {
+        return true;
+    }
+    if o4.abs() <= eps2 && on_seg(c, d, b) {
+        return true;
+    }
+    false
+}
+
+fn polygon_has_self_intersection(verts: &[[f64; 2]]) -> bool {
+    let n = verts.len();
+    if n < 4 {
+        return false;
+    }
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &[x, y] in verts {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let scale2 = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).max(f64::MIN_POSITIVE * 1e6);
+    let eps2 = 1e-12 * scale2;
+    for i in 0..n {
+        let i_next = (i + 1) % n;
+        for j in (i + 2)..n {
+            let j_next = (j + 1) % n;
+            if i == 0 && j_next == 0 {
+                continue;
+            }
+            if segments_intersect_2d(verts[i], verts[i_next], verts[j], verts[j_next], eps2) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ear_clip_2d(verts: &[[f64; 2]]) -> Vec<[usize; 3]> {
+    let n = verts.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &[x, y] in verts {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let scale2 = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).max(f64::MIN_POSITIVE * 1e6);
+    let cross_eps = 1e-12 * scale2;
+    let inside_eps = 1e-11 * scale2;
+    let mut rem: Vec<usize> = (0..n).collect();
+    let mut out = Vec::with_capacity(n.saturating_sub(2));
+    let mut guard = n * n + 10;
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = rem.len();
+        let mut clipped = false;
+        for i in 0..m {
+            let i0 = rem[(i + m - 1) % m];
+            let i1 = rem[i];
+            let i2 = rem[(i + 1) % m];
+            let (a, b, c) = (verts[i0], verts[i1], verts[i2]);
+            let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            if cross <= cross_eps {
+                continue;
+            }
+            let mut has_inside = false;
+            for &idx in &rem {
+                if idx == i0 || idx == i1 || idx == i2 {
+                    continue;
+                }
+                let p = verts[idx];
+                let c1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+                let c2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]);
+                let c3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]);
+                if c1 >= -inside_eps && c2 >= -inside_eps && c3 >= -inside_eps {
+                    has_inside = true;
+                    break;
+                }
+            }
+            if !has_inside {
+                out.push([i0, i1, i2]);
+                rem.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if rem.len() == 3 {
+        out.push([rem[0], rem[1], rem[2]]);
+    }
+    out
+}
+
+fn preview_extrude2d(
+    feat: &ResolvedFeature,
+    verts: &[[f64; 2]],
+    hh: f64,
+    tris: &mut Vec<SurfaceTri>,
+    wire: &mut Vec<([f32; 3], [f32; 3])>,
+) {
+    let c = feat.center;
+    let z0 = (c.z - hh) as f32;
+    let z1 = (c.z + hh) as f32;
+    let n = verts.len();
+    let bot: Vec<[f32; 3]> = verts.iter().map(|v| [(c.x + v[0]) as f32, (c.y + v[1]) as f32, z0]).collect();
+    let top: Vec<[f32; 3]> = verts.iter().map(|v| [(c.x + v[0]) as f32, (c.y + v[1]) as f32, z1]).collect();
+    let bid_bot = boundary_id(feat.index, 4);
+    let bid_top = boundary_id(feat.index, 5);
+    for tri in ear_clip_2d(verts) {
+        push_tri(tris, [top[tri[0]], top[tri[1]], top[tri[2]]], [[0.0, 0.0, 1.0]; 3], bid_top, feat.index, feat.color);
+        push_tri(tris, [bot[tri[0]], bot[tri[2]], bot[tri[1]]], [[0.0, 0.0, -1.0]; 3], bid_bot, feat.index, feat.color);
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        let dx = verts[j][0] - verts[i][0];
+        let dy = verts[j][1] - verts[i][1];
+        let n_side = DVec3::new(dy, -dx, 0.0).normalize_or_zero();
+        let nf = [n_side.x as f32, n_side.y as f32, 0.0];
+        let bid = boundary_id(feat.index, normal_to_bin(n_side));
+        push_tri(tris, [bot[i], bot[j], top[j]], [nf; 3], bid, feat.index, feat.color);
+        push_tri(tris, [bot[i], top[j], top[i]], [nf; 3], bid, feat.index, feat.color);
+        wire.push((bot[i], bot[j]));
+        wire.push((top[i], top[j]));
+        wire.push((bot[i], top[i]));
+    }
+}
+
+fn preview_mirror(
+    feat: &ResolvedFeature,
+    source: &ResolvedFeature,
+    axis: MirrorAxis,
+    offset: f64,
+    tris: &mut Vec<SurfaceTri>,
+    wire: &mut Vec<([f32; 3], [f32; 3])>,
+) {
+    let mut sub_tris = Vec::new();
+    let mut sub_wire = Vec::new();
+    let sub_scene = build_preview(std::slice::from_ref(source));
+    sub_tris.extend(sub_scene.tris);
+    sub_wire.extend(sub_scene.wire);
+
+    let reflect_pt = |p: [f32; 3]| -> [f32; 3] {
+        let q = mirror_point(DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64), axis, offset) + feat.center;
+        [q.x as f32, q.y as f32, q.z as f32]
+    };
+    let reflect_n = |n: [f32; 3]| -> [f32; 3] {
+        match axis {
+            MirrorAxis::X => [-n[0], n[1], n[2]],
+            MirrorAxis::Y => [n[0], -n[1], n[2]],
+            MirrorAxis::Z => [n[0], n[1], -n[2]],
+        }
+    };
+    for t in sub_tris {
+        let p0 = reflect_pt(t.p[0]);
+        let p1 = reflect_pt(t.p[1]);
+        let p2 = reflect_pt(t.p[2]);
+        let n0 = reflect_n(t.n[0]);
+        let n1 = reflect_n(t.n[1]);
+        let n2 = reflect_n(t.n[2]);
+        let src_bin = (t.boundary_id.saturating_sub(1) % 6) as usize;
+        let bn = bin_normal(src_bin);
+        let refl_bn = match axis {
+            MirrorAxis::X => DVec3::new(-bn.x, bn.y, bn.z),
+            MirrorAxis::Y => DVec3::new(bn.x, -bn.y, bn.z),
+            MirrorAxis::Z => DVec3::new(bn.x, bn.y, -bn.z),
+        };
+        let bid = boundary_id(feat.index, normal_to_bin(refl_bn));
+        // Flip triangle winding (0, 2, 1) because reflection reverses orientation.
+        push_tri(tris, [p0, p2, p1], [n0, n2, n1], bid, feat.index, feat.color);
+    }
+    for (a, b) in sub_wire {
+        wire.push((reflect_pt(a), reflect_pt(b)));
+    }
 }

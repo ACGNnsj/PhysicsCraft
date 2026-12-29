@@ -47,6 +47,9 @@ pub(super) enum RibbonAction {
     AddBox,
     AddCylinder,
     AddSphere,
+    AddCone,
+    AddTorus,
+    AddExtrude2D,
     ImportGeometry,
     Boolean(BooleanOp),
     Combine,
@@ -67,6 +70,7 @@ pub(super) enum RibbonAction {
     ToggleColorbar,
     ExportCsv,
     ExportVtk,
+    ExportVtuPvd,
     ExportJob,
     RunExternal,
     OpenResults(ResultView),
@@ -377,6 +381,9 @@ impl WorkbenchApp {
                     btn(ui, Icon::Cube, "长方体", true, false, false, "添加参数化长方体图元", RibbonAction::AddBox);
                     btn(ui, Icon::Cylinder, "圆柱体", true, false, false, "添加参数化圆柱体图元（轴向 Z）", RibbonAction::AddCylinder);
                     btn(ui, Icon::Sphere, "球体", true, false, false, "添加参数化球体图元", RibbonAction::AddSphere);
+                    btn(ui, Icon::Cylinder, "圆锥/圆台", true, false, false, "添加参数化圆锥/圆台图元", RibbonAction::AddCone);
+                    btn(ui, Icon::Sphere, "圆环", true, false, false, "添加参数化圆环图元", RibbonAction::AddTorus);
+                    btn(ui, Icon::Cube, "2D 拉伸", true, false, false, "添加 2D 多边形拉伸体", RibbonAction::AddExtrude2D);
                 });
                 group(ui, pal, "导入", |ui| {
                     btn(ui, Icon::Import, "STL/OBJ", true, false, false, "导入 STL 或 OBJ 三角网格作为几何域", RibbonAction::ImportGeometry);
@@ -457,6 +464,7 @@ impl WorkbenchApp {
                     btn(ui, Icon::Study, "特征频率", true, false, self.project.study.kind == StudyKind::Eigenfrequency, "结构模态分析（Ku = ω²Mu），求解前 N 阶固有频率与 3D 振型", RibbonAction::StudyKind(StudyKind::Eigenfrequency));
                     btn(ui, Icon::Sweep, "频域", true, false, self.project.study.kind == StudyKind::FrequencyDomain, "频域谐响应扫频分析：(K - ω²M + iωC)û = f̂，求解幅频响应与复相位动画", RibbonAction::StudyKind(StudyKind::FrequencyDomain));
                     btn(ui, Icon::Study, "线性屈曲", true, false, self.project.study.kind == StudyKind::LinearBuckling, "结构线性屈曲特征值分析：(K₀ + λ K_G)φ = 0，求解临界屈曲载荷因子 λ 与屈曲模态", RibbonAction::StudyKind(StudyKind::LinearBuckling));
+                    btn(ui, Icon::Study, "拓扑优化", true, false, self.project.study.kind == StudyKind::TopologyOptimization, "3D SIMP 密度法柔度最小化拓扑优化", RibbonAction::StudyKind(StudyKind::TopologyOptimization));
                 });
                 group(ui, pal, "求解", |ui| {
                     btn(ui, Icon::Solve, "计算", !solving, true, false, "运行内置有限元求解器", RibbonAction::Solve);
@@ -496,6 +504,7 @@ impl WorkbenchApp {
                 group(ui, pal, "导出", |ui| {
                     btn(ui, Icon::Export, "导出 CSV", true, false, false, "导出当前标量场的节点数据为 CSV", RibbonAction::ExportCsv);
                     btn(ui, Icon::Export, "导出 VTK", true, false, false, "导出当前网格与标量/矢量场为 legacy VTK", RibbonAction::ExportVtk);
+                    btn(ui, Icon::Export, "VTU/PVD", true, false, false, "导出原生 VTK XML (.vtu) 及多工况 ParaView 序列 (.pvd)", RibbonAction::ExportVtuPvd);
                     btn(ui, Icon::Export, "导出报告", true, false, false, "导出当前仿真参数、网格与场量统计的独立 HTML 报告", RibbonAction::ExportHtmlReport);
                 });
             }
@@ -598,6 +607,9 @@ impl WorkbenchApp {
             RibbonAction::AddBox => self.action_add_box(),
             RibbonAction::AddCylinder => self.action_add_cylinder(),
             RibbonAction::AddSphere => self.action_add_sphere(),
+            RibbonAction::AddCone => self.action_add_cone(),
+            RibbonAction::AddTorus => self.action_add_torus(),
+            RibbonAction::AddExtrude2D => self.action_add_extrude2d(),
             RibbonAction::ImportGeometry => self.action_import_geometry(),
             RibbonAction::Boolean(op) => {
                 self.active_ribbon = RibbonTab::Geometry;
@@ -718,6 +730,7 @@ impl WorkbenchApp {
             }
             RibbonAction::ExportCsv => self.action_export_csv(),
             RibbonAction::ExportVtk => self.action_export_vtk(),
+            RibbonAction::ExportVtuPvd => self.action_export_vtu_pvd(),
             RibbonAction::ExportJob => self.action_export_job(),
             RibbonAction::RunExternal => self.start_external_solve(ctx),
             RibbonAction::RunElmer => self.start_elmer_solve(ctx),

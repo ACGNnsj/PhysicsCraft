@@ -382,6 +382,10 @@ impl WorkbenchApp {
                     GeometryKind::Box { .. } => Icon::Cube,
                     GeometryKind::Cylinder { .. } => Icon::Cylinder,
                     GeometryKind::Sphere { .. } => Icon::Sphere,
+                    GeometryKind::Cone { .. } => Icon::Cylinder,
+                    GeometryKind::Torus { .. } => Icon::Sphere,
+                    GeometryKind::Extrude2D { .. } => Icon::Cube,
+                    GeometryKind::Mirror { .. } => Icon::Layout,
                     GeometryKind::Imported { .. } => Icon::Import,
                     GeometryKind::Boolean { .. } => Icon::Layout,
                 };
@@ -658,11 +662,15 @@ impl WorkbenchApp {
                 StudyKind::Eigenfrequency => format!("步骤 1：特征频率 ({} 阶)", self.project.study.eigen_modes),
                 StudyKind::FrequencyDomain => format!("步骤 1：频域扫频 ({} 点)", self.project.study.freq_steps),
                 StudyKind::LinearBuckling => format!("步骤 1：线性屈曲 ({} 阶)", self.project.study.buckling_modes),
+                StudyKind::TopologyOptimization => format!("步骤 1：拓扑优化 (Vf={})", self.project.study.topo_vol_frac),
             };
             let icon = match kind {
                 StudyKind::Stationary => Icon::Solve,
                 StudyKind::Parametric => Icon::Sweep,
-                StudyKind::Transient | StudyKind::Eigenfrequency | StudyKind::LinearBuckling => Icon::Study,
+                StudyKind::Transient
+                | StudyKind::Eigenfrequency
+                | StudyKind::LinearBuckling
+                | StudyKind::TopologyOptimization => Icon::Study,
                 StudyKind::FrequencyDomain => Icon::Sweep,
             };
             let out = tree_row(ui, pal, 1, icon, pal.cat_cyan, &label, false, None, None, None);
@@ -884,6 +892,10 @@ impl WorkbenchApp {
                 GeometryKind::Box { .. } => Icon::Cube,
                 GeometryKind::Cylinder { .. } => Icon::Cylinder,
                 GeometryKind::Sphere { .. } => Icon::Sphere,
+                GeometryKind::Cone { .. } => Icon::Cylinder,
+                GeometryKind::Torus { .. } => Icon::Sphere,
+                GeometryKind::Extrude2D { .. } => Icon::Cube,
+                GeometryKind::Mirror { .. } => Icon::Layout,
                 GeometryKind::Imported { .. } => Icon::Import,
                 GeometryKind::Boolean { .. } => Icon::Layout,
             };
@@ -1031,6 +1043,10 @@ fn _shape_icon(shape: &Shape) -> Icon {
         Shape::Box { .. } => Icon::Cube,
         Shape::Cylinder { .. } => Icon::Cylinder,
         Shape::Sphere { .. } => Icon::Sphere,
+        Shape::Cone { .. } => Icon::Cylinder,
+        Shape::Torus { .. } => Icon::Sphere,
+        Shape::Extrude2D { .. } => Icon::Cube,
+        Shape::Mirror { .. } => Icon::Layout,
         Shape::Imported { .. } => Icon::Import,
         Shape::Boolean { .. } => Icon::Layout,
     }

@@ -16,6 +16,7 @@ mod render;
 mod results;
 mod sif;
 mod theme;
+mod vtu_export;
 
 use app::StartupOptions;
 use eframe::egui;

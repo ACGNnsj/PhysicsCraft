@@ -70,6 +70,28 @@ pub fn write_job_file(
                     shape.insert("type".into(), json!("sphere"));
                     shape.insert("radius".into(), json!(radius));
                 }
+                crate::geometry::Shape::Cone { bottom_radius, top_radius, half_height } => {
+                    shape.insert("type".into(), json!("cone"));
+                    shape.insert("bottom_radius".into(), json!(bottom_radius));
+                    shape.insert("top_radius".into(), json!(top_radius));
+                    shape.insert("half_height".into(), json!(half_height));
+                }
+                crate::geometry::Shape::Torus { major_radius, minor_radius } => {
+                    shape.insert("type".into(), json!("torus"));
+                    shape.insert("major_radius".into(), json!(major_radius));
+                    shape.insert("minor_radius".into(), json!(minor_radius));
+                }
+                crate::geometry::Shape::Extrude2D { vertices, half_height } => {
+                    shape.insert("type".into(), json!("extrude2d"));
+                    shape.insert("vertices".into(), json!(vertices.len()));
+                    shape.insert("half_height".into(), json!(half_height));
+                }
+                crate::geometry::Shape::Mirror { axis, offset, source } => {
+                    shape.insert("type".into(), json!("mirror"));
+                    shape.insert("axis".into(), json!(axis.label()));
+                    shape.insert("offset".into(), json!(offset));
+                    shape.insert("source".into(), json!(source.name));
+                }
                 crate::geometry::Shape::Imported { triangles } => {
                     shape.insert("type".into(), json!("imported"));
                     shape.insert("triangle_count".into(), json!(triangles.len()));

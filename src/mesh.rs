@@ -230,7 +230,7 @@ impl MeshData {
                             }
                         }
                     }
-                    Shape::Imported { .. } | Shape::Boolean { .. } => {}
+                    Shape::Imported { .. } | Shape::Boolean { .. } | Shape::Cone { .. } | Shape::Torus { .. } | Shape::Extrude2D { .. } | Shape::Mirror { .. } => {}
                 }
             }
             let scalar = match values {
@@ -425,7 +425,7 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
     let min_box_factor = features
         .iter()
         .enumerate()
-        .filter(|(_, f)| matches!(f.shape, Shape::Box { .. }))
+        .filter(|(_, f)| matches!(unwrap_mirrored_shape(&f.shape), Shape::Box { .. }))
         .map(|(d, _)| project.mesh.domain_factor(d))
         .fold(f64::INFINITY, f64::min);
     let box_factor = if min_box_factor.is_finite() { min_box_factor } else { 1.0 };
@@ -470,7 +470,12 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
                 |p| point_in_closed_mesh(p, triangles),
                 "无法在导入网格内部生成体素，请确认它是封闭表面或尝试更粗/更细的网格预设",
             )?,
-            Shape::Boolean { .. } => mesh_voxel_predicate(
+            Shape::Mirror { .. } if matches!(unwrap_mirrored_shape(&feat.shape), Shape::Box { .. }) => {
+                let mut box_feat = feat.clone();
+                box_feat.center = feat.bbox.center();
+                mesh_box(&mut b, &box_feat, feat.bbox.extents() * 0.5, h_dom, box_grid.as_ref());
+            }
+            Shape::Boolean { .. } | Shape::Cone { .. } | Shape::Torus { .. } | Shape::Extrude2D { .. } | Shape::Mirror { .. } => mesh_voxel_predicate(
                 &mut b,
                 feat,
                 h_dom,
@@ -601,13 +606,21 @@ fn subdivide_planes(mut planes: Vec<f64>, h: f64, tol: f64, max_total: usize) ->
     coords
 }
 
+fn unwrap_mirrored_shape(shape: &Shape) -> &Shape {
+    let mut cur = shape;
+    while let Shape::Mirror { source, .. } = cur {
+        cur = &source.shape;
+    }
+    cur
+}
+
 fn build_conforming_box_grid(features: &[ResolvedFeature], h: f64) -> Option<ConformingBoxGrid> {
     let mut px = Vec::new();
     let mut py = Vec::new();
     let mut pz = Vec::new();
     let mut box_count = 0usize;
     for feat in features {
-        if matches!(feat.shape, Shape::Box { .. }) {
+        if matches!(unwrap_mirrored_shape(&feat.shape), Shape::Box { .. }) {
             box_count += 1;
             px.push(feat.bbox.min.x);
             px.push(feat.bbox.max.x);
@@ -990,10 +1003,19 @@ fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
     let domain = feat.index;
     let bbox = feat.bbox;
     let ext = bbox.extents().max(DVec3::splat(1e-9));
-    let mut nx = divisions(ext.x, h, 28);
-    let mut ny = divisions(ext.y, h, 28);
-    let mut nz = divisions(ext.z, h, 28);
-    while nx * ny * nz > 6000 {
+    let (eff_h, max_div, max_cells, require_connected) = match unwrap_mirrored_shape(&feat.shape) {
+        Shape::Torus { minor_radius, .. } => (
+            h.min((minor_radius * 0.75).max(1e-9)),
+            44usize,
+            16_000usize,
+            true,
+        ),
+        _ => (h, 28usize, 6000usize, false),
+    };
+    let mut nx = divisions(ext.x, eff_h, max_div);
+    let mut ny = divisions(ext.y, eff_h, max_div);
+    let mut nz = divisions(ext.z, eff_h, max_div);
+    while nx * ny * nz > max_cells {
         if nx >= ny && nx >= nz && nx > 1 {
             nx -= 1;
         } else if ny >= nz && ny > 1 {
@@ -1019,6 +1041,30 @@ fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
     }
     if active.is_empty() {
         return Err(format!("[{}] {err_hint}", feat.name));
+    }
+    if require_connected {
+        let seed = *active.iter().next().unwrap();
+        let mut visited: HashSet<(usize, usize, usize)> = HashSet::with_capacity(active.len());
+        let mut queue = std::collections::VecDeque::new();
+        visited.insert(seed);
+        queue.push_back(seed);
+        while let Some((ci, cj, ck)) = queue.pop_front() {
+            for (di, dj, dk) in [(-1i32, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+                let (ni, nj, nk) = (ci as i32 + di, cj as i32 + dj, ck as i32 + dk);
+                if ni >= 0 && nj >= 0 && nk >= 0 {
+                    let nb = (ni as usize, nj as usize, nk as usize);
+                    if active.contains(&nb) && visited.insert(nb) {
+                        queue.push_back(nb);
+                    }
+                }
+            }
+        }
+        if visited.len() != active.len() {
+            return Err(format!(
+                "[{}] 网格尺寸过大导致圆环管壁离散断裂，请加密网格或增大管半径 minor_radius",
+                feat.name
+            ));
+        }
     }
     let base = b.nodes.len() as u32;
     let mut corner_map: HashMap<(usize, usize, usize), u32> = HashMap::new();
@@ -1064,21 +1110,28 @@ fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
             if is_inside {
                 continue;
             }
-            let bin = match d {
-                0 => 0,
-                1 => 1,
-                2 => 2,
-                3 => 3,
-                4 => 4,
-                _ => 5,
+            let (q0, mut q1, q2, mut q3) = match d {
+                0 => (c000, c001, c011, c010),
+                1 => (c100, c110, c111, c101),
+                2 => (c000, c100, c101, c001),
+                3 => (c010, c011, c111, c110),
+                4 => (c000, c010, c110, c100),
+                _ => (c001, c101, c111, c011),
             };
-            let (q0, q1, q2, q3) = match d {
-                0 => (c000, c010, c011, c001),
-                1 => (c100, c101, c111, c110),
-                2 => (c000, c001, c101, c100),
-                3 => (c010, c110, c111, c011),
-                4 => (c000, c100, c110, c010),
-                _ => (c001, c011, c111, c101),
+            let p0 = DVec3::from_array(b.nodes[q0 as usize]);
+            let p1 = DVec3::from_array(b.nodes[q1 as usize]);
+            let p2 = DVec3::from_array(b.nodes[q2 as usize]);
+            let p3 = DVec3::from_array(b.nodes[q3 as usize]);
+            let out_dir = crate::geometry::bin_normal(d);
+            if (p1 - p0).cross(p2 - p0).dot(out_dir) < 0.0 {
+                std::mem::swap(&mut q1, &mut q3);
+            }
+            let face_center = (p0 + p1 + p2 + p3) * 0.25;
+            let bin = match &feat.shape {
+                Shape::Cone { .. } | Shape::Torus { .. } | Shape::Extrude2D { .. } | Shape::Mirror { .. } => {
+                    crate::geometry::classify_shape_boundary_bin(feat, face_center, out_dir)
+                }
+                _ => d.min(5),
             };
             b.add_face(q0, q1, q2, domain, bin);
             b.add_face(q0, q2, q3, domain, bin);
@@ -2425,5 +2478,76 @@ mod tests {
         assert_eq!(m_legacy.identity_pairs.len(), 1);
         assert!(!m_legacy.identity_pairs[0].enabled, "legacy FormAssembly project must keep pairs disabled by default");
         assert!(p_legacy.active_identity_pairs(&m_legacy.identity_pairs).is_empty());
+    }
+
+    #[test]
+    fn cone_torus_extrude2d_mirror_and_measure_work() {
+        use crate::model::{GeometryFeature, GeometryKind, MeshPreset, MirrorAxis, Project};
+        let mut p = Project::blank();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.geometry = vec![
+            GeometryFeature {
+                name: "圆台".into(),
+                kind: GeometryKind::Cone {
+                    bottom_radius: "0.03".into(),
+                    top_radius: "0.015".into(),
+                    height: "0.05".into(),
+                },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+            GeometryFeature {
+                name: "圆环".into(),
+                kind: GeometryKind::Torus {
+                    major_radius: "0.03".into(),
+                    minor_radius: "0.01".into(),
+                },
+                position: ["0.10".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+            GeometryFeature {
+                name: "L型拉伸".into(),
+                kind: GeometryKind::Extrude2D {
+                    polygon: "-0.02,-0.02; 0.02,-0.02; 0.02,0.0; 0.0,0.0; 0.0,0.02; -0.02,0.02".into(),
+                    height: "0.03".into(),
+                },
+                position: ["0".into(), "0.10".into(), "0".into()],
+                material: 0,
+            },
+        ];
+        let src_box = GeometryFeature {
+            name: "源块".into(),
+            kind: GeometryKind::Box {
+                width: "0.02".into(),
+                depth: "0.02".into(),
+                height: "0.02".into(),
+            },
+            position: ["0.03".into(), "-0.08".into(), "0".into()],
+            material: 0,
+        };
+        p.geometry.push(GeometryFeature {
+            name: "镜像块".into(),
+            kind: GeometryKind::Mirror {
+                axis: MirrorAxis::X,
+                offset: "0".into(),
+                source: Box::new(src_box),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        });
+        let params = crate::model::evaluate_project_parameters(&p).0;
+        let feats = crate::geometry::resolve_features(&p, &params).unwrap();
+        assert_eq!(feats.len(), 4);
+        let prev = crate::geometry::build_preview(&feats);
+        assert!(prev.tris.len() > 20);
+        let mesh = generate_mesh(&p, &params).unwrap();
+        assert!(!mesh.tets.is_empty());
+        assert!(!mesh.boundary_faces.is_empty());
+        let (dist, delta) = crate::geometry::measure_two_points(
+            glam::DVec3::new(0.0, 0.0, 0.0),
+            glam::DVec3::new(3.0, 4.0, 0.0),
+        );
+        assert!((dist - 5.0).abs() < 1e-12);
+        assert!((delta.x - 3.0).abs() < 1e-12 && (delta.y - 4.0).abs() < 1e-12);
     }
 }

@@ -4,6 +4,7 @@ mod bottom;
 mod graphics;
 mod ribbon;
 mod settings;
+mod settings_advanced;
 mod tree;
 mod widgets;
 
@@ -387,6 +388,9 @@ pub struct WorkbenchApp {
     pub mesh: Option<Arc<MeshData>>,
     pub mesh_stale: bool,
     pub amr_mesh_override: Option<Arc<MeshData>>,
+    pub measure_pt_a: [String; 3],
+    pub measure_pt_b: [String; 3],
+    pub cutline_overlay_multi: bool,
     pub solution: Option<SolutionData>,
     pub solving: bool,
     pub solve_is_external: bool,
@@ -408,6 +412,7 @@ pub struct WorkbenchApp {
     pub scene_cache: SceneCache,
     pub probes: Vec<ProbeEval>,
     pub cut_line: CutLineResult,
+    pub active_cut_line_def: Option<crate::model::CutLineDef>,
     pub sweep_plot: Vec<(f64, f64)>,
     pub dataset_eval_cache: Option<(u64, String, Result<Arc<ResolvedDataset>, String>)>,
     pub derived_eval_cache: Option<(u64, u64, Vec<DerivedSweepRow>)>,
@@ -517,6 +522,9 @@ impl WorkbenchApp {
             mesh: None,
             mesh_stale: false,
             amr_mesh_override: None,
+            measure_pt_a: ["0".into(), "0".into(), "0".into()],
+            measure_pt_b: ["0.1".into(), "0".into(), "0".into()],
+            cutline_overlay_multi: false,
             solution: None,
             solving: false,
             solve_is_external: false,
@@ -538,6 +546,7 @@ impl WorkbenchApp {
             scene_cache: SceneCache::default(),
             probes: Vec::new(),
             cut_line: CutLineResult::default(),
+            active_cut_line_def: None,
             sweep_plot: Vec::new(),
             dataset_eval_cache: None,
             derived_eval_cache: None,
@@ -1068,6 +1077,7 @@ impl WorkbenchApp {
             let cut = compute_cut_line(&cut_def, &legacy_params, mesh, values);
             (probes, cut)
         };
+        let mut active_cut_def = self.project.results.cut_line.clone();
         let in_legacy_sampling = matches!(
             self.selection,
             Selection::Results(ResultView::CutLine | ResultView::Probes | ResultView::DerivedValues)
@@ -1090,7 +1100,29 @@ impl WorkbenchApp {
                     Ok(out) => {
                         self.plot_eval_error = None;
                         match out.dataset {
-                            ResolvedDataset::CutLine { cut: ds_cut, .. } => cut = ds_cut,
+                            ResolvedDataset::CutLine { cut: ds_cut, .. } => {
+                                cut = ds_cut;
+                                if let Some(ds_cut_def) = self
+                                    .project
+                                    .results
+                                    .plot_groups
+                                    .iter()
+                                    .find(|p| p.id == pg_id)
+                                    .and_then(|p| {
+                                        self.project
+                                            .results
+                                            .datasets
+                                            .iter()
+                                            .find(|ds| ds.id == p.dataset_id)
+                                    })
+                                    .and_then(|ds| match &ds.kind {
+                                        crate::model::DatasetKind::CutLine3D { cut_line, .. } => Some(cut_line.clone()),
+                                        _ => None,
+                                    })
+                                {
+                                    active_cut_def = ds_cut_def;
+                                }
+                            }
                             ResolvedDataset::Probes { evals, .. } => probes = evals,
                             _ => {}
                         }
@@ -1109,6 +1141,7 @@ impl WorkbenchApp {
         }
         self.probes = probes;
         self.cut_line = cut;
+        self.active_cut_line_def = Some(active_cut_def);
         self.sweep_plot.clear();
         if let Some(sol) = &self.solution {
             if sol.cases.len() > 1 {
@@ -1748,6 +1781,202 @@ impl WorkbenchApp {
         self.push_log(LogLevel::Success, format!("已添加参数化球体（域 {}）", idx + 1));
     }
 
+    pub fn action_add_cone(&mut self) {
+        let idx = self.project.geometry.len();
+        let x = self.next_free_x(0.03);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y };
+        let z = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().z };
+        self.project.geometry.push(GeometryFeature {
+            name: self.next_feature_name("圆台"),
+            kind: GeometryKind::Cone {
+                bottom_radius: "0.03".into(),
+                top_radius: "0.012".into(),
+                height: "0.06".into(),
+            },
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
+            material: 0,
+        });
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已添加参数化圆台/圆锥（域 {}）", idx + 1));
+    }
+
+    pub fn action_add_torus(&mut self) {
+        let idx = self.project.geometry.len();
+        let x = self.next_free_x(0.045);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y };
+        let z = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().z };
+        self.project.geometry.push(GeometryFeature {
+            name: self.next_feature_name("圆环"),
+            kind: GeometryKind::Torus {
+                major_radius: "0.035".into(),
+                minor_radius: "0.01".into(),
+            },
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
+            material: 0,
+        });
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已添加参数化圆环（域 {}）", idx + 1));
+    }
+
+    pub fn action_add_extrude2d(&mut self) {
+        let idx = self.project.geometry.len();
+        let x = self.next_free_x(0.0);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y - 0.03 };
+        let z = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().z };
+        self.project.geometry.push(GeometryFeature {
+            name: self.next_feature_name("2D 拉伸"),
+            kind: GeometryKind::Extrude2D {
+                polygon: "0,0; 0.06,0; 0.06,0.02; 0.02,0.02; 0.02,0.06; 0,0.06".into(),
+                height: "0.03".into(),
+            },
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
+            material: 0,
+        });
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已添加 L 形 2D 拉伸图元（域 {}）", idx + 1));
+    }
+
+    pub fn action_export_vtu_pvd(&mut self) {
+        let Some(sol) = self.solution.as_ref() else {
+            self.push_log(LogLevel::Warn, "请先完成求解后再导出 VTU/PVD 文件".to_owned());
+            return;
+        };
+        if sol.cases.len() <= 1 {
+            let Some(case) = self.active_case().cloned() else { return };
+            let Some(path) = rfd::FileDialog::new()
+                .set_title("导出 ParaView VTU 文件")
+                .add_filter("VTK UnstructuredGrid", &["vtu"])
+                .set_file_name("solution.vtu")
+                .save_file()
+            else {
+                return;
+            };
+            match crate::vtu_export::export_case_vtu(&path, &case) {
+                Ok(()) => self.push_log(LogLevel::Success, format!("已导出 VTU 文件：{}", path.display())),
+                Err(e) => self.push_log(LogLevel::Error, format!("导出 VTU 失败：{e}")),
+            }
+        } else {
+            let cases = sol.cases.clone();
+            let Some(dir) = rfd::FileDialog::new()
+                .set_title("选择 ParaView PVD + VTU 序列输出目录")
+                .pick_folder()
+            else {
+                return;
+            };
+            match crate::vtu_export::export_solution_pvd(&dir, &self.project.name, &cases) {
+                Ok(pvd) => self.push_log(
+                    LogLevel::Success,
+                    format!("已导出 {} 个工况的 VTU 序列与索引：{}", cases.len(), pvd.display()),
+                ),
+                Err(e) => self.push_log(LogLevel::Error, format!("导出 PVD/VTU 失败：{e}")),
+            }
+        }
+    }
+
+    pub fn action_export_cutline_svg(&mut self, series: &[(String, Vec<[f64; 2]>)], xlabel: &str, ylabel: &str) {
+        if series.is_empty() || series.iter().all(|(_, pts)| pts.is_empty()) {
+            self.push_log(LogLevel::Warn, "当前无剖线数据可导出 SVG".to_owned());
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("导出 1D 曲线为 SVG 矢量图")
+            .add_filter("SVG 矢量图", &["svg"])
+            .set_file_name("cutline_plot.svg")
+            .save_file()
+        else {
+            return;
+        };
+        let (mut xmin, mut xmax) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut ymin, mut ymax) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (_, pts) in series {
+            for &[x, y] in pts {
+                if x.is_finite() && y.is_finite() {
+                    xmin = xmin.min(x);
+                    xmax = xmax.max(x);
+                    ymin = ymin.min(y);
+                    ymax = ymax.max(y);
+                }
+            }
+        }
+        let dx = (xmax - xmin).max(1e-12);
+        let dy = (ymax - ymin).max(1e-12);
+        let (w, h, ml, mr, mt, mb) = (720.0f64, 400.0f64, 68.0, 24.0, 30.0, 48.0);
+        let pw = w - ml - mr;
+        let ph = h - mt - mb;
+        let colors = ["#2563eb", "#dc2626", "#16a34a", "#d97706", "#7c3aed", "#0891b2"];
+        let mut svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="none" stroke="#cbd5e1"/>
+"##
+        );
+        for (si, (name, pts)) in series.iter().enumerate() {
+            let color = colors[si % colors.len()];
+            let mut poly = String::new();
+            for &[x, y] in pts {
+                let sx = ml + ((x - xmin) / dx) * pw;
+                let sy = mt + ph - ((y - ymin) / dy) * ph;
+                poly.push_str(&format!("{sx:.2},{sy:.2} "));
+            }
+            svg.push_str(&format!(
+                r##"<polyline fill="none" stroke="{color}" stroke-width="2" points="{poly}"/>
+"##
+            ));
+            let ly = mt + 16.0 + si as f64 * 16.0;
+            let safe_name = name.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            svg.push_str(&format!(
+                r##"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{color}" stroke-width="2.5"/><text x="{:.1}" y="{:.1}" font-size="11" fill="#1e293b">{safe_name}</text>
+"##,
+                ml + 10.0, ly - 4.0, ml + 28.0, ly - 4.0, ml + 34.0, ly
+            ));
+        }
+        // Numeric axis ticks (min, mid, max) for both X and Y axes
+        for (ti, frac) in [0.0f64, 0.5, 1.0].iter().enumerate() {
+            let xv = xmin + frac * (xmax - xmin);
+            let sx = ml + frac * pw;
+            let anchor = match ti { 0 => "start", 2 => "end", _ => "middle" };
+            svg.push_str(&format!(
+                r##"<line x1="{sx:.1}" y1="{:.1}" x2="{sx:.1}" y2="{:.1}" stroke="#94a3b8"/>
+<text x="{sx:.1}" y="{:.1}" text-anchor="{anchor}" font-size="10" fill="#475569">{}</text>
+"##,
+                mt + ph, mt + ph + 4.0, mt + ph + 16.0, crate::results::fmt_smart(xv)
+            ));
+            let yv = ymin + frac * (ymax - ymin);
+            let sy = mt + ph - frac * ph;
+            svg.push_str(&format!(
+                r##"<line x1="{:.1}" y1="{sy:.1}" x2="{ml:.1}" y2="{sy:.1}" stroke="#94a3b8"/>
+<text x="{:.1}" y="{:.1}" text-anchor="end" font-size="10" fill="#475569">{}</text>
+"##,
+                ml - 4.0, ml - 7.0, sy + 3.5, crate::results::fmt_smart(yv)
+            ));
+        }
+        let safe_xl = xlabel.replace('&', "&amp;").replace('<', "&lt;");
+        let safe_yl = ylabel.replace('&', "&amp;").replace('<', "&lt;");
+        svg.push_str(&format!(
+            r##"<text x="{:.1}" y="{:.1}" text-anchor="middle" font-size="12" fill="#334155">{safe_xl}</text>
+<text x="14" y="{:.1}" transform="rotate(-90 14,{:.1})" text-anchor="middle" font-size="12" fill="#334155">{safe_yl}</text>
+</svg>
+"##,
+            ml + pw * 0.5, h - 8.0, mt + ph * 0.5, mt + ph * 0.5
+        ));
+        match std::fs::write(&path, svg) {
+            Ok(()) => self.push_log(LogLevel::Success, format!("已导出 SVG 矢量曲线图：{}", path.display())),
+            Err(e) => self.push_log(LogLevel::Error, format!("导出 SVG 失败：{e}")),
+        }
+    }
+
     pub fn action_import_geometry(&mut self) {
         let picked = rfd::FileDialog::new()
             .add_filter("网格文件 (*.stl, *.obj)", &["stl", "obj"])
@@ -2115,27 +2344,35 @@ impl WorkbenchApp {
         let axis = axis.min(2);
         let base = self.project.geometry[src].clone();
         let label = ["X", "Y", "Z"][axis];
-        fn mirror_feature_axis(feat: &mut GeometryFeature, axis: usize) {
-            feat.position[axis] = format!("-({})", feat.position[axis]);
-            match &mut feat.kind {
-                GeometryKind::Boolean { a, b, .. } => {
-                    mirror_feature_axis(a, axis);
-                    mirror_feature_axis(b, axis);
-                }
-                GeometryKind::Imported { triangles, .. } => {
-                    for tri in triangles.iter_mut() {
-                        for v in tri.iter_mut() {
-                            v[axis] = -v[axis];
-                        }
-                        tri.swap(1, 2);
-                    }
-                }
-                _ => {}
+        let is_symmetric_on_axis = matches!(
+            base.kind,
+            GeometryKind::Box { .. }
+                | GeometryKind::Cylinder { .. }
+                | GeometryKind::Sphere { .. }
+                | GeometryKind::Torus { .. }
+        ) || (matches!(base.kind, GeometryKind::Cone { .. }) && axis != 2);
+        let copy = if is_symmetric_on_axis {
+            let mut c = base.clone();
+            c.name = format!("{} (镜像 {label})", base.name);
+            c.position[axis] = format!("-({})", base.position[axis]);
+            c
+        } else {
+            let mirror_axis = match axis {
+                0 => crate::model::MirrorAxis::X,
+                1 => crate::model::MirrorAxis::Y,
+                _ => crate::model::MirrorAxis::Z,
+            };
+            GeometryFeature {
+                name: format!("{} (镜像 {label})", base.name),
+                position: ["0".to_owned(), "0".to_owned(), "0".to_owned()],
+                material: base.material,
+                kind: GeometryKind::Mirror {
+                    source: Box::new(base.clone()),
+                    axis: mirror_axis,
+                    offset: "0".to_owned(),
+                },
             }
-        }
-        let mut copy = base.clone();
-        copy.name = format!("{} (镜像 {label})", base.name);
-        mirror_feature_axis(&mut copy, axis);
+        };
         let idx = self.project.geometry.len();
         self.project.geometry.push(copy);
         self.project.add_domain_defaults(idx);
@@ -2175,32 +2412,54 @@ impl WorkbenchApp {
                 return;
             }
         }
+        fn scale_feature_rec(feat: &mut GeometryFeature, f: &str) -> bool {
+            let ok = match &mut feat.kind {
+                GeometryKind::Box { width, depth, height } => {
+                    *width = format!("({width})*({f})");
+                    *depth = format!("({depth})*({f})");
+                    *height = format!("({height})*({f})");
+                    true
+                }
+                GeometryKind::Cylinder { radius, height } => {
+                    *radius = format!("({radius})*({f})");
+                    *height = format!("({height})*({f})");
+                    true
+                }
+                GeometryKind::Sphere { radius } => {
+                    *radius = format!("({radius})*({f})");
+                    true
+                }
+                GeometryKind::Cone { bottom_radius, top_radius, height } => {
+                    *bottom_radius = format!("({bottom_radius})*({f})");
+                    *top_radius = format!("({top_radius})*({f})");
+                    *height = format!("({height})*({f})");
+                    true
+                }
+                GeometryKind::Torus { major_radius, minor_radius } => {
+                    *major_radius = format!("({major_radius})*({f})");
+                    *minor_radius = format!("({minor_radius})*({f})");
+                    true
+                }
+                GeometryKind::Mirror { source, offset, .. } => {
+                    *offset = format!("({offset})*({f})");
+                    scale_feature_rec(source, f)
+                }
+                GeometryKind::Extrude2D { .. } | GeometryKind::Imported { .. } | GeometryKind::Boolean { .. } => false,
+            };
+            if ok {
+                for p in &mut feat.position {
+                    *p = format!("({p})*({f})");
+                }
+            }
+            ok
+        }
         let base = self.project.geometry[src].clone();
         let mut copy = base.clone();
         copy.name = format!("{} (缩放 {f})", base.name);
-        match &mut copy.kind {
-            GeometryKind::Box { width, depth, height } => {
-                *width = format!("({width})*({f})");
-                *depth = format!("({depth})*({f})");
-                *height = format!("({height})*({f})");
-            }
-            GeometryKind::Cylinder { radius, height } => {
-                *radius = format!("({radius})*({f})");
-                *height = format!("({height})*({f})");
-            }
-            GeometryKind::Sphere { radius } => {
-                *radius = format!("({radius})*({f})");
-            }
-            GeometryKind::Imported { .. } | GeometryKind::Boolean { .. } => {
-                self.push_log(LogLevel::Warn, "缩放: 目前只支持长方体、圆柱体与球体（导入网格与布尔复合体暂不支持直接缩放）。".to_owned());
-                return;
-            }
+        if !scale_feature_rec(&mut copy, f) {
+            self.push_log(LogLevel::Warn, "缩放: 目前支持长方体、圆柱体、球体、圆台、圆环及其镜像（2D拉伸、导入网格与布尔体暂不支持直接缩放）。".to_owned());
+            return;
         }
-        copy.position = [
-            format!("({})*({f})", base.position[0]),
-            format!("({})*({f})", base.position[1]),
-            format!("({})*({f})", base.position[2]),
-        ];
         let idx = self.project.geometry.len();
         self.project.geometry.push(copy);
         self.project.add_domain_defaults(idx);

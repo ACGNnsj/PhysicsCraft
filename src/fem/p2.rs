@@ -768,12 +768,12 @@ pub(super) fn solve_solid_p2_steady(
     let dof = 3 * p2.nodes.len();
     let mut k_mat = Csr::from_triplets(dof, sys.triplets)?;
     k_mat.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut sys.rhs);
-    let inv_blocks = extract_block3_inv(&k_mat, p2.nodes.len());
     let tol = expr::eval(&project.study.tolerance, params)
         .unwrap_or(1e-8)
         .clamp(1e-12, 1e-2);
     let max_iter = project.study.max_iterations.clamp(50, 50_000);
-    let (u_p2, conv, converged) = solve_cg_with_precond(
+    let (u_p2, conv, converged) = super::solve_linear_solid_symmetric(
+        project,
         &k_mat,
         &sys.rhs,
         &sys.is_dirichlet,
@@ -782,8 +782,6 @@ pub(super) fn solve_solid_p2_steady(
         max_iter,
         cancel,
         on_progress,
-        |r, z| apply_block3_precond(&inv_blocks, r, z),
-        false,
     )?;
     let n = mesh.nodes.len();
     let mut disp = Vec::with_capacity(n);
