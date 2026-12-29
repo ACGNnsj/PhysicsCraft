@@ -20,7 +20,7 @@ Linux 构建前需安装 X11 / GTK / OpenGL 开发库（如 `libx11-dev libxkbco
 physiccraft [--open <project.json>] [--screenshot <file.png>]
 ```
 
-- `--open <path>`：启动时打开 JSON 工程文件（支持 `schema_version` 向前兼容迁移）。
+- `--open <path>`：启动时打开 JSON 工程文件。支持读取通过校验的 `schema_version` 0–2 旧工程并自动迁移；`schema_version` 高于 2 的文件会被拒绝并提示升级 PhysicsCraft。
 - `--screenshot <path>`：自动加载并求解演示案例，渲染完成后保存窗口 PNG 并退出。
 - 默认启动：加载内置演示案例但**不自动求解**，点击「生成网格」→「计算」即可运行。
 
@@ -33,7 +33,7 @@ cargo test --all-targets
 当前包含 **130 项**自动化测试，覆盖：
 - **单元测试**：表达式解析/求值、LaTeX 排版、参数依赖与循环检测、JSON 工程 `schema_version` 迁移、几何布尔与装配体（Form Union / Form Assembly）、网格与 AMR 局部加密、直接法 LDL^T / CG / BiCGSTAB+ILU0、四大外部后端导出与结果解析、后处理切片/探针/派生值/VTU/HTML 报告导出。
 - **定量解析基准（`src/fem/benchmarks.rs`）**：1D 稳态热源+Robin 对流解析解与网格收敛、1D 瞬态 Fourier 级数冷却（BDF1/BDF2/CN）、3D P2 悬臂梁 Timoshenko 挠度、Euler 柱线性屈曲、J2 弹塑性单轴拉伸、Poiseuille 管道质量守恒与粘性标度、SIMP 拓扑优化柔度下降与体积守恒、几何单位换算不变性（m vs mm）。
-- **真实二进制端到端测试（`src/external_e2e_tests.rs`）**：自动探测本机 `gmsh`、`ccx`、`simpleFoam`/`pimpleFoam`、`ElmerSolver`，缺失工具时自动跳过；实测覆盖 Gmsh 参数化与 STEP `mm -> m` 单位闭环、CalculiX 单轴拉伸与 P2 模态、OpenFOAM 层流/kOmegaSST 湍流/瞬态管道流、Elmer 导热一致性。
+- **真实二进制端到端测试（`src/external_e2e_tests.rs`）**：自动探测本机 `gmsh`、`ccx`、`simpleFoam`/`pimpleFoam`、`ElmerSolver`，缺失工具时自动跳过（GitHub Actions CI 默认未预装外部求解器二进制，因此外部后端实测覆盖来自本机环境）：覆盖 Gmsh 参数化与 STEP `mm -> m` 单位闭环、CalculiX 单轴拉伸与 P2 模态、OpenFOAM 层流/kOmegaSST 湍流/瞬态管道流、Elmer 导热一致性。
 
 ## 核心能力矩阵
 
@@ -64,7 +64,7 @@ cargo test --all-targets
 - **Elmer FEM**（`src/sif/`）：自动生成 `case.sif` 与原生网格、Mortar 一致对、`ElmerSolver` 后台运行与 VTU 回读。
 - **CalculiX (`ccx`)**（`src/calculix.rs`）：导出 `case.inp`（P1/P2、弹塑性、模态、屈曲、热应力）、后台求解与 `.frd`/`.dat` 回读。
 - **OpenFOAM**（`src/openfoam.rs`）：生成标准 `polyMesh` 与算例字典（`simpleFoam` / `pimpleFoam` / `buoyantBoussinesq*`、层流 / `kOmegaSST` / `kEpsilon`）、自动探测 `WM_PROJECT_DIR`/`FOAM_ETC` 与 ASCII 场回读。
-- **通用外部求解器协议**（`external/PROTOCOL.md`）：通过 `job.json` 对接任意自定义脚本或求解器。
+- **通用外部求解器协议**（`external/PROTOCOL.md`）：通过 `job.json` 对接任意自定义脚本或求解器（附带 `external/example_solver.py` 仅演示协议、输出为合成场，非真实有限元求解结果）。
 
 ### 5. 后处理与导出
 - 表面云图、剖切面云图、点探针、1D 剖线、派生值（体积/面积积分、通量）、矢量箭头、形变网格、Marching Tetrahedra 等值面、RK4 3D 流线。

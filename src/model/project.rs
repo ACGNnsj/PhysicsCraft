@@ -209,6 +209,22 @@ impl Project {
     pub fn from_json(text: &str) -> Result<Self, String> {
         let raw: serde_json::Value =
             serde_json::from_str(text).map_err(|e| format!("解析工程文件失败: {e}"))?;
+        if let Some(fmt) = raw.get("format").and_then(|v| v.as_str()) {
+            if fmt != PROJECT_FORMAT {
+                return Err(format!("不是受支持的工程文件格式（format = {fmt}）"));
+            }
+        }
+        if let Some(sv) = raw.get("schema_version") {
+            match sv.as_u64() {
+                Some(v) if v > PROJECT_SCHEMA_VERSION as u64 => {
+                    return Err(format!(
+                        "工程文件 schema_version={v} 高于当前软件支持的版本 ({PROJECT_SCHEMA_VERSION})，请升级 PhysicsCraft 后打开。"
+                    ));
+                }
+                None => return Err("工程文件 schema_version 字段格式无效".to_owned()),
+                _ => {}
+            }
+        }
         let has_current_section = raw
             .get("physics")
             .and_then(|ph| ph.get("current"))
@@ -219,12 +235,6 @@ impl Project {
             return Err(format!(
                 "不是受支持的工程文件格式（format = {}）",
                 p.format
-            ));
-        }
-        if p.schema_version > PROJECT_SCHEMA_VERSION {
-            return Err(format!(
-                "工程文件 schema_version={} 高于当前软件支持的版本 ({PROJECT_SCHEMA_VERSION})，请升级 PhysicsCraft 后打开。",
-                p.schema_version
             ));
         }
         if p.materials.is_empty() {
@@ -525,69 +535,14 @@ impl Project {
                 },
                 fluid: FluidPhysics::default(),
             },
-            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1, domain_size_factors: Vec::new(), imported_mesh_path: String::new(), feature_angle_deg: default_feature_angle_deg(), amr_enabled: false, amr_max_passes: default_amr_max_passes(), amr_refine_fraction: default_amr_refine_fraction() },
-            study: StudyConfig {
-                kind: StudyKind::Stationary,
-                sweep_parameter: "h_conv".into(),
-                sweep_values: "10, 25, 50, 100".into(),
-                tolerance: "1e-8".into(),
-                max_iterations: 4000,
-                time_step: default_time_step(),
-                time_steps: default_time_steps(),
-                initial_temp: default_initial_temp(),
-                eigen_modes: default_eigen_modes(),
-                eigen_shift_hz: default_eigen_shift_hz(),
-                freq_start_hz: default_freq_start_hz(),
-                freq_end_hz: default_freq_end_hz(),
-                freq_steps: default_freq_steps(),
-                freq_log_scale: false,
-                damping_alpha: default_damping_alpha(),
-                damping_beta: default_damping_beta(),
-                time_stepper: TimeStepperKind::Bdf1,
-                adaptive_time_step: false,
-                time_tol: default_time_tol(),
-                buckling_modes: default_buckling_modes(),
-                linear_solver: LinearSolverKind::IterativeCg,
-                topo_vol_frac: default_topo_vol_frac(),
-                topo_penalty: default_topo_penalty(),
-                topo_filter_radius: String::new(),
-                topo_max_iter: default_topo_max_iter(),
-            },
+            mesh: MeshSettings::default(),
+            study: StudyConfig::default(),
             results: ResultsConfig {
-                mode: DisplayMode::SurfaceContour,
-                colormap: ColormapKind::Viridis,
-                colorbar: true,
-                clip_enabled: false,
-                clip_axis: ClipAxis::X,
-                clip_offset: 0.0,
-                clip_show_slice: true,
                 probes: vec![Self::default_probe()],
                 cut_line: Self::default_cut_line(),
-                active_case: 0,
-                datasets: Vec::new(),
-                plot_groups: Vec::new(),
-                active_plot_group: None,
-                next_ds_seq: 0,
-                next_pg_seq: 0,
-                derived_values: Vec::new(),
-                next_dv_seq: 0,
-                plot_quantity: PlotQuantity::Primary,
-                vector_overlay: false,
-                arrow_scale: default_arrow_scale(),
-                arrow_max_count: default_arrow_max_count(),
-                deform_enabled: true,
-                deform_scale: 0.0,
-                deform_show_undeformed: true,
-                isosurface_enabled: false,
-                isosurface_levels: default_iso_levels(),
-                streamline_enabled: false,
-                streamline_count: default_streamline_count(),
-                streamline_max_steps: default_streamline_steps(),
+                ..ResultsConfig::default()
             },
-            external: ExternalConfig {
-                command: String::new(),
-                job_path: "physiccraft_job/job.json".into(),
-            },
+            external: ExternalConfig::default(),
         };
         p.add_domain_defaults(0);
         p.results.ensure_defaults();
@@ -670,69 +625,14 @@ impl Project {
                 },
                 fluid: FluidPhysics::default(),
             },
-            mesh: MeshSettings { preset: MeshPreset::Normal, show_wireframe: true, element_order: ElementOrder::LinearP1, domain_size_factors: Vec::new(), imported_mesh_path: String::new(), feature_angle_deg: default_feature_angle_deg(), amr_enabled: false, amr_max_passes: default_amr_max_passes(), amr_refine_fraction: default_amr_refine_fraction() },
-            study: StudyConfig {
-                kind: StudyKind::Stationary,
-                sweep_parameter: "h_conv".into(),
-                sweep_values: "10, 25, 50, 100".into(),
-                tolerance: "1e-8".into(),
-                max_iterations: 4000,
-                time_step: default_time_step(),
-                time_steps: default_time_steps(),
-                initial_temp: default_initial_temp(),
-                eigen_modes: default_eigen_modes(),
-                eigen_shift_hz: default_eigen_shift_hz(),
-                freq_start_hz: default_freq_start_hz(),
-                freq_end_hz: default_freq_end_hz(),
-                freq_steps: default_freq_steps(),
-                freq_log_scale: false,
-                damping_alpha: default_damping_alpha(),
-                damping_beta: default_damping_beta(),
-                time_stepper: TimeStepperKind::Bdf1,
-                adaptive_time_step: false,
-                time_tol: default_time_tol(),
-                buckling_modes: default_buckling_modes(),
-                linear_solver: LinearSolverKind::IterativeCg,
-                topo_vol_frac: default_topo_vol_frac(),
-                topo_penalty: default_topo_penalty(),
-                topo_filter_radius: String::new(),
-                topo_max_iter: default_topo_max_iter(),
-            },
+            mesh: MeshSettings::default(),
+            study: StudyConfig::default(),
             results: ResultsConfig {
-                mode: DisplayMode::SurfaceContour,
-                colormap: ColormapKind::Viridis,
-                colorbar: true,
-                clip_enabled: false,
-                clip_axis: ClipAxis::X,
-                clip_offset: 0.0,
-                clip_show_slice: true,
                 probes: vec![Self::default_probe()],
                 cut_line: Self::default_cut_line(),
-                active_case: 0,
-                datasets: Vec::new(),
-                plot_groups: Vec::new(),
-                active_plot_group: None,
-                next_ds_seq: 0,
-                next_pg_seq: 0,
-                derived_values: Vec::new(),
-                next_dv_seq: 0,
-                plot_quantity: PlotQuantity::Primary,
-                vector_overlay: false,
-                arrow_scale: default_arrow_scale(),
-                arrow_max_count: default_arrow_max_count(),
-                deform_enabled: true,
-                deform_scale: 0.0,
-                deform_show_undeformed: true,
-                isosurface_enabled: false,
-                isosurface_levels: default_iso_levels(),
-                streamline_enabled: false,
-                streamline_count: default_streamline_count(),
-                streamline_max_steps: default_streamline_steps(),
+                ..ResultsConfig::default()
             },
-            external: ExternalConfig {
-                command: String::new(),
-                job_path: "physiccraft_job/job.json".into(),
-            },
+            external: ExternalConfig::default(),
         };
         p.add_domain_defaults(0);
         p.results.ensure_defaults();
@@ -1119,10 +1019,18 @@ mod schema_tests {
 
     #[test]
     fn from_json_rejects_unsupported_future_schema_version() {
-        let mut p = Project::blank();
-        p.schema_version = PROJECT_SCHEMA_VERSION + 10;
-        let json = p.to_json().unwrap();
-        let err = Project::from_json(&json).expect_err("future schema_version must be rejected");
-        assert!(err.contains("schema_version"), "unexpected error: {err}");
+        let future = format!(
+            r#"{{
+                "format": "{PROJECT_FORMAT}",
+                "version": 1,
+                "schema_version": {},
+                "name": "FutureModel",
+                "physics": {{ "kind": "FuturePhysicsV3" }},
+                "materials": []
+            }}"#,
+            PROJECT_SCHEMA_VERSION + 10
+        );
+        let err = Project::from_json(&future).expect_err("future schema_version must be rejected");
+        assert!(err.contains("schema_version"), "expected upgrade guidance, got: {err}");
     }
 }
