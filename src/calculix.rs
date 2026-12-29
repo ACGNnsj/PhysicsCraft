@@ -762,88 +762,66 @@ pub fn build_calculix_inp(
     // Emit *STEP(s)
     let nlgeom_tag = if options.nlgeom { ", NLGEOM" } else { "" };
     match study {
-        StudyKind::Stationary => {
-            let _ = writeln!(inp, "*STEP{nlgeom_tag}");
+        StudyKind::Stationary | StudyKind::Transient => {
+            let is_transient = project.study.kind == StudyKind::Transient;
+            let (step_header, time_line) = if is_transient {
+                let dt = eval_f64(&project.study.time_step, params, "时间步长 Δt")?;
+                let n_steps = project.study.time_steps.max(1);
+                if dt <= 0.0 {
+                    return Err(format!("瞬态时间步长必须为正数 (Δt={dt})"));
+                }
+                let t_end = dt * n_steps as f64;
+                (
+                    format!("*STEP{nlgeom_tag}, INC={}", n_steps.saturating_mul(10).max(100)),
+                    Some(format!("{dt:.8e}, {t_end:.8e}")),
+                )
+            } else {
+                (format!("*STEP{nlgeom_tag}"), None)
+            };
+            let _ = writeln!(inp, "{step_header}");
+            let el_stress_vars = if has_any_plasticity { "S, PEEQ" } else { "S" };
             match phys {
                 PhysicsKind::HeatTransfer => {
-                    let _ = writeln!(inp, "*HEAT TRANSFER, STEADY STATE");
-                    let _ = writeln!(inp, "1.0, 1.0");
+                    let _ = writeln!(
+                        inp,
+                        "{}",
+                        if is_transient { "*HEAT TRANSFER, DIRECT" } else { "*HEAT TRANSFER, STEADY STATE" }
+                    );
+                    let _ = writeln!(inp, "{}", time_line.as_deref().unwrap_or("1.0, 1.0"));
                     emit_thermal_bcs(&mut inp)?;
-                    let _ = writeln!(inp, "*NODE FILE");
-                    let _ = writeln!(inp, "NT");
+                    let _ = writeln!(inp, "*NODE FILE
+NT");
                 }
                 PhysicsKind::SolidMechanics => {
-                    let _ = writeln!(inp, "*STATIC");
-                    emit_solid_bcs_and_loads(&mut inp, true)?;
-                    let _ = writeln!(inp, "*NODE FILE");
-                    let _ = writeln!(inp, "U");
-                    let _ = writeln!(inp, "*EL FILE");
-                    if has_any_plasticity {
-                        let _ = writeln!(inp, "S, PEEQ");
+                    if let Some(ref tl) = time_line {
+                        let _ = writeln!(inp, "*DYNAMIC, DIRECT
+{tl}");
                     } else {
-                        let _ = writeln!(inp, "S");
+                        let _ = writeln!(inp, "*STATIC");
                     }
+                    emit_solid_bcs_and_loads(&mut inp, true)?;
+                    let _ = writeln!(inp, "*NODE FILE
+U
+*EL FILE
+{el_stress_vars}");
                 }
                 PhysicsKind::ThermalStress => {
-                    let _ = writeln!(inp, "*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE");
-                    let _ = writeln!(inp, "1.0, 1.0");
+                    let _ = writeln!(
+                        inp,
+                        "{}",
+                        if is_transient {
+                            "*COUPLED TEMPERATURE-DISPLACEMENT, DIRECT"
+                        } else {
+                            "*COUPLED TEMPERATURE-DISPLACEMENT, STEADY STATE"
+                        }
+                    );
+                    let _ = writeln!(inp, "{}", time_line.as_deref().unwrap_or("1.0, 1.0"));
                     emit_thermal_bcs(&mut inp)?;
                     emit_solid_bcs_and_loads(&mut inp, true)?;
-                    let _ = writeln!(inp, "*NODE FILE");
-                    let _ = writeln!(inp, "U, NT");
-                    let _ = writeln!(inp, "*EL FILE");
-                    if has_any_plasticity {
-                        let _ = writeln!(inp, "S, PEEQ");
-                    } else {
-                        let _ = writeln!(inp, "S");
-                    }
-                }
-                _ => unreachable!(),
-            }
-            let _ = writeln!(inp, "*END STEP");
-        }
-        StudyKind::Transient => {
-            let dt = eval_f64(&project.study.time_step, params, "时间步长 Δt")?;
-            let n_steps = project.study.time_steps.max(1);
-            if dt <= 0.0 {
-                return Err(format!("瞬态时间步长必须为正数 (Δt={dt})"));
-            }
-            let t_end = dt * n_steps as f64;
-            let _ = writeln!(inp, "*STEP{nlgeom_tag}, INC={}", n_steps.saturating_mul(10).max(100));
-            match phys {
-                PhysicsKind::HeatTransfer => {
-                    let _ = writeln!(inp, "*HEAT TRANSFER, DIRECT");
-                    let _ = writeln!(inp, "{dt:.8e}, {t_end:.8e}");
-                    emit_thermal_bcs(&mut inp)?;
-                    let _ = writeln!(inp, "*NODE FILE");
-                    let _ = writeln!(inp, "NT");
-                }
-                PhysicsKind::SolidMechanics => {
-                    let _ = writeln!(inp, "*DYNAMIC, DIRECT");
-                    let _ = writeln!(inp, "{dt:.8e}, {t_end:.8e}");
-                    emit_solid_bcs_and_loads(&mut inp, true)?;
-                    let _ = writeln!(inp, "*NODE FILE");
-                    let _ = writeln!(inp, "U");
-                    let _ = writeln!(inp, "*EL FILE");
-                    if has_any_plasticity {
-                        let _ = writeln!(inp, "S, PEEQ");
-                    } else {
-                        let _ = writeln!(inp, "S");
-                    }
-                }
-                PhysicsKind::ThermalStress => {
-                    let _ = writeln!(inp, "*COUPLED TEMPERATURE-DISPLACEMENT, DIRECT");
-                    let _ = writeln!(inp, "{dt:.8e}, {t_end:.8e}");
-                    emit_thermal_bcs(&mut inp)?;
-                    emit_solid_bcs_and_loads(&mut inp, true)?;
-                    let _ = writeln!(inp, "*NODE FILE");
-                    let _ = writeln!(inp, "U, NT");
-                    let _ = writeln!(inp, "*EL FILE");
-                    if has_any_plasticity {
-                        let _ = writeln!(inp, "S, PEEQ");
-                    } else {
-                        let _ = writeln!(inp, "S");
-                    }
+                    let _ = writeln!(inp, "*NODE FILE
+U, NT
+*EL FILE
+{el_stress_vars}");
                 }
                 _ => unreachable!(),
             }
