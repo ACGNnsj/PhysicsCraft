@@ -1867,13 +1867,14 @@ fn preview_mirror(
         let n0 = reflect_n(t.n[0]);
         let n1 = reflect_n(t.n[1]);
         let n2 = reflect_n(t.n[2]);
-        let nm = DVec3::new(
-            (n0[0] + n1[0] + n2[0]) as f64,
-            (n0[1] + n1[1] + n2[1]) as f64,
-            (n0[2] + n1[2] + n2[2]) as f64,
-        )
-        .normalize_or_zero();
-        let bid = boundary_id(feat.index, normal_to_bin(nm));
+        let src_bin = (t.boundary_id.saturating_sub(1) % 6) as usize;
+        let bn = bin_normal(src_bin);
+        let refl_bn = match axis {
+            MirrorAxis::X => DVec3::new(-bn.x, bn.y, bn.z),
+            MirrorAxis::Y => DVec3::new(bn.x, -bn.y, bn.z),
+            MirrorAxis::Z => DVec3::new(bn.x, bn.y, -bn.z),
+        };
+        let bid = boundary_id(feat.index, normal_to_bin(refl_bn));
         // Flip triangle winding (0, 2, 1) because reflection reverses orientation.
         push_tri(tris, [p0, p2, p1], [n0, n2, n1], bid, feat.index, feat.color);
     }

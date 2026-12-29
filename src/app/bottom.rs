@@ -394,11 +394,17 @@ impl WorkbenchApp {
         plot_h: f32,
     ) {
         let multi_cases = self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false);
-        let active_cut_def = self
-            .project
-            .results
-            .active_plot_group
-            .as_deref()
+        let in_legacy_sampling = matches!(
+            self.selection,
+            Selection::Results(ResultView::CutLine | ResultView::Probes | ResultView::DerivedValues)
+        );
+        let active_cut_def = if in_legacy_sampling {
+            self.project.results.cut_line.clone()
+        } else {
+            self.project
+                .results
+                .active_plot_group
+                .as_deref()
             .and_then(|pg_id| {
                 self.project
                     .results
@@ -417,7 +423,8 @@ impl WorkbenchApp {
                 crate::model::DatasetKind::CutLine3D { cut_line, .. } => Some(cut_line.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| self.project.results.cut_line.clone());
+            .unwrap_or_else(|| self.project.results.cut_line.clone())
+        };
 
         let mut overlay_series: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
         if self.cutline_overlay_multi && multi_cases && self.plot_eval_error.is_none() {
