@@ -7,6 +7,8 @@ mod gmsh;
 mod openfoam;
 mod expr;
 mod external;
+#[cfg(test)]
+mod external_e2e_tests;
 mod fem;
 mod fonts;
 mod geometry;

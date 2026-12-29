@@ -1,0 +1,534 @@
+//! Real-binary end-to-end verification tests for external tools:
+//! - Gmsh (parametric .geo meshing + STEP CAD unit-closed-loop import + FEM solve on Gmsh mesh)
+//! - CalculiX `ccx` (uniaxial tension vs analytical/internal FEM + eigenfrequency modal readback)
+//! - OpenFOAM (`simpleFoam` laminar & kOmegaSST RANS + `pimpleFoam` transient duct flow end-to-end)
+//! - Elmer (`ElmerSolver` 1D steady heat conduction vs internal FEM, auto-skipped if not installed)
+//!
+//! Each test probes for the corresponding binary via the crate's own finder and skips cleanly
+//! when that tool is not installed in the host environment.
+
+use crate::calculix::{find_calculix_solver, spawn_calculix_solver, write_calculix_case, CalculixOptions};
+use crate::fem::{solve_case, CaseSolution, SolverMsg};
+use crate::geometry::resolve_features;
+use crate::gmsh::{find_gmsh_binary, run_gmsh_mesher, GmshOptions, GmshSource};
+use crate::mesh::{generate_mesh, MeshData};
+use crate::model::{
+    evaluate_project_parameters, ElementOrder, FluidBc, FluidBcKind, GeometryFeature, GeometryKind,
+    HeatBc, HeatBcKind, MeshPreset, PhysicsKind, Project, SolidBc, SolidBcKind, StudyKind,
+};
+use crate::openfoam::{
+    find_openfoam_solver, openfoam_solver_name, spawn_openfoam_solver, write_openfoam_case,
+    OpenFoamOptions, OpenFoamTurbulence,
+};
+use crate::sif::{find_elmer_solver, spawn_elmer_solver, write_elmer_case_with_options, ElmerExportOptions};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+struct TempDirGuard(PathBuf);
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "pc_e2e_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp e2e dir");
+        Self(dir)
+    }
+}
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn box_project(w: &str, d: &str, h: &str, kind: PhysicsKind, preset: MeshPreset) -> Project {
+    let mut p = Project::blank();
+    p.physics.kind = kind;
+    p.mesh.preset = preset;
+    p.geometry = vec![GeometryFeature {
+        name: "E2EBox".into(),
+        kind: GeometryKind::Box {
+            width: w.into(),
+            depth: d.into(),
+            height: h.into(),
+        },
+        position: ["0".into(), "0".into(), "0".into()],
+        material: 0,
+    }];
+    p
+}
+
+fn bnd_by_tag(mesh: &MeshData, tag: &str) -> u32 {
+    mesh.boundaries
+        .iter()
+        .find(|b| b.name.contains(tag))
+        .unwrap_or_else(|| panic!("boundary tag {tag} not found"))
+        .id
+}
+
+fn collect_cases(rx: std::sync::mpsc::Receiver<SolverMsg>) -> Result<Vec<Arc<CaseSolution>>, String> {
+    let mut cases = Vec::new();
+    for msg in rx {
+        match msg {
+            SolverMsg::CaseDone { solution, .. } => cases.push(solution),
+            SolverMsg::Failed { message } => return Err(message),
+            SolverMsg::Cancelled => return Err("solver cancelled".into()),
+            SolverMsg::Finished { .. } => break,
+            SolverMsg::Progress { .. } | SolverMsg::Log(_) => {}
+        }
+    }
+    Ok(cases)
+}
+
+#[test]
+fn e2e_gmsh_parametric_meshing_step_cad_units_and_fem_solve() {
+    let Ok(gmsh_bin) = find_gmsh_binary("") else {
+        eprintln!("[skip] gmsh binary not installed; skipping e2e_gmsh test");
+        return;
+    };
+    let tmp = TempDirGuard::new("gmsh");
+
+    // 1. Parametric 3D box meshed by real Gmsh
+    let mut p = box_project("0.20", "0.08", "0.04", PhysicsKind::HeatTransfer, MeshPreset::Coarser);
+    p.physics.heat.domain_sources.clear();
+    p.materials[0].k = "100.0".into();
+    let params = evaluate_project_parameters(&p).0;
+    let opts = GmshOptions {
+        gmsh_bin_override: gmsh_bin.clone(),
+        ..GmshOptions::default()
+    };
+    let (mesh, msh_path, _warnings) =
+        run_gmsh_mesher(&p, &params, &tmp.0, &opts).expect("real gmsh parametric meshing failed");
+    assert!(msh_path.exists(), "generated .msh file must exist");
+    assert!(mesh.nodes.len() >= 8 && !mesh.tets.is_empty(), "mesh must contain nodes and tets");
+    let ext = mesh.bbox.extents();
+    assert!(
+        (ext.x - 0.20).abs() < 1e-3 && (ext.y - 0.08).abs() < 1e-3 && (ext.z - 0.04).abs() < 1e-3,
+        "Gmsh parametric box extents mismatch: got ({:.4}, {:.4}, {:.4})",
+        ext.x, ext.y, ext.z
+    );
+    assert_eq!(mesh.boundaries.len(), 6, "box should yield 6 feature-angle boundary groups");
+
+    // Find -X and +X boundary IDs by face centroid X coordinate and solve 1D linear conduction on Gmsh mesh
+    let mut bx0 = 0u32;
+    let mut bx1 = 0u32;
+    for b in &mesh.boundaries {
+        let mut x_sum = 0.0;
+        let mut cnt = 0usize;
+        for bf in &mesh.boundary_faces {
+            if bf.boundary_id == b.id {
+                x_sum += (mesh.nodes[bf.tri[0] as usize][0]
+                    + mesh.nodes[bf.tri[1] as usize][0]
+                    + mesh.nodes[bf.tri[2] as usize][0])
+                    / 3.0;
+                cnt += 1;
+            }
+        }
+        let x_avg = x_sum / cnt.max(1) as f64;
+        if (x_avg + 0.10).abs() < 1e-3 {
+            bx0 = b.id;
+        } else if (x_avg - 0.10).abs() < 1e-3 {
+            bx1 = b.id;
+        }
+    }
+    assert!(bx0 > 0 && bx1 > 0, "failed to locate -X/+X boundaries on Gmsh mesh");
+    p.physics.heat.boundaries = vec![
+        HeatBc {
+            id: 1,
+            boundary: bx0,
+            kind: HeatBcKind::Temperature,
+            value: "300".into(),
+            h: "0".into(),
+            t_inf: "0".into(),
+            selection: None,
+        },
+        HeatBc {
+            id: 2,
+            boundary: bx1,
+            kind: HeatBcKind::Temperature,
+            value: "400".into(),
+            h: "0".into(),
+            t_inf: "0".into(),
+            selection: None,
+        },
+    ];
+    let features = resolve_features(&p, &params).unwrap();
+    let (res, stats, _) =
+        solve_case(&p, &params, &mesh, &features, &AtomicBool::new(false), &mut |_, _, _| {})
+            .expect("FEM solve on Gmsh mesh failed");
+    assert!(stats.converged, "FEM solve on Gmsh mesh did not converge");
+    // Analytical linear profile T(x) = 350 + 500*x
+    let max_err = mesh
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, pt)| (res.values[i] - (350.0 + 500.0 * pt[0])).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_err < 1e-2,
+        "1D linear conduction on Gmsh mesh should match exact T(x) within 0.01 K, got max_err={max_err:.4e}"
+    );
+
+    // 2. STEP CAD unit round-trip: export a 100mm x 50mm x 20mm STEP file via Gmsh (in mm)
+    // and verify our CAD import pipeline converts it cleanly to metres (0.10 x 0.05 x 0.02 m).
+    let step_geo = tmp.0.join("make_step.geo");
+    let step_file = tmp.0.join("block_mm.step");
+    std::fs::write(
+        &step_geo,
+        format!(
+            "SetFactory(\"OpenCASCADE\");\nGeometry.OCCTargetUnit = \"MM\";\nBox(1) = {{0, 0, 0, 100, 50, 20}};\nSave \"{}\";\n",
+            step_file.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let st = std::process::Command::new(&gmsh_bin)
+        .args(["-0", step_geo.to_str().unwrap()])
+        .output()
+        .expect("run gmsh to create test STEP");
+    assert!(
+        st.status.success() && step_file.exists(),
+        "failed to create STEP fixture: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    let cad_dir = tmp.0.join("cad_out");
+    std::fs::create_dir_all(&cad_dir).unwrap();
+    let cad_opts = GmshOptions {
+        gmsh_bin_override: gmsh_bin,
+        source: GmshSource::CadFile(step_file),
+        target_size: Some(0.025),
+        ..GmshOptions::default()
+    };
+    let (cad_mesh, _, _) =
+        run_gmsh_mesher(&p, &params, &cad_dir, &cad_opts).expect("real gmsh STEP CAD meshing failed");
+    let cext = cad_mesh.bbox.extents();
+    assert!(
+        (cext.x - 0.10).abs() < 2e-3 && (cext.y - 0.05).abs() < 2e-3 && (cext.z - 0.02).abs() < 2e-3,
+        "STEP mm->m unit conversion failed: expected (0.10, 0.05, 0.02) m, got ({:.4}, {:.4}, {:.4})",
+        cext.x, cext.y, cext.z
+    );
+}
+
+#[test]
+fn e2e_calculix_uniaxial_tension_and_eigenfrequency_match_internal() {
+    let Ok(ccx_bin) = find_calculix_solver("") else {
+        eprintln!("[skip] calculix ccx binary not installed; skipping e2e_calculix test");
+        return;
+    };
+    let tmp = TempDirGuard::new("ccx");
+
+    // 1. Uniaxial tension bar (free Poisson contraction via symmetry rollers)
+    let (l, e_val, nu, sigma) = (0.10f64, 200e9f64, 0.30f64, 100e6f64);
+    let mut p = box_project("0.10", "0.02", "0.02", PhysicsKind::SolidMechanics, MeshPreset::Coarser);
+    p.mesh.element_order = ElementOrder::LinearP1;
+    p.materials[0].youngs_modulus = format!("{e_val}");
+    p.materials[0].poisson_ratio = format!("{nu}");
+    p.materials[0].rho = "7850".into();
+    let params = evaluate_project_parameters(&p).0;
+    let features = Arc::new(resolve_features(&p, &params).unwrap());
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    let bx1 = bnd_by_tag(&mesh, "+X");
+    let by0 = bnd_by_tag(&mesh, "-Y");
+    let bz0 = bnd_by_tag(&mesh, "-Z");
+    p.physics.solid.boundaries = vec![
+        SolidBc { id: 1, boundary: bx0, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+        SolidBc { id: 2, boundary: by0, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
+        SolidBc { id: 3, boundary: bz0, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+        SolidBc { id: 4, boundary: bx1, kind: SolidBcKind::BoundaryLoad, values: [format!("{sigma}"), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+    ];
+
+    let static_dir = tmp.0.join("static");
+    write_calculix_case(&p, &params, &mesh, &static_dir, &CalculixOptions::default()).expect("write_calculix_case failed");
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_calculix_solver(
+        &ccx_bin,
+        &static_dir,
+        mesh.clone(),
+        features.clone(),
+        p.physics.kind,
+        p.study.kind,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_calculix_solver failed");
+    let cases = collect_cases(rx).expect("real CalculiX static solve failed");
+    assert_eq!(cases.len(), 1);
+    let disp = cases[0].result.displacement.as_ref().expect("ccx displacement missing");
+    let (mut ux_sum, mut cnt) = (0.0, 0usize);
+    for (i, pt) in mesh.nodes.iter().enumerate() {
+        if (pt[0] - 0.5 * l).abs() < 1e-6 {
+            ux_sum += disp[i][0];
+            cnt += 1;
+        }
+    }
+    let ux_ccx = ux_sum / cnt.max(1) as f64;
+    let ux_exact = sigma * l / e_val;
+    assert!(
+        ((ux_ccx - ux_exact) / ux_exact).abs() < 0.02,
+        "CalculiX uniaxial u_x={ux_ccx:.6e} vs exact={ux_exact:.6e}"
+    );
+    let vm = cases[0].result.von_mises.as_ref().expect("ccx von Mises missing");
+    let vm_avg = vm.iter().sum::<f64>() / vm.len() as f64;
+    assert!(
+        ((vm_avg - sigma) / sigma).abs() < 0.02,
+        "CalculiX von Mises={vm_avg:.3e} vs exact={sigma:.3e}"
+    );
+
+    // 2. Eigenfrequency modal run with real ccx
+    let mut p_eig = box_project("0.50", "0.05", "0.05", PhysicsKind::SolidMechanics, MeshPreset::Coarser);
+    p_eig.study.kind = StudyKind::Eigenfrequency;
+    p_eig.study.eigen_modes = 2;
+    p_eig.mesh.element_order = ElementOrder::QuadraticP2;
+    p_eig.materials[0].youngs_modulus = "200e9".into();
+    p_eig.materials[0].poisson_ratio = "0.3".into();
+    p_eig.materials[0].rho = "7850".into();
+    let params_e = evaluate_project_parameters(&p_eig).0;
+    let features_e = Arc::new(resolve_features(&p_eig, &params_e).unwrap());
+    let mesh_e = generate_mesh(&p_eig, &params_e).unwrap();
+    p_eig.physics.solid.boundaries = vec![SolidBc {
+        id: 1,
+        boundary: bnd_by_tag(&mesh_e, "-X"),
+        kind: SolidBcKind::FixedConstraint,
+        values: ["0".into(), "0".into(), "0".into()],
+        mask: [true, true, true],
+        selection: None,
+    }];
+    let eig_dir = tmp.0.join("eigen");
+    write_calculix_case(&p_eig, &params_e, &mesh_e, &eig_dir, &CalculixOptions::default()).expect("write_calculix_case eigen failed");
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    spawn_calculix_solver(
+        &ccx_bin,
+        &eig_dir,
+        mesh_e.clone(),
+        features_e,
+        p_eig.physics.kind,
+        p_eig.study.kind,
+        tx2,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_calculix_solver eigen failed");
+    let eig_cases = collect_cases(rx2).expect("real CalculiX eigenfrequency solve failed");
+    assert!(!eig_cases.is_empty(), "ccx eigenfrequency should return modes");
+    let f1 = eig_cases[0].result.eigenfrequency_hz.expect("eigenfrequency_hz missing");
+    // Euler-Bernoulli 1st cantilever bending mode for 0.5 x 0.05 x 0.05 steel beam: ~163 Hz
+    let i_y = 0.05f64 * 0.05f64.powi(3) / 12.0;
+    let f1_eb = (1.8751f64.powi(2) / (2.0 * std::f64::consts::PI * 0.25))
+        * (200e9 * i_y / (7850.0 * 0.05 * 0.05)).sqrt();
+    assert!(
+        ((f1 - f1_eb) / f1_eb).abs() < 0.10,
+        "CalculiX P2 1st eigenfrequency {f1:.2} Hz vs Euler-Bernoulli {f1_eb:.2} Hz"
+    );
+}
+
+#[test]
+fn e2e_openfoam_simplefoam_rans_and_pimplefoam_roundtrip() {
+    let solver_lam = openfoam_solver_name(PhysicsKind::LaminarFlow, StudyKind::Stationary).unwrap();
+    let Ok(simple_bin) = find_openfoam_solver(solver_lam, "") else {
+        eprintln!("[skip] OpenFOAM simpleFoam binary not installed; skipping e2e_openfoam test");
+        return;
+    };
+    let tmp = TempDirGuard::new("openfoam");
+
+    // 1. Steady laminar duct flow with real simpleFoam
+    let mut p = box_project("0.20", "0.04", "0.04", PhysicsKind::LaminarFlow, MeshPreset::Coarser);
+    p.materials[0].rho = "1000".into();
+    p.materials[0].mu = "0.05".into();
+    p.materials[0].k = "0.6".into();
+    p.materials[0].cp = "4180".into();
+    let params = evaluate_project_parameters(&p).0;
+    let features = Arc::new(resolve_features(&p, &params).unwrap());
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    let bx1 = bnd_by_tag(&mesh, "+X");
+    p.physics.fluid.boundaries = vec![
+        FluidBc { id: 1, boundary: bx0, kind: FluidBcKind::Inlet, velocity: ["0.02".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 2, boundary: bx1, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 3, boundary: bnd_by_tag(&mesh, "-Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 4, boundary: bnd_by_tag(&mesh, "+Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 5, boundary: bnd_by_tag(&mesh, "-Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 6, boundary: bnd_by_tag(&mesh, "+Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+    ];
+
+    let lam_dir = tmp.0.join("laminar");
+    let opts = OpenFoamOptions {
+        max_iterations: 60,
+        ..OpenFoamOptions::default()
+    };
+    let summary = write_openfoam_case(&p, &params, &mesh, &lam_dir, &opts)
+        .expect("write_openfoam_case laminar failed");
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_openfoam_solver(
+        &simple_bin,
+        &lam_dir,
+        mesh.clone(),
+        features.clone(),
+        p.physics.kind,
+        p.study.kind,
+        summary.rho,
+        summary.max_steps,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_openfoam_solver laminar failed");
+    let cases = collect_cases(rx).expect("real OpenFOAM simpleFoam solve failed");
+    assert_eq!(cases.len(), 1);
+    let vel = cases[0].result.velocity.as_ref().expect("OpenFOAM velocity missing");
+    let pres = cases[0].result.pressure.as_ref().expect("OpenFOAM pressure missing");
+    assert_eq!(vel.len(), mesh.nodes.len());
+    assert_eq!(pres.len(), mesh.nodes.len());
+    assert!(vel.iter().all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite()));
+    assert!(pres.iter().all(|&pr| pr.is_finite()));
+    let (mut p_in, mut n_in, mut p_out, mut n_out) = (0.0, 0usize, 0.0, 0usize);
+    let mut u_max = 0.0f64;
+    for (i, pt) in mesh.nodes.iter().enumerate() {
+        if (pt[0] + 0.10).abs() < 1e-4 {
+            p_in += pres[i];
+            n_in += 1;
+        } else if (pt[0] - 0.10).abs() < 1e-4 {
+            p_out += pres[i];
+            n_out += 1;
+        }
+        u_max = u_max.max(vel[i][0]);
+    }
+    let dp = p_in / n_in.max(1) as f64 - p_out / n_out.max(1) as f64;
+    assert!(dp > 0.0, "OpenFOAM laminar duct must have positive pressure drop, got {dp}");
+    assert!(u_max > 0.02, "OpenFOAM centerline velocity {u_max} should exceed inlet 0.02 m/s");
+
+    // 2. Turbulent kOmegaSST steady duct flow with real simpleFoam
+    let rans_dir = tmp.0.join("rans_kw");
+    let rans_opts = OpenFoamOptions {
+        max_iterations: 60,
+        turbulence: OpenFoamTurbulence::KOmegaSst,
+        ..OpenFoamOptions::default()
+    };
+    let summary_r = write_openfoam_case(&p, &params, &mesh, &rans_dir, &rans_opts)
+        .expect("write_openfoam_case kOmegaSST failed");
+    let (tx_r, rx_r) = std::sync::mpsc::channel();
+    spawn_openfoam_solver(
+        &simple_bin,
+        &rans_dir,
+        mesh.clone(),
+        features.clone(),
+        p.physics.kind,
+        p.study.kind,
+        summary_r.rho,
+        summary_r.max_steps,
+        tx_r,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_openfoam_solver kOmegaSST failed");
+    let rans_cases = collect_cases(rx_r).expect("real OpenFOAM kOmegaSST solve failed");
+    assert_eq!(rans_cases.len(), 1);
+    let r_vel = rans_cases[0].result.velocity.as_ref().expect("kOmegaSST velocity missing");
+    let r_pres = rans_cases[0].result.pressure.as_ref().expect("kOmegaSST pressure missing");
+    assert!(r_vel.iter().all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite()));
+    assert!(r_pres.iter().all(|&pr| pr.is_finite()));
+    let (mut rp_in, mut rn_in, mut rp_out, mut rn_out) = (0.0, 0usize, 0.0, 0usize);
+    for (i, pt) in mesh.nodes.iter().enumerate() {
+        if (pt[0] + 0.10).abs() < 1e-4 {
+            rp_in += r_pres[i];
+            rn_in += 1;
+        } else if (pt[0] - 0.10).abs() < 1e-4 {
+            rp_out += r_pres[i];
+            rn_out += 1;
+        }
+    }
+    let r_dp = rp_in / rn_in.max(1) as f64 - rp_out / rn_out.max(1) as f64;
+    assert!(r_dp > 0.0, "OpenFOAM kOmegaSST duct must have positive pressure drop, got {r_dp}");
+
+    // 3. Transient laminar duct flow with real pimpleFoam (multi-step time-series readback)
+    let solver_tr = openfoam_solver_name(PhysicsKind::LaminarFlow, StudyKind::Transient).unwrap();
+    if let Ok(pimple_bin) = find_openfoam_solver(solver_tr, "") {
+        p.study.kind = StudyKind::Transient;
+        p.study.time_step = "0.02".into();
+        p.study.time_steps = 5;
+        let tr_dir = tmp.0.join("transient");
+        let summary_t = write_openfoam_case(&p, &params, &mesh, &tr_dir, &opts)
+            .expect("write_openfoam_case transient failed");
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        spawn_openfoam_solver(
+            &pimple_bin,
+            &tr_dir,
+            mesh.clone(),
+            features,
+            p.physics.kind,
+            p.study.kind,
+            summary_t.rho,
+            summary_t.max_steps,
+            tx2,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("spawn_openfoam_solver pimpleFoam failed");
+        let tr_cases = collect_cases(rx2).expect("real OpenFOAM pimpleFoam solve failed");
+        assert!(
+            tr_cases.len() >= 2,
+            "pimpleFoam transient should return multiple time snapshots, got {}",
+            tr_cases.len()
+        );
+        let last = tr_cases.last().unwrap();
+        let t_vel = last.result.velocity.as_ref().expect("pimpleFoam velocity missing");
+        let t_pres = last.result.pressure.as_ref().expect("pimpleFoam pressure missing");
+        assert!(t_vel.iter().all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite()));
+        assert!(t_pres.iter().all(|&pr| pr.is_finite()));
+    }
+}
+
+#[test]
+fn e2e_elmer_heat_matches_internal_if_installed() {
+    let Ok(elmer_bin) = find_elmer_solver() else {
+        eprintln!("[skip] ElmerSolver binary not installed; skipping e2e_elmer test");
+        return;
+    };
+    let tmp = TempDirGuard::new("elmer");
+    let mut p = box_project("0.10", "0.04", "0.04", PhysicsKind::HeatTransfer, MeshPreset::Coarser);
+    p.physics.heat.domain_sources.clear();
+    p.materials[0].k = "100.0".into();
+    let params = evaluate_project_parameters(&p).0;
+    let features = resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    let bx1 = bnd_by_tag(&mesh, "+X");
+    p.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+    ];
+    let opts = ElmerExportOptions::default();
+    write_elmer_case_with_options(&p, &params, &mesh, &tmp.0, &opts)
+        .expect("write_elmer_case failed");
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(
+        &elmer_bin,
+        &tmp.0,
+        mesh.clone(),
+        features.clone(),
+        p.physics.kind,
+        p.study.kind,
+        opts,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_elmer_solver failed");
+    let cases = collect_cases(rx).expect("real ElmerSolver heat solve failed");
+    assert_eq!(cases.len(), 1);
+    let (internal_res, _, _) =
+        solve_case(&p, &params, &mesh, &features, &AtomicBool::new(false), &mut |_, _, _| {})
+            .unwrap();
+    let max_diff = cases[0]
+        .result
+        .values
+        .iter()
+        .zip(internal_res.values.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_diff < 1e-2,
+        "ElmerSolver vs internal FEM max temp diff={max_diff:.4e} K"
+    );
+}

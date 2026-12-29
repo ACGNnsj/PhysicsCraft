@@ -264,6 +264,7 @@ fn benchmark_heat_1d_transient_analytical_fourier_series() {
         )
         .unwrap();
         let last = cases.last().unwrap();
+        assert!(last.stats.converged, "transient heat solve did not converge for {stepper:?}");
         assert!((last.param_value.unwrap() - t_end).abs() < 1e-6);
         let (mut sq_e, mut sq_r) = (0.0, 0.0);
         for (i, pt) in mesh.nodes.iter().enumerate() {
@@ -367,7 +368,7 @@ fn benchmark_solid_p2_cantilever_timoshenko_and_linear_scaling() {
 
 #[test]
 fn benchmark_euler_buckling_analytical_and_modulus_scaling() {
-    // Cantilever column L = 0.5 m, b = h = 0.03 m, compressive traction p0 = 1e6 Pa (P_applied = 900 N).
+    // Cantilever column L = 0.40 m, b = h = 0.05 m, compressive traction p0 = 1e6 Pa (P_applied = 2500 N).
     // Analytical Euler critical load: P_cr = pi^2 E I / (4 L^2).
     let (l, b, h) = (0.40f64, 0.05f64, 0.05f64);
     let (e_val, p_trac) = (200e9f64, 1.0e6f64);

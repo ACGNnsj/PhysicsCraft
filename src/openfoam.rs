@@ -957,7 +957,7 @@ fn build_fv_schemes(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) 
     let mut buf = foam_header("dictionary", "system", "fvSchemes");
     let ddt = if is_transient { "Euler" } else { "steadyState" };
     let _ = writeln!(buf, "ddtSchemes\n{{\n    default         {ddt};\n}}\n");
-    buf.push_str("gradSchemes\n{\n    default         Gauss linear;\n}\n\ndivSchemes\n{\n    default         none;\n    div(phi,U)      bounded Gauss linearUpwind grad(U);\n");
+    buf.push_str("gradSchemes\n{\n    default         cellLimited Gauss linear 1;\n}\n\ndivSchemes\n{\n    default         none;\n    div(phi,U)      bounded Gauss upwind;\n");
     if is_cht {
         buf.push_str("    div(phi,T)      bounded Gauss upwind;\n");
     }
@@ -967,7 +967,7 @@ fn build_fv_schemes(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) 
         buf.push_str("    div(phi,k)      bounded Gauss upwind;\n    div(phi,epsilon) bounded Gauss upwind;\n");
     }
     buf.push_str("    div((nuEff*dev2(T(grad(U))))) Gauss linear;\n}\n\n");
-    buf.push_str("laplacianSchemes\n{\n    default         Gauss linear corrected;\n}\n\ninterpolationSchemes\n{\n    default         linear;\n}\n\nsnGradSchemes\n{\n    default         corrected;\n}\n");
+    buf.push_str("laplacianSchemes\n{\n    default         Gauss linear limited 0.5;\n}\n\ninterpolationSchemes\n{\n    default         linear;\n}\n\nsnGradSchemes\n{\n    default         limited 0.5;\n}\n");
     if turb == OpenFoamTurbulence::KOmegaSst {
         buf.push_str("\nwallDist\n{\n    method          meshWave;\n}\n");
     }
@@ -1319,6 +1319,46 @@ pub fn read_openfoam_results(
     Ok(out)
 }
 
+/// Locate OpenFOAM's `etc/` directory when `WM_PROJECT_DIR` / `FOAM_ETC` are not set in the
+/// parent environment (common when launching a GUI app outside an OpenFOAM-sourced shell).
+fn detect_openfoam_project_dir(solver_bin: &str) -> Option<PathBuf> {
+    // 1. Walk ancestors of the solver binary (handles /opt/openfoam*/platforms/.../bin/simpleFoam
+    //    and /usr/lib/openfoam/openfoam*/platforms/.../bin/simpleFoam).
+    let bin_path = Path::new(solver_bin);
+    for anc in bin_path.ancestors().skip(1) {
+        if anc.join("etc").join("controlDict").is_file() {
+            return Some(anc.to_path_buf());
+        }
+    }
+    // 2. Standard Debian/Ubuntu and ESI/Foundation Linux package locations.
+    for fixed in ["/usr/share/openfoam"] {
+        let p = Path::new(fixed);
+        if p.join("etc").join("controlDict").is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    for base in ["/usr/lib/openfoam", "/opt"] {
+        if let Ok(rd) = std::fs::read_dir(base) {
+            let mut dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.to_ascii_lowercase().contains("openfoam"))
+                        .unwrap_or(false)
+                        && p.join("etc").join("controlDict").is_file()
+                })
+                .collect();
+            dirs.sort();
+            if let Some(found) = dirs.pop() {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Spawn an OpenFOAM solver binary in the background, streaming time-step/residual progress and loading results.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_openfoam_solver(
@@ -1345,6 +1385,12 @@ pub fn spawn_openfoam_solver(
             cmd.current_dir(&dir)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            if std::env::var_os("FOAM_ETC").is_none() && std::env::var_os("WM_PROJECT_DIR").is_none() {
+                if let Some(proj_dir) = detect_openfoam_project_dir(&bin) {
+                    cmd.env("WM_PROJECT_DIR", &proj_dir);
+                    cmd.env("FOAM_ETC", proj_dir.join("etc"));
+                }
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt as _;
