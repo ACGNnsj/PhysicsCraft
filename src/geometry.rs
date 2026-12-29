@@ -273,6 +273,101 @@ fn normal_to_bin(n: DVec3) -> usize {
     }
 }
 
+/// Split a `"x,y"` coordinate pair at its single top-level comma, ignoring commas inside `(...)`.
+fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
+    let mut depth = 0i32;
+    let mut split_idx = None;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            ',' if depth == 0 => {
+                if split_idx.is_some() {
+                    return None;
+                }
+                split_idx = Some(i);
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let idx = split_idx?;
+    Some((&s[..idx], &s[idx + 1..]))
+}
+
+/// Shared geometric boundary bin classifier used by both 3D preview and voxel meshing
+/// so boundary IDs assigned on preview faces match the FEM boundary faces.
+pub fn classify_shape_boundary_bin(feat: &ResolvedFeature, pos: DVec3, face_normal: DVec3) -> usize {
+    match &feat.shape {
+        Shape::Cone { bottom_radius, top_radius, half_height } => {
+            let local = pos - feat.center;
+            let eps = (half_height * 0.08).max(1e-6);
+            if *bottom_radius > 1e-9 && (local.z + half_height).abs() <= eps && face_normal.z < -0.5 {
+                return 4;
+            }
+            if *top_radius > 1e-9 && (local.z - half_height).abs() <= eps && face_normal.z > 0.5 {
+                return 5;
+            }
+            // Side surface: classify by horizontal radial direction so flat cones
+            // never collide with top/bottom cap IDs.
+            let radial = DVec3::new(local.x, local.y, 0.0);
+            if radial.length_squared() > 1e-24 {
+                normal_to_bin(radial)
+            } else {
+                normal_to_bin(DVec3::new(face_normal.x, face_normal.y, 0.0))
+            }
+        }
+        Shape::Torus { major_radius, .. } => {
+            let local = pos - feat.center;
+            let r_xy = (local.x * local.x + local.y * local.y).sqrt();
+            if r_xy > 1e-12 {
+                let cx = major_radius * local.x / r_xy;
+                let cy = major_radius * local.y / r_xy;
+                let analytic_n = DVec3::new(local.x - cx, local.y - cy, local.z).normalize_or_zero();
+                if analytic_n.length_squared() > 0.5 {
+                    return normal_to_bin(analytic_n);
+                }
+            }
+            normal_to_bin(face_normal)
+        }
+        Shape::Extrude2D { half_height, .. } => {
+            let local_z = pos.z - feat.center.z;
+            let eps = (half_height * 0.08).max(1e-6);
+            if (local_z + half_height).abs() <= eps && face_normal.z < -0.5 {
+                4
+            } else if (local_z - half_height).abs() <= eps && face_normal.z > 0.5 {
+                5
+            } else {
+                normal_to_bin(DVec3::new(face_normal.x, face_normal.y, 0.0))
+            }
+        }
+        Shape::Mirror { source, axis, offset } => {
+            let src_pos = mirror_point(pos - feat.center, *axis, *offset);
+            let src_n = match axis {
+                MirrorAxis::X => DVec3::new(-face_normal.x, face_normal.y, face_normal.z),
+                MirrorAxis::Y => DVec3::new(face_normal.x, -face_normal.y, face_normal.z),
+                MirrorAxis::Z => DVec3::new(face_normal.x, face_normal.y, -face_normal.z),
+            };
+            let src_bin = classify_shape_boundary_bin(source, src_pos, src_n);
+            let bn = bin_normal(src_bin);
+            let refl_n = match axis {
+                MirrorAxis::X => DVec3::new(-bn.x, bn.y, bn.z),
+                MirrorAxis::Y => DVec3::new(bn.x, -bn.y, bn.z),
+                MirrorAxis::Z => DVec3::new(bn.x, bn.y, -bn.z),
+            };
+            normal_to_bin(refl_n)
+        }
+        _ => normal_to_bin(face_normal),
+    }
+}
+
 pub fn bin_normal(bin: usize) -> DVec3 {
     let n = BIN_NORMALS[bin.min(5)];
     DVec3::new(n[0], n[1], n[2])
@@ -442,22 +537,35 @@ fn resolve_single_feature(
             if h <= 0.0 {
                 return Err(format!("[{label}] 2D 拉伸高度必须为正数"));
             }
-            let mut verts = Vec::new();
+            let mut verts: Vec<[f64; 2]> = Vec::new();
             for (pi, seg) in polygon.split(';').enumerate() {
                 let seg = seg.trim();
                 if seg.is_empty() {
                     continue;
                 }
-                let parts: Vec<&str> = seg.split(',').collect();
-                if parts.len() != 2 {
+                let Some((xs, ys)) = split_top_level_comma(seg) else {
                     return Err(format!("[{label}] 多边形第 {} 个顶点 '{seg}' 格式应为 x,y", pi + 1));
+                };
+                let x = eval_geom(xs, params, "多边形 X").map_err(|e| format!("[{label}] {e}"))?;
+                let y = eval_geom(ys, params, "多边形 Y").map_err(|e| format!("[{label}] {e}"))?;
+                if let Some(prev) = verts.last() {
+                    if (prev[0] - x).hypot(prev[1] - y) <= 1e-12 {
+                        continue;
+                    }
                 }
-                let x = eval_geom(parts[0], params, "多边形 X").map_err(|e| format!("[{label}] {e}"))?;
-                let y = eval_geom(parts[1], params, "多边形 Y").map_err(|e| format!("[{label}] {e}"))?;
                 verts.push([x, y]);
             }
+            while verts.len() >= 2 {
+                let first = verts[0];
+                let last = *verts.last().unwrap();
+                if (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-12 {
+                    verts.pop();
+                } else {
+                    break;
+                }
+            }
             if verts.len() < 3 {
-                return Err(format!("[{label}] 2D 拉伸多边形至少需要 3 个顶点"));
+                return Err(format!("[{label}] 2D 拉伸多边形至少需要 3 个不重合顶点"));
             }
             // Ensure counter-clockwise winding for consistent outward normals.
             let mut signed_area2 = 0.0f64;
@@ -472,6 +580,9 @@ fn resolve_single_feature(
             if signed_area2 < 0.0 {
                 verts.reverse();
             }
+            if ear_clip_2d(&verts).len() != verts.len().saturating_sub(2) {
+                return Err(format!("[{label}] 2D 拉伸多边形存在自交或退化边，无法完成三角剖分"));
+            }
             let half_height = h * 0.5;
             let mut bbox = Bounds::empty();
             for &[x, y] in &verts {
@@ -482,7 +593,8 @@ fn resolve_single_feature(
         }
         GeometryKind::Mirror { source, axis, offset: plane_off } => {
             let off_val = eval_geom(plane_off, params, "镜像平面坐标").map_err(|e| format!("[{label}] {e}"))?;
-            let rsrc = resolve_single_feature(source, idx, center, params, material_count)?;
+            // Resolve source without parent offset, then compose parent translation AFTER reflection.
+            let rsrc = resolve_single_feature(source, idx, DVec3::ZERO, params, material_count)?;
             let mut bbox = Bounds::empty();
             let corners = [
                 DVec3::new(rsrc.bbox.min.x, rsrc.bbox.min.y, rsrc.bbox.min.z),
@@ -495,7 +607,7 @@ fn resolve_single_feature(
                 DVec3::new(rsrc.bbox.max.x, rsrc.bbox.max.y, rsrc.bbox.max.z),
             ];
             for c in corners {
-                bbox.union_point(mirror_point(c, *axis, off_val));
+                bbox.union_point(mirror_point(c, *axis, off_val) + center);
             }
             (
                 Shape::Mirror {
@@ -769,7 +881,7 @@ pub fn shape_contains_point(feat: &ResolvedFeature, p: DVec3) -> bool {
             d.z.abs() <= half_height + EPS && point_in_polygon_2d(d.x, d.y, vertices)
         }
         Shape::Mirror { source, axis, offset } => {
-            shape_contains_point(source, mirror_point(p, *axis, *offset))
+            shape_contains_point(source, mirror_point(p - feat.center, *axis, *offset))
         }
         Shape::Imported { triangles } => point_in_closed_mesh(p, triangles),
         Shape::Boolean { op, a, b } => match op {
@@ -1480,7 +1592,7 @@ fn preview_cone(
         let a_mid = ((i as f64 + 0.5) / segs as f64) * std::f64::consts::TAU;
         let n_side = DVec3::new(a_mid.cos(), a_mid.sin(), slope_z).normalize();
         let nf = [n_side.x as f32, n_side.y as f32, n_side.z as f32];
-        let bid_side = boundary_id(feat.index, normal_to_bin(n_side));
+        let bid_side = boundary_id(feat.index, normal_to_bin(DVec3::new(a_mid.cos(), a_mid.sin(), 0.0)));
         if rb > 1e-9 {
             push_tri(tris, [bot_ring[i], bot_ring[j], top_ring[j]], [nf; 3], bid_side, feat.index, feat.color);
             push_tri(tris, [bot_c, bot_ring[j], bot_ring[i]], [[0.0, 0.0, -1.0]; 3], bid_bot, feat.index, feat.color);
@@ -1639,7 +1751,7 @@ fn preview_mirror(
     sub_wire.extend(sub_scene.wire);
 
     let reflect_pt = |p: [f32; 3]| -> [f32; 3] {
-        let q = mirror_point(DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64), axis, offset);
+        let q = mirror_point(DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64), axis, offset) + feat.center;
         [q.x as f32, q.y as f32, q.z as f32]
     };
     let reflect_n = |n: [f32; 3]| -> [f32; 3] {

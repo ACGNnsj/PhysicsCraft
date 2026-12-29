@@ -217,24 +217,38 @@ pub fn export_solution_pvd(
     }
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("创建导出目录失败 ({}): {e}", dir.display()))?;
-    let safe_stem: String = stem
+    let mut safe_stem: String = stem
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
         .collect();
-    let safe_stem = if safe_stem.is_empty() {
-        "solution".to_owned()
-    } else {
-        safe_stem
-    };
+    if safe_stem.is_empty() {
+        safe_stem = "solution".to_owned();
+    } else if safe_stem != stem {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in stem.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        safe_stem = format!("{safe_stem}_{:08x}", h as u32);
+    }
 
     let mut pvd = String::new();
     pvd.push_str("<?xml version=\"1.0\"?>\n");
     pvd.push_str("<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n");
     pvd.push_str("  <Collection>\n");
+    let mut staged_files: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(cases.len());
     for (idx, case) in cases.iter().enumerate() {
         let vtu_name = format!("{safe_stem}_{idx:04}.vtu");
-        let vtu_path = dir.join(&vtu_name);
-        export_case_vtu(&vtu_path, case)?;
+        let final_vtu = dir.join(&vtu_name);
+        let tmp_vtu = dir.join(format!(".{vtu_name}.tmp.{}", std::process::id()));
+        if let Err(e) = export_case_vtu(&tmp_vtu, case) {
+            for (tmp, _) in &staged_files {
+                let _ = std::fs::remove_file(tmp);
+            }
+            let _ = std::fs::remove_file(&tmp_vtu);
+            return Err(e);
+        }
+        staged_files.push((tmp_vtu, final_vtu));
         let ts = case
             .param_value
             .or(case.result.frequency_hz)
@@ -243,7 +257,7 @@ pub fn export_solution_pvd(
             .unwrap_or(idx as f64);
         let _ = writeln!(
             pvd,
-            "    <DataSet timestep=\"{ts:.8e}\" group=\"\" part=\"0\" file=\"{}\"/>",
+            "    <DataSet timestep=\"{ts}\" group=\"\" part=\"0\" file=\"{}\"/>",
             xml_escape(&vtu_name)
         );
     }
@@ -251,8 +265,26 @@ pub fn export_solution_pvd(
     pvd.push_str("</VTKFile>\n");
 
     let pvd_path = dir.join(format!("{safe_stem}.pvd"));
-    std::fs::write(&pvd_path, pvd)
-        .map_err(|e| format!("写入 PVD 索引文件失败 ({}): {e}", pvd_path.display()))?;
+    let tmp_pvd = dir.join(format!(".{safe_stem}.pvd.tmp.{}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp_pvd, pvd) {
+        for (tmp, _) in &staged_files {
+            let _ = std::fs::remove_file(tmp);
+        }
+        return Err(format!("写入 PVD 临时文件失败 ({}): {e}", tmp_pvd.display()));
+    }
+    for (tmp, dst) in &staged_files {
+        if let Err(e) = std::fs::rename(tmp, dst) {
+            let _ = std::fs::remove_file(&tmp_pvd);
+            for (rem_tmp, _) in &staged_files {
+                let _ = std::fs::remove_file(rem_tmp);
+            }
+            return Err(format!("提交 VTU 文件失败 ({}): {e}", dst.display()));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp_pvd, &pvd_path) {
+        let _ = std::fs::remove_file(&tmp_pvd);
+        return Err(format!("提交 PVD 索引文件失败 ({}): {e}", pvd_path.display()));
+    }
     Ok(pvd_path)
 }
 

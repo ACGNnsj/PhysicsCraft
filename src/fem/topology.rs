@@ -188,6 +188,34 @@ pub fn solve_topology_optimization(
     )?;
     let _ = oblique_rollers;
 
+    if is_dirichlet
+        .iter()
+        .zip(dir_value.iter())
+        .any(|(&is_d, &val)| is_d && val.abs() > 1e-15)
+    {
+        return Err(
+            "拓扑优化（柔度最小化）当前仅支持零位移边界约束（固定约束/滚支），不支持非零指定位移。"
+                .to_owned(),
+        );
+    }
+
+    let mut coupled_edges = Vec::new();
+    let active_pairs = project.active_identity_pairs(&mesh.identity_pairs);
+    if !active_pairs.is_empty() {
+        let explicit_bcs = super::collect_explicit_bc_boundaries(project, PhysicsKind::SolidMechanics);
+        super::assemble_identity_pairs(
+            mesh,
+            &active_pairs,
+            &explicit_bcs,
+            &dom_e,
+            3,
+            false,
+            params,
+            &mut bc_triplets,
+            &mut coupled_edges,
+        )?;
+    }
+
     // Precompute spatial hash for O(N_tet) cone sensitivity filter neighbors.
     let cell_size = r_min.max(1e-6);
     let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
@@ -199,6 +227,8 @@ pub fn solve_topology_optimization(
         );
         grid.entry(key).or_default().push(ei);
     }
+    const MAX_FILTER_PAIRS: usize = 4_000_000;
+    let mut total_filter_pairs = 0usize;
     let mut filter_nbrs: Vec<Vec<(usize, f64)>> = Vec::with_capacity(tets_data.len());
     let mut filter_wsum: Vec<f64> = Vec::with_capacity(tets_data.len());
     for (ei, td) in tets_data.iter().enumerate() {
@@ -214,6 +244,12 @@ pub fn solve_topology_optimization(
                         for &fj in bucket {
                             let dist = (td.centroid - tets_data[fj].centroid).length();
                             if dist < r_min {
+                                total_filter_pairs += 1;
+                                if total_filter_pairs > MAX_FILTER_PAIRS {
+                                    return Err(format!(
+                                        "灵敏度滤波半径 r_min ({r_min:.4e} m) 过大，邻域对数量超过内存上限 ({MAX_FILTER_PAIRS})，请减小滤波半径或放粗网格。"
+                                    ));
+                                }
                                 let w = (r_min - dist) * tets_data[fj].vol;
                                 nbrs.push((fj, w));
                                 wsum += w;
@@ -235,8 +271,6 @@ pub fn solve_topology_optimization(
     let mut rho = vec![vol_frac; n_elem];
     let mut u = vec![0.0f64; dof];
     let mut conv_history = Vec::with_capacity(max_opt_iter);
-    let mut last_nnz = 0usize;
-    let mut final_compliance = 0.0f64;
     let mut converged = false;
 
     for iter in 1..=max_opt_iter {
@@ -277,7 +311,6 @@ pub fn solve_topology_optimization(
             }
         }
         let mut k_mat = Csr::from_triplets(dof, triplets)?;
-        last_nnz = k_mat.values.len();
         let mut rhs = f_total.clone();
         k_mat.apply_dirichlet(&is_dirichlet, &dir_value, &mut rhs);
 
@@ -350,7 +383,6 @@ pub fn solve_topology_optimization(
             compliance += scale * ce0;
             dc[ei] = -penalty * (1.0 - E_MIN_RATIO) * rho[ei].powf(penalty - 1.0) * ce0;
         }
-        final_compliance = compliance;
 
         // 4. Mesh-independent sensitivity filter:
         //    dc_hat_e = (1 / (ρ_e * ∑ H_ef)) * ∑ H_ef * ρ_f * dc_f
@@ -363,43 +395,49 @@ pub fn solve_topology_optimization(
             dc_filt[ei] = num / (rho[ei].max(1e-6) * filter_wsum[ei]);
         }
 
-        // 5. Optimality Criteria (OC) update with bisection on Lagrange multiplier λ
+        // 5. Optimality Criteria (OC) update with sensitivity-scaled bisection on λ
         let target_vol = vol_frac * total_vol;
+        let max_sens = dc_filt
+            .iter()
+            .enumerate()
+            .map(|(ei, &d)| (-d / tets_data[ei].vol.max(1e-30)).max(0.0))
+            .fold(0.0f64, f64::max);
         let mut l1 = 0.0f64;
-        let mut l2 = 1e12f64;
-        // Dynamically raise upper bracket if needed so volume at l2 <= target_vol.
-        for _ in 0..20 {
-            let mut v_hi = 0.0;
+        let mut l2 = (max_sens * 1e4).max(1e-30);
+        let eval_oc_vol = |lam: f64, out_rho: &mut [f64]| -> f64 {
+            let mut v_sum = 0.0;
             for ei in 0..n_elem {
-                let be = ((-dc_filt[ei]) / (l2 * tets_data[ei].vol).max(1e-30)).max(0.0);
+                let denom = (lam * tets_data[ei].vol).max(1e-300);
+                let be = ((-dc_filt[ei]) / denom).max(0.0);
                 let cand = (rho[ei] * be.powf(OC_DAMP))
                     .clamp((rho[ei] - OC_MOVE).max(RHO_MIN), (rho[ei] + OC_MOVE).min(1.0));
-                v_hi += cand * tets_data[ei].vol;
+                out_rho[ei] = cand;
+                v_sum += cand * tets_data[ei].vol;
             }
-            if v_hi <= target_vol {
-                break;
-            }
-            l2 *= 10.0;
-        }
+            v_sum
+        };
         let mut rho_new = vec![0.0f64; n_elem];
-        for _ in 0..60 {
-            let lmid = 0.5 * (l1 + l2);
-            let mut v_cur = 0.0;
-            for ei in 0..n_elem {
-                let be = ((-dc_filt[ei]) / (lmid * tets_data[ei].vol).max(1e-30)).max(0.0);
-                let cand = (rho[ei] * be.powf(OC_DAMP))
-                    .clamp((rho[ei] - OC_MOVE).max(RHO_MIN), (rho[ei] + OC_MOVE).min(1.0));
-                rho_new[ei] = cand;
-                v_cur += cand * tets_data[ei].vol;
+        if max_sens > 0.0 {
+            for _ in 0..30 {
+                if eval_oc_vol(l2, &mut rho_new) <= target_vol {
+                    break;
+                }
+                l2 *= 10.0;
             }
-            if v_cur > target_vol {
-                l1 = lmid;
-            } else {
-                l2 = lmid;
+            for _ in 0..80 {
+                let lmid = 0.5 * (l1 + l2);
+                let v_cur = eval_oc_vol(lmid, &mut rho_new);
+                if v_cur > target_vol {
+                    l1 = lmid;
+                } else {
+                    l2 = lmid;
+                }
+                if (l2 - l1) / (l1 + l2).max(1e-300) < 1e-6 {
+                    break;
+                }
             }
-            if (l2 - l1) / (l1 + l2).max(1e-30) < 1e-6 {
-                break;
-            }
+        } else {
+            rho_new.copy_from_slice(&rho);
         }
 
         let mut max_change = 0.0f64;
@@ -423,6 +461,101 @@ pub fn solve_topology_optimization(
             break;
         }
     }
+
+    // Re-solve displacement at the final updated density ρ so displacement, stress,
+    // compliance, and topology density all correspond to the exact same state.
+    let (last_nnz, final_compliance) = {
+        let mut triplets = Vec::with_capacity(n_elem * 144 + bc_triplets.len() + dof);
+        for d in 0..dof {
+            triplets.push((d as u32, d as u32, 0.0));
+        }
+        triplets.extend_from_slice(&bc_triplets);
+        for (ei, td) in tets_data.iter().enumerate() {
+            let scale = E_MIN_RATIO + (1.0 - E_MIN_RATIO) * rho[ei].powf(penalty);
+            let dofs = [
+                3 * td.tet[0] as usize,
+                3 * td.tet[0] as usize + 1,
+                3 * td.tet[0] as usize + 2,
+                3 * td.tet[1] as usize,
+                3 * td.tet[1] as usize + 1,
+                3 * td.tet[1] as usize + 2,
+                3 * td.tet[2] as usize,
+                3 * td.tet[2] as usize + 1,
+                3 * td.tet[2] as usize + 2,
+                3 * td.tet[3] as usize,
+                3 * td.tet[3] as usize + 1,
+                3 * td.tet[3] as usize + 2,
+            ];
+            for r in 0..12 {
+                for c in 0..12 {
+                    let v = scale * td.ke0[r][c];
+                    if v != 0.0 {
+                        triplets.push((dofs[r] as u32, dofs[c] as u32, v));
+                    }
+                }
+            }
+        }
+        let mut a_mat = Csr::from_triplets(dof, triplets)?;
+        let mut rhs_iter = f_total.clone();
+        a_mat.apply_dirichlet(&is_dirichlet, &dir_value, &mut rhs_iter);
+        let use_direct = match project.study.linear_solver {
+            crate::model::LinearSolverKind::DirectLdlt => true,
+            crate::model::LinearSolverKind::Auto => dof <= 2500,
+            crate::model::LinearSolverKind::IterativeCg => false,
+        };
+        let solved = if use_direct {
+            match super::direct::solve_direct_ldlt(&a_mat, &rhs_iter, &is_dirichlet, &dir_value) {
+                Ok(sol) => sol,
+                Err(_) => {
+                    let (sol, _, _) = super::solve_cg_block3(
+                        &a_mat,
+                        &rhs_iter,
+                        &is_dirichlet,
+                        &dir_value,
+                        tol,
+                        max_cg_iter,
+                        cancel,
+                        &mut |_, _, _| {},
+                    )?;
+                    sol
+                }
+            }
+        } else {
+            let (sol, _, _) = super::solve_cg_block3(
+                &a_mat,
+                &rhs_iter,
+                &is_dirichlet,
+                &dir_value,
+                tol,
+                max_cg_iter,
+                cancel,
+                &mut |_, _, _| {},
+            )?;
+            sol
+        };
+        u = solved;
+        let mut c_final = 0.0f64;
+        for (ei, td) in tets_data.iter().enumerate() {
+            let mut ue = [0.0f64; 12];
+            for k in 0..4 {
+                let b = 3 * td.tet[k] as usize;
+                ue[3 * k] = u[b];
+                ue[3 * k + 1] = u[b + 1];
+                ue[3 * k + 2] = u[b + 2];
+            }
+            let mut ce0 = 0.0f64;
+            for r in 0..12 {
+                let mut acc = 0.0;
+                for c in 0..12 {
+                    acc += td.ke0[r][c] * ue[c];
+                }
+                ce0 += ue[r] * acc;
+            }
+            let scale = E_MIN_RATIO + (1.0 - E_MIN_RATIO) * rho[ei].powf(penalty);
+            c_final += scale * ce0;
+        }
+        (a_mat.values.len(), c_final)
+    };
 
     // Project element density & von Mises stress to nodes via volume-weighted averaging.
     let mut nodal_rho_num = vec![0.0f64; n];
@@ -505,7 +638,7 @@ pub fn solve_topology_optimization(
         dof,
         nnz: last_nnz,
         dirichlet_nodes,
-        converged: converged || !conv_history.is_empty(),
+        converged,
         max_iterations: max_opt_iter as u32,
         external: false,
     };

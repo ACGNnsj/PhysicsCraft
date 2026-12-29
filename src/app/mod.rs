@@ -1757,7 +1757,9 @@ impl WorkbenchApp {
 
     pub fn action_add_cone(&mut self) {
         let idx = self.project.geometry.len();
-        let x = 0.08 * idx as f64;
+        let x = self.next_free_x(0.03);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y };
+        let z = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().z };
         self.project.geometry.push(GeometryFeature {
             name: self.next_feature_name("圆台"),
             kind: GeometryKind::Cone {
@@ -1765,7 +1767,7 @@ impl WorkbenchApp {
                 top_radius: "0.012".into(),
                 height: "0.06".into(),
             },
-            position: [fmt_expr_num(x), "0".into(), "0".into()],
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
             material: 0,
         });
         self.project.add_domain_defaults(idx);
@@ -1778,14 +1780,16 @@ impl WorkbenchApp {
 
     pub fn action_add_torus(&mut self) {
         let idx = self.project.geometry.len();
-        let x = 0.08 * idx as f64;
+        let x = self.next_free_x(0.045);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y };
+        let z = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().z };
         self.project.geometry.push(GeometryFeature {
             name: self.next_feature_name("圆环"),
             kind: GeometryKind::Torus {
                 major_radius: "0.035".into(),
                 minor_radius: "0.01".into(),
             },
-            position: [fmt_expr_num(x), "0".into(), "0".into()],
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
             material: 0,
         });
         self.project.add_domain_defaults(idx);
@@ -1798,14 +1802,16 @@ impl WorkbenchApp {
 
     pub fn action_add_extrude2d(&mut self) {
         let idx = self.project.geometry.len();
-        let x = 0.08 * idx as f64;
+        let x = self.next_free_x(0.0);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y - 0.03 };
+        let z = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().z };
         self.project.geometry.push(GeometryFeature {
             name: self.next_feature_name("2D 拉伸"),
             kind: GeometryKind::Extrude2D {
                 polygon: "0,0; 0.06,0; 0.06,0.02; 0.02,0.02; 0.02,0.06; 0,0.06".into(),
                 height: "0.03".into(),
             },
-            position: [fmt_expr_num(x), "0".into(), "0".into()],
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
             material: 0,
         });
         self.project.add_domain_defaults(idx);

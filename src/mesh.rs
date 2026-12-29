@@ -1064,21 +1064,28 @@ fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
             if is_inside {
                 continue;
             }
-            let bin = match d {
-                0 => 0,
-                1 => 1,
-                2 => 2,
-                3 => 3,
-                4 => 4,
-                _ => 5,
+            let (q0, mut q1, q2, mut q3) = match d {
+                0 => (c000, c001, c011, c010),
+                1 => (c100, c110, c111, c101),
+                2 => (c000, c100, c101, c001),
+                3 => (c010, c011, c111, c110),
+                4 => (c000, c010, c110, c100),
+                _ => (c001, c101, c111, c011),
             };
-            let (q0, q1, q2, q3) = match d {
-                0 => (c000, c010, c011, c001),
-                1 => (c100, c101, c111, c110),
-                2 => (c000, c001, c101, c100),
-                3 => (c010, c110, c111, c011),
-                4 => (c000, c100, c110, c010),
-                _ => (c001, c011, c111, c101),
+            let p0 = DVec3::from_array(b.nodes[q0 as usize]);
+            let p1 = DVec3::from_array(b.nodes[q1 as usize]);
+            let p2 = DVec3::from_array(b.nodes[q2 as usize]);
+            let p3 = DVec3::from_array(b.nodes[q3 as usize]);
+            let out_dir = crate::geometry::bin_normal(d);
+            if (p1 - p0).cross(p2 - p0).dot(out_dir) < 0.0 {
+                std::mem::swap(&mut q1, &mut q3);
+            }
+            let face_center = (p0 + p1 + p2 + p3) * 0.25;
+            let bin = match &feat.shape {
+                Shape::Cone { .. } | Shape::Torus { .. } | Shape::Extrude2D { .. } | Shape::Mirror { .. } => {
+                    crate::geometry::classify_shape_boundary_bin(feat, face_center, out_dir)
+                }
+                _ => d.min(5),
             };
             b.add_face(q0, q1, q2, domain, bin);
             b.add_face(q0, q2, q3, domain, bin);

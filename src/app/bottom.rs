@@ -394,6 +394,44 @@ impl WorkbenchApp {
         plot_h: f32,
     ) {
         let multi_cases = self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false);
+        let active_cut_def = self
+            .project
+            .results
+            .datasets
+            .iter()
+            .find_map(|ds| match &ds.kind {
+                crate::model::DatasetKind::CutLine3D { cut_line, .. } => Some(cut_line.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.project.results.cut_line.clone());
+
+        let mut overlay_series: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
+        if self.cutline_overlay_multi && multi_cases {
+            if let Some(sol) = &self.solution {
+                let step = (sol.cases.len() / 6).max(1);
+                for (ci, case) in sol.cases.iter().enumerate() {
+                    if ci % step == 0 || ci + 1 == sol.cases.len() {
+                        let mut case_params = self.params.clone();
+                        if let (Some(sw_name), Some(val)) = (sol.sweep_parameter.as_deref(), case.param_value) {
+                            case_params.insert(sw_name.to_owned(), val);
+                        }
+                        let c = crate::results::compute_cut_line(
+                            &active_cut_def,
+                            &case_params,
+                            Some(case.mesh.as_ref()),
+                            Some(&case.result.values),
+                        );
+                        if !c.points.is_empty() {
+                            overlay_series.push((case.case_label.clone(), c.points));
+                        }
+                    }
+                }
+            }
+        }
+        if overlay_series.is_empty() && !cut.points.is_empty() {
+            overlay_series.push((format!("剖线 {field_symbol}"), cut.points.clone()));
+        }
+
         let mut export_svg_clicked = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new("1D 剖线图").size(12.5).strong().color(pal.text));
@@ -401,12 +439,12 @@ impl WorkbenchApp {
             if multi_cases {
                 ui.checkbox(&mut self.cutline_overlay_multi, "多工况叠加");
             }
-            if !cut.points.is_empty() && ui.small_button("导出 SVG").clicked() {
+            if !overlay_series.is_empty() && ui.small_button("导出 SVG").clicked() {
                 export_svg_clicked = true;
             }
         });
         ui.add_space(2.0);
-        if cut.points.is_empty() {
+        if overlay_series.is_empty() {
             let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), plot_h), Sense::hover());
             ui.painter().rect_filled(r, egui::CornerRadius::same(6), pal.panel_alt);
             let msg = cut.message.clone().unwrap_or_else(|| "暂无剖线数据".to_owned());
@@ -418,28 +456,6 @@ impl WorkbenchApp {
                 pal.text_muted,
             );
             return;
-        }
-        let mut overlay_series: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
-        if self.cutline_overlay_multi && multi_cases {
-            if let Some(sol) = &self.solution {
-                let step = (sol.cases.len() / 6).max(1);
-                for (ci, case) in sol.cases.iter().enumerate() {
-                    if ci % step == 0 || ci + 1 == sol.cases.len() {
-                        let c = crate::results::compute_cut_line(
-                            &self.project.results.cut_line,
-                            &self.params,
-                            Some(case.mesh.as_ref()),
-                            Some(&case.result.values),
-                        );
-                        if !c.points.is_empty() {
-                            overlay_series.push((case.case_label.clone(), c.points));
-                        }
-                    }
-                }
-            }
-        }
-        if overlay_series.is_empty() {
-            overlay_series.push((format!("剖线 {field_symbol}"), cut.points.clone()));
         }
         if export_svg_clicked {
             self.action_export_cutline_svg(&overlay_series, "弧长 s [m]", &format!("{field_symbol} [{unit}]"));

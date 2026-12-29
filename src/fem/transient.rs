@@ -3,7 +3,7 @@
 
 use super::{
     assemble_scalar_system, compute_joule_heating_per_tet, eval_spatial, fluid, fmt_num,
-    has_nonlinear_coeffs, parse_ctx, parse_temp_coeffs_for_kind, plasticity, solve_cg,
+    has_nonlinear_coeffs, parse_ctx, parse_temp_coeffs_for_kind, plasticity, 
     solve_single_steady, solve_solid_steady, CaseSolution, ConvergencePoint, Csr, FieldResult,
     SolveStats, CANCELLED_MSG,
 };
@@ -175,6 +175,7 @@ struct TransientMatrixCache {
 
 #[allow(clippy::too_many_arguments)]
 fn solve_transient_thermal_step(
+    project: &Project,
     dof: usize,
     k_triplets: &[(u32, u32, f64)],
     k_csr: &Csr,
@@ -211,11 +212,13 @@ fn solve_transient_thermal_step(
                 // Rannacher startup: two half-steps of BDF1 damp initial discontinuity oscillations.
                 let half_dt = 0.5 * dt;
                 let (t_mid, _, ok1, _) = solve_transient_thermal_step(
+                    project,
                     dof, k_triplets, k_csr, mass_triplets, mass_csr, raw_rhs,
                     is_dirichlet, dir_value, crate::model::TimeStepperKind::Bdf1,
                     half_dt, None, t_prev, None, tol, max_iter, cancel, cache, &mut |_, _, _| {},
                 )?;
                 let (t_end, conv2, ok2, nnz) = solve_transient_thermal_step(
+                    project,
                     dof, k_triplets, k_csr, mass_triplets, mass_csr, raw_rhs,
                     is_dirichlet, dir_value, crate::model::TimeStepperKind::Bdf1,
                     half_dt, None, &t_mid, None, tol, max_iter, cancel, cache, progress_cb,
@@ -291,7 +294,8 @@ fn solve_transient_thermal_step(
         }
     }
 
-    let (t_next, conv, ok) = solve_cg(
+    let (t_next, conv, ok) = super::solve_linear_symmetric(
+        project,
         &cached.mat,
         &step_rhs,
         is_dirichlet,
@@ -491,6 +495,7 @@ pub fn solve_transient_cases(
             progress(step_idx + 1, total_cases, iter, residual, rel, t_next_time);
         };
         let (t_next, conv, mut step_converged, nnz) = solve_transient_thermal_step(
+            project,
             cfg.dof,
             &k_triplets,
             &k_csr,
@@ -520,11 +525,13 @@ pub fn solve_transient_cases(
             let (err_ref, ref_ok) = if use_half_steps {
                 let half = 0.5 * dt_try;
                 let (t_mid, _, ok1, _) = solve_transient_thermal_step(
+                    project,
                     cfg.dof, &k_triplets, &k_csr, &mass_triplets, &mass_csr, &raw_rhs,
                     &sys.is_dirichlet, &sys.dir_value, crate::model::TimeStepperKind::Bdf1,
                     half, None, &t_prev, None, cfg.tol, cfg.max_iter, cancel, &mut mat_cache, &mut |_, _, _| {},
                 )?;
                 let (t_fine, _, ok2, _) = solve_transient_thermal_step(
+                    project,
                     cfg.dof, &k_triplets, &k_csr, &mass_triplets, &mass_csr, &raw_rhs,
                     &sys.is_dirichlet, &sys.dir_value, crate::model::TimeStepperKind::Bdf1,
                     half, None, &t_mid, None, cfg.tol, cfg.max_iter, cancel, &mut mat_cache, &mut |_, _, _| {},
@@ -532,6 +539,7 @@ pub fn solve_transient_cases(
                 (t_fine, ok1 && ok2)
             } else {
                 let (t_low, _, ok_low, _) = solve_transient_thermal_step(
+                    project,
                     cfg.dof, &k_triplets, &k_csr, &mass_triplets, &mass_csr, &raw_rhs,
                     &sys.is_dirichlet, &sys.dir_value, crate::model::TimeStepperKind::Bdf1,
                     dt_try, None, &t_prev, None, cfg.tol, cfg.max_iter, cancel, &mut mat_cache, &mut |_, _, _| {},
