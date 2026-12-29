@@ -394,37 +394,7 @@ impl WorkbenchApp {
         plot_h: f32,
     ) {
         let multi_cases = self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false);
-        let in_legacy_sampling = matches!(
-            self.selection,
-            Selection::Results(ResultView::CutLine | ResultView::Probes | ResultView::DerivedValues)
-        );
-        let active_cut_def = if in_legacy_sampling {
-            self.project.results.cut_line.clone()
-        } else {
-            self.project
-                .results
-                .active_plot_group
-                .as_deref()
-            .and_then(|pg_id| {
-                self.project
-                    .results
-                    .plot_groups
-                    .iter()
-                    .find(|pg| pg.id == pg_id)
-            })
-            .and_then(|pg| {
-                self.project
-                    .results
-                    .datasets
-                    .iter()
-                    .find(|ds| ds.id == pg.dataset_id)
-            })
-            .and_then(|ds| match &ds.kind {
-                crate::model::DatasetKind::CutLine3D { cut_line, .. } => Some(cut_line.clone()),
-                _ => None,
-            })
-            .unwrap_or_else(|| self.project.results.cut_line.clone())
-        };
+        let active_cut_def = self.active_cut_line_def.clone().unwrap_or_else(|| self.project.results.cut_line.clone());
 
         let mut overlay_series: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
         if self.cutline_overlay_multi && multi_cases && self.plot_eval_error.is_none() {

@@ -412,6 +412,7 @@ pub struct WorkbenchApp {
     pub scene_cache: SceneCache,
     pub probes: Vec<ProbeEval>,
     pub cut_line: CutLineResult,
+    pub active_cut_line_def: Option<crate::model::CutLineDef>,
     pub sweep_plot: Vec<(f64, f64)>,
     pub dataset_eval_cache: Option<(u64, String, Result<Arc<ResolvedDataset>, String>)>,
     pub derived_eval_cache: Option<(u64, u64, Vec<DerivedSweepRow>)>,
@@ -545,6 +546,7 @@ impl WorkbenchApp {
             scene_cache: SceneCache::default(),
             probes: Vec::new(),
             cut_line: CutLineResult::default(),
+            active_cut_line_def: None,
             sweep_plot: Vec::new(),
             dataset_eval_cache: None,
             derived_eval_cache: None,
@@ -1075,6 +1077,7 @@ impl WorkbenchApp {
             let cut = compute_cut_line(&cut_def, &legacy_params, mesh, values);
             (probes, cut)
         };
+        let mut active_cut_def = self.project.results.cut_line.clone();
         let in_legacy_sampling = matches!(
             self.selection,
             Selection::Results(ResultView::CutLine | ResultView::Probes | ResultView::DerivedValues)
@@ -1097,7 +1100,29 @@ impl WorkbenchApp {
                     Ok(out) => {
                         self.plot_eval_error = None;
                         match out.dataset {
-                            ResolvedDataset::CutLine { cut: ds_cut, .. } => cut = ds_cut,
+                            ResolvedDataset::CutLine { cut: ds_cut, .. } => {
+                                cut = ds_cut;
+                                if let Some(ds_cut_def) = self
+                                    .project
+                                    .results
+                                    .plot_groups
+                                    .iter()
+                                    .find(|p| p.id == pg_id)
+                                    .and_then(|p| {
+                                        self.project
+                                            .results
+                                            .datasets
+                                            .iter()
+                                            .find(|ds| ds.id == p.dataset_id)
+                                    })
+                                    .and_then(|ds| match &ds.kind {
+                                        crate::model::DatasetKind::CutLine3D { cut_line, .. } => Some(cut_line.clone()),
+                                        _ => None,
+                                    })
+                                {
+                                    active_cut_def = ds_cut_def;
+                                }
+                            }
                             ResolvedDataset::Probes { evals, .. } => probes = evals,
                             _ => {}
                         }
@@ -1116,6 +1141,7 @@ impl WorkbenchApp {
         }
         self.probes = probes;
         self.cut_line = cut;
+        self.active_cut_line_def = Some(active_cut_def);
         self.sweep_plot.clear();
         if let Some(sol) = &self.solution {
             if sol.cases.len() > 1 {
