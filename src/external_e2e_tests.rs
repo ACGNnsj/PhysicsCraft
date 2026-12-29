@@ -222,6 +222,44 @@ fn e2e_gmsh_parametric_meshing_step_cad_units_and_fem_solve() {
     );
 }
 
+fn run_calculix_e2e(
+    ccx_bin: &str,
+    case_dir: &std::path::Path,
+    project: &Project,
+    params: &std::collections::HashMap<String, f64>,
+    mesh: &Arc<MeshData>,
+    features: Arc<Vec<crate::geometry::ResolvedFeature>>,
+    label: &str,
+) -> Vec<Arc<CaseSolution>> {
+    write_calculix_case(project, params, mesh, case_dir, &CalculixOptions::default())
+        .unwrap_or_else(|e| panic!("write_calculix_case {label} failed: {e}"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_calculix_solver(
+        ccx_bin,
+        case_dir,
+        mesh.clone(),
+        features,
+        project.physics.kind,
+        project.study.kind,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap_or_else(|e| panic!("spawn_calculix_solver {label} failed: {e}"));
+    let cases = collect_cases(rx)
+        .unwrap_or_else(|e| panic!("real CalculiX {label} solve failed: {e}"));
+    assert!(!cases.is_empty(), "CalculiX {label} returned no cases");
+    cases
+}
+
+fn steel_solid_box(w: &str, d: &str, h: &str, order: ElementOrder, e_val: f64, nu: f64) -> Project {
+    let mut p = box_project(w, d, h, PhysicsKind::SolidMechanics, MeshPreset::Coarser);
+    p.mesh.element_order = order;
+    p.materials[0].youngs_modulus = format!("{e_val}");
+    p.materials[0].poisson_ratio = format!("{nu}");
+    p.materials[0].rho = "7850".into();
+    p
+}
+
 #[test]
 fn e2e_calculix_uniaxial_tension_and_eigenfrequency_analytical() {
     let Ok(ccx_bin) = find_calculix_solver("") else {
@@ -232,42 +270,21 @@ fn e2e_calculix_uniaxial_tension_and_eigenfrequency_analytical() {
 
     // 1. Uniaxial tension bar (free Poisson contraction via symmetry rollers)
     let (l, e_val, nu, sigma) = (0.10f64, 200e9f64, 0.30f64, 100e6f64);
-    let mut p = box_project("0.10", "0.02", "0.02", PhysicsKind::SolidMechanics, MeshPreset::Coarser);
-    p.mesh.element_order = ElementOrder::LinearP1;
-    p.materials[0].youngs_modulus = format!("{e_val}");
-    p.materials[0].poisson_ratio = format!("{nu}");
-    p.materials[0].rho = "7850".into();
+    let mut p = steel_solid_box("0.10", "0.02", "0.02", ElementOrder::LinearP1, e_val, nu);
     let params = evaluate_project_parameters(&p).0;
     let features = Arc::new(resolve_features(&p, &params).unwrap());
     let mesh = generate_mesh(&p, &params).unwrap();
-    let bx0 = bnd_by_tag(&mesh, "-X");
-    let bx1 = bnd_by_tag(&mesh, "+X");
-    let by0 = bnd_by_tag(&mesh, "-Y");
-    let bz0 = bnd_by_tag(&mesh, "-Z");
     p.physics.solid.boundaries = vec![
-        SolidBc { id: 1, boundary: bx0, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
-        SolidBc { id: 2, boundary: by0, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
-        SolidBc { id: 3, boundary: bz0, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
-        SolidBc { id: 4, boundary: bx1, kind: SolidBcKind::BoundaryLoad, values: [format!("{sigma}"), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+        SolidBc { id: 2, boundary: bnd_by_tag(&mesh, "-Y"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
+        SolidBc { id: 3, boundary: bnd_by_tag(&mesh, "-Z"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+        SolidBc { id: 4, boundary: bnd_by_tag(&mesh, "+X"), kind: SolidBcKind::BoundaryLoad, values: [format!("{sigma}"), "0".into(), "0".into()], mask: [true, true, true], selection: None },
     ];
 
-    let static_dir = tmp.0.join("static");
-    write_calculix_case(&p, &params, &mesh, &static_dir, &CalculixOptions::default()).expect("write_calculix_case failed");
-    let (tx, rx) = std::sync::mpsc::channel();
-    spawn_calculix_solver(
-        &ccx_bin,
-        &static_dir,
-        mesh.clone(),
-        features.clone(),
-        p.physics.kind,
-        p.study.kind,
-        tx,
-        Arc::new(AtomicBool::new(false)),
-    )
-    .expect("spawn_calculix_solver failed");
-    let cases = collect_cases(rx).expect("real CalculiX static solve failed");
+    let cases = run_calculix_e2e(&ccx_bin, &tmp.0.join("static"), &p, &params, &mesh, features, "static");
     assert_eq!(cases.len(), 1);
     let disp = cases[0].result.displacement.as_ref().expect("ccx displacement missing");
+    assert_eq!(disp.len(), mesh.nodes.len());
     let (mut ux_sum, mut cnt) = (0.0, 0usize);
     for (i, pt) in mesh.nodes.iter().enumerate() {
         if (pt[0] - 0.5 * l).abs() < 1e-6 {
@@ -275,13 +292,15 @@ fn e2e_calculix_uniaxial_tension_and_eigenfrequency_analytical() {
             cnt += 1;
         }
     }
-    let ux_ccx = ux_sum / cnt.max(1) as f64;
+    assert!(cnt > 0, "uniaxial +X sample set must be non-empty");
+    let ux_ccx = ux_sum / cnt as f64;
     let ux_exact = sigma * l / e_val;
     assert!(
         ((ux_ccx - ux_exact) / ux_exact).abs() < 0.02,
         "CalculiX uniaxial u_x={ux_ccx:.6e} vs exact={ux_exact:.6e}"
     );
     let vm = cases[0].result.von_mises.as_ref().expect("ccx von Mises missing");
+    assert_eq!(vm.len(), mesh.nodes.len());
     let vm_avg = vm.iter().sum::<f64>() / vm.len() as f64;
     assert!(
         ((vm_avg - sigma) / sigma).abs() < 0.02,
@@ -289,13 +308,9 @@ fn e2e_calculix_uniaxial_tension_and_eigenfrequency_analytical() {
     );
 
     // 2. Eigenfrequency modal run with real ccx
-    let mut p_eig = box_project("0.50", "0.05", "0.05", PhysicsKind::SolidMechanics, MeshPreset::Coarser);
+    let mut p_eig = steel_solid_box("0.50", "0.05", "0.05", ElementOrder::QuadraticP2, e_val, nu);
     p_eig.study.kind = StudyKind::Eigenfrequency;
     p_eig.study.eigen_modes = 2;
-    p_eig.mesh.element_order = ElementOrder::QuadraticP2;
-    p_eig.materials[0].youngs_modulus = "200e9".into();
-    p_eig.materials[0].poisson_ratio = "0.3".into();
-    p_eig.materials[0].rho = "7850".into();
     let params_e = evaluate_project_parameters(&p_eig).0;
     let features_e = Arc::new(resolve_features(&p_eig, &params_e).unwrap());
     let mesh_e = generate_mesh(&p_eig, &params_e).unwrap();
@@ -307,22 +322,7 @@ fn e2e_calculix_uniaxial_tension_and_eigenfrequency_analytical() {
         mask: [true, true, true],
         selection: None,
     }];
-    let eig_dir = tmp.0.join("eigen");
-    write_calculix_case(&p_eig, &params_e, &mesh_e, &eig_dir, &CalculixOptions::default()).expect("write_calculix_case eigen failed");
-    let (tx2, rx2) = std::sync::mpsc::channel();
-    spawn_calculix_solver(
-        &ccx_bin,
-        &eig_dir,
-        mesh_e.clone(),
-        features_e,
-        p_eig.physics.kind,
-        p_eig.study.kind,
-        tx2,
-        Arc::new(AtomicBool::new(false)),
-    )
-    .expect("spawn_calculix_solver eigen failed");
-    let eig_cases = collect_cases(rx2).expect("real CalculiX eigenfrequency solve failed");
-    assert!(!eig_cases.is_empty(), "ccx eigenfrequency should return modes");
+    let eig_cases = run_calculix_e2e(&ccx_bin, &tmp.0.join("eigen"), &p_eig, &params_e, &mesh_e, features_e, "eigenfrequency");
     let f1 = eig_cases[0].result.eigenfrequency_hz.expect("eigenfrequency_hz missing");
     // Euler-Bernoulli 1st cantilever bending mode for 0.5 x 0.05 x 0.05 steel beam: ~163 Hz
     let i_y = 0.05f64 * 0.05f64.powi(3) / 12.0;
