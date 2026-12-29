@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 pub const PROJECT_FORMAT: &str = "multifield-workbench-project";
 pub const PROJECT_VERSION: u32 = 1;
+pub const PROJECT_SCHEMA_VERSION: u32 = 2;
 /// Vacuum permittivity [F/m].
 pub const EPS0: f64 = 8.854_187_812_8e-12;
 
@@ -881,13 +882,15 @@ pub struct BoxSelectionDef {
     pub t_inf: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HeatPhysics {
     pub domain_sources: Vec<DomainCondition>,
     pub boundaries: Vec<HeatBc>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ElectroPhysics {
     pub domain_sources: Vec<DomainCondition>,
     pub boundaries: Vec<ElectroBc>,
@@ -922,6 +925,7 @@ pub struct CurrentBc {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CurrentPhysics {
     pub domain_sources: Vec<DomainCondition>,
     pub boundaries: Vec<CurrentBc>,
@@ -970,6 +974,7 @@ fn default_ref_temperature() -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SolidPhysics {
     pub domain_sources: Vec<DomainCondition>,
     pub boundaries: Vec<SolidBc>,
@@ -1027,6 +1032,7 @@ pub struct FluidBc {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FluidPhysics {
     /// Active fluid domain indices (empty = all domains are fluid; non-empty separates fluid/solid in CHT).
     #[serde(default)]
@@ -1036,6 +1042,7 @@ pub struct FluidPhysics {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PhysicsConfig {
     pub kind: PhysicsKind,
     pub heat: HeatPhysics,
@@ -1046,6 +1053,19 @@ pub struct PhysicsConfig {
     pub solid: SolidPhysics,
     #[serde(default)]
     pub fluid: FluidPhysics,
+}
+
+impl Default for PhysicsConfig {
+    fn default() -> Self {
+        Self {
+            kind: PhysicsKind::HeatTransfer,
+            heat: HeatPhysics::default(),
+            electro: ElectroPhysics::default(),
+            current: CurrentPhysics::default(),
+            solid: SolidPhysics::default(),
+            fluid: FluidPhysics::default(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1125,6 +1145,7 @@ impl ElementOrder {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MeshSettings {
     pub preset: MeshPreset,
     #[serde(default = "default_true")]
@@ -1149,6 +1170,22 @@ pub struct MeshSettings {
     /// Fraction of highest-error tetrahedra to mark for refinement in each AMR pass (0.05..=0.6).
     #[serde(default = "default_amr_refine_fraction")]
     pub amr_refine_fraction: f64,
+}
+
+impl Default for MeshSettings {
+    fn default() -> Self {
+        Self {
+            preset: MeshPreset::Normal,
+            show_wireframe: true,
+            element_order: ElementOrder::LinearP1,
+            domain_size_factors: Vec::new(),
+            imported_mesh_path: String::new(),
+            feature_angle_deg: default_feature_angle_deg(),
+            amr_enabled: false,
+            amr_max_passes: default_amr_max_passes(),
+            amr_refine_fraction: default_amr_refine_fraction(),
+        }
+    }
 }
 
 fn default_amr_max_passes() -> u32 {
@@ -1304,6 +1341,7 @@ fn default_damping_beta() -> String {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StudyConfig {
     pub kind: StudyKind,
     pub sweep_parameter: String,
@@ -1367,6 +1405,38 @@ pub struct StudyConfig {
     /// Maximum OC iterations for SIMP topology optimization.
     #[serde(default = "default_topo_max_iter")]
     pub topo_max_iter: u32,
+}
+
+impl Default for StudyConfig {
+    fn default() -> Self {
+        Self {
+            kind: StudyKind::Stationary,
+            sweep_parameter: "h_conv".into(),
+            sweep_values: "10, 25, 50, 100".into(),
+            tolerance: "1e-8".into(),
+            max_iterations: 4000,
+            time_step: default_time_step(),
+            time_steps: default_time_steps(),
+            initial_temp: default_initial_temp(),
+            eigen_modes: default_eigen_modes(),
+            eigen_shift_hz: default_eigen_shift_hz(),
+            freq_start_hz: default_freq_start_hz(),
+            freq_end_hz: default_freq_end_hz(),
+            freq_steps: default_freq_steps(),
+            freq_log_scale: false,
+            damping_alpha: default_damping_alpha(),
+            damping_beta: default_damping_beta(),
+            time_stepper: TimeStepperKind::Bdf1,
+            adaptive_time_step: false,
+            time_tol: default_time_tol(),
+            buckling_modes: default_buckling_modes(),
+            linear_solver: LinearSolverKind::IterativeCg,
+            topo_vol_frac: default_topo_vol_frac(),
+            topo_penalty: default_topo_penalty(),
+            topo_filter_radius: String::new(),
+            topo_max_iter: default_topo_max_iter(),
+        }
+    }
 }
 
 

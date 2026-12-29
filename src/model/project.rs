@@ -3,9 +3,19 @@
 use super::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExternalConfig {
     pub command: String,
     pub job_path: String,
+}
+
+impl Default for ExternalConfig {
+    fn default() -> Self {
+        Self {
+            command: String::new(),
+            job_path: "physiccraft_job/job.json".into(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -142,11 +152,22 @@ impl VariableDef {
 }
 
 /// User-defined functions (COMSOL 全局定义 › 函数).
+fn default_project_version() -> u32 {
+    PROJECT_VERSION
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub format: String,
+    #[serde(default = "default_project_version")]
     pub version: u32,
+    /// Schema revision for forward/backward-compatible project JSON migrations.
+    /// Legacy files without this field deserialize as `0` and are upgraded in `Project::from_json`.
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub parameters: Vec<Parameter>,
     #[serde(default)]
     pub functions: Vec<FunctionDef>,
@@ -156,6 +177,7 @@ pub struct Project {
     pub coord_systems: Vec<CoordSystem>,
     #[serde(default)]
     pub box_selections: Vec<BoxSelectionDef>,
+    #[serde(default)]
     pub geometry: Vec<GeometryFeature>,
     #[serde(default = "default_finalization_legacy")]
     pub geometry_finalization: GeometryFinalization,
@@ -165,11 +187,17 @@ pub struct Project {
     /// JSON files so legacy files keep disconnected domains until the user opts into continuity.
     #[serde(default)]
     pub identity_pairs_initialized: bool,
+    #[serde(default)]
     pub materials: Vec<MaterialDef>,
+    #[serde(default)]
     pub physics: PhysicsConfig,
+    #[serde(default)]
     pub mesh: MeshSettings,
+    #[serde(default)]
     pub study: StudyConfig,
+    #[serde(default)]
     pub results: ResultsConfig,
+    #[serde(default)]
     pub external: ExternalConfig,
 }
 
@@ -191,6 +219,12 @@ impl Project {
             return Err(format!(
                 "不是受支持的工程文件格式（format = {}）",
                 p.format
+            ));
+        }
+        if p.schema_version > PROJECT_SCHEMA_VERSION {
+            return Err(format!(
+                "工程文件 schema_version={} 高于当前软件支持的版本 ({PROJECT_SCHEMA_VERSION})，请升级 PhysicsCraft 后打开。",
+                p.schema_version
             ));
         }
         if p.materials.is_empty() {
@@ -247,6 +281,7 @@ impl Project {
             }
         }
         p.results.ensure_defaults();
+        p.schema_version = PROJECT_SCHEMA_VERSION;
         Ok(p)
     }
 
@@ -457,6 +492,7 @@ impl Project {
         let mut p = Self {
             format: PROJECT_FORMAT.into(),
             version: PROJECT_VERSION,
+            schema_version: PROJECT_SCHEMA_VERSION,
             name: "未命名模型".into(),
             parameters: Self::default_parameters(),
             functions: Self::default_functions(),
@@ -566,6 +602,7 @@ impl Project {
         let mut p = Self {
             format: PROJECT_FORMAT.into(),
             version: PROJECT_VERSION,
+            schema_version: PROJECT_SCHEMA_VERSION,
             name: "演示：带局部热源与对流散热的 3D 金属散热块".into(),
             parameters: vec![
                 Parameter { name: "L".into(), expression: "0.12".into(), description: "散热块长度 (X) [m]".into() },
@@ -1050,3 +1087,42 @@ impl Project {
     }
 }
 
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn from_json_loads_minimal_legacy_schema_and_migrates() {
+        let legacy = format!(
+            r#"{{
+                "format": "{PROJECT_FORMAT}",
+                "version": 1,
+                "name": "LegacyModel",
+                "materials": [{{
+                    "name": "Copper",
+                    "k": "400",
+                    "rho": "8960",
+                    "cp": "385",
+                    "eps_r": "1",
+                    "sigma": "5.96e7"
+                }}]
+            }}"#
+        );
+        let p = Project::from_json(&legacy).expect("minimal legacy JSON should load cleanly");
+        assert_eq!(p.schema_version, PROJECT_SCHEMA_VERSION);
+        assert_eq!(p.name, "LegacyModel");
+        assert_eq!(p.mesh.preset, MeshPreset::Normal);
+        assert_eq!(p.study.kind, StudyKind::Stationary);
+        assert_eq!(p.physics.kind, PhysicsKind::HeatTransfer);
+        assert!(!p.results.datasets.is_empty(), "results defaults should be populated");
+    }
+
+    #[test]
+    fn from_json_rejects_unsupported_future_schema_version() {
+        let mut p = Project::blank();
+        p.schema_version = PROJECT_SCHEMA_VERSION + 10;
+        let json = p.to_json().unwrap();
+        let err = Project::from_json(&json).expect_err("future schema_version must be rejected");
+        assert!(err.contains("schema_version"), "unexpected error: {err}");
+    }
+}
