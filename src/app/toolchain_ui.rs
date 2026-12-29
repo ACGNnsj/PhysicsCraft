@@ -23,6 +23,15 @@ impl WorkbenchApp {
         }
     }
 
+    fn current_toolchain_key(&self) -> [String; 4] {
+        [
+            self.gmsh_bin.clone(),
+            self.elmer_bin.clone(),
+            self.calculix_bin.clone(),
+            self.openfoam_bin.clone(),
+        ]
+    }
+
     /// Launch a background scan of all 4 external toolchains and invalidate per-dialog caches.
     pub(super) fn start_toolchain_probe(&mut self, ctx: &egui::Context) {
         self.gmsh_bin_cache = None;
@@ -30,10 +39,9 @@ impl WorkbenchApp {
         self.openfoam_solver_cache = None;
         self.toolchain_override_dirty = [false; 4];
 
-        let gmsh_ov = self.gmsh_bin.clone();
-        let elmer_ov = self.elmer_bin.clone();
-        let ccx_ov = self.calculix_bin.clone();
-        let of_ov = self.openfoam_bin.clone();
+        let key = self.current_toolchain_key();
+        let [gmsh_ov, elmer_ov, ccx_ov, of_ov] = key.clone();
+        self.toolchain_probe_key = Some(key);
         let (tx, rx) = channel();
         let ctx_bg = ctx.clone();
 
@@ -165,6 +173,7 @@ impl WorkbenchApp {
         let mut browse_override: Option<ToolchainKind> = None;
         let mut browse_archive: Option<usize> = None;
         let mut cancel_deploy = false;
+        let mut any_override_focused = false;
 
         let ready_count = self
             .toolchain_reports
@@ -271,6 +280,9 @@ impl WorkbenchApp {
                                 sha_buf,
                                 busy,
                             );
+                            if card_out.override_has_focus {
+                                any_override_focused = true;
+                            }
                             if override_buf != override_orig {
                                 self.set_tool_override(kind, override_buf);
                                 self.toolchain_override_dirty[idx] = true;
@@ -366,7 +378,9 @@ impl WorkbenchApp {
                 }
             }
         }
-        if need_refresh && !self.toolchain_probing {
+        let key_stale = !any_override_focused
+            && self.toolchain_probe_key.as_ref() != Some(&self.current_toolchain_key());
+        if (need_refresh || key_stale) && !self.toolchain_probing {
             self.start_toolchain_probe(ctx);
         }
         self.show_toolchain = open;
@@ -385,6 +399,7 @@ enum CardAction {
 
 struct CardOutcome {
     action: CardAction,
+    override_has_focus: bool,
     override_lost_focus: bool,
 }
 
@@ -398,6 +413,7 @@ fn render_tool_card(
     busy: bool,
 ) -> CardOutcome {
     let mut action = CardAction::None;
+    let mut override_has_focus = false;
     let mut override_lost_focus = false;
     let kind = report.kind;
     let spec = kind.default_portable_spec();
@@ -484,6 +500,7 @@ fn render_tool_card(
                         .desired_width(360.0)
                         .hint_text(hint),
                 );
+                override_has_focus = resp.has_focus();
                 if resp.lost_focus() {
                     override_lost_focus = true;
                     if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -554,6 +571,7 @@ fn render_tool_card(
 
     CardOutcome {
         action,
+        override_has_focus,
         override_lost_focus,
     }
 }

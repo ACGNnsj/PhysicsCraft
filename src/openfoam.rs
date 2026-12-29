@@ -121,9 +121,10 @@ pub fn find_openfoam_solver(solver_name: &str, override_path: &str) -> Result<St
             return Ok(absolutize_exe(p));
         }
         if p.is_dir() {
-            let candidate = p.join(&exe_name);
-            if candidate.is_file() {
-                return Ok(absolutize_exe(&candidate));
+            for candidate in [p.join(&exe_name), p.join("bin").join(&exe_name)] {
+                if candidate.is_file() {
+                    return Ok(absolutize_exe(&candidate));
+                }
             }
             return Err(format!(
                 "指定目录中未找到 OpenFOAM 求解器 {exe_name}: {trimmed}"

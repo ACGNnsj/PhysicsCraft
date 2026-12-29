@@ -462,6 +462,7 @@ pub struct WorkbenchApp {
     pub toolchain_probing: bool,
     pub toolchain_probe_rx: Option<std::sync::mpsc::Receiver<Vec<crate::toolchain::ToolProbeReport>>>,
     pub toolchain_override_dirty: [bool; 4],
+    pub toolchain_probe_key: Option<[String; 4]>,
     pub toolchain_urls: [String; 4],
     pub toolchain_sha256s: [String; 4],
     pub toolchain_deploying: Option<crate::toolchain::ToolchainKind>,
@@ -652,6 +653,7 @@ impl WorkbenchApp {
             toolchain_probing: false,
             toolchain_probe_rx: None,
             toolchain_override_dirty: [false; 4],
+            toolchain_probe_key: None,
             toolchain_urls: crate::toolchain::ToolchainKind::ALL
                 .map(|k| k.default_portable_spec().default_url.to_owned()),
             toolchain_sha256s: std::array::from_fn(|_| String::new()),

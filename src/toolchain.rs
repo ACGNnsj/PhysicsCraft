@@ -469,6 +469,19 @@ pub fn find_openfoam_in_common_dirs(exe_name: &str) -> Option<String> {
 }
 
 fn resolve_tool_path(kind: ToolchainKind, override_path: &str) -> Result<(String, PathSource), String> {
+    if kind == ToolchainKind::OpenFoam {
+        let has_override = !override_path.trim().is_empty();
+        let found = crate::openfoam::find_openfoam_solver("simpleFoam", override_path)?;
+        let source = if has_override {
+            PathSource::Override
+        } else if is_on_path(&found) {
+            PathSource::SystemPath
+        } else {
+            PathSource::CommonDir
+        };
+        return Ok((found, source));
+    }
+
     if !override_path.trim().is_empty() {
         let resolved = resolve_override_path(kind, override_path)?;
         return Ok((resolved, PathSource::Override));
@@ -510,35 +523,73 @@ fn is_on_path(exe_path: &str) -> bool {
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+/// Spawn a child process while concurrently draining stdout/stderr on reader
+/// threads so large outputs (>64 KiB) never deadlock the pipe buffer.
+fn run_managed_command(
+    mut cmd: Command,
+    cancel: Option<&Arc<AtomicBool>>,
+    timeout: Option<Duration>,
+    desc: &str,
+) -> Result<Output, String> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("启动进程失败: {e}"))?;
-    let deadline = Instant::now() + timeout;
-    loop {
+        .map_err(|e| format!("{desc} 启动失败: {e}"))?;
+
+    let stdout_handle = child.stdout.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = r.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = timeout.map(|d| Instant::now() + d);
+    let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("用户已取消部署任务。".to_owned());
+        }
         match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| format!("读取进程输出失败: {e}"));
-            }
+            Ok(Some(st)) => break st,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|dl| Instant::now() >= dl) {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(format!("探测超时（超过 {} 秒无响应）", timeout.as_secs()));
+                    let secs = timeout.map(|d| d.as_secs()).unwrap_or(0);
+                    return Err(format!("{desc} 超时（超过 {secs} 秒无响应）"));
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
                 let _ = child.kill();
-                return Err(format!("等待进程失败: {e}"));
+                let _ = child.wait();
+                return Err(format!("{desc} 等待进程失败: {e}"));
             }
         }
-    }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(Output { status, stdout, stderr })
+}
+
+fn run_command_with_timeout(cmd: Command, timeout: Duration) -> Result<Output, String> {
+    run_managed_command(cmd, None, Some(timeout), "探测")
 }
 
 fn run_version_probe(kind: ToolchainKind, exe: &str) -> Result<String, String> {
@@ -596,22 +647,33 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn looks_like_error_line(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    low.contains("error")
+        || low.contains("fatal")
+        || low.contains("cannot open")
+        || low.contains("not found")
+        || low.contains("no such file")
+        || low.contains("failed")
+}
+
 fn extract_recognized_version_line(kind: ToolchainKind, text: &str) -> Option<String> {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !looks_like_error_line(l))
         .collect();
+    let has_digit = |l: &&str| l.bytes().any(|b| b.is_ascii_digit());
     let matched = match kind {
         ToolchainKind::CalculiX => lines
             .iter()
-            .find(|l| l.contains("Version") || l.contains("version") || l.contains("CalculiX")),
+            .find(|l| has_digit(l) && (l.contains("Version") || l.contains("CalculiX"))),
         ToolchainKind::Elmer => lines
             .iter()
-            .find(|l| l.contains("Elmer") || l.contains("Version") || l.contains("Rev")),
+            .find(|l| has_digit(l) && (l.contains("Elmer") || l.contains("Version") || l.contains("Rev"))),
         ToolchainKind::OpenFoam => lines
             .iter()
-            .find(|l| l.contains("OpenFOAM") || l.contains("Using:") || l.contains("Build")),
+            .find(|l| has_digit(l) && (l.contains("OpenFOAM") || l.contains("Using:") || l.contains("Build"))),
         ToolchainKind::Gmsh => lines
             .iter()
             .find(|l| l.chars().next().is_some_and(|c| c.is_ascii_digit()) && l.contains('.')),
@@ -903,35 +965,11 @@ fn check_cancel(cancel: &Arc<AtomicBool>) -> Result<(), String> {
 }
 
 fn run_cancellable_command(
-    mut cmd: Command,
+    cmd: Command,
     cancel: &Arc<AtomicBool>,
     desc: &str,
 ) -> Result<Output, String> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{desc} 启动失败: {e}"))?;
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("用户已取消部署任务。".to_owned());
-        }
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|e| format!("{desc} 读取输出失败: {e}"));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
-            Err(e) => {
-                let _ = child.kill();
-                return Err(format!("{desc} 等待进程失败: {e}"));
-            }
-        }
-    }
+    run_managed_command(cmd, Some(cancel), None, desc)
 }
 
 /// Cross-process exclusive lock file guard for managed tool directory swaps.
@@ -975,17 +1013,48 @@ fn acquire_deploy_lock(root: &Path, kind: ToolchainKind) -> Result<DeployLockGua
     Err(format!("无法获取 {} 部署锁文件，请稍后重试。", kind.label()))
 }
 
-fn is_remote_url(source: &str) -> bool {
-    source.starts_with("https://") || source.starts_with("http://")
+/// Detect ZIP archives by file magic bytes (`PK\x03\x04` / `PK\x05\x06` / `PK\x07\x08`)
+/// so URLs with query parameters or extensionless paths route reliably.
+fn is_zip_archive(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    matches!(
+        magic,
+        [0x50, 0x4B, 0x03, 0x04] | [0x50, 0x4B, 0x05, 0x06] | [0x50, 0x4B, 0x07, 0x08]
+    )
 }
 
-fn is_zip_archive(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+/// Walk an extracted staging tree and verify that every symlink resolves inside `root`.
+fn validate_extracted_tree_containment(root: &Path) -> Result<(), String> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("检查解压目录失败 ({}): {e}", dir.display()))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let meta = fs::symlink_metadata(&p)
+                .map_err(|e| format!("读取解压条目元数据失败 ({}): {e}", p.display()))?;
+            if meta.file_type().is_symlink() {
+                if !is_contained_in(root, &p) {
+                    return Err(format!(
+                        "安全校验失败：解压结果包含越界或悬空符号链接 `{}`",
+                        p.display()
+                    ));
+                }
+            } else if meta.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn list_and_validate_archive(archive_path: &Path, cancel: &Arc<AtomicBool>) -> Result<(), String> {
-    // On Linux, GNU tar cannot read `.zip`; use `unzip -Z1` for `.zip` on Linux.
     if cfg!(target_os = "linux") && is_zip_archive(archive_path) {
         let mut cmd = Command::new("unzip");
         cmd.arg("-Z1").arg(archive_path);
@@ -1020,13 +1089,15 @@ fn list_and_validate_archive(archive_path: &Path, cancel: &Arc<AtomicBool>) -> R
     let mut verbose_cmd = Command::new("tar");
     verbose_cmd.arg("-tvf").arg(archive_path);
     let verbose_out = run_cancellable_command(verbose_cmd, cancel, "检查归档链接安全性")?;
-    if verbose_out.status.success() {
-        let vlines: Vec<String> = String::from_utf8_lossy(&verbose_out.stdout)
-            .lines()
-            .map(String::from)
-            .collect();
-        validate_tar_verbose_lines(&vlines)?;
+    if !verbose_out.status.success() {
+        let stderr = String::from_utf8_lossy(&verbose_out.stderr).trim().to_owned();
+        return Err(format!("安全校验失败：无法检查归档成员类型与链接目标: {stderr}"));
     }
+    let vlines: Vec<String> = String::from_utf8_lossy(&verbose_out.stdout)
+        .lines()
+        .map(String::from)
+        .collect();
+    validate_tar_verbose_lines(&vlines)?;
     Ok(())
 }
 
@@ -1059,6 +1130,67 @@ fn extract_archive(
     Ok(())
 }
 
+fn acquire_archive_source(
+    kind: ToolchainKind,
+    source: &str,
+    root: &Path,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut impl FnMut(String),
+) -> Result<(PathBuf, bool), String> {
+    if source.starts_with("http://") {
+        return Err(
+            "安全策略拒绝明文 HTTP 下载：请使用 HTTPS 地址，或手动下载后选择本地归档并配合 SHA-256 校验。"
+                .to_owned(),
+        );
+    }
+    if source.starts_with("https://") {
+        check_cancel(cancel)?;
+        let clean_path = source.split(['?', '#']).next().unwrap_or(source);
+        let fname = clean_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(kind.default_portable_spec().archive_name);
+        let dl_path = root.join(format!(".download_{}_{}_{fname}", kind.id(), std::process::id()));
+        on_progress(format!("正在通过 HTTPS 下载 {} 便携包…", kind.label()));
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "--fail",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "300",
+            "-o",
+        ])
+        .arg(&dl_path)
+        .arg(source);
+        let status = match run_cancellable_command(cmd, cancel, "下载便携包") {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = fs::remove_file(&dl_path);
+                return Err(e);
+            }
+        };
+        if !status.status.success() {
+            let _ = fs::remove_file(&dl_path);
+            let err_txt = String::from_utf8_lossy(&status.stderr).trim().to_owned();
+            return Err(format!("下载失败: {err_txt}"));
+        }
+        return Ok((dl_path, true));
+    }
+    let local_str = source.strip_prefix("file://").unwrap_or(source);
+    let p = PathBuf::from(local_str);
+    if !p.is_file() {
+        return Err(format!("本地压缩包不存在: {}", p.display()));
+    }
+    Ok((p, false))
+}
+
 /// Download (if URL) or read local archive, verify optional SHA-256, validate
 /// archive members against Zip-Slip & symlink escape, extract to staging, and
 /// atomically install into [`managed_tool_dir`] while holding a cross-process lock.
@@ -1089,48 +1221,8 @@ pub fn deploy_portable_archive(
     let _lock = acquire_deploy_lock(&root, kind)?;
     recover_interrupted_backup(&root, kind);
 
-    let (archive_path, cleanup_archive) = if is_remote_url(source) {
-        check_cancel(cancel)?;
-        let fname = source
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty() && !s.contains('?'))
-            .unwrap_or(kind.default_portable_spec().archive_name);
-        let dl_path = root.join(format!(".download_{}_{}_{fname}", kind.id(), std::process::id()));
-        on_progress(format!("正在下载 {} 便携包…", kind.label()));
-        let mut cmd = Command::new("curl");
-        cmd.args([
-            "--fail",
-            "--location",
-            "--silent",
-            "--show-error",
-            "--max-time",
-            "300",
-            "-o",
-        ])
-        .arg(&dl_path)
-        .arg(source);
-        let status = match run_cancellable_command(cmd, cancel, "下载便携包") {
-            Ok(out) => out,
-            Err(e) => {
-                let _ = fs::remove_file(&dl_path);
-                return Err(e);
-            }
-        };
-        if !status.status.success() {
-            let _ = fs::remove_file(&dl_path);
-            let err_txt = String::from_utf8_lossy(&status.stderr).trim().to_owned();
-            return Err(format!("下载失败: {err_txt}"));
-        }
-        (dl_path, true)
-    } else {
-        let local_str = source.strip_prefix("file://").unwrap_or(source);
-        let p = PathBuf::from(local_str);
-        if !p.is_file() {
-            return Err(format!("本地压缩包不存在: {}", p.display()));
-        }
-        (p, false)
-    };
+    let (archive_path, cleanup_archive) =
+        acquire_archive_source(kind, source, &root, cancel, &mut on_progress)?;
 
     let result = (|| -> Result<DeployOutcome, String> {
         check_cancel(cancel)?;
@@ -1163,6 +1255,10 @@ pub fn deploy_portable_archive(
 
         on_progress(format!("正在解压到 {}…", staging_dir.display()));
         if let Err(e) = extract_archive(&archive_path, &staging_dir, cancel) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(e);
+        }
+        if let Err(e) = validate_extracted_tree_containment(&staging_dir) {
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(e);
         }
@@ -1268,11 +1364,9 @@ mod tests {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn test_scratch_dir(tag: &str) -> PathBuf {
-        let base = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join(format!("physiccraft_tc_{tag}_{}", std::process::id()))
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("physiccraft_tc_{tag}_{}", std::process::id()))
     }
 
     #[test]
@@ -1337,9 +1431,34 @@ mod tests {
             )
             .is_none()
         );
+        assert!(
+            extract_recognized_version_line(
+                ToolchainKind::Elmer,
+                "ElmerSolver: error while loading shared libraries: libelmersolver.so: cannot open"
+            )
+            .is_none()
+        );
+        assert!(
+            extract_recognized_version_line(
+                ToolchainKind::OpenFoam,
+                "FOAM FATAL ERROR: OpenFOAM environment not initialized"
+            )
+            .is_none()
+        );
+        assert!(
+            extract_recognized_version_line(
+                ToolchainKind::CalculiX,
+                "ccx: version check failed"
+            )
+            .is_none()
+        );
         assert_eq!(
             extract_recognized_version_line(ToolchainKind::Gmsh, "4.13.1\n"),
             Some("4.13.1".to_owned())
+        );
+        assert_eq!(
+            extract_recognized_version_line(ToolchainKind::CalculiX, "Version 2.22\n"),
+            Some("Version 2.22".to_owned())
         );
     }
 
