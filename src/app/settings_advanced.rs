@@ -893,6 +893,7 @@ impl WorkbenchApp {
                     self.gmsh_running = true;
                     self.gmsh_launch_rev = self.project_rev;
                     self.gmsh_launched_parametric = !self.gmsh_use_cad;
+                    self.gmsh_launch_mesh_sig = self.current_mesh_sig();
                     self.gmsh_log = vec!["正在后台运行 Gmsh 网格划分...".to_owned()];
                     std::thread::spawn(move || {
                         let res = crate::gmsh::run_gmsh_mesher_cancellable(

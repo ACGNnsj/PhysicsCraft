@@ -406,6 +406,7 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
                 .unwrap_or(0);
             dom.material = if mat_idx < project.materials.len() { mat_idx } else { 0 };
         }
+        populate_imported_identity_pairs(&mut mesh, project, params);
         return Ok(Arc::new(mesh));
     }
     let start = Instant::now();
@@ -1559,6 +1560,32 @@ pub(crate) fn boundary_face_outward_normals(
 /// Uses true outward normals (derived from parent tetrahedra), a 3D uniform spatial grid, and exact
 /// 2D triangle-triangle overlap clipping so narrow partial-face strips are caught while edge-only
 /// touches and positive clearances (> `tol`) are excluded.
+/// Reconstruct FormAssembly identity-pair coupling metadata on an imported or Gmsh-generated mesh.
+pub fn populate_imported_identity_pairs(
+    mesh: &mut MeshData,
+    project: &Project,
+    params: &HashMap<String, f64>,
+) {
+    if project.geometry_finalization != GeometryFinalization::FormAssembly || mesh.domains.len() <= 1 {
+        return;
+    }
+    if let Ok(features) = resolve_features(project, params) {
+        if features.len() >= mesh.domains.len() {
+            let max_ext = mesh.bbox.extents().max_element();
+            let contact_tol = (max_ext * 1e-6).max(1e-9);
+            mesh.identity_pairs = detect_identity_pairs(
+                &mesh.nodes,
+                &mesh.tets,
+                &mesh.boundary_faces,
+                &features,
+                &project.identity_pairs,
+                project.identity_pairs_initialized,
+                contact_tol,
+            );
+        }
+    }
+}
+
 fn detect_identity_pairs(
     nodes: &[[f64; 3]],
     tets: &[[u32; 4]],

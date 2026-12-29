@@ -511,6 +511,7 @@ pub struct WorkbenchApp {
     pub gmsh_launched_parametric: bool,
     pub project_rev: u64,
     pub gmsh_bnds_need_review: bool,
+    pub gmsh_launch_mesh_sig: (crate::model::MeshPreset, u64, Vec<(usize, u64)>),
 }
 
 impl WorkbenchApp {
@@ -679,6 +680,7 @@ impl WorkbenchApp {
             gmsh_launched_parametric: false,
             project_rev: 1,
             gmsh_bnds_need_review: false,
+            gmsh_launch_mesh_sig: (crate::model::MeshPreset::Normal, 35.0_f64.to_bits(), Vec::new()),
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -1645,31 +1647,84 @@ impl WorkbenchApp {
         }
     }
 
+    pub(super) fn current_mesh_sig(&self) -> (crate::model::MeshPreset, u64, Vec<(usize, u64)>) {
+        let factors = self
+            .project
+            .mesh
+            .domain_size_factors
+            .iter()
+            .map(|&(d, f)| (d, f.to_bits()))
+            .collect();
+        (
+            self.project.mesh.preset,
+            self.project.mesh.feature_angle_deg.to_bits(),
+            factors,
+        )
+    }
+
     pub(super) fn out_of_range_boundary_ids(&self, max_bnd: u32) -> Vec<u32> {
+        use crate::model::PhysicsKind;
+        let kind = self.project.physics.kind;
+        let check_heat = matches!(
+            kind,
+            PhysicsKind::HeatTransfer
+                | PhysicsKind::JouleHeating
+                | PhysicsKind::ThermalStress
+                | PhysicsKind::ElectroThermalStress
+                | PhysicsKind::ConjugateHeatTransfer
+        );
+        let check_electro = kind == PhysicsKind::Electrostatics;
+        let check_current = matches!(
+            kind,
+            PhysicsKind::ElectricCurrents
+                | PhysicsKind::JouleHeating
+                | PhysicsKind::ElectroThermalStress
+        );
+        let check_solid = matches!(
+            kind,
+            PhysicsKind::SolidMechanics
+                | PhysicsKind::ThermalStress
+                | PhysicsKind::ElectroThermalStress
+        );
+        let check_fluid = matches!(
+            kind,
+            PhysicsKind::LaminarFlow | PhysicsKind::ConjugateHeatTransfer
+        );
+
         let mut bad = Vec::new();
-        for bc in &self.project.physics.heat.boundaries {
-            if bc.selection.is_none() && bc.boundary > max_bnd {
-                bad.push(bc.boundary);
+        if check_heat {
+            for bc in &self.project.physics.heat.boundaries {
+                if bc.boundary == 0 || bc.boundary > max_bnd {
+                    bad.push(bc.boundary);
+                }
             }
         }
-        for bc in &self.project.physics.electro.boundaries {
-            if bc.selection.is_none() && bc.boundary > max_bnd {
-                bad.push(bc.boundary);
+        if check_electro {
+            for bc in &self.project.physics.electro.boundaries {
+                if bc.boundary == 0 || bc.boundary > max_bnd {
+                    bad.push(bc.boundary);
+                }
             }
         }
-        for bc in &self.project.physics.current.boundaries {
-            if bc.selection.is_none() && bc.boundary > max_bnd {
-                bad.push(bc.boundary);
+        if check_current {
+            for bc in &self.project.physics.current.boundaries {
+                if bc.boundary == 0 || bc.boundary > max_bnd {
+                    bad.push(bc.boundary);
+                }
             }
         }
-        for bc in &self.project.physics.solid.boundaries {
-            if bc.selection.is_none() && bc.boundary > max_bnd {
-                bad.push(bc.boundary);
+        if check_solid {
+            for bc in &self.project.physics.solid.boundaries {
+                if bc.boundary == 0 || bc.boundary > max_bnd {
+                    bad.push(bc.boundary);
+                }
             }
         }
-        for bc in &self.project.physics.fluid.boundaries {
-            if bc.selection.is_none() && bc.boundary > max_bnd {
-                bad.push(bc.boundary);
+        if check_fluid {
+            for bc in &self.project.physics.fluid.boundaries {
+                if bc.boundary == 0 || bc.boundary > max_bnd {
+                    bad.push(bc.boundary);
+                }
             }
         }
         bad.sort_unstable();
@@ -2638,7 +2693,6 @@ impl WorkbenchApp {
     pub fn do_generate_mesh(&mut self) -> bool {
         self.cancel_gmsh_background();
         self.project_rev = self.project_rev.wrapping_add(1);
-        self.gmsh_bnds_need_review = false;
         let has_import = !self.project.mesh.imported_mesh_path.trim().is_empty();
         if !has_import {
             if let Some(err) = self.geometry_error.clone() {
@@ -2668,6 +2722,8 @@ impl WorkbenchApp {
                 self.live_convergence.clear();
                 self.project.mesh.show_wireframe = true;
                 self.selected_boundary = None;
+                let max_bnd = self.mesh.as_ref().map(|m| m.boundaries.len() as u32).unwrap_or(0);
+                self.gmsh_bnds_need_review = !self.out_of_range_boundary_ids(max_bnd).is_empty();
                 self.invalidate_results();
                 let pair_note = if self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly {
                     format!("，检测到 {pair_count} 个装配一致对")
@@ -2755,6 +2811,13 @@ impl WorkbenchApp {
     }
 
     pub fn start_external_solve(&mut self, ctx: &egui::Context) {
+        if self.gmsh_running {
+            self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
+            return;
+        }
+        if !self.check_gmsh_boundaries_before_solve() {
+            return;
+        }
         if self.solving {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
             return;
@@ -3195,9 +3258,12 @@ impl WorkbenchApp {
                 self.push_log(LogLevel::Info, "Gmsh 网格划分已取消");
                 return;
             }
-            if self.solving || self.project_rev != self.gmsh_launch_rev {
-                self.gmsh_log.push("当前工程已变更或正在求解，已丢弃过期的 Gmsh 网格结果。".to_owned());
-                self.push_log(LogLevel::Warn, "Gmsh 网格划分完成但工程状态已变更，已忽略过期结果");
+            if self.solving
+                || self.project_rev != self.gmsh_launch_rev
+                || self.current_mesh_sig() != self.gmsh_launch_mesh_sig
+            {
+                self.gmsh_log.push("当前工程或网格设置已变更，或正在求解，已丢弃过期的 Gmsh 网格结果。".to_owned());
+                self.push_log(LogLevel::Warn, "Gmsh 网格划分完成但工程/网格设置已变更，已忽略过期结果");
                 return;
             }
             match res {
@@ -3205,13 +3271,21 @@ impl WorkbenchApp {
                     let n_nodes = mesh.nodes.len();
                     let n_tets = mesh.tets.len();
                     let n_bnds = mesh.boundaries.len();
+                    if self.gmsh_launched_parametric {
+                        if self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly {
+                            self.project.sync_identity_pairs(mesh.identity_pairs.clone());
+                        }
+                        // Keep parametric geometry authoritative so subsequent geometry edits do not reload stale `.msh`
+                        self.project.mesh.imported_mesh_path.clear();
+                    } else {
+                        self.project.mesh.imported_mesh_path = msh_path.to_string_lossy().into_owned();
+                    }
                     self.mesh = Some(mesh);
                     self.mesh_stale = false;
                     self.amr_mesh_override = None;
                     self.solution = None;
                     self.live_convergence.clear();
                     self.selected_boundary = None;
-                    self.project.mesh.imported_mesh_path = msh_path.to_string_lossy().into_owned();
                     self.invalidate_results();
                     self.gmsh_log = logs;
                     self.gmsh_log.push(format!("已加载 Gmsh 网格: {n_nodes} 节点 / {n_tets} 四面体 / {n_bnds} 边界面组"));
@@ -3219,26 +3293,25 @@ impl WorkbenchApp {
                         LogLevel::Success,
                         format!("Gmsh 网格划分完成并加载: {n_nodes} 节点 / {n_tets} 四面体"),
                     );
-                    if self.gmsh_launched_parametric {
-                        let bad_bnds = self.out_of_range_boundary_ids(n_bnds as u32);
-                        if !bad_bnds.is_empty() {
-                            self.gmsh_bnds_need_review = true;
-                            let ids = bad_bnds.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
-                            let err_msg = format!(
-                                "警告：Gmsh 网格共有 {n_bnds} 个边界面组（1..={n_bnds}），但当前物理场存在越界边界条件编号 [{ids}]；求解已暂时拦截，请修正或删除这些边界条件后再求解。"
-                            );
-                            self.gmsh_log.push(err_msg.clone());
-                            self.push_log(LogLevel::Error, err_msg);
-                        } else {
-                            self.gmsh_bnds_need_review = false;
+                    let bad_bnds = self.out_of_range_boundary_ids(n_bnds as u32);
+                    if !bad_bnds.is_empty() {
+                        self.gmsh_bnds_need_review = true;
+                        let ids = bad_bnds.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+                        let src_lbl = if self.gmsh_launched_parametric { "Gmsh 参数化网格" } else { "导入的 CAD 网格" };
+                        let err_msg = format!(
+                            "警告：{src_lbl}共有 {n_bnds} 个边界面组（1..={n_bnds}），但当前激活物理场存在越界边界条件编号 [{ids}]；求解已暂时拦截，请修正或删除这些边界条件后再求解。"
+                        );
+                        self.gmsh_log.push(err_msg.clone());
+                        self.push_log(LogLevel::Error, err_msg);
+                    } else {
+                        self.gmsh_bnds_need_review = false;
+                        if self.gmsh_launched_parametric {
                             let warn_msg = format!(
                                 "提示：Gmsh 网格已按特征角重新分组边界（共 {n_bnds} 个边界面组，编号 1..={n_bnds}），求解前请核对物理场边界条件编号。"
                             );
                             self.gmsh_log.push(warn_msg.clone());
                             self.push_log(LogLevel::Warn, warn_msg);
                         }
-                    } else {
-                        self.gmsh_bnds_need_review = false;
                     }
                 }
                 Err(e) => {

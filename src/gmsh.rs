@@ -328,7 +328,15 @@ impl<'a> GeoBuilder<'a> {
                     "ext_{vid}[] = Extrude {{0, 0, {h:.10e}}} {{ Surface{{s_{sid}}}; }};"
                 );
                 let _ = writeln!(self.buf, "vol_{vid} = ext_{vid}[1];");
-                self.extent_hint = self.extent_hint.max(h);
+                let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+                let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+                for &(x, y) in &pts {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+                self.extent_hint = self.extent_hint.max(max_x - min_x).max(max_y - min_y).max(h);
                 Ok(format!("vol_{vid}"))
             }
             GeometryKind::Mirror { source, axis, offset } => {
@@ -654,6 +662,9 @@ pub fn run_gmsh_mesher_cancellable(
                 }
             }
         }
+    }
+    if matches!(options.source, GmshSource::ParametricGeometry) {
+        crate::mesh::populate_imported_identity_pairs(&mut mesh_owned, project, params);
     }
     Ok((Arc::new(mesh_owned), msh_path, logs))
 }

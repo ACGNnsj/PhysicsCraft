@@ -453,7 +453,10 @@ fn parse_msh4_elements(
             cursor += 1;
             if elem_type == 4 && nums.len() >= 5 {
                 if let Some(tet) = map_nodes_4(&nums[1..5], id_to_idx) {
-                    let group_key = vol_to_phys.get(&entity_tag).copied().unwrap_or(entity_tag);
+                    let group_key = match vol_to_phys.get(&entity_tag) {
+                        Some(&phys) => (0u8, phys),
+                        None => (1u8, entity_tag),
+                    };
                     tets.push(tet);
                     tet_raw_keys.push(group_key);
                 }
@@ -464,13 +467,20 @@ fn parse_msh4_elements(
             }
         }
     }
-    let mut dom_remap: HashMap<usize, u32> = HashMap::new();
+    let mut dom_remap: HashMap<(u8, usize), u32> = HashMap::new();
     if !vol_to_phys.is_empty() {
-        let mut distinct: Vec<usize> = tet_raw_keys.iter().copied().collect();
-        distinct.sort_unstable();
-        distinct.dedup();
-        for (idx, k) in distinct.into_iter().enumerate() {
-            dom_remap.insert(k, idx as u32);
+        // Sort physical-group domains first (preserving Physical Volume(1..N) ordering),
+        // while keeping untagged elementary entities in a separate namespace so tags never collide.
+        let mut distinct_phys: Vec<(u8, usize)> = tet_raw_keys
+            .iter()
+            .copied()
+            .filter(|(ns, _)| *ns == 0)
+            .collect();
+        distinct_phys.sort_unstable();
+        distinct_phys.dedup();
+        for k in distinct_phys {
+            let next_id = dom_remap.len() as u32;
+            dom_remap.insert(k, next_id);
         }
     }
     let mut tet_doms = Vec::with_capacity(tet_raw_keys.len());

@@ -607,49 +607,83 @@ pub fn write_openfoam_case(
         }
     }
 
-    // All validation passed; now safely clean old time directories (if already an OpenFOAM case) and write files
+    // Stage all replacement files in a sibling temporary directory first so any I/O failure
+    // leaves an existing case directory completely intact.
+    let parent_dir = case_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent_dir)
+        .map_err(|e| format!("创建 OpenFOAM 父目录失败 ({}): {e}", parent_dir.display()))?;
+    let base_name = case_dir.file_name().and_then(|n| n.to_str()).unwrap_or("openfoam_case");
+    let stage_dir = parent_dir.join(format!(
+        ".{base_name}.stage_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let populate_stage = || -> Result<(), String> {
+        let dir_0 = stage_dir.join("0");
+        let dir_const = stage_dir.join("constant");
+        let dir_poly = dir_const.join("polyMesh");
+        let dir_sys = stage_dir.join("system");
+        for d in [&dir_0, &dir_const, &dir_poly, &dir_sys] {
+            std::fs::create_dir_all(d)
+                .map_err(|e| format!("创建 OpenFOAM 暂存目录失败 ({}): {e}", d.display()))?;
+        }
+        write_file(&stage_dir.join(OPENFOAM_CASE_MARKER), "physiccraft-openfoam\n")?;
+        write_file(&dir_poly.join("points"), &poly.points)?;
+        write_file(&dir_poly.join("faces"), &poly.faces)?;
+        write_file(&dir_poly.join("owner"), &poly.owner)?;
+        write_file(&dir_poly.join("neighbour"), &poly.neighbour)?;
+        write_file(&dir_poly.join("boundary"), &poly.boundary)?;
+
+        write_file(&dir_0.join("U"), &u_file)?;
+        write_file(&dir_0.join("p"), &p_file)?;
+        if is_cht {
+            write_file(&dir_0.join("p_rgh"), &p_rgh_file)?;
+            write_file(&dir_0.join("T"), &t_file)?;
+            write_alphat_field(&dir_0, &poly.patches, options.turbulence)?;
+        }
+        if let Some(ras_model) = options.turbulence.ras_model_name() {
+            write_turbulence_fields(&dir_0, &poly.patches, u_ref, nu, ras_model)?;
+        }
+        write_file(&dir_const.join("transportProperties"), &transport)?;
+        write_file(&dir_const.join("turbulenceProperties"), &turb)?;
+        if is_cht {
+            let mut g_file = foam_header("uniformDimensionedVectorField", "constant", "g");
+            g_file.push_str("dimensions      [0 1 -2 0 0 0 0];\nvalue           (0 0 -9.81);\n");
+            write_file(&dir_const.join("g"), &g_file)?;
+        }
+        write_file(&dir_sys.join("controlDict"), &control)?;
+        write_file(&dir_sys.join("fvSchemes"), &fv_schemes)?;
+        write_file(&dir_sys.join("fvSolution"), &fv_solution)?;
+        Ok(())
+    };
+    if let Err(e) = populate_stage() {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(e);
+    }
+
+    // All staged files succeeded; now clean old time directories & unmanaged case dirs and swap in staged dirs.
     clean_old_time_dirs(case_dir)?;
-
-    let dir_0 = case_dir.join("0");
-    let dir_const = case_dir.join("constant");
-    let dir_poly = dir_const.join("polyMesh");
-    let dir_sys = case_dir.join("system");
-    for d in [&dir_0, &dir_const, &dir_poly, &dir_sys] {
-        std::fs::create_dir_all(d)
-            .map_err(|e| format!("创建 OpenFOAM 目录失败 ({}): {e}", d.display()))?;
+    std::fs::create_dir_all(case_dir)
+        .map_err(|e| format!("创建 OpenFOAM 目录失败 ({}): {e}", case_dir.display()))?;
+    for sub in ["0", "constant", "system"] {
+        let dst = case_dir.join(sub);
+        if dst.exists() {
+            std::fs::remove_dir_all(&dst)
+                .map_err(|e| format!("替换旧 OpenFOAM 子目录失败 ({}): {e}", dst.display()))?;
+        }
+        std::fs::rename(stage_dir.join(sub), &dst)
+            .map_err(|e| format!("提交 OpenFOAM 子目录失败 ({}): {e}", dst.display()))?;
     }
-    write_file(&case_dir.join(OPENFOAM_CASE_MARKER), "physiccraft-openfoam\n")?;
-
-    write_file(&dir_poly.join("points"), &poly.points)?;
-    write_file(&dir_poly.join("faces"), &poly.faces)?;
-    write_file(&dir_poly.join("owner"), &poly.owner)?;
-    write_file(&dir_poly.join("neighbour"), &poly.neighbour)?;
-    write_file(&dir_poly.join("boundary"), &poly.boundary)?;
-
-    write_file(&dir_0.join("U"), &u_file)?;
-    write_file(&dir_0.join("p"), &p_file)?;
-    if is_cht {
-        write_file(&dir_0.join("p_rgh"), &p_rgh_file)?;
-        write_file(&dir_0.join("T"), &t_file)?;
-        write_alphat_field(&dir_0, &poly.patches, options.turbulence)?;
+    let marker_dst = case_dir.join(OPENFOAM_CASE_MARKER);
+    if marker_dst.exists() {
+        let _ = std::fs::remove_file(&marker_dst);
     }
-
-    if let Some(ras_model) = options.turbulence.ras_model_name() {
-        write_turbulence_fields(&dir_0, &poly.patches, u_ref, nu, ras_model)?;
-    }
-
-    write_file(&dir_const.join("transportProperties"), &transport)?;
-    write_file(&dir_const.join("turbulenceProperties"), &turb)?;
-
-    if is_cht {
-        let mut g_file = foam_header("uniformDimensionedVectorField", "constant", "g");
-        g_file.push_str("dimensions      [0 1 -2 0 0 0 0];\nvalue           (0 0 -9.81);\n");
-        write_file(&dir_const.join("g"), &g_file)?;
-    }
-
-    write_file(&dir_sys.join("controlDict"), &control)?;
-    write_file(&dir_sys.join("fvSchemes"), &fv_schemes)?;
-    write_file(&dir_sys.join("fvSolution"), &fv_solution)?;
+    std::fs::rename(stage_dir.join(OPENFOAM_CASE_MARKER), &marker_dst)
+        .map_err(|e| format!("提交 OpenFOAM 标记文件失败 ({}): {e}", marker_dst.display()))?;
+    let _ = std::fs::remove_dir_all(&stage_dir);
 
     Ok(OpenFoamCaseSummary {
         solver_name,
@@ -896,14 +930,12 @@ fn build_control_dict(
         }
         let n_steps = project.study.time_steps.max(1);
         let t_end = dt * n_steps as f64;
-        // Pick a divisor of n_steps so the final step (endTime) is always written.
-        let target = (n_steps / 20).max(1);
-        let wi = (1..=target).rev().find(|&d| n_steps % d == 0).unwrap_or(1);
+        // Bounded output cadence (~20 snapshots max); OpenFOAM `stopAt endTime` writes the final step.
+        let wi = ((n_steps as u32) / 20).max(1);
         (t_end, dt, wi, n_steps as u32)
     } else {
         let iters = max_iter.clamp(10, 50_000);
-        let target = (iters / 4).max(1);
-        let wi = (1..=target).rev().find(|&d| iters % d == 0).unwrap_or(1);
+        let wi = (iters / 4).max(1);
         (iters as f64, 1.0, wi, iters)
     };
 
@@ -1174,6 +1206,16 @@ pub fn read_openfoam_results(
     if study == StudyKind::Stationary {
         let last = time_dirs.pop().unwrap();
         time_dirs = vec![last];
+    } else if time_dirs.len() > 24 {
+        // Keep snapshot memory bounded while always preserving the first and final states.
+        let total = time_dirs.len();
+        let mut sampled = Vec::with_capacity(24);
+        for k in 0..23 {
+            let idx = k * (total - 1) / 23;
+            sampled.push(time_dirs[idx].clone());
+        }
+        sampled.push(time_dirs[total - 1].clone());
+        time_dirs = sampled;
     }
 
     let n_cells = mesh.tets.len();
@@ -1228,7 +1270,7 @@ pub fn read_openfoam_results(
         }
 
         let label = if study == StudyKind::Transient {
-            format!("OpenFOAM t = {t_val:.4e} s")
+            format!("t = {t_val:.4e} s (OpenFOAM)")
         } else {
             format!("OpenFOAM 稳态求解 (iter {t_val:.0})")
         };
@@ -1258,7 +1300,7 @@ pub fn read_openfoam_results(
         };
         out.push(Arc::new(CaseSolution {
             physics,
-            param_value: Some(t_val),
+            param_value: if study == StudyKind::Transient { Some(t_val) } else { None },
             case_label: label,
             mesh: Arc::clone(mesh),
             features: Arc::clone(features),
@@ -1296,12 +1338,16 @@ pub fn spawn_openfoam_solver(
         .name("openfoam-solver".into())
         .spawn(move || {
             let started = Instant::now();
-            let mut child = match Command::new(&bin)
-                .current_dir(&dir)
+            let mut cmd = Command::new(&bin);
+            cmd.current_dir(&dir)
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
+                .stderr(Stdio::piped());
+            #[cfg(unix)]
             {
+                use std::os::unix::process::CommandExt as _;
+                cmd.process_group(0);
+            }
+            let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = tx.send(SolverMsg::Failed {
@@ -1357,6 +1403,11 @@ pub fn spawn_openfoam_solver(
 
             let exit_status = loop {
                 if cancel.load(Ordering::Relaxed) {
+                    #[cfg(unix)]
+                    {
+                        let pgid = format!("-{}", child.id());
+                        let _ = Command::new("kill").args(["-9", &pgid]).status();
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                     if let Some(h) = stdout_handle {
@@ -1618,7 +1669,7 @@ mod tests {
         assert!(prgh_txt.contains("prghPressure;"));
         assert!(prgh_txt.contains("rho             rhok;"));
         let ctrl_txt = std::fs::read_to_string(tmp_cht.join("system/controlDict")).unwrap();
-        assert!(ctrl_txt.contains("writeInterval   1;"));
+        assert!(ctrl_txt.contains("writeInterval   2;"));
 
         // 3. Reject Convection BC in CHT, nonzero body force, adaptive stepping, and unsupported physics
         p.physics.heat.boundaries[0].kind = HeatBcKind::Convection;
