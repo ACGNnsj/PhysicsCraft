@@ -2209,4 +2209,6 @@ pub fn run_study_with_mesh(
 
 
 #[cfg(test)]
+mod benchmarks;
+#[cfg(test)]
 mod tests;
