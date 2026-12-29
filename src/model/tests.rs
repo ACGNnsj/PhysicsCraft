@@ -1,0 +1,190 @@
+use super::*;
+use crate::geometry::{BoundaryInfo, Bounds, PreviewScene, SurfaceTri};
+use glam::DVec3;
+
+#[test]
+fn parameter_resolution_handles_dependencies_and_cycles() {
+    let params = vec![
+        Parameter { name: "a".into(), expression: "b*2".into(), description: String::new() },
+        Parameter { name: "b".into(), expression: "3".into(), description: String::new() },
+        Parameter { name: "c".into(), expression: "c+1".into(), description: String::new() },
+    ];
+    let (map, evals) = evaluate_parameters(&params);
+    assert_eq!(map.get("a"), Some(&6.0));
+    assert_eq!(map.get("b"), Some(&3.0));
+    assert!(evals[2].error.is_some());
+}
+
+#[test]
+fn box_selection_resolves_boundary_by_space() {
+    // A preview scene with one box domain and six boundary ids (1..=6).
+    let mut scene = PreviewScene::default();
+    scene.bbox = Bounds::from_min_max(
+        DVec3::new(-0.5, -0.5, -0.5),
+        DVec3::new(0.5, 0.5, 0.5),
+    );
+    let corners = [
+        (-0.5, 0.5),
+        (0.5, 0.5),
+        (-0.5, -0.5),
+        (0.5, -0.5),
+        (-0.5, 0.5),
+        (0.5, 0.5),
+    ];
+    for (bin, c) in corners.iter().enumerate() {
+        let id = bin as u32 + 1;
+        scene.boundaries.push(BoundaryInfo {
+            id,
+            domain: 0,
+            bin,
+            name: format!("{id}"),
+            area: 1.0,
+        });
+        scene.tris.push(SurfaceTri {
+            p: [[c.0 as f32, c.1 as f32, -0.5], [c.0 as f32, c.1 as f32, 0.5], [0.0, 0.0, 0.5]],
+            n: [[0.0, 0.0, 0.0]; 3],
+            boundary_id: id,
+            domain: 0,
+            color: [1.0, 1.0, 1.0],
+            scalar: [0.0, 0.0, 0.0],
+        });
+    }
+    let mut params = HashMap::new();
+    params.insert("L".to_owned(), 1.0);
+    let sel = BoxSelectionDef {
+        name: "sel".into(),
+        min: ["-0.5", "-0.5", "-0.5"].map(String::from),
+        max: ["0.5", "0.5", "0.5"].map(String::from),
+        kind: HeatBcKind::Temperature,
+        value: "T_base".into(),
+        h: "0".into(),
+        t_inf: "0".into(),
+    };
+    let id = sel.resolve_boundary(&scene, &params).expect("boundary");
+    assert!(id >= 1 && id <= 6);
+    let bc = sel.to_heat_bc(7);
+    assert_eq!(bc.selection.as_deref(), Some("sel"));
+    assert_eq!(bc.kind, HeatBcKind::Temperature);
+}
+
+#[test]
+fn split_box_expressions_evaluate() {
+    let demo = Project::demo();
+    let (map, _) = evaluate_project_parameters(&demo);
+    let (nx, k) = (2usize, 0usize);
+    let w = format!("(L)/({nx})");
+    let x = format!("(0)+((L)/({nx}))*({k} + 0.5 - ({nx})/2.0)",);
+    assert!((expr::eval(&w, &map).unwrap() - 0.06).abs() < 1e-12);
+    assert!((expr::eval(&x, &map).unwrap() + 0.03).abs() < 1e-12);
+    let k = 1usize;
+    let x1 = format!("(0)+((L)/({nx}))*({k} + 0.5 - ({nx})/2.0)");
+    assert!((expr::eval(&x1, &map).unwrap() - 0.03).abs() < 1e-12);
+}
+
+#[test]
+fn variables_see_parameters_and_functions() {
+    let demo = Project::demo();
+    let (map, _) = evaluate_project_parameters(&demo);
+    assert!((map["T_max"] - 343.15).abs() < 1e-9);
+    assert!((map["Q_avg"] - 2.0e7).abs() < 1e-3);
+    let vars = vec![
+        VariableDef::new("a", "T_amb + 1", ""),
+        VariableDef::new("b", "a*2", ""),
+        VariableDef::new("c", "k_T(T_amb + 100)", ""),
+    ];
+    let evals = evaluate_variables(&vars, &map);
+    assert!(evals.iter().all(|e| e.error.is_none()), "{evals:?}");
+    assert!((evals[1].value.unwrap() - 588.3).abs() < 1e-6);
+    assert!((evals[2].value.unwrap() - 195.0).abs() < 1e-6);
+}
+
+#[test]
+fn user_functions_are_callable() {
+    let funcs = vec![
+        ("f".to_string(), vec!["x".to_string()], "x^2*exp(-x^2)".to_string()),
+        ("add".to_string(), vec!["a".to_string(), "b".to_string()], "a+b".to_string()),
+    ];
+    expr::set_user_functions(&funcs);
+    let vars = HashMap::new();
+    let x = expr::eval("f(2)", &vars).unwrap();
+    assert!((x - 4.0 * (-4.0f64).exp()).abs() < 1e-12);
+    assert!((expr::eval("add(1, 2.5)", &vars).unwrap() - 3.5).abs() < 1e-12);
+    assert!(expr::eval("f(1, 2)", &vars).is_err());
+    expr::clear_user_functions();
+    assert!(expr::eval("f(2)", &vars).is_err());
+}
+
+#[test]
+fn demo_parameters_evaluate() {
+    let demo = Project::demo();
+    let (map, evals) = evaluate_project_parameters(&demo);
+    assert!(evals.iter().all(|e| e.error.is_none()), "{evals:?}");
+    assert!((map["k_T_amb"] - 205.0).abs() < 1e-9);
+    assert!((map["L"] - 0.12).abs() < 1e-12);
+    assert!((map["h_conv"] - 28.0).abs() < 1e-12);
+}
+
+#[test]
+fn sweep_parser() {
+    let vars = HashMap::new();
+    assert_eq!(parse_sweep_values("10, 25, 50", &vars).unwrap(), vec![10.0, 25.0, 50.0]);
+    assert_eq!(parse_sweep_values("range(0, 0.5, 1)", &vars).unwrap(), vec![0.0, 0.5, 1.0]);
+    assert_eq!(parse_sweep_values("1 2 3", &vars).unwrap(), vec![1.0, 2.0, 3.0]);
+    assert!(parse_sweep_values("", &vars).is_err());
+}
+
+#[test]
+fn project_json_roundtrip() {
+    let mut demo = Project::demo();
+    demo.results.colormap = ColormapKind::Rainbow;
+    demo.results.clip_enabled = true;
+    demo.results.clip_axis = ClipAxis::Y;
+    demo.results.clip_offset = 0.25;
+    demo.study.kind = StudyKind::Parametric;
+    let text = demo.to_json().unwrap();
+    let dir = std::env::temp_dir().join("comsolui_project_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("demo_roundtrip.json"), &text).unwrap();
+    let back = Project::from_json(&text).unwrap();
+    assert_eq!(back.name, demo.name);
+    assert_eq!(back.parameters.len(), demo.parameters.len());
+    assert_eq!(back.geometry.len(), demo.geometry.len());
+    assert_eq!(back.results.colormap, ColormapKind::Rainbow);
+    assert!(back.results.clip_enabled);
+    assert_eq!(back.results.clip_axis, ClipAxis::Y);
+    assert!((back.results.clip_offset - 0.25).abs() < 1e-6);
+    assert_eq!(back.study.kind, StudyKind::Parametric);
+    assert_eq!(back.physics.heat.boundaries.len(), demo.physics.heat.boundaries.len());
+    assert!(Project::from_json("{\"format\":\"wrong\"}").is_err());
+}
+
+#[test]
+fn domain_removal_shifts_boundaries() {
+    let mut p = Project::blank();
+    p.geometry.push(GeometryFeature::box_feature("b", "0.05", "0.05", "0.05", 0));
+    p.add_domain_defaults(1);
+    assert!(p.physics.heat.boundaries.iter().any(|b| b.boundary == 12));
+    p.remove_domain(0);
+    assert!(p.physics.heat.boundaries.iter().all(|b| b.boundary <= 6));
+    assert!(p.physics.heat.domain_sources.iter().all(|c| c.domain == 0));
+}
+
+#[test]
+fn from_json_migrates_legacy_current_but_preserves_explicit_empty() {
+    let mut p = Project::demo();
+    // Explicitly cleared current BCs must stay empty after save + reload.
+    p.physics.current.boundaries.clear();
+    let saved = p.to_json().unwrap();
+    let reloaded = Project::from_json(&saved).unwrap();
+    assert!(reloaded.physics.current.boundaries.is_empty());
+
+    // Legacy JSON missing physics.current must migrate from electro.boundaries.
+    let mut raw: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    raw.get_mut("physics")
+        .and_then(|ph| ph.as_object_mut())
+        .unwrap()
+        .remove("current");
+    let legacy_text = serde_json::to_string(&raw).unwrap();
+    let migrated = Project::from_json(&legacy_text).unwrap();
+    assert!(!migrated.physics.current.boundaries.is_empty());
+}

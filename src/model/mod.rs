@@ -1,0 +1,1379 @@
+//! Serializable project model: parameters, geometry features, materials,
+//! physics interfaces, mesh/study/result settings and the built-in demo.
+
+use crate::expr;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub const PROJECT_FORMAT: &str = "multifield-workbench-project";
+pub const PROJECT_VERSION: u32 = 1;
+/// Vacuum permittivity [F/m].
+pub const EPS0: f64 = 8.854_187_812_8e-12;
+
+// ---------------------------------------------------------------------------
+// Parameters
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Parameter {
+    pub name: String,
+    pub expression: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ParamEval {
+    pub value: Option<f64>,
+    pub error: Option<String>,
+}
+
+/// Resolve all parameters, allowing references to parameters defined later and
+/// detecting cycles / duplicates / syntax errors.
+pub fn evaluate_parameters(params: &[Parameter]) -> (HashMap<String, f64>, Vec<ParamEval>) {
+    let n = params.len();
+    let mut name_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut duplicate = vec![false; n];
+    for (i, p) in params.iter().enumerate() {
+        let name = p.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if name_to_idx.contains_key(name) {
+            duplicate[i] = true;
+        } else {
+            name_to_idx.insert(name.to_owned(), i);
+        }
+    }
+
+    let mut state = vec![0u8; n]; // 0 = new, 1 = visiting, 2 = done
+    let mut out_vals: Vec<Option<f64>> = vec![None; n];
+    let mut out_errs: Vec<Option<String>> = vec![None; n];
+
+    for i in 0..n {
+        resolve_param(
+            i,
+            params,
+            &name_to_idx,
+            &duplicate,
+            &mut state,
+            &mut out_vals,
+            &mut out_errs,
+        );
+    }
+
+    let mut map = HashMap::new();
+    let mut evals = Vec::with_capacity(n);
+    for i in 0..n {
+        let name = params[i].name.trim();
+        if !duplicate[i] && out_vals[i].is_some() {
+            map.insert(name.to_owned(), out_vals[i].unwrap());
+        }
+        evals.push(ParamEval {
+            value: out_vals[i],
+            error: out_errs[i].clone(),
+        });
+    }
+    (map, evals)
+}
+
+/// Evaluate a project's parameters with its user-defined functions installed
+/// (COMSOL 全局定义 › 函数), so parameter expressions may call them.
+pub fn evaluate_project_parameters(project: &Project) -> (HashMap<String, f64>, Vec<ParamEval>) {
+    let funcs: Vec<(String, Vec<String>, String)> = project
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f.args.clone(), f.expression.clone()))
+        .collect();
+    expr::set_user_functions(&funcs);
+    let (mut map, evals) = evaluate_parameters(&project.parameters);
+    for v in &project.variables {
+        let name = v.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Ok(val) = expr::eval(&v.expression, &map) {
+            map.insert(name.to_owned(), val);
+        }
+    }
+    (map, evals)
+}
+
+/// Evaluate the user-defined variables against an already resolved parameter
+/// map (each variable sees the parameters, the functions and earlier variables).
+pub fn evaluate_variables(vars: &[VariableDef], base: &HashMap<String, f64>) -> Vec<ParamEval> {
+    let mut work = base.clone();
+    let mut out = Vec::with_capacity(vars.len());
+    for v in vars {
+        if v.name.trim().is_empty() {
+            out.push(ParamEval { value: None, error: Some("变量名为空".into()) });
+            continue;
+        }
+        match expr::eval(&v.expression, &work) {
+            Ok(val) => {
+                work.insert(v.name.trim().to_owned(), val);
+                out.push(ParamEval { value: Some(val), error: None });
+            }
+            Err(e) => out.push(ParamEval { value: None, error: Some(e) }),
+        }
+    }
+    out
+}
+
+fn resolve_param(
+    idx: usize,
+    params: &[Parameter],
+    name_to_idx: &HashMap<String, usize>,
+    duplicate: &[bool],
+    state: &mut [u8],
+    out_vals: &mut [Option<f64>],
+    out_errs: &mut [Option<String>],
+) {
+    if state[idx] == 2 {
+        return;
+    }
+    if state[idx] == 1 {
+        if out_errs[idx].is_none() {
+            out_errs[idx] = Some("检测到循环引用".to_owned());
+        }
+        state[idx] = 2;
+        return;
+    }
+    state[idx] = 1;
+    let p = &params[idx];
+    let name = p.name.trim();
+    if name.is_empty() {
+        out_errs[idx] = Some("参数名不能为空".to_owned());
+        state[idx] = 2;
+        return;
+    }
+    if !expr::is_valid_identifier(name) {
+        out_errs[idx] = Some("无效参数名（须以字母/下划线开头，不能与函数或 x/y/z 重名）".to_owned());
+        state[idx] = 2;
+        return;
+    }
+    if duplicate[idx] {
+        out_errs[idx] = Some("参数名重复".to_owned());
+        state[idx] = 2;
+        return;
+    }
+    if p.expression.trim().is_empty() {
+        out_errs[idx] = Some("表达式为空".to_owned());
+        state[idx] = 2;
+        return;
+    }
+    let ast = match expr::parse(&p.expression) {
+        Ok(a) => a,
+        Err(e) => {
+            out_errs[idx] = Some(e);
+            state[idx] = 2;
+            return;
+        }
+    };
+    let mut cycle = false;
+    let result = {
+        let mut lookup = |var: &str| -> Option<f64> {
+            if let Some(&j) = name_to_idx.get(var) {
+                if state[j] == 1 {
+                    cycle = true;
+                    return None;
+                }
+                resolve_param(j, params, name_to_idx, duplicate, state, out_vals, out_errs);
+                return out_vals[j];
+            }
+            expr::builtin_constant(var)
+        };
+        expr::eval_ast(&ast, &mut lookup)
+    };
+    match result {
+        Ok(v) => {
+            out_vals[idx] = Some(v);
+            out_errs[idx] = None;
+        }
+        Err(e) => {
+            out_vals[idx] = None;
+            out_errs[idx] = Some(if cycle { "检测到循环引用".to_owned() } else { e });
+        }
+    }
+    state[idx] = 2;
+}
+
+/// Parse a parameter-sweep list. Accepts `a, b, c`, `a b c`, or `range(start, step, stop)`.
+pub fn parse_sweep_values(text: &str, vars: &HashMap<String, f64>) -> Result<Vec<f64>, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("请输入扫描取值，例如：10, 25, 50, 100".to_owned());
+    }
+    if let Some(inner) = t.strip_prefix("range(").and_then(|s| s.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+        if parts.len() != 3 {
+            return Err("range 需要 3 个参数：range(起点, 步长, 终点)".to_owned());
+        }
+        let start = expr::eval(parts[0], vars).map_err(|e| format!("起点: {e}"))?;
+        let step = expr::eval(parts[1], vars).map_err(|e| format!("步长: {e}"))?;
+        let stop = expr::eval(parts[2], vars).map_err(|e| format!("终点: {e}"))?;
+        if step == 0.0 || !step.is_finite() {
+            return Err("range 的步长不能为 0".to_owned());
+        }
+        let mut out = Vec::new();
+        let eps = 1e-9 * (stop.abs().max(start.abs()).max(1.0));
+        let mut v = start;
+        let mut guard = 0;
+        while (step > 0.0 && v <= stop + eps) || (step < 0.0 && v >= stop - eps) {
+            out.push(v);
+            guard += 1;
+            if guard > 64 {
+                return Err("扫描取值超过 64 个，请减少数量".to_owned());
+            }
+            v = start + step * guard as f64;
+        }
+        if out.is_empty() {
+            return Err("range 没有产生任何取值（检查起点/终点方向）".to_owned());
+        }
+        return Ok(out);
+    }
+    let tokens: Vec<&str> = if t.contains(',') || t.contains(';') || t.contains('，') {
+        t.split(|c| c == ',' || c == ';' || c == '，')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        t.split_whitespace().collect()
+    };
+    if tokens.is_empty() {
+        return Err("没有可用的扫描取值".to_owned());
+    }
+    if tokens.len() > 64 {
+        return Err("扫描取值超过 64 个，请减少数量".to_owned());
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        let v = expr::eval(tok, vars).map_err(|e| format!("取值 '{tok}': {e}"))?;
+        out.push(v);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+impl Axis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Axis::X => "X",
+            Axis::Y => "Y",
+            Axis::Z => "Z",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum BooleanOp {
+    Union,
+    Difference,
+    Intersection,
+}
+
+impl BooleanOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            BooleanOp::Union => "并集",
+            BooleanOp::Difference => "差集",
+            BooleanOp::Intersection => "交集",
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BooleanOp::Union => "∪",
+            BooleanOp::Difference => "−",
+            BooleanOp::Intersection => "∩",
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            BooleanOp::Union => "union",
+            BooleanOp::Difference => "difference",
+            BooleanOp::Intersection => "intersection",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum GeometryFinalization {
+    /// COMSOL "形成联合体": weld touching domains into a conforming mesh sharing nodes on interfaces.
+    #[default]
+    FormUnion,
+    /// COMSOL "形成装配": keep domains independent without welding interface nodes.
+    FormAssembly,
+}
+
+fn default_finalization_legacy() -> GeometryFinalization {
+    // Legacy project files predate FormUnion; keep their un-welded meshes unchanged.
+    GeometryFinalization::FormAssembly
+}
+
+impl GeometryFinalization {
+    pub fn label(self) -> &'static str {
+        match self {
+            GeometryFinalization::FormUnion => "形成联合体",
+            GeometryFinalization::FormAssembly => "形成装配",
+        }
+    }
+
+    pub fn short_desc(self) -> &'static str {
+        match self {
+            GeometryFinalization::FormUnion => "共形合并相邻域节点并消除内部重合界面（默认）",
+            GeometryFinalization::FormAssembly => "各域保持独立节点与边界，并为接触面自动创建一致对（Identity Pair）",
+        }
+    }
+}
+
+/// COMSOL "一致对" (Identity Pair) created automatically on touching faces under FormAssembly.
+/// When enabled, field continuity is enforced across the source and destination boundaries
+/// (consistent mortar/penalty coupling in the internal FEM solver, and Elmer `Mortar BC` in SIF export).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IdentityPair {
+    pub id: u32,
+    pub name: String,
+    pub enabled: bool,
+    pub domain_a: usize,
+    pub domain_b: usize,
+    pub source_boundaries: Vec<u32>,
+    pub destination_boundaries: Vec<u32>,
+    /// Stable key identifying the contacting domain pair (e.g. "0|1") so user overrides survive rebuilds.
+    #[serde(default)]
+    pub key: String,
+    /// Optional finite thermal contact conductance h_c [W/(m^2*K)]. Empty/0 = ideal continuity penalty.
+    #[serde(default)]
+    pub thermal_conductance: String,
+    /// Optional mechanical normal penalty contact stiffness k_n [N/m^3]. Empty/0 = bonded 3D continuity.
+    #[serde(default)]
+    pub contact_stiffness: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum GeometryKind {
+    Box {
+        width: String,
+        depth: String,
+        height: String,
+    },
+    Cylinder {
+        radius: String,
+        height: String,
+    },
+    Sphere {
+        radius: String,
+    },
+    Imported {
+        #[serde(default)]
+        source: String,
+        triangles: Vec<[[f32; 3]; 3]>,
+    },
+    Cone {
+        bottom_radius: String,
+        top_radius: String,
+        height: String,
+    },
+    Torus {
+        major_radius: String,
+        minor_radius: String,
+    },
+    Extrude2D {
+        /// Semicolon-separated 2D vertices `x0,y0; x1,y1; ...` (each coordinate may be a parameter expression).
+        polygon: String,
+        height: String,
+    },
+    Mirror {
+        source: Box<GeometryFeature>,
+        axis: MirrorAxis,
+        /// Coordinate of the mirror plane along `axis` (e.g. "0" for x = 0).
+        offset: String,
+    },
+    Boolean {
+        op: BooleanOp,
+        a: Box<GeometryFeature>,
+        b: Box<GeometryFeature>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MirrorAxis {
+    #[default]
+    X,
+    Y,
+    Z,
+}
+
+impl MirrorAxis {
+    pub fn label(self) -> &'static str {
+        match self {
+            MirrorAxis::X => "YZ 平面 (X 镜像)",
+            MirrorAxis::Y => "XZ 平面 (Y 镜像)",
+            MirrorAxis::Z => "XY 平面 (Z 镜像)",
+        }
+    }
+}
+
+impl GeometryKind {
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            GeometryKind::Box { .. } => "长方体",
+            GeometryKind::Cylinder { .. } => "圆柱体",
+            GeometryKind::Sphere { .. } => "球体",
+            GeometryKind::Cone { .. } => "圆台/圆锥",
+            GeometryKind::Torus { .. } => "圆环",
+            GeometryKind::Extrude2D { .. } => "2D 拉伸",
+            GeometryKind::Mirror { .. } => "镜像体",
+            GeometryKind::Imported { .. } => "导入网格",
+            GeometryKind::Boolean { op, .. } => op.label(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GeometryFeature {
+    pub name: String,
+    pub kind: GeometryKind,
+    /// Center position expressions (x, y, z) in metres.
+    pub position: [String; 3],
+    /// Index into `Project::materials`.
+    pub material: usize,
+}
+
+impl GeometryFeature {
+    pub fn box_feature(name: &str, w: &str, d: &str, h: &str, material: usize) -> Self {
+        Self {
+            name: name.to_owned(),
+            kind: GeometryKind::Box {
+                width: w.to_owned(),
+                depth: d.to_owned(),
+                height: h.to_owned(),
+            },
+            position: ["0".to_owned(), "0".to_owned(), format!("({h})/2")],
+            material,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+// ---------------------------------------------------------------------------
+
+fn default_youngs_modulus() -> String {
+    "7.0e10".to_owned()
+}
+
+fn default_poisson_ratio() -> String {
+    "0.33".to_owned()
+}
+
+fn default_thermal_expansion() -> String {
+    "1.2e-5".to_owned()
+}
+
+fn default_viscosity() -> String {
+    "1.0e-3".to_owned()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct MaterialDef {
+    pub name: String,
+    /// Thermal conductivity [W/(m*K)].
+    pub k: String,
+    /// Density [kg/m^3].
+    pub rho: String,
+    /// Specific heat capacity [J/(kg*K)].
+    pub cp: String,
+    /// Relative permittivity [-].
+    pub eps_r: String,
+    /// Electrical conductivity [S/m].
+    pub sigma: String,
+    /// Young's modulus E [Pa].
+    #[serde(default = "default_youngs_modulus")]
+    pub youngs_modulus: String,
+    /// Poisson's ratio ν [-].
+    #[serde(default = "default_poisson_ratio")]
+    pub poisson_ratio: String,
+    /// Coefficient of thermal expansion α [1/K].
+    #[serde(default = "default_thermal_expansion")]
+    pub thermal_expansion: String,
+    /// Dynamic viscosity μ [Pa·s] for laminar flow / conjugate heat transfer.
+    #[serde(default = "default_viscosity")]
+    pub mu: String,
+    /// Linear temperature coefficient for thermal conductivity α_k [1/K]: k(T) = k0 * (1 + α_k*(T - T_ref)).
+    #[serde(default)]
+    pub k_temp_coeff: String,
+    /// Linear resistivity temperature coefficient α_σ [1/K]: σ(T) = σ0 / (1 + α_σ*(T - T_ref)).
+    #[serde(default)]
+    pub sigma_temp_coeff: String,
+    /// Exponential temperature coefficient for viscosity β_μ [1/K]: μ(T) = μ0 * exp(-β_μ*(T - T_ref)).
+    #[serde(default)]
+    pub mu_temp_coeff: String,
+    /// Reference temperature T_ref [K] for temperature-dependent properties.
+    #[serde(default = "default_ref_temp")]
+    pub ref_temp: String,
+    /// Initial von Mises yield stress σ_y [Pa] for J2 elastoplasticity (empty = purely elastic).
+    #[serde(default)]
+    pub yield_stress: String,
+    /// Linear isotropic hardening modulus H [Pa] for J2 elastoplasticity (empty/0 = ideally plastic).
+    #[serde(default)]
+    pub hardening_modulus: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+fn default_ref_temp() -> String {
+    "293.15".to_owned()
+}
+
+fn default_feature_angle_deg() -> f64 {
+    35.0
+}
+
+impl MaterialDef {
+    pub fn new(
+        name: &str,
+        k: &str,
+        rho: &str,
+        cp: &str,
+        eps_r: &str,
+        sigma: &str,
+        note: &str,
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            k: k.to_owned(),
+            rho: rho.to_owned(),
+            cp: cp.to_owned(),
+            eps_r: eps_r.to_owned(),
+            sigma: sigma.to_owned(),
+            youngs_modulus: default_youngs_modulus(),
+            poisson_ratio: default_poisson_ratio(),
+            thermal_expansion: default_thermal_expansion(),
+            mu: default_viscosity(),
+            k_temp_coeff: String::new(),
+            sigma_temp_coeff: String::new(),
+            mu_temp_coeff: String::new(),
+            ref_temp: default_ref_temp(),
+            yield_stress: String::new(),
+            hardening_modulus: String::new(),
+            note: note.to_owned(),
+        }
+    }
+
+    pub fn with_plasticity(mut self, yield_stress: &str, hardening_modulus: &str) -> Self {
+        self.yield_stress = yield_stress.to_owned();
+        self.hardening_modulus = hardening_modulus.to_owned();
+        self
+    }
+
+    pub fn with_temp_coeffs(
+        mut self,
+        k_alpha: &str,
+        sigma_alpha: &str,
+        mu_beta: &str,
+        ref_temp: &str,
+    ) -> Self {
+        self.k_temp_coeff = k_alpha.to_owned();
+        self.sigma_temp_coeff = sigma_alpha.to_owned();
+        self.mu_temp_coeff = mu_beta.to_owned();
+        self.ref_temp = ref_temp.to_owned();
+        self
+    }
+
+    /// Evaluate temperature-dependent thermal conductivity k(T) [W/(m*K)].
+    pub fn eval_k(k0: f64, alpha_k: f64, temp: f64, t_ref: f64) -> f64 {
+        let factor = (1.0 + alpha_k * (temp - t_ref)).clamp(0.05, 20.0);
+        (k0 * factor).max(1e-9)
+    }
+
+    /// Evaluate temperature-dependent electrical conductivity σ(T) [S/m].
+    pub fn eval_sigma(sigma0: f64, alpha_sigma: f64, temp: f64, t_ref: f64) -> f64 {
+        let denom = (1.0 + alpha_sigma * (temp - t_ref)).clamp(0.05, 50.0);
+        (sigma0 / denom).max(1e-18)
+    }
+
+    /// Evaluate temperature-dependent dynamic viscosity μ(T) [Pa*s].
+    pub fn eval_mu(mu0: f64, beta_mu: f64, temp: f64, t_ref: f64) -> f64 {
+        let exponent = (-beta_mu * (temp - t_ref)).clamp(-3.0, 3.0);
+        (mu0 * exponent.exp()).max(1e-9)
+    }
+
+    pub fn with_elasticity(mut self, youngs_modulus: &str, poisson_ratio: &str) -> Self {
+        self.youngs_modulus = youngs_modulus.to_owned();
+        self.poisson_ratio = poisson_ratio.to_owned();
+        self
+    }
+
+    pub fn with_thermal_expansion(mut self, alpha: &str) -> Self {
+        self.thermal_expansion = alpha.to_owned();
+        self
+    }
+
+    pub fn with_viscosity(mut self, mu: &str) -> Self {
+        self.mu = mu.to_owned();
+        self
+    }
+}
+
+/// Built-in material library (also copied into new projects).
+pub fn builtin_materials() -> Vec<MaterialDef> {
+    const SPECS: &[(&str, &str, &str, &str, &str, &str, &str, &str, &str, &str, &str)] = &[
+        ("铜", "400", "8960", "385", "1.0", "5.96e7", "1.1e11", "0.34", "1.65e-5", "1.0", "高导热、高导电金属，常用于散热与电极"),
+        ("铝", "k_al", "2700", "900", "1.0", "3.77e7", "7.0e10", "0.33", "2.31e-5", "1.0", "轻质散热结构常用材料"),
+        ("水", "0.60", "998", "4182", "80.1", "5.5e-6", "2.2e9", "0.49", "2.07e-4", "1.002e-3", "高比热、高相对介电常数液体"),
+        ("空气", "0.026", "1.204", "1005", "1.0006", "1e-12", "1.4e5", "0.0", "3.43e-3", "1.81e-5", "自然对流与绝缘环境介质"),
+        ("硅", "148", "2330", "712", "11.7", "1e-12", "1.7e11", "0.28", "2.6e-6", "1.0", "半导体芯片衬底材料"),
+        ("玻璃", "1.05", "2500", "840", "4.5", "1e-14", "7.0e10", "0.22", "8.5e-6", "1.0", "常见绝缘与封装材料"),
+        ("结构钢", "44.5", "7850", "475", "1.0", "4.03e6", "2.0e11", "0.30", "1.2e-5", "1.0", "常用承力结构金属材料"),
+    ];
+    SPECS
+        .iter()
+        .map(|&(name, k, rho, cp, eps_r, sigma, e, nu, alpha, mu, desc)| {
+            MaterialDef::new(name, k, rho, cp, eps_r, sigma, desc)
+                .with_elasticity(e, nu)
+                .with_thermal_expansion(alpha)
+                .with_viscosity(mu)
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Physics
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PhysicsKind {
+    HeatTransfer,
+    Electrostatics,
+    ElectricCurrents,
+    JouleHeating,
+    SolidMechanics,
+    ThermalStress,
+    ElectroThermalStress,
+    LaminarFlow,
+    ConjugateHeatTransfer,
+}
+
+impl PhysicsKind {
+    pub fn is_structural(self) -> bool {
+        matches!(
+            self,
+            PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress
+        )
+    }
+
+    pub fn uses_fluid(self) -> bool {
+        matches!(
+            self,
+            PhysicsKind::LaminarFlow | PhysicsKind::ConjugateHeatTransfer
+        )
+    }
+
+    pub fn uses_heat(self) -> bool {
+        matches!(
+            self,
+            PhysicsKind::HeatTransfer
+                | PhysicsKind::JouleHeating
+                | PhysicsKind::ThermalStress
+                | PhysicsKind::ElectroThermalStress
+                | PhysicsKind::ConjugateHeatTransfer
+        )
+    }
+
+    pub fn uses_current(self) -> bool {
+        matches!(
+            self,
+            PhysicsKind::ElectricCurrents | PhysicsKind::JouleHeating | PhysicsKind::ElectroThermalStress
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer => "固体传热",
+            PhysicsKind::Electrostatics => "静电场",
+            PhysicsKind::ElectricCurrents => "静电流场",
+            PhysicsKind::JouleHeating => "焦耳热（电热耦合）",
+            PhysicsKind::SolidMechanics => "固体力学（线弹性）",
+            PhysicsKind::ThermalStress => "热应力（热-力耦合）",
+            PhysicsKind::ElectroThermalStress => "焦耳热应力（电-热-力耦合）",
+            PhysicsKind::LaminarFlow => "层流（Navier-Stokes）",
+            PhysicsKind::ConjugateHeatTransfer => "共轭传热（流-热耦合）",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer => "固体传热",
+            PhysicsKind::Electrostatics => "静电场",
+            PhysicsKind::ElectricCurrents => "静电流场",
+            PhysicsKind::JouleHeating => "焦耳热",
+            PhysicsKind::SolidMechanics => "固体力学",
+            PhysicsKind::ThermalStress => "热应力",
+            PhysicsKind::ElectroThermalStress => "电热力",
+            PhysicsKind::LaminarFlow => "层流",
+            PhysicsKind::ConjugateHeatTransfer => "共轭传热",
+        }
+    }
+
+    pub fn field_name(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer => "温度",
+            PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "电势",
+            PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress => "位移模长",
+            PhysicsKind::LaminarFlow => "速度模长",
+        }
+    }
+
+    pub fn field_symbol(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer => "T",
+            PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "V",
+            PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress => "|u|",
+            PhysicsKind::LaminarFlow => "|u|",
+        }
+    }
+
+    pub fn unit(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer => "K",
+            PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents => "V",
+            PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress => "m",
+            PhysicsKind::LaminarFlow => "m/s",
+        }
+    }
+
+    pub fn flux_unit(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer => "W",
+            PhysicsKind::Electrostatics => "C",
+            PhysicsKind::ElectricCurrents => "A",
+            PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress => "N",
+            PhysicsKind::LaminarFlow => "m³/s",
+        }
+    }
+
+    pub fn source_label(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer => "热源 Q [W/m³]",
+            PhysicsKind::Electrostatics => "体电荷密度 ρ [C/m³]",
+            PhysicsKind::ElectricCurrents => "体电流源 Qj [A/m³]",
+            PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer => "附加体热源 Q [W/m³]",
+            PhysicsKind::SolidMechanics
+            | PhysicsKind::ThermalStress
+            | PhysicsKind::ElectroThermalStress
+            | PhysicsKind::LaminarFlow => "体积力 f [N/m³] (fx, fy, fz)",
+        }
+    }
+
+    pub fn property_label(self) -> &'static str {
+        match self {
+            PhysicsKind::HeatTransfer => "导热系数 k [W/(m·K)]",
+            PhysicsKind::Electrostatics => "相对介电常数 εr [-]",
+            PhysicsKind::ElectricCurrents => "电导率 σ [S/m]",
+            PhysicsKind::JouleHeating => "导热系数 k 与电导率 σ",
+            PhysicsKind::SolidMechanics => "杨氏模量 E [Pa] 与泊松比 ν [-]",
+            PhysicsKind::ThermalStress => "k、E、ν 与热膨胀系数 α [1/K]",
+            PhysicsKind::ElectroThermalStress => "σ、k、E、ν 与热膨胀系数 α [1/K]",
+            PhysicsKind::LaminarFlow => "密度 ρ [kg/m³] 与动力粘度 μ [Pa·s]",
+            PhysicsKind::ConjugateHeatTransfer => "ρ、μ、导热系数 k 与比热容 Cp",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DomainCondition {
+    pub domain: usize,
+    pub expression: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum HeatBcKind {
+    Temperature,
+    HeatFlux,
+    Convection,
+}
+
+impl HeatBcKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            HeatBcKind::Temperature => "固定温度",
+            HeatBcKind::HeatFlux => "向内热通量",
+            HeatBcKind::Convection => "对流换热",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeatBc {
+    pub id: u32,
+    pub boundary: u32,
+    pub kind: HeatBcKind,
+    /// Temperature [K] or inward heat flux [W/m²].
+    pub value: String,
+    /// Convective heat transfer coefficient [W/(m²·K)].
+    pub h: String,
+    /// Ambient temperature [K].
+    pub t_inf: String,
+    /// Name of the Box Selection this boundary condition was created from; the
+    /// app re-resolves the boundary ids from the selection's spatial box after
+    /// every geometry rebuild, so split / array / mirror cannot shift them.
+    #[serde(default)]
+    pub selection: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ElectroBcKind {
+    Ground,
+    Potential,
+    SurfaceCharge,
+}
+
+impl ElectroBcKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ElectroBcKind::Ground => "接地 (V = 0)",
+            ElectroBcKind::Potential => "固定电势",
+            ElectroBcKind::SurfaceCharge => "表面电荷密度",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ElectroBc {
+    pub id: u32,
+    pub boundary: u32,
+    pub kind: ElectroBcKind,
+    /// Potential [V] or surface charge density [C/m²].
+    pub value: String,
+    #[serde(default)]
+    pub selection: Option<String>,
+}
+
+/// A COMSOL-style Box Selection: a world-space axis-aligned box plus the
+/// boundary condition it applies. Boundary ids are resolved from the box at
+/// build time, so geometry rebuilds (split, array, mirror, scale) cannot make
+/// the condition point at the wrong face.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BoxSelectionDef {
+    pub name: String,
+    /// World-space minimum corner, x / y / z expressions.
+    pub min: [String; 3],
+    /// World-space maximum corner, x / y / z expressions.
+    pub max: [String; 3],
+    pub kind: HeatBcKind,
+    /// Temperature [K] or inward heat flux [W/m²].
+    pub value: String,
+    /// Convective heat transfer coefficient [W/(m²·K)].
+    pub h: String,
+    /// Ambient temperature [K].
+    pub t_inf: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeatPhysics {
+    pub domain_sources: Vec<DomainCondition>,
+    pub boundaries: Vec<HeatBc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ElectroPhysics {
+    pub domain_sources: Vec<DomainCondition>,
+    pub boundaries: Vec<ElectroBc>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CurrentBcKind {
+    Ground,
+    Potential,
+    NormalCurrentDensity,
+}
+
+impl CurrentBcKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            CurrentBcKind::Ground => "接地 (V = 0)",
+            CurrentBcKind::Potential => "固定电势",
+            CurrentBcKind::NormalCurrentDensity => "法向电流密度",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CurrentBc {
+    pub id: u32,
+    pub boundary: u32,
+    pub kind: CurrentBcKind,
+    /// Potential [V] or inward normal current density [A/m²].
+    pub value: String,
+    #[serde(default)]
+    pub selection: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CurrentPhysics {
+    pub domain_sources: Vec<DomainCondition>,
+    pub boundaries: Vec<CurrentBc>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SolidBcKind {
+    FixedConstraint,
+    PrescribedDisplacement,
+    BoundaryLoad,
+    Roller,
+}
+
+impl SolidBcKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SolidBcKind::FixedConstraint => "固定约束 (u = 0)",
+            SolidBcKind::PrescribedDisplacement => "指定位移 (u = u0)",
+            SolidBcKind::BoundaryLoad => "边界载荷 (t [N/m²])",
+            SolidBcKind::Roller => "辊支承 (u·n = 0)",
+        }
+    }
+}
+
+fn default_dof_mask() -> [bool; 3] {
+    [true, true, true]
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SolidBc {
+    pub id: u32,
+    pub boundary: u32,
+    pub kind: SolidBcKind,
+    /// Prescribed displacement [m] or surface traction [N/m²] along (x, y, z).
+    #[serde(default = "default_point_expr")]
+    pub values: [String; 3],
+    /// Component mask for `PrescribedDisplacement` (true = constrained).
+    #[serde(default = "default_dof_mask")]
+    pub mask: [bool; 3],
+    #[serde(default)]
+    pub selection: Option<String>,
+}
+
+fn default_ref_temperature() -> String {
+    "293.15".to_owned()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SolidPhysics {
+    pub domain_sources: Vec<DomainCondition>,
+    pub boundaries: Vec<SolidBc>,
+    /// Strain-free reference temperature T_ref [K] for thermal expansion.
+    #[serde(default = "default_ref_temperature")]
+    pub ref_temperature: String,
+}
+
+impl Default for SolidPhysics {
+    fn default() -> Self {
+        Self {
+            domain_sources: Vec::new(),
+            boundaries: Vec::new(),
+            ref_temperature: default_ref_temperature(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FluidBcKind {
+    Inlet,
+    Outlet,
+    Wall,
+    Symmetry,
+}
+
+impl FluidBcKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            FluidBcKind::Inlet => "速度入口 (u = u0)",
+            FluidBcKind::Outlet => "压力出口 (p = p0)",
+            FluidBcKind::Wall => "无滑移壁面 (u = 0)",
+            FluidBcKind::Symmetry => "对称面 (u·n = 0)",
+        }
+    }
+}
+
+fn default_zero_str() -> String {
+    "0".to_owned()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FluidBc {
+    pub id: u32,
+    pub boundary: u32,
+    pub kind: FluidBcKind,
+    /// Prescribed velocity [m/s] along (x, y, z) for `Inlet`.
+    #[serde(default = "default_point_expr")]
+    pub velocity: [String; 3],
+    /// Prescribed pressure [Pa] for `Outlet`.
+    #[serde(default = "default_zero_str")]
+    pub pressure: String,
+    #[serde(default)]
+    pub selection: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FluidPhysics {
+    /// Active fluid domain indices (empty = all domains are fluid; non-empty separates fluid/solid in CHT).
+    #[serde(default)]
+    pub fluid_domains: Vec<usize>,
+    pub domain_sources: Vec<DomainCondition>,
+    pub boundaries: Vec<FluidBc>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhysicsConfig {
+    pub kind: PhysicsKind,
+    pub heat: HeatPhysics,
+    pub electro: ElectroPhysics,
+    #[serde(default)]
+    pub current: CurrentPhysics,
+    #[serde(default)]
+    pub solid: SolidPhysics,
+    #[serde(default)]
+    pub fluid: FluidPhysics,
+}
+
+// ---------------------------------------------------------------------------
+// Mesh, study, results, external solver
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MeshPreset {
+    ExtremelyCoarse,
+    Coarser,
+    Normal,
+    Finer,
+    ExtremelyFine,
+}
+
+impl MeshPreset {
+    pub const ALL: [MeshPreset; 5] = [
+        MeshPreset::ExtremelyCoarse,
+        MeshPreset::Coarser,
+        MeshPreset::Normal,
+        MeshPreset::Finer,
+        MeshPreset::ExtremelyFine,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MeshPreset::ExtremelyCoarse => "极粗",
+            MeshPreset::Coarser => "较粗",
+            MeshPreset::Normal => "标准",
+            MeshPreset::Finer => "较细",
+            MeshPreset::ExtremelyFine => "极细",
+        }
+    }
+
+    /// Target number of element layers across the longest bounding-box side.
+    pub fn factor(self) -> f64 {
+        match self {
+            MeshPreset::ExtremelyCoarse => 8.0,
+            MeshPreset::Coarser => 12.0,
+            MeshPreset::Normal => 18.0,
+            MeshPreset::Finer => 26.0,
+            MeshPreset::ExtremelyFine => 34.0,
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            MeshPreset::ExtremelyCoarse => "最少的单元数量，适合快速预览",
+            MeshPreset::Coarser => "较粗网格，求解很快",
+            MeshPreset::Normal => "平衡精度与速度的默认网格",
+            MeshPreset::Finer => "更细网格，云图更平滑",
+            MeshPreset::ExtremelyFine => "最细网格，计算量最大",
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ElementOrder {
+    #[default]
+    LinearP1,
+    QuadraticP2,
+}
+
+impl ElementOrder {
+    pub const ALL: [ElementOrder; 2] = [ElementOrder::LinearP1, ElementOrder::QuadraticP2];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ElementOrder::LinearP1 => "一阶四面体 (P1)",
+            ElementOrder::QuadraticP2 => "二阶四面体 (P2)",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeshSettings {
+    pub preset: MeshPreset,
+    #[serde(default = "default_true")]
+    pub show_wireframe: bool,
+    #[serde(default)]
+    pub element_order: ElementOrder,
+    /// Per-domain local mesh size multipliers `(domain_index, factor)` (`< 1.0` refines).
+    #[serde(default)]
+    pub domain_size_factors: Vec<(usize, f64)>,
+    /// Optional path to an imported external mesh (.msh or .stl). Empty = built-in geometry mesher.
+    #[serde(default)]
+    pub imported_mesh_path: String,
+    /// Feature angle threshold [deg] used to auto-group boundary faces on imported meshes.
+    #[serde(default = "default_feature_angle_deg")]
+    pub feature_angle_deg: f64,
+    /// Enable error-driven adaptive mesh refinement (AMR) passes during solve.
+    #[serde(default)]
+    pub amr_enabled: bool,
+    /// Maximum number of AMR refinement passes (1..=3).
+    #[serde(default = "default_amr_max_passes")]
+    pub amr_max_passes: u32,
+    /// Fraction of highest-error tetrahedra to mark for refinement in each AMR pass (0.05..=0.6).
+    #[serde(default = "default_amr_refine_fraction")]
+    pub amr_refine_fraction: f64,
+}
+
+fn default_amr_max_passes() -> u32 {
+    1
+}
+
+fn default_amr_refine_fraction() -> f64 {
+    0.25
+}
+
+impl MeshSettings {
+    /// Effective mesh size multiplier for `domain` (clamped to `[0.25, 2.0]`, default `1.0`).
+    pub fn domain_factor(&self, domain: usize) -> f64 {
+        self.domain_size_factors
+            .iter()
+            .find(|(d, _)| *d == domain)
+            .map(|(_, f)| if f.is_finite() { f.clamp(0.25, 2.0) } else { 1.0 })
+            .unwrap_or(1.0)
+    }
+
+    pub fn set_domain_factor(&mut self, domain: usize, factor: f64) {
+        let clamped = if factor.is_finite() { factor.clamp(0.25, 2.0) } else { 1.0 };
+        if (clamped - 1.0).abs() < 1e-3 {
+            self.domain_size_factors.retain(|(d, _)| *d != domain);
+        } else if let Some(entry) = self.domain_size_factors.iter_mut().find(|(d, _)| *d == domain) {
+            entry.1 = clamped;
+        } else {
+            self.domain_size_factors.push((domain, clamped));
+            self.domain_size_factors.sort_by_key(|(d, _)| *d);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum StudyKind {
+    Stationary,
+    Parametric,
+    Transient,
+    Eigenfrequency,
+    FrequencyDomain,
+    LinearBuckling,
+    TopologyOptimization,
+}
+
+impl StudyKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            StudyKind::Stationary => "稳态",
+            StudyKind::Parametric => "参数扫描",
+            StudyKind::Transient => "瞬态",
+            StudyKind::Eigenfrequency => "特征频率",
+            StudyKind::FrequencyDomain => "频域",
+            StudyKind::LinearBuckling => "线性屈曲",
+            StudyKind::TopologyOptimization => "拓扑优化",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum LinearSolverKind {
+    #[default]
+    IterativeCg,
+    DirectLdlt,
+    Auto,
+}
+
+impl LinearSolverKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            LinearSolverKind::IterativeCg => "迭代法 (Jacobi-CG)",
+            LinearSolverKind::DirectLdlt => "稀疏直接求解器 (RCM + LDLᵀ)",
+            LinearSolverKind::Auto => "自动 (DOF ≤ 2500 直接法)",
+        }
+    }
+}
+
+fn default_topo_vol_frac() -> String {
+    "0.4".into()
+}
+
+fn default_topo_penalty() -> String {
+    "3.0".into()
+}
+
+fn default_topo_max_iter() -> u32 {
+    20
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TimeStepperKind {
+    #[default]
+    Bdf1,
+    Bdf2,
+    CrankNicolson,
+}
+
+impl TimeStepperKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            TimeStepperKind::Bdf1 => "BDF1 (一阶隐式)",
+            TimeStepperKind::Bdf2 => "BDF2 (二阶隐式)",
+            TimeStepperKind::CrankNicolson => "Crank-Nicolson (二阶梯形)",
+        }
+    }
+}
+
+fn default_time_tol() -> String {
+    "1e-3".into()
+}
+
+fn default_buckling_modes() -> u32 {
+    4
+}
+
+fn default_time_step() -> String {
+    "1.0".into()
+}
+
+fn default_time_steps() -> u32 {
+    20
+}
+
+fn default_initial_temp() -> String {
+    "293.15".into()
+}
+
+fn default_eigen_modes() -> u32 {
+    6
+}
+
+fn default_eigen_shift_hz() -> String {
+    "0.0".into()
+}
+
+fn default_freq_start_hz() -> String {
+    "10.0".into()
+}
+
+fn default_freq_end_hz() -> String {
+    "200.0".into()
+}
+
+fn default_freq_steps() -> u32 {
+    20
+}
+
+fn default_damping_alpha() -> String {
+    "0.0".into()
+}
+
+fn default_damping_beta() -> String {
+    "1e-4".into()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StudyConfig {
+    pub kind: StudyKind,
+    pub sweep_parameter: String,
+    pub sweep_values: String,
+    pub tolerance: String,
+    pub max_iterations: u32,
+    #[serde(default = "default_time_step")]
+    pub time_step: String,
+    #[serde(default = "default_time_steps")]
+    pub time_steps: u32,
+    #[serde(default = "default_initial_temp")]
+    pub initial_temp: String,
+    /// Number of eigenmodes to compute in Eigenfrequency study.
+    #[serde(default = "default_eigen_modes")]
+    pub eigen_modes: u32,
+    /// Shift frequency f_0 [Hz] around which eigenmodes are searched (0 = lowest modes).
+    #[serde(default = "default_eigen_shift_hz")]
+    pub eigen_shift_hz: String,
+    /// Frequency sweep start [Hz] for FrequencyDomain study.
+    #[serde(default = "default_freq_start_hz")]
+    pub freq_start_hz: String,
+    /// Frequency sweep end [Hz] for FrequencyDomain study.
+    #[serde(default = "default_freq_end_hz")]
+    pub freq_end_hz: String,
+    /// Number of frequency sweep samples.
+    #[serde(default = "default_freq_steps")]
+    pub freq_steps: u32,
+    /// Use logarithmic frequency spacing in FrequencyDomain study.
+    #[serde(default)]
+    pub freq_log_scale: bool,
+    /// Rayleigh mass-proportional damping α_d [1/s].
+    #[serde(default = "default_damping_alpha")]
+    pub damping_alpha: String,
+    /// Rayleigh stiffness-proportional damping β_d [s].
+    #[serde(default = "default_damping_beta")]
+    pub damping_beta: String,
+    /// Transient time integration scheme (BDF1 / BDF2 / Crank-Nicolson).
+    #[serde(default)]
+    pub time_stepper: TimeStepperKind,
+    /// Enable error-controlled adaptive time stepping in Transient studies.
+    #[serde(default)]
+    pub adaptive_time_step: bool,
+    /// Relative local truncation error tolerance for adaptive time stepping.
+    #[serde(default = "default_time_tol")]
+    pub time_tol: String,
+    /// Number of critical buckling modes to compute in LinearBuckling study.
+    #[serde(default = "default_buckling_modes")]
+    pub buckling_modes: u32,
+    /// Linear solver selection for symmetric positive/indefinite FEM systems.
+    #[serde(default)]
+    pub linear_solver: LinearSolverKind,
+    /// Target material volume fraction (0.05..0.99) for SIMP topology optimization.
+    #[serde(default = "default_topo_vol_frac")]
+    pub topo_vol_frac: String,
+    /// SIMP penalization exponent p (typically 3.0).
+    #[serde(default = "default_topo_penalty")]
+    pub topo_penalty: String,
+    /// Sensitivity filter radius [m] (empty = auto 1.8 * avg edge length).
+    #[serde(default)]
+    pub topo_filter_radius: String,
+    /// Maximum OC iterations for SIMP topology optimization.
+    #[serde(default = "default_topo_max_iter")]
+    pub topo_max_iter: u32,
+}
+
+
+mod project;
+mod results_cfg;
+pub use project::*;
+pub use results_cfg::*;
+
+#[cfg(test)]
+mod tests;
