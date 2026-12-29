@@ -362,7 +362,7 @@ pub fn build_calculix_inp(
             .geometry
             .get(dom)
             .map(|f| f.material)
-            .or_else(|| mesh.domains.get(dom).map(|d| d.material))
+            .or_else(|| mesh.domains.iter().find(|d| d.index == dom).map(|d| d.material))
             .unwrap_or(0)
             .min(project.materials.len().saturating_sub(1));
         let mat = project
@@ -895,7 +895,7 @@ U, NT
             // linear, logarithmic, and single-point sweeps match the native solver.
             let mut harmonic_bcs = String::new();
             emit_solid_bcs_and_loads(&mut harmonic_bcs, true)?;
-            for f in freqs {
+            for (fi, f) in freqs.into_iter().enumerate() {
                 let _ = writeln!(inp, "*STEP");
                 let _ = writeln!(inp, "*STEADY STATE DYNAMICS");
                 let _ = writeln!(inp, "{f:.8e}, {f:.8e}");
@@ -903,7 +903,11 @@ U, NT
                     let _ = writeln!(inp, "*MODAL DAMPING, RAYLEIGH");
                     let _ = writeln!(inp, "1, {modes}, {alpha_d:.8e}, {beta_d:.8e}");
                 }
-                inp.push_str(&harmonic_bcs);
+                // CalculiX defaults to OP=MOD, so emitting harmonic BCs/loads once avoids
+                // duplicating large *CLOAD blocks across every frequency step.
+                if fi == 0 {
+                    inp.push_str(&harmonic_bcs);
+                }
                 let _ = writeln!(inp, "*NODE FILE\nU\n*END STEP");
             }
         }
