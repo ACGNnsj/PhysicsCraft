@@ -489,6 +489,21 @@ pub struct WorkbenchApp {
     pub calculix_nlgeom: bool,
     pub calculix_log: Vec<String>,
     pub calculix_solver_cache: Option<(String, Result<String, String>)>,
+    pub show_openfoam: bool,
+    pub openfoam_dir: String,
+    pub openfoam_bin: String,
+    pub openfoam_turbulence: crate::openfoam::OpenFoamTurbulence,
+    pub openfoam_max_iter: String,
+    pub openfoam_log: Vec<String>,
+    pub openfoam_solver_cache: Option<((String, String), Result<String, String>)>,
+    pub show_gmsh: bool,
+    pub gmsh_dir: String,
+    pub gmsh_bin: String,
+    pub gmsh_use_cad: bool,
+    pub gmsh_cad_path: String,
+    pub gmsh_target_size: String,
+    pub gmsh_log: Vec<String>,
+    pub gmsh_bin_cache: Option<(String, Result<String, String>)>,
 }
 
 impl WorkbenchApp {
@@ -635,6 +650,21 @@ impl WorkbenchApp {
             calculix_nlgeom: false,
             calculix_log: Vec::new(),
             calculix_solver_cache: None,
+            show_openfoam: false,
+            openfoam_dir: "physiccraft_openfoam".into(),
+            openfoam_bin: String::new(),
+            openfoam_turbulence: crate::openfoam::OpenFoamTurbulence::Laminar,
+            openfoam_max_iter: "400".into(),
+            openfoam_log: Vec::new(),
+            openfoam_solver_cache: None,
+            show_gmsh: false,
+            gmsh_dir: "physiccraft_gmsh".into(),
+            gmsh_bin: String::new(),
+            gmsh_use_cad: false,
+            gmsh_cad_path: String::new(),
+            gmsh_target_size: String::new(),
+            gmsh_log: Vec::new(),
+            gmsh_bin_cache: None,
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -2877,6 +2907,94 @@ impl WorkbenchApp {
         }
     }
 
+    pub fn start_openfoam_solve(&mut self, ctx: &egui::Context) {
+        if self.solving {
+            self.push_log(LogLevel::Warn, "已有求解任务正在运行");
+            return;
+        }
+        let solver_name = match crate::openfoam::openfoam_solver_name(
+            self.project.physics.kind,
+            self.project.study.kind,
+        ) {
+            Ok(n) => n,
+            Err(e) => {
+                self.push_log(LogLevel::Error, e);
+                return;
+            }
+        };
+        let solver_bin = match crate::openfoam::find_openfoam_solver(solver_name, &self.openfoam_bin) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_log(LogLevel::Error, e);
+                return;
+            }
+        };
+        if (self.mesh.is_none() || self.mesh_stale) && !self.do_generate_mesh() {
+            return;
+        }
+        let Some(mesh) = self.mesh.clone() else {
+            return;
+        };
+        let features = Arc::new(self.features.clone());
+        let raw_dir = self.openfoam_dir.trim();
+        let dir_path = std::path::PathBuf::from(if raw_dir.is_empty() {
+            "physiccraft_openfoam"
+        } else {
+            raw_dir
+        });
+        let abs_dir = if dir_path.is_absolute() {
+            dir_path
+        } else {
+            std::env::current_dir().unwrap_or_default().join(dir_path)
+        };
+        let max_iter = self.openfoam_max_iter.trim().parse::<u32>().unwrap_or(400);
+        let opts = crate::openfoam::OpenFoamOptions {
+            turbulence: self.openfoam_turbulence,
+            max_iterations: max_iter,
+            bin_dir_override: self.openfoam_bin.clone(),
+        };
+        let summary = match crate::openfoam::write_openfoam_case(
+            &self.project,
+            &self.params,
+            &mesh,
+            &abs_dir,
+            &opts,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("导出 OpenFOAM 案例失败: {e}"));
+                return;
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let is_transient = self.project.study.kind == StudyKind::Transient;
+        match crate::openfoam::spawn_openfoam_solver(
+            &solver_bin,
+            &abs_dir,
+            mesh,
+            features,
+            self.project.physics.kind,
+            self.project.study.kind,
+            summary.rho,
+            tx,
+            cancel.clone(),
+        ) {
+            Ok(()) => {
+                self.begin_external_solve(rx, cancel, max_iter, is_transient);
+                self.push_log(
+                    LogLevel::Success,
+                    format!(
+                        "已导出 OpenFOAM 案例 ({} 单元, {} 边界) 并启动 {}",
+                        summary.n_cells, summary.n_patches, summary.solver_name
+                    ),
+                );
+                ctx.request_repaint();
+            }
+            Err(e) => self.push_log(LogLevel::Error, format!("启动 OpenFOAM 失败: {e}")),
+        }
+    }
+
     pub fn action_export_job(&mut self) {
         if self.mesh.is_none() || self.mesh_stale {
             if !self.do_generate_mesh() {
@@ -3528,6 +3646,8 @@ impl eframe::App for WorkbenchApp {
         self.ui_box_selection_window(&ctx);
         self.ui_export_window(&ctx);
         self.ui_calculix_window(&ctx);
+        self.ui_openfoam_window(&ctx);
+        self.ui_gmsh_window(&ctx);
 
         if self.screenshot.is_some() {
             ctx.request_repaint();
