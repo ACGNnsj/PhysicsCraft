@@ -210,6 +210,20 @@ fn param(name: &str, expression: &str, description: &str) -> Parameter {
     }
 }
 
+/// Update existing parameters by name or append new ones, preserving workbench
+/// defaults (`T_base`, `h_conv`, `T_amb`, `V0`, etc.) needed when the user later
+/// adds domains or switches physics.
+fn upsert_params(p: &mut Project, overrides: &[(&str, &str, &str)]) {
+    for &(name, expr, desc) in overrides {
+        if let Some(existing) = p.parameters.iter_mut().find(|q| q.name == name) {
+            existing.expression = expr.into();
+            existing.description = desc.into();
+        } else {
+            p.parameters.push(param(name, expr, desc));
+        }
+    }
+}
+
 fn heat_bc(id: u32, boundary: u32, kind: HeatBcKind, value: &str, h: &str, t_inf: &str) -> HeatBc {
     HeatBc {
         id,
@@ -262,12 +276,13 @@ fn box_feat(name: &str, w: &str, d: &str, h: &str, pos: [&str; 3], material: usi
 /// the generated geometry's own parameters.
 fn reset_sampling_results(
     p: &mut Project,
+    probe_name: &str,
     probe: [&str; 3],
     cut_start: [&str; 3],
     cut_end: [&str; 3],
 ) {
     p.results.probes = vec![ProbeDef {
-        name: "中心探针".into(),
+        name: probe_name.into(),
         x: probe[0].into(),
         y: probe[1].into(),
         z: probe[2].into(),
@@ -325,7 +340,7 @@ pub fn demo_busbar_joule() -> Project {
         .enumerate()
         .map(|(i, bnd)| heat_bc((i + 1) as u32, bnd, HeatBcKind::Convection, "0", "h_conv", "T_amb"))
         .collect();
-    reset_sampling_results(&mut p, ["0", "0", "0"], ["-L/2", "0", "0"], ["L/2", "0", "0"]);
+    reset_sampling_results(&mut p, "中心探针", ["0", "0", "0"], ["-L/2", "0", "0"], ["L/2", "0", "0"]);
     p
 }
 
@@ -336,7 +351,7 @@ pub fn demo_cantilever_frf() -> Project {
     // harmonic solver converges reliably across the full sweep out of the box.
     p.mesh.element_order = ElementOrder::LinearP1;
     p.study.max_iterations = 20_000;
-    reset_sampling_results(&mut p, ["0.5", "0", "0"], ["-0.5", "0", "0"], ["0.5", "0", "0"]);
+    reset_sampling_results(&mut p, "自由端探针", ["0.5", "0", "0"], ["-0.5", "0", "0"], ["0.5", "0", "0"]);
     p
 }
 
@@ -348,7 +363,7 @@ pub fn demo_cantilever_modal() -> Project {
     p.study.eigen_modes = 4;
     p.study.eigen_shift_hz = "0".into();
     p.physics.solid.boundaries.retain(|bc| bc.kind == SolidBcKind::FixedConstraint);
-    reset_sampling_results(&mut p, ["0.5", "0", "0"], ["-0.5", "0", "0"], ["0.5", "0", "0"]);
+    reset_sampling_results(&mut p, "自由端探针", ["0.5", "0", "0"], ["-0.5", "0", "0"], ["0.5", "0", "0"]);
     p
 }
 
@@ -357,11 +372,14 @@ pub fn demo_column_buckling() -> Project {
     let mut p = Project::blank();
     p.name = "细长柱线性屈曲分析".into();
     p.variables.clear();
-    p.parameters = vec![
-        param("B", "0.04", "柱截面边长 [m]"),
-        param("H", "0.40", "柱高 [m]"),
-        param("P_ax", "1e6", "顶端参考压应力 [Pa]"),
-    ];
+    upsert_params(
+        &mut p,
+        &[
+            ("B", "0.04", "柱截面边长 [m]"),
+            ("H", "0.40", "柱高 [m]"),
+            ("P_ax", "1e6", "顶端参考压应力 [Pa]"),
+        ],
+    );
     let steel_idx = 6.min(p.materials.len().saturating_sub(1));
     p.geometry = vec![box_feat("细长钢柱", "B", "B", "H", ["0", "0", "0"], steel_idx)];
     p.physics.kind = PhysicsKind::SolidMechanics;
@@ -374,7 +392,7 @@ pub fn demo_column_buckling() -> Project {
         solid_bc(1, 5, SolidBcKind::FixedConstraint, ["0", "0", "0"]),
         solid_bc(2, 6, SolidBcKind::BoundaryLoad, ["0", "0", "-P_ax"]),
     ];
-    reset_sampling_results(&mut p, ["0", "0", "H/2"], ["0", "0", "-H/2"], ["0", "0", "H/2"]);
+    reset_sampling_results(&mut p, "顶端探针", ["0", "0", "H/2"], ["0", "0", "-H/2"], ["0", "0", "H/2"]);
     p
 }
 
@@ -384,12 +402,15 @@ pub fn demo_bracket_topology() -> Project {
     p.name = "悬臂支架 SIMP 拓扑优化".into();
     p.variables.clear();
     make_builtin_materials_self_contained(&mut p);
-    p.parameters = vec![
-        param("L", "0.16", "支架长度 [m]"),
-        param("W", "0.04", "支架厚度 [m]"),
-        param("H", "0.08", "支架高度 [m]"),
-        param("F_load", "2e5", "右端向下均布载荷 [Pa]"),
-    ];
+    upsert_params(
+        &mut p,
+        &[
+            ("L", "0.16", "支架长度 [m]"),
+            ("W", "0.04", "支架厚度 [m]"),
+            ("H", "0.08", "支架高度 [m]"),
+            ("F_load", "2e5", "右端向下均布载荷 [Pa]"),
+        ],
+    );
     let al_idx = 1.min(p.materials.len().saturating_sub(1));
     p.geometry = vec![box_feat("悬臂设计域", "L", "W", "H", ["0", "0", "0"], al_idx)];
     p.physics.kind = PhysicsKind::SolidMechanics;
@@ -405,7 +426,7 @@ pub fn demo_bracket_topology() -> Project {
         solid_bc(1, 1, SolidBcKind::FixedConstraint, ["0", "0", "0"]),
         solid_bc(2, 2, SolidBcKind::BoundaryLoad, ["0", "0", "-F_load"]),
     ];
-    reset_sampling_results(&mut p, ["0", "0", "0"], ["-L/2", "0", "0"], ["L/2", "0", "0"]);
+    reset_sampling_results(&mut p, "中心探针", ["0", "0", "0"], ["-L/2", "0", "0"], ["L/2", "0", "0"]);
     p
 }
 
@@ -508,7 +529,7 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
         _ => ElementOrder::LinearP1,
     };
 
-    // Material indices in builtin_materials(): 0=Copper, 1=Aluminum, 6=Structural Steel.
+    // Material indices in builtin_materials(): 0=Copper, 1=Aluminum, 2=Water, 6=Structural Steel.
     let solid_mat = if cfg.physics.is_structural() {
         6.min(p.materials.len().saturating_sub(1))
     } else if matches!(cfg.physics, PhysicsKind::ElectricCurrents | PhysicsKind::JouleHeating) {
@@ -516,20 +537,7 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
     } else {
         1.min(p.materials.len().saturating_sub(1))
     };
-
-    let fluid_mat = if cfg.physics.uses_fluid() {
-        let mut fluid = p.materials[0].clone();
-        fluid.name = "冷却液 (水)".into();
-        fluid.rho = "1000".into();
-        fluid.mu = "0.05".into();
-        fluid.k = "0.6".into();
-        fluid.cp = "4180".into();
-        let idx = p.materials.len();
-        p.materials.push(fluid);
-        idx
-    } else {
-        0
-    };
+    let fluid_mat = 2.min(p.materials.len().saturating_sub(1));
 
     let primary_mat = if cfg.physics == PhysicsKind::LaminarFlow { fluid_mat } else { solid_mat };
     let geom_tpl = if cfg.physics == PhysicsKind::ConjugateHeatTransfer {
@@ -540,28 +548,28 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
 
     let (probe_pt, cut_start, cut_end) = match geom_tpl {
         WizardGeometryTemplate::SingleBlock => {
-            p.parameters = vec![
-                param("L", "0.12", "长度 [m]"),
-                param("W", "0.08", "宽度 [m]"),
-                param("H", "0.02", "高度 [m]"),
-            ];
+            upsert_params(&mut p, &[
+                ("L", "0.12", "长度 [m]"),
+                ("W", "0.08", "宽度 [m]"),
+                ("H", "0.02", "高度 [m]"),
+            ]);
             p.geometry = vec![box_feat("块体 1", "L", "W", "H", ["0", "0", "0"], primary_mat)];
             (["0", "0", "0"], ["-L/2", "0", "0"], ["L/2", "0", "0"])
         }
         WizardGeometryTemplate::SlenderBeam => {
-            p.parameters = vec![
-                param("L", "0.50", "梁长 [m]"),
-                param("W", "0.05", "截面宽 [m]"),
-                param("H", "0.05", "截面高 [m]"),
-            ];
+            upsert_params(&mut p, &[
+                ("L", "0.50", "梁长 [m]"),
+                ("W", "0.05", "截面宽 [m]"),
+                ("H", "0.05", "截面高 [m]"),
+            ]);
             p.geometry = vec![box_feat("梁体 1", "L", "W", "H", ["0", "0", "0"], primary_mat)];
             (["0", "0", "0"], ["-L/2", "0", "0"], ["L/2", "0", "0"])
         }
         WizardGeometryTemplate::Cylinder => {
-            p.parameters = vec![
-                param("R", "0.04", "半径 [m]"),
-                param("H", "0.10", "高度 [m]"),
-            ];
+            upsert_params(&mut p, &[
+                ("R", "0.04", "半径 [m]"),
+                ("H", "0.10", "高度 [m]"),
+            ]);
             p.geometry = vec![GeometryFeature {
                 name: "圆柱 1".into(),
                 kind: GeometryKind::Cylinder { radius: "R".into(), height: "H".into() },
@@ -571,12 +579,12 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
             (["0", "0", "0"], ["0", "0", "-H/2"], ["0", "0", "H/2"])
         }
         WizardGeometryTemplate::TwoDomainStack => {
-            p.parameters = vec![
-                param("L", "0.16", "长度 [m]"),
-                param("W", "0.04", "宽度 [m]"),
-                param("H1", "0.02", "下层高度 [m]"),
-                param("H2", "0.03", "上层高度 [m]"),
-            ];
+            upsert_params(&mut p, &[
+                ("L", "0.16", "长度 [m]"),
+                ("W", "0.04", "宽度 [m]"),
+                ("H1", "0.02", "下层高度 [m]"),
+                ("H2", "0.03", "上层高度 [m]"),
+            ]);
             let lower_mat = if cfg.physics == PhysicsKind::LaminarFlow { fluid_mat } else { solid_mat };
             let upper_mat = if cfg.physics.uses_fluid() { fluid_mat } else { 0 };
             let upper_name = if cfg.physics == PhysicsKind::ConjugateHeatTransfer {
@@ -716,7 +724,7 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
         p.study.topo_max_iter = 8;
     }
 
-    reset_sampling_results(&mut p, probe_pt, cut_start, cut_end);
+    reset_sampling_results(&mut p, "中心探针", probe_pt, cut_start, cut_end);
     p
 }
 
@@ -774,12 +782,7 @@ mod tests {
         params
     }
 
-    fn run_and_assert_converged_solve(tag: &str, mut project: Project) {
-        project.mesh.preset = MeshPreset::Coarser;
-        if project.study.kind == StudyKind::FrequencyDomain {
-            project.study.freq_steps = 3;
-        }
-
+    fn run_and_assert_converged_solve(tag: &str, project: Project) {
         let params = assert_project_expressions_valid(tag, &project);
         let mesh = generate_mesh(&project, &params)
             .unwrap_or_else(|e| panic!("{tag}: mesh failed: {e}"));
