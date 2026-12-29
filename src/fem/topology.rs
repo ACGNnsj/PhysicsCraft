@@ -6,8 +6,8 @@
 //! cone sensitivity filter and Optimality Criteria (OC) updates.
 
 use super::{
-    assemble_solid_bcs, direct, eval_solid_body_loads, eval_spatial, eval_tet_elasticity,
-    parse_solid_materials, solve_cg, tet_b_matrix, tet_shape_grads, CaseSolution,
+    assemble_solid_bcs, eval_solid_body_loads, eval_spatial, eval_tet_elasticity,
+    parse_solid_materials, tet_b_matrix, tet_shape_grads, CaseSolution,
     ConvergencePoint, Csr, FieldResult, SolveStats, CANCELLED_MSG,
 };
 use crate::expr;
@@ -24,7 +24,94 @@ const RHO_MIN: f64 = 1e-3;
 const E_MIN_RATIO: f64 = 1e-6;
 const OC_MOVE: f64 = 0.2;
 const OC_DAMP: f64 = 0.5;
-const DIRECT_DOF_LIMIT: usize = 2500;
+
+struct TetData {
+    tet: [u32; 4],
+    vol: f64,
+    centroid: DVec3,
+    ke0: [[f64; 12]; 12],
+    b: [[f64; 12]; 6],
+    d_el: [[f64; 6]; 6],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_topology_fe(
+    project: &Project,
+    dof: usize,
+    tets_data: &[TetData],
+    bc_triplets: &[(u32, u32, f64)],
+    f_total: &[f64],
+    is_dirichlet: &[bool],
+    dir_value: &[f64],
+    rho: &[f64],
+    penalty: f64,
+    tol: f64,
+    max_cg_iter: u32,
+    cancel: &AtomicBool,
+    step_label: &str,
+) -> Result<(Vec<f64>, usize), String> {
+    let mut triplets = Vec::with_capacity(tets_data.len() * 144 + bc_triplets.len() + dof);
+    for d in 0..dof {
+        triplets.push((d as u32, d as u32, 0.0));
+    }
+    triplets.extend_from_slice(bc_triplets);
+    for (ei, td) in tets_data.iter().enumerate() {
+        let scale = E_MIN_RATIO + (1.0 - E_MIN_RATIO) * rho[ei].powf(penalty);
+        let dofs = [
+            3 * td.tet[0] as usize,
+            3 * td.tet[0] as usize + 1,
+            3 * td.tet[0] as usize + 2,
+            3 * td.tet[1] as usize,
+            3 * td.tet[1] as usize + 1,
+            3 * td.tet[1] as usize + 2,
+            3 * td.tet[2] as usize,
+            3 * td.tet[2] as usize + 1,
+            3 * td.tet[2] as usize + 2,
+            3 * td.tet[3] as usize,
+            3 * td.tet[3] as usize + 1,
+            3 * td.tet[3] as usize + 2,
+        ];
+        for r in 0..12 {
+            let gr = dofs[r] as u32;
+            for c in 0..12 {
+                let v = scale * td.ke0[r][c];
+                if v != 0.0 {
+                    triplets.push((gr, dofs[c] as u32, v));
+                }
+            }
+        }
+    }
+    let mut k_mat = Csr::from_triplets(dof, triplets)?;
+    let mut rhs = f_total.to_vec();
+    k_mat.apply_dirichlet(is_dirichlet, dir_value, &mut rhs);
+    let nnz = k_mat.values.len();
+    let (sol, _, ok) = super::solve_linear_solid_symmetric(
+        project,
+        &k_mat,
+        &rhs,
+        is_dirichlet,
+        dir_value,
+        tol,
+        max_cg_iter,
+        cancel,
+        &mut |_, _, _| {},
+    )?;
+    if !ok {
+        return Err(format!("拓扑优化{step_label}线性求解未收敛"));
+    }
+    Ok((sol, nnz))
+}
+
+fn external_work_compliance(f_total: &[f64], u: &[f64], is_dirichlet: &[bool]) -> f64 {
+    f_total
+        .iter()
+        .zip(u.iter())
+        .zip(is_dirichlet.iter())
+        .filter(|((_, _), &is_d)| !is_d)
+        .map(|((&fi, &ui), _)| fi * ui)
+        .sum::<f64>()
+        .max(0.0)
+}
 
 /// Run 3D SIMP topology optimization on a solid mechanics project.
 #[allow(clippy::too_many_arguments)]
@@ -41,6 +128,9 @@ pub fn solve_topology_optimization(
     }
     if super::p2::uses_p2(project) {
         return Err("拓扑优化目前仅支持一阶 P1 四面体网格（请将单元阶次切换为「一阶 P1」）".to_owned());
+    }
+    if super::plasticity::has_plasticity(project, features, params)? {
+        return Err("拓扑优化目前仅支持线弹性材料，请先关闭弹塑性本构".to_owned());
     }
     let start = Instant::now();
     let n = mesh.nodes.len();
@@ -69,15 +159,6 @@ pub fn solve_topology_optimization(
 
     let mat_exprs = parse_solid_materials(project)?;
     let dom_loads = eval_solid_body_loads(project, features)?;
-
-    struct TetData {
-        tet: [u32; 4],
-        vol: f64,
-        centroid: DVec3,
-        ke0: [[f64; 12]; 12],
-        b: [[f64; 12]; 6],
-        d_el: [[f64; 6]; 6],
-    }
 
     let mut tets_data = Vec::with_capacity(mesh.tets.len());
     let mut dom_e = vec![0.0f64; features.len()];
@@ -186,7 +267,6 @@ pub fn solve_topology_optimization(
         &mut is_dirichlet,
         &mut dir_value,
     )?;
-    let _ = oblique_rollers;
 
     if is_dirichlet
         .iter()
@@ -215,6 +295,7 @@ pub fn solve_topology_optimization(
             &mut coupled_edges,
         )?;
     }
+    super::validate_solid_rigid_body_constraints(mesh, &coupled_edges, &is_dirichlet, &oblique_rollers)?;
 
     // Precompute spatial hash for O(N_tet) cone sensitivity filter neighbors.
     let cell_size = r_min.max(1e-6);
@@ -269,7 +350,6 @@ pub fn solve_topology_optimization(
 
     let n_elem = tets_data.len();
     let mut rho = vec![vol_frac; n_elem];
-    let mut u = vec![0.0f64; dof];
     let mut conv_history = Vec::with_capacity(max_opt_iter);
     let mut converged = false;
 
@@ -278,98 +358,34 @@ pub fn solve_topology_optimization(
             return Err(CANCELLED_MSG.to_owned());
         }
 
-        // 1. Assemble K(ρ)
-        let mut triplets = Vec::with_capacity(n_elem * 144 + bc_triplets.len() + dof);
-        for d in 0..dof {
-            triplets.push((d as u32, d as u32, 0.0));
-        }
-        triplets.extend_from_slice(&bc_triplets);
-        for (ei, td) in tets_data.iter().enumerate() {
-            let scale = E_MIN_RATIO + (1.0 - E_MIN_RATIO) * rho[ei].powf(penalty);
-            let dofs = [
-                3 * td.tet[0] as usize,
-                3 * td.tet[0] as usize + 1,
-                3 * td.tet[0] as usize + 2,
-                3 * td.tet[1] as usize,
-                3 * td.tet[1] as usize + 1,
-                3 * td.tet[1] as usize + 2,
-                3 * td.tet[2] as usize,
-                3 * td.tet[2] as usize + 1,
-                3 * td.tet[2] as usize + 2,
-                3 * td.tet[3] as usize,
-                3 * td.tet[3] as usize + 1,
-                3 * td.tet[3] as usize + 2,
-            ];
-            for r in 0..12 {
-                let gr = dofs[r] as u32;
-                for c in 0..12 {
-                    let v = scale * td.ke0[r][c];
-                    if v != 0.0 {
-                        triplets.push((gr, dofs[c] as u32, v));
-                    }
-                }
-            }
-        }
-        let mut k_mat = Csr::from_triplets(dof, triplets)?;
-        let mut rhs = f_total.clone();
-        k_mat.apply_dirichlet(&is_dirichlet, &dir_value, &mut rhs);
+        // 1 & 2. Assemble K(ρ) and solve K(ρ) u = f
+        let step_lbl = format!("第 {iter} 步");
+        let (u_iter, _) = solve_topology_fe(
+            project,
+            dof,
+            &tets_data,
+            &bc_triplets,
+            &f_total,
+            &is_dirichlet,
+            &dir_value,
+            &rho,
+            penalty,
+            tol,
+            max_cg_iter,
+            cancel,
+            &step_lbl,
+        )?;
 
-        // 2. Solve K(ρ) u = f (prefer direct LDLᵀ for small/medium meshes, fallback to CG)
-        let use_direct = matches!(
-            project.study.linear_solver,
-            crate::model::LinearSolverKind::DirectLdlt
-        ) || (matches!(
-            project.study.linear_solver,
-            crate::model::LinearSolverKind::Auto
-        ) && dof <= DIRECT_DOF_LIMIT);
-
-        u = if use_direct {
-            match direct::solve_direct_ldlt(&k_mat, &rhs, &is_dirichlet, &dir_value) {
-                Ok(sol) => sol,
-                Err(_) => {
-                    let (sol, _, ok) = solve_cg(
-                        &k_mat,
-                        &rhs,
-                        &is_dirichlet,
-                        &dir_value,
-                        tol,
-                        max_cg_iter,
-                        cancel,
-                        &mut |_, _, _| {},
-                    )?;
-                    if !ok {
-                        return Err(format!("拓扑优化第 {iter} 步线性求解未收敛"));
-                    }
-                    sol
-                }
-            }
-        } else {
-            let (sol, _, ok) = solve_cg(
-                &k_mat,
-                &rhs,
-                &is_dirichlet,
-                &dir_value,
-                tol,
-                max_cg_iter,
-                cancel,
-                &mut |_, _, _| {},
-            )?;
-            if !ok {
-                return Err(format!("拓扑优化第 {iter} 步线性求解未收敛"));
-            }
-            sol
-        };
-
-        // 3. Compliance & element sensitivities dc/dρ_e
-        let mut compliance = 0.0f64;
+        // 3. Compliance (total external work f·u) & element sensitivities dc/dρ_e
+        let compliance = external_work_compliance(&f_total, &u_iter, &is_dirichlet);
         let mut dc = vec![0.0f64; n_elem];
         for (ei, td) in tets_data.iter().enumerate() {
             let mut ue = [0.0f64; 12];
             for k in 0..4 {
                 let b = 3 * td.tet[k] as usize;
-                ue[3 * k] = u[b];
-                ue[3 * k + 1] = u[b + 1];
-                ue[3 * k + 2] = u[b + 2];
+                ue[3 * k] = u_iter[b];
+                ue[3 * k + 1] = u_iter[b + 1];
+                ue[3 * k + 2] = u_iter[b + 2];
             }
             let mut ce0 = 0.0f64;
             for r in 0..12 {
@@ -379,8 +395,6 @@ pub fn solve_topology_optimization(
                 }
                 ce0 += ue[r] * acc;
             }
-            let scale = E_MIN_RATIO + (1.0 - E_MIN_RATIO) * rho[ei].powf(penalty);
-            compliance += scale * ce0;
             dc[ei] = -penalty * (1.0 - E_MIN_RATIO) * rho[ei].powf(penalty - 1.0) * ce0;
         }
 
@@ -464,98 +478,22 @@ pub fn solve_topology_optimization(
 
     // Re-solve displacement at the final updated density ρ so displacement, stress,
     // compliance, and topology density all correspond to the exact same state.
-    let (last_nnz, final_compliance) = {
-        let mut triplets = Vec::with_capacity(n_elem * 144 + bc_triplets.len() + dof);
-        for d in 0..dof {
-            triplets.push((d as u32, d as u32, 0.0));
-        }
-        triplets.extend_from_slice(&bc_triplets);
-        for (ei, td) in tets_data.iter().enumerate() {
-            let scale = E_MIN_RATIO + (1.0 - E_MIN_RATIO) * rho[ei].powf(penalty);
-            let dofs = [
-                3 * td.tet[0] as usize,
-                3 * td.tet[0] as usize + 1,
-                3 * td.tet[0] as usize + 2,
-                3 * td.tet[1] as usize,
-                3 * td.tet[1] as usize + 1,
-                3 * td.tet[1] as usize + 2,
-                3 * td.tet[2] as usize,
-                3 * td.tet[2] as usize + 1,
-                3 * td.tet[2] as usize + 2,
-                3 * td.tet[3] as usize,
-                3 * td.tet[3] as usize + 1,
-                3 * td.tet[3] as usize + 2,
-            ];
-            for r in 0..12 {
-                for c in 0..12 {
-                    let v = scale * td.ke0[r][c];
-                    if v != 0.0 {
-                        triplets.push((dofs[r] as u32, dofs[c] as u32, v));
-                    }
-                }
-            }
-        }
-        let mut a_mat = Csr::from_triplets(dof, triplets)?;
-        let mut rhs_iter = f_total.clone();
-        a_mat.apply_dirichlet(&is_dirichlet, &dir_value, &mut rhs_iter);
-        let use_direct = match project.study.linear_solver {
-            crate::model::LinearSolverKind::DirectLdlt => true,
-            crate::model::LinearSolverKind::Auto => dof <= 2500,
-            crate::model::LinearSolverKind::IterativeCg => false,
-        };
-        let solved = if use_direct {
-            match super::direct::solve_direct_ldlt(&a_mat, &rhs_iter, &is_dirichlet, &dir_value) {
-                Ok(sol) => sol,
-                Err(_) => {
-                    let (sol, _, _) = super::solve_cg_block3(
-                        &a_mat,
-                        &rhs_iter,
-                        &is_dirichlet,
-                        &dir_value,
-                        tol,
-                        max_cg_iter,
-                        cancel,
-                        &mut |_, _, _| {},
-                    )?;
-                    sol
-                }
-            }
-        } else {
-            let (sol, _, _) = super::solve_cg_block3(
-                &a_mat,
-                &rhs_iter,
-                &is_dirichlet,
-                &dir_value,
-                tol,
-                max_cg_iter,
-                cancel,
-                &mut |_, _, _| {},
-            )?;
-            sol
-        };
-        u = solved;
-        let mut c_final = 0.0f64;
-        for (ei, td) in tets_data.iter().enumerate() {
-            let mut ue = [0.0f64; 12];
-            for k in 0..4 {
-                let b = 3 * td.tet[k] as usize;
-                ue[3 * k] = u[b];
-                ue[3 * k + 1] = u[b + 1];
-                ue[3 * k + 2] = u[b + 2];
-            }
-            let mut ce0 = 0.0f64;
-            for r in 0..12 {
-                let mut acc = 0.0;
-                for c in 0..12 {
-                    acc += td.ke0[r][c] * ue[c];
-                }
-                ce0 += ue[r] * acc;
-            }
-            let scale = E_MIN_RATIO + (1.0 - E_MIN_RATIO) * rho[ei].powf(penalty);
-            c_final += scale * ce0;
-        }
-        (a_mat.values.len(), c_final)
-    };
+    let (u, last_nnz) = solve_topology_fe(
+        project,
+        dof,
+        &tets_data,
+        &bc_triplets,
+        &f_total,
+        &is_dirichlet,
+        &dir_value,
+        &rho,
+        penalty,
+        tol,
+        max_cg_iter,
+        cancel,
+        "终态复算",
+    )?;
+    let final_compliance = external_work_compliance(&f_total, &u, &is_dirichlet);
 
     // Project element density & von Mises stress to nodes via volume-weighted averaging.
     let mut nodal_rho_num = vec![0.0f64; n];

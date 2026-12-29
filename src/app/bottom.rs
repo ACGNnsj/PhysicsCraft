@@ -397,9 +397,23 @@ impl WorkbenchApp {
         let active_cut_def = self
             .project
             .results
-            .datasets
-            .iter()
-            .find_map(|ds| match &ds.kind {
+            .active_plot_group
+            .as_deref()
+            .and_then(|pg_id| {
+                self.project
+                    .results
+                    .plot_groups
+                    .iter()
+                    .find(|pg| pg.id == pg_id)
+            })
+            .and_then(|pg| {
+                self.project
+                    .results
+                    .datasets
+                    .iter()
+                    .find(|ds| ds.id == pg.dataset_id)
+            })
+            .and_then(|ds| match &ds.kind {
                 crate::model::DatasetKind::CutLine3D { cut_line, .. } => Some(cut_line.clone()),
                 _ => None,
             })
@@ -410,7 +424,7 @@ impl WorkbenchApp {
             if let Some(sol) = &self.solution {
                 let step = (sol.cases.len() / 6).max(1);
                 for (ci, case) in sol.cases.iter().enumerate() {
-                    if ci % step == 0 || ci + 1 == sol.cases.len() {
+                    if ci % step == 0 || ci + 1 == sol.cases.len() || ci == sol.active_case {
                         let mut case_params = self.params.clone();
                         if let (Some(sw_name), Some(val)) = (sol.sweep_parameter.as_deref(), case.param_value) {
                             case_params.insert(sw_name.to_owned(), val);

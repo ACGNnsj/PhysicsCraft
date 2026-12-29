@@ -990,10 +990,19 @@ fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
     let domain = feat.index;
     let bbox = feat.bbox;
     let ext = bbox.extents().max(DVec3::splat(1e-9));
-    let mut nx = divisions(ext.x, h, 28);
-    let mut ny = divisions(ext.y, h, 28);
-    let mut nz = divisions(ext.z, h, 28);
-    while nx * ny * nz > 6000 {
+    let (eff_h, max_div, max_cells, require_connected) = match &feat.shape {
+        Shape::Torus { minor_radius, .. } => (
+            h.min((minor_radius * 0.75).max(1e-9)),
+            44usize,
+            16_000usize,
+            true,
+        ),
+        _ => (h, 28usize, 6000usize, false),
+    };
+    let mut nx = divisions(ext.x, eff_h, max_div);
+    let mut ny = divisions(ext.y, eff_h, max_div);
+    let mut nz = divisions(ext.z, eff_h, max_div);
+    while nx * ny * nz > max_cells {
         if nx >= ny && nx >= nz && nx > 1 {
             nx -= 1;
         } else if ny >= nz && ny > 1 {
@@ -1019,6 +1028,30 @@ fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
     }
     if active.is_empty() {
         return Err(format!("[{}] {err_hint}", feat.name));
+    }
+    if require_connected {
+        let seed = *active.iter().next().unwrap();
+        let mut visited: HashSet<(usize, usize, usize)> = HashSet::with_capacity(active.len());
+        let mut queue = std::collections::VecDeque::new();
+        visited.insert(seed);
+        queue.push_back(seed);
+        while let Some((ci, cj, ck)) = queue.pop_front() {
+            for (di, dj, dk) in [(-1i32, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+                let (ni, nj, nk) = (ci as i32 + di, cj as i32 + dj, ck as i32 + dk);
+                if ni >= 0 && nj >= 0 && nk >= 0 {
+                    let nb = (ni as usize, nj as usize, nk as usize);
+                    if active.contains(&nb) && visited.insert(nb) {
+                        queue.push_back(nb);
+                    }
+                }
+            }
+        }
+        if visited.len() != active.len() {
+            return Err(format!(
+                "[{}] 网格尺寸过大导致圆环管壁离散断裂，请加密网格或增大管半径 minor_radius",
+                feat.name
+            ));
+        }
     }
     let base = b.nodes.len() as u32;
     let mut corner_map: HashMap<(usize, usize, usize), u32> = HashMap::new();

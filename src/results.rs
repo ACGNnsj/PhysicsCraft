@@ -1469,6 +1469,13 @@ fn eval_derived_surface_flux(
             continue;
         };
         if let Some(mat_exprs) = solid_mats.as_deref() {
+            if case.result.topology_density.is_some() {
+                return (
+                    None,
+                    None,
+                    Some("拓扑优化结果的单元刚度按 SIMP 密度惩罚缩放，暂不支持直接用满密度弹性矩阵计算边界面法向合力".to_owned()),
+                );
+            }
             let Some(disp) = case.result.displacement.as_deref() else {
                 return (None, None, Some("缺少节点位移矢量场，无法计算面法向合力".to_owned()));
             };

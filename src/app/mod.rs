@@ -2298,27 +2298,21 @@ impl WorkbenchApp {
         let axis = axis.min(2);
         let base = self.project.geometry[src].clone();
         let label = ["X", "Y", "Z"][axis];
-        fn mirror_feature_axis(feat: &mut GeometryFeature, axis: usize) {
-            feat.position[axis] = format!("-({})", feat.position[axis]);
-            match &mut feat.kind {
-                GeometryKind::Boolean { a, b, .. } => {
-                    mirror_feature_axis(a, axis);
-                    mirror_feature_axis(b, axis);
-                }
-                GeometryKind::Imported { triangles, .. } => {
-                    for tri in triangles.iter_mut() {
-                        for v in tri.iter_mut() {
-                            v[axis] = -v[axis];
-                        }
-                        tri.swap(1, 2);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut copy = base.clone();
-        copy.name = format!("{} (镜像 {label})", base.name);
-        mirror_feature_axis(&mut copy, axis);
+        let mirror_axis = match axis {
+            0 => crate::model::MirrorAxis::X,
+            1 => crate::model::MirrorAxis::Y,
+            _ => crate::model::MirrorAxis::Z,
+        };
+        let copy = GeometryFeature {
+            name: format!("{} (镜像 {label})", base.name),
+            position: ["0".to_owned(), "0".to_owned(), "0".to_owned()],
+            material: base.material,
+            kind: GeometryKind::Mirror {
+                source: Box::new(base.clone()),
+                axis: mirror_axis,
+                offset: "0".to_owned(),
+            },
+        };
         let idx = self.project.geometry.len();
         self.project.geometry.push(copy);
         self.project.add_domain_defaults(idx);

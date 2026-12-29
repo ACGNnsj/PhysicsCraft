@@ -1540,7 +1540,7 @@ pub(self) fn solve_linear_symmetric(
         crate::model::LinearSolverKind::IterativeCg => false,
     };
     if use_direct {
-        match direct::solve_direct_ldlt(a, rhs, is_dirichlet, dir_value) {
+        match direct::solve_direct_ldlt(a, rhs, is_dirichlet, dir_value, cancel) {
             Ok(x) => {
                 // Compute true relative residual for reporting.
                 let mut ax = vec![0.0; a.n];
@@ -1568,7 +1568,9 @@ pub(self) fn solve_linear_symmetric(
                 ));
             }
             Err(e) => {
-                if project.study.linear_solver == crate::model::LinearSolverKind::DirectLdlt {
+                if e == CANCELLED_MSG
+                    || project.study.linear_solver == crate::model::LinearSolverKind::DirectLdlt
+                {
                     return Err(e);
                 }
                 // Auto mode falls back gracefully to CG if direct skyline exceeds memory limit.
@@ -3087,6 +3089,71 @@ fn assemble_solid_system(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+pub(self) fn solve_linear_solid_symmetric(
+    project: &Project,
+    matrix: &Csr,
+    rhs: &[f64],
+    is_dirichlet: &[bool],
+    dir_value: &[f64],
+    tol: f64,
+    max_iter: u32,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(Vec<f64>, Vec<ConvergencePoint>, bool), String> {
+    let use_direct = match project.study.linear_solver {
+        crate::model::LinearSolverKind::DirectLdlt => true,
+        crate::model::LinearSolverKind::Auto => matrix.n <= 2500,
+        crate::model::LinearSolverKind::IterativeCg => false,
+    };
+    if use_direct {
+        match direct::solve_direct_ldlt(matrix, rhs, is_dirichlet, dir_value, cancel) {
+            Ok(x) => {
+                let mut ax = vec![0.0; matrix.n];
+                matrix.matvec(&x, &mut ax);
+                let mut r_sq = 0.0;
+                let mut b_sq = 0.0;
+                for i in 0..matrix.n {
+                    if !is_dirichlet[i] {
+                        let ri = rhs[i] - ax[i];
+                        r_sq += ri * ri;
+                        b_sq += rhs[i] * rhs[i];
+                    }
+                }
+                let res = r_sq.sqrt();
+                let rel = res / b_sq.sqrt().max(1e-30);
+                progress(1, res, rel);
+                return Ok((
+                    x,
+                    vec![ConvergencePoint {
+                        iter: 1,
+                        residual: res,
+                        rel_residual: rel,
+                    }],
+                    rel <= tol.max(1e-6),
+                ));
+            }
+            Err(e) => {
+                if project.study.linear_solver == crate::model::LinearSolverKind::DirectLdlt
+                    || e == CANCELLED_MSG
+                {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    solve_cg_block3(
+        matrix,
+        rhs,
+        is_dirichlet,
+        dir_value,
+        tol,
+        max_iter,
+        cancel,
+        progress,
+    )
+}
+
 fn solve_solid_steady(
     project: &Project,
     params: &HashMap<String, f64>,
@@ -3165,61 +3232,17 @@ fn solve_solid_steady(
     let nnz = matrix.values.len();
     matrix.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut sys.rhs);
 
-    let use_direct = match project.study.linear_solver {
-        crate::model::LinearSolverKind::DirectLdlt => true,
-        crate::model::LinearSolverKind::Auto => matrix.n <= 2500,
-        crate::model::LinearSolverKind::IterativeCg => false,
-    };
-    let (u_flat, convergence, converged) = if use_direct {
-        match direct::solve_direct_ldlt(&matrix, &sys.rhs, &sys.is_dirichlet, &sys.dir_value) {
-            Ok(x) => {
-                let mut ax = vec![0.0; matrix.n];
-                matrix.matvec(&x, &mut ax);
-                let mut r_sq = 0.0;
-                let mut b_sq = 0.0;
-                for i in 0..matrix.n {
-                    if !sys.is_dirichlet[i] {
-                        let ri = sys.rhs[i] - ax[i];
-                        r_sq += ri * ri;
-                        b_sq += sys.rhs[i] * sys.rhs[i];
-                    }
-                }
-                let res = r_sq.sqrt();
-                let rel = res / b_sq.sqrt().max(1e-30);
-                progress(1, res, rel);
-                (
-                    x,
-                    vec![ConvergencePoint {
-                        iter: 1,
-                        residual: res,
-                        rel_residual: rel,
-                    }],
-                    rel <= tol.max(1e-6),
-                )
-            }
-            Err(_) => solve_cg_block3(
-                &matrix,
-                &sys.rhs,
-                &sys.is_dirichlet,
-                &sys.dir_value,
-                tol,
-                max_iter,
-                cancel,
-                progress,
-            )?,
-        }
-    } else {
-        solve_cg_block3(
-            &matrix,
-            &sys.rhs,
-            &sys.is_dirichlet,
-            &sys.dir_value,
-            tol,
-            max_iter,
-            cancel,
-            progress,
-        )?
-    };
+    let (u_flat, convergence, converged) = solve_linear_solid_symmetric(
+        project,
+        &matrix,
+        &sys.rhs,
+        &sys.is_dirichlet,
+        &sys.dir_value,
+        tol,
+        max_iter,
+        cancel,
+        progress,
+    )?;
 
     let mut disp = Vec::with_capacity(n);
     let mut mag = Vec::with_capacity(n);
@@ -5489,6 +5512,54 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f64, f64::max);
         assert!(max_diff < 1e-3, "Direct LDLT should match CG on 3D heat: max_diff={max_diff}");
+
+        let run_solid = |solver: LinearSolverKind| -> Arc<CaseSolution> {
+            use crate::model::{SolidBc, SolidBcKind};
+            let mut ps = Project::blank();
+            ps.mesh.preset = MeshPreset::Coarser;
+            ps.physics.kind = PhysicsKind::SolidMechanics;
+            ps.study.linear_solver = solver;
+            ps.physics.solid.boundaries = vec![
+                SolidBc {
+                    id: 1,
+                    boundary: crate::geometry::boundary_id(0, 0),
+                    kind: SolidBcKind::FixedConstraint,
+                    values: ["0".into(), "0".into(), "0".into()],
+                    mask: [true, true, true],
+                    selection: None,
+                },
+                SolidBc {
+                    id: 2,
+                    boundary: crate::geometry::boundary_id(0, 1),
+                    kind: SolidBcKind::BoundaryLoad,
+                    values: ["0".into(), "0".into(), "-1e5".into()],
+                    mask: [true, true, true],
+                    selection: None,
+                },
+            ];
+            let (tx, rx) = std::sync::mpsc::channel();
+            run_study(ps, tx, Arc::new(AtomicBool::new(false)));
+            let mut out = None;
+            for msg in rx {
+                if let SolverMsg::CaseDone { solution, .. } = msg {
+                    out = Some(solution);
+                } else if let SolverMsg::Failed { message } = msg {
+                    panic!("solid solve failed: {message}");
+                }
+            }
+            out.expect("solid case should finish")
+        };
+        let s_cg = run_solid(LinearSolverKind::IterativeCg);
+        let s_dir = run_solid(LinearSolverKind::DirectLdlt);
+        assert_eq!(s_dir.stats.iterations, 1, "Solid Direct LDLT must execute 1 direct factorization step");
+        let smax = s_cg
+            .result
+            .values
+            .iter()
+            .zip(s_dir.result.values.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(smax < 1e-6, "Solid Direct LDLT should match CG: smax={smax}");
     }
 
     #[test]

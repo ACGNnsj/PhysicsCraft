@@ -5,8 +5,9 @@
 //! ill-conditioning, high contrast materials, near-incompressible elasticity,
 //! or shift-invert / coupled problems slow down iterative Krylov solvers.
 
-use super::Csr;
+use super::{Csr, CANCELLED_MSG};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Maximum skyline storage entries (~64M f64 ≈ 512 MB) before refusing direct factorization.
 const MAX_SKYLINE_ENTRIES: usize = 64_000_000;
@@ -117,6 +118,7 @@ pub(super) fn solve_direct_ldlt(
     rhs: &[f64],
     is_dirichlet: &[bool],
     dir_value: &[f64],
+    cancel: &AtomicBool,
 ) -> Result<Vec<f64>, String> {
     let n_total = a.n;
     if rhs.len() != n_total || is_dirichlet.len() != n_total || dir_value.len() != n_total {
@@ -172,8 +174,14 @@ pub(super) fn solve_direct_ldlt(
         }
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED_MSG.to_owned());
+    }
     // RCM permutation: perm[new] = old_active, inv_perm[old_active] = new.
     let perm = rcm_ordering(&adj);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(CANCELLED_MSG.to_owned());
+    }
     let mut inv_perm = vec![0usize; m];
     for (new_i, &old_i) in perm.iter().enumerate() {
         inv_perm[old_i] = new_i;
@@ -252,7 +260,7 @@ pub(super) fn solve_direct_ldlt(
         max_diag = max_diag.max(diag[new_i].abs());
     }
 
-    let pivot_tol = 1e-18 * max_diag.max(1.0);
+    let pivot_tol = (1e-18 * max_diag).max(f64::MIN_POSITIVE * 1e6);
 
     // In-place Skyline LDLᵀ factorization:
     // After row i completes:
@@ -261,6 +269,9 @@ pub(super) fn solve_direct_ldlt(
     // Using temporary work vector w[j] = L_{i, j} * D_j for fast inner products.
     let mut w = vec![0.0f64; m];
     for i in 0..m {
+        if i & 63 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MSG.to_owned());
+        }
         let fi = first_col[i];
         let off_i = row_off[i];
         for j in fi..i {
@@ -294,6 +305,9 @@ pub(super) fn solve_direct_ldlt(
 
     // Forward substitution: L y = b
     for i in 0..m {
+        if i & 255 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MSG.to_owned());
+        }
         let fi = first_col[i];
         if fi < i {
             let off_i = row_off[i];
@@ -313,6 +327,9 @@ pub(super) fn solve_direct_ldlt(
 
     // Backward substitution: Lᵀ x = z
     for i in (0..m).rev() {
+        if i & 255 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MSG.to_owned());
+        }
         let fi = first_col[i];
         if fi < i {
             let xi = b[i];
@@ -353,7 +370,8 @@ mod tests {
         a.matvec(&x_true, &mut rhs);
         let is_dir = [true, false, false, false, false];
         let dir_val = [x_true[0], 0.0, 0.0, 0.0, 0.0];
-        let x_sol = solve_direct_ldlt(&a, &rhs, &is_dir, &dir_val).unwrap();
+        let cancel = AtomicBool::new(false);
+        let x_sol = solve_direct_ldlt(&a, &rhs, &is_dir, &dir_val, &cancel).unwrap();
         for i in 0..5 {
             assert!(
                 (x_sol[i] - x_true[i]).abs() < 1e-12,
@@ -374,7 +392,7 @@ mod tests {
         let x_ind_true = [2.0, -1.0, 0.5, 3.0];
         let mut rhs_ind = vec![0.0; 4];
         a_ind.matvec(&x_ind_true, &mut rhs_ind);
-        let x_ind_sol = solve_direct_ldlt(&a_ind, &rhs_ind, &[false; 4], &[0.0; 4]).unwrap();
+        let x_ind_sol = solve_direct_ldlt(&a_ind, &rhs_ind, &[false; 4], &[0.0; 4], &cancel).unwrap();
         for i in 0..4 {
             assert!(
                 (x_ind_sol[i] - x_ind_true[i]).abs() < 1e-12,

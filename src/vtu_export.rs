@@ -151,11 +151,11 @@ pub fn build_case_vtu_string(case: &CaseSolution) -> Result<String, String> {
     out.push_str("\n        </DataArray>\n");
     out.push_str("      </CellData>\n");
 
-    // Points
+    // Points (full f64 round-trip precision so large translated coordinates never collapse)
     out.push_str("      <Points>\n");
     out.push_str("        <DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">\n");
     for p in &mesh.nodes {
-        let _ = writeln!(out, "          {:.8e} {:.8e} {:.8e}", p[0], p[1], p[2]);
+        let _ = writeln!(out, "          {} {} {}", p[0], p[1], p[2]);
     }
     out.push_str("        </DataArray>\n");
     out.push_str("      </Points>\n");
@@ -232,23 +232,30 @@ pub fn export_solution_pvd(
         safe_stem = format!("{safe_stem}_{:08x}", h as u32);
     }
 
+    static PVD_GEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = PVD_GEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let gen_tag = nanos ^ ((std::process::id() as u64) << 16) ^ seq;
+
     let mut pvd = String::new();
     pvd.push_str("<?xml version=\"1.0\"?>\n");
     pvd.push_str("<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n");
     pvd.push_str("  <Collection>\n");
-    let mut staged_files: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(cases.len());
+    let mut created_vtus: Vec<PathBuf> = Vec::with_capacity(cases.len());
     for (idx, case) in cases.iter().enumerate() {
-        let vtu_name = format!("{safe_stem}_{idx:04}.vtu");
-        let final_vtu = dir.join(&vtu_name);
-        let tmp_vtu = dir.join(format!(".{vtu_name}.tmp.{}", std::process::id()));
-        if let Err(e) = export_case_vtu(&tmp_vtu, case) {
-            for (tmp, _) in &staged_files {
-                let _ = std::fs::remove_file(tmp);
+        let vtu_name = format!("{safe_stem}_{gen_tag:x}_{idx:04}.vtu");
+        let vtu_path = dir.join(&vtu_name);
+        if let Err(e) = export_case_vtu(&vtu_path, case) {
+            for p in &created_vtus {
+                let _ = std::fs::remove_file(p);
             }
-            let _ = std::fs::remove_file(&tmp_vtu);
+            let _ = std::fs::remove_file(&vtu_path);
             return Err(e);
         }
-        staged_files.push((tmp_vtu, final_vtu));
+        created_vtus.push(vtu_path);
         let ts = case
             .param_value
             .or(case.result.frequency_hz)
@@ -265,24 +272,18 @@ pub fn export_solution_pvd(
     pvd.push_str("</VTKFile>\n");
 
     let pvd_path = dir.join(format!("{safe_stem}.pvd"));
-    let tmp_pvd = dir.join(format!(".{safe_stem}.pvd.tmp.{}", std::process::id()));
+    let tmp_pvd = dir.join(format!(".{safe_stem}.pvd.tmp.{gen_tag:x}"));
     if let Err(e) = std::fs::write(&tmp_pvd, pvd) {
-        for (tmp, _) in &staged_files {
-            let _ = std::fs::remove_file(tmp);
+        for p in &created_vtus {
+            let _ = std::fs::remove_file(p);
         }
         return Err(format!("写入 PVD 临时文件失败 ({}): {e}", tmp_pvd.display()));
     }
-    for (tmp, dst) in &staged_files {
-        if let Err(e) = std::fs::rename(tmp, dst) {
-            let _ = std::fs::remove_file(&tmp_pvd);
-            for (rem_tmp, _) in &staged_files {
-                let _ = std::fs::remove_file(rem_tmp);
-            }
-            return Err(format!("提交 VTU 文件失败 ({}): {e}", dst.display()));
-        }
-    }
     if let Err(e) = std::fs::rename(&tmp_pvd, &pvd_path) {
         let _ = std::fs::remove_file(&tmp_pvd);
+        for p in &created_vtus {
+            let _ = std::fs::remove_file(p);
+        }
         return Err(format!("提交 PVD 索引文件失败 ({}): {e}", pvd_path.display()));
     }
     Ok(pvd_path)
@@ -336,8 +337,45 @@ mod tests {
         let pvd_path = export_solution_pvd(&dir, "series", &cases).unwrap();
         let pvd_xml = std::fs::read_to_string(&pvd_path).unwrap();
         assert!(pvd_xml.contains("<VTKFile type=\"Collection\""));
-        assert!(pvd_xml.contains("series_0000.vtu"));
+        assert!(pvd_xml.contains("series_") && pvd_xml.contains("_0000.vtu"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vtu_preserves_translated_mesh_coordinate_precision() {
+        let mut p = Project::demo();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.geometry[0].position = ["500000.0".to_owned(), "0".to_owned(), "0".to_owned()];
+        p.geometry[0].kind = crate::model::GeometryKind::Box {
+            width: "0.001".to_owned(),
+            depth: "0.001".to_owned(),
+            height: "0.001".to_owned(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_study(p, tx, Arc::new(AtomicBool::new(false)));
+        let case = rx
+            .into_iter()
+            .find_map(|m| match m {
+                SolverMsg::CaseDone { solution, .. } => Some(solution),
+                SolverMsg::Failed { message } => panic!("translated study failed: {message}"),
+                _ => None,
+            })
+            .expect("missing case");
+        let xml = build_case_vtu_string(&case).unwrap();
+        let pts_start = xml.find("<Points>").unwrap();
+        let pts_end = xml.find("</Points>").unwrap();
+        let pts_block = &xml[pts_start..pts_end];
+        let mut distinct_x = std::collections::BTreeSet::new();
+        for line in pts_block.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() == 3 && cols[0].parse::<f64>().is_ok() {
+                distinct_x.insert(cols[0].to_owned());
+            }
+        }
+        assert!(
+            distinct_x.len() >= 2,
+            "translated mesh X coordinates collapsed in VTU: {distinct_x:?}"
+        );
     }
 }

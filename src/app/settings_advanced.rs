@@ -133,14 +133,30 @@ impl WorkbenchApp {
             } else {
                 ui.label(RichText::new("× 请输入合法坐标表达式").size(11.0).color(pal.error));
             }
-            if let (Some(bid), Some(prev)) = (self.selected_boundary, &self.preview) {
-                if let Some(binfo) = prev.boundaries.iter().find(|b| b.id == bid) {
+            if let Some(bid) = self.selected_boundary {
+                let b_entry = self
+                    .active_mesh()
+                    .and_then(|m| {
+                        m.boundaries
+                            .iter()
+                            .find(|b| b.id == bid)
+                            .map(|b| (b.id, b.name.clone(), b.area))
+                    })
+                    .or_else(|| {
+                        self.preview.as_ref().and_then(|prev| {
+                            prev.boundaries
+                                .iter()
+                                .find(|b| b.id == bid)
+                                .map(|b| (b.id, b.name.clone(), b.area))
+                        })
+                    });
+                if let Some((id, name, area)) = b_entry {
                     ui.label(
                         RichText::new(format!(
                             "当前选中边界 #{}（{}）：面积 = {} m²",
-                            binfo.id,
-                            binfo.name,
-                            fmt_smart(binfo.area)
+                            id,
+                            name,
+                            fmt_smart(area)
                         ))
                         .size(11.5)
                         .color(pal.accent),

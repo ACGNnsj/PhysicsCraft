@@ -337,15 +337,36 @@ pub fn classify_shape_boundary_bin(feat: &ResolvedFeature, pos: DVec3, face_norm
             }
             normal_to_bin(face_normal)
         }
-        Shape::Extrude2D { half_height, .. } => {
-            let local_z = pos.z - feat.center.z;
+        Shape::Extrude2D { vertices, half_height } => {
+            let local = pos - feat.center;
             let eps = (half_height * 0.08).max(1e-6);
-            if (local_z + half_height).abs() <= eps && face_normal.z < -0.5 {
+            if (local.z + half_height).abs() <= eps && face_normal.z < -0.5 {
                 4
-            } else if (local_z - half_height).abs() <= eps && face_normal.z > 0.5 {
+            } else if (local.z - half_height).abs() <= eps && face_normal.z > 0.5 {
                 5
             } else {
-                normal_to_bin(DVec3::new(face_normal.x, face_normal.y, 0.0))
+                let mut best_d2 = f64::INFINITY;
+                let mut best_n = DVec3::new(face_normal.x, face_normal.y, 0.0);
+                let n = vertices.len();
+                for i in 0..n {
+                    let a = vertices[i];
+                    let b = vertices[(i + 1) % n];
+                    let ex = b[0] - a[0];
+                    let ey = b[1] - a[1];
+                    let len2 = ex * ex + ey * ey;
+                    if len2 <= 1e-30 {
+                        continue;
+                    }
+                    let t = (((local.x - a[0]) * ex + (local.y - a[1]) * ey) / len2).clamp(0.0, 1.0);
+                    let dx = local.x - (a[0] + t * ex);
+                    let dy = local.y - (a[1] + t * ey);
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_n = DVec3::new(ey, -ex, 0.0);
+                    }
+                }
+                normal_to_bin(best_n)
             }
         }
         Shape::Mirror { source, axis, offset } => {
@@ -580,7 +601,9 @@ fn resolve_single_feature(
             if signed_area2 < 0.0 {
                 verts.reverse();
             }
-            if ear_clip_2d(&verts).len() != verts.len().saturating_sub(2) {
+            if polygon_has_self_intersection(&verts)
+                || ear_clip_2d(&verts).len() != verts.len().saturating_sub(2)
+            {
                 return Err(format!("[{label}] 2D 拉伸多边形存在自交或退化边，无法完成三角剖分"));
             }
             let half_height = h * 0.5;
@@ -1650,11 +1673,87 @@ fn preview_torus(
     }
 }
 
+fn segments_intersect_2d(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2], eps2: f64) -> bool {
+    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> f64 {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let on_seg = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> bool {
+        let tol = eps2.sqrt();
+        r[0] >= p[0].min(q[0]) - tol
+            && r[0] <= p[0].max(q[0]) + tol
+            && r[1] >= p[1].min(q[1]) - tol
+            && r[1] <= p[1].max(q[1]) + tol
+    };
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    if ((o1 > eps2 && o2 < -eps2) || (o1 < -eps2 && o2 > eps2))
+        && ((o3 > eps2 && o4 < -eps2) || (o3 < -eps2 && o4 > eps2))
+    {
+        return true;
+    }
+    if o1.abs() <= eps2 && on_seg(a, b, c) {
+        return true;
+    }
+    if o2.abs() <= eps2 && on_seg(a, b, d) {
+        return true;
+    }
+    if o3.abs() <= eps2 && on_seg(c, d, a) {
+        return true;
+    }
+    if o4.abs() <= eps2 && on_seg(c, d, b) {
+        return true;
+    }
+    false
+}
+
+fn polygon_has_self_intersection(verts: &[[f64; 2]]) -> bool {
+    let n = verts.len();
+    if n < 4 {
+        return false;
+    }
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &[x, y] in verts {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let scale2 = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).max(f64::MIN_POSITIVE * 1e6);
+    let eps2 = 1e-12 * scale2;
+    for i in 0..n {
+        let i_next = (i + 1) % n;
+        for j in (i + 2)..n {
+            let j_next = (j + 1) % n;
+            if i == 0 && j_next == 0 {
+                continue;
+            }
+            if segments_intersect_2d(verts[i], verts[i_next], verts[j], verts[j_next], eps2) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn ear_clip_2d(verts: &[[f64; 2]]) -> Vec<[usize; 3]> {
     let n = verts.len();
     if n < 3 {
         return Vec::new();
     }
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &[x, y] in verts {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let scale2 = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).max(f64::MIN_POSITIVE * 1e6);
+    let cross_eps = 1e-12 * scale2;
+    let inside_eps = 1e-11 * scale2;
     let mut rem: Vec<usize> = (0..n).collect();
     let mut out = Vec::with_capacity(n.saturating_sub(2));
     let mut guard = n * n + 10;
@@ -1668,7 +1767,7 @@ fn ear_clip_2d(verts: &[[f64; 2]]) -> Vec<[usize; 3]> {
             let i2 = rem[(i + 1) % m];
             let (a, b, c) = (verts[i0], verts[i1], verts[i2]);
             let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-            if cross <= 1e-16 {
+            if cross <= cross_eps {
                 continue;
             }
             let mut has_inside = false;
@@ -1680,7 +1779,7 @@ fn ear_clip_2d(verts: &[[f64; 2]]) -> Vec<[usize; 3]> {
                 let c1 = (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
                 let c2 = (c[0] - b[0]) * (p[1] - b[1]) - (c[1] - b[1]) * (p[0] - b[0]);
                 let c3 = (a[0] - c[0]) * (p[1] - c[1]) - (a[1] - c[1]) * (p[0] - c[0]);
-                if c1 >= -1e-15 && c2 >= -1e-15 && c3 >= -1e-15 {
+                if c1 >= -inside_eps && c2 >= -inside_eps && c3 >= -inside_eps {
                     has_inside = true;
                     break;
                 }
