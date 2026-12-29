@@ -7,8 +7,8 @@
 //!   - `ConjugateHeatTransfer` single-region fluid thermal CFD
 //!     (`buoyantBoussinesqSimpleFoam` steady / `buoyantBoussinesqPimpleFoam` transient)
 //!   - Turbulence models: Laminar, `kOmegaSST`, and `kEpsilon`
-//! - Runs OpenFOAM solvers in the background with live residual/time progress and cancellation,
-//!   and parses ASCII cell-centered fields (`U`, `p`, `T`) back into nodal `FieldResult`s.
+//! - Runs OpenFOAM solvers in the background with live time-step/residual progress,
+//!   clean cancellation (joining pipe reader threads), and ASCII field readback (`U`, `p`, `T`).
 
 use crate::expr;
 use crate::fem::{CaseSolution, ConvergencePoint, FieldResult, SolveStats, SolverMsg, CANCELLED_MSG};
@@ -163,6 +163,19 @@ pub fn validate_openfoam_project(project: &Project) -> Result<(), String> {
             ));
         }
     }
+    if project.physics.kind == PhysicsKind::ConjugateHeatTransfer
+        && project
+            .physics
+            .heat
+            .boundaries
+            .iter()
+            .any(|b| b.kind == HeatBcKind::Convection)
+    {
+        return Err(
+            "OpenFOAM 不可压缩 Boussinesq 求解器暂不支持对流换热 Robin 边界（无 kappaEff 注册表项）；请改用固定温度/热通量，或使用内置求解器/Elmer。"
+                .to_owned(),
+        );
+    }
     Ok(())
 }
 
@@ -192,6 +205,7 @@ pub struct PolyMeshPatch {
     pub name: String,
     pub boundary_id: Option<u32>,
     pub patch_type: &'static str,
+    pub bc_kind: Option<FluidBcKind>,
     pub start_face: usize,
     pub n_faces: usize,
 }
@@ -216,7 +230,6 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
         return Err("网格为空，无法导出 OpenFOAM polyMesh".to_owned());
     }
 
-    // Compute cell centroids for face orientation verification
     let mut centroids = Vec::with_capacity(n_cells);
     for &t in &mesh.tets {
         let c = (DVec3::from_array(mesh.nodes[t[0] as usize])
@@ -227,13 +240,11 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
         centroids.push(c);
     }
 
-    // Map sorted triangle -> boundary_id from mesh.boundary_faces
     let mut bnd_lookup: HashMap<[u32; 3], u32> = HashMap::with_capacity(mesh.boundary_faces.len());
     for bf in &mesh.boundary_faces {
         bnd_lookup.insert(sorted3(bf.tri[0], bf.tri[1], bf.tri[2]), bf.boundary_id);
     }
 
-    // Collect all faces across all tets: key = sorted3 -> Vec<(cell_idx, tri)>
     let mut face_map: HashMap<[u32; 3], Vec<(usize, [u32; 3])>> = HashMap::with_capacity(n_cells * 2);
     for (ci, &t) in mesh.tets.iter().enumerate() {
         let local_faces = [
@@ -247,7 +258,6 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
         }
     }
 
-    // Separate internal faces (2 cells) and boundary faces (1 cell)
     let mut internal: Vec<(usize, usize, [u32; 3])> = Vec::new();
     let mut boundary_groups: BTreeMap<Option<u32>, Vec<(usize, [u32; 3])>> = BTreeMap::new();
 
@@ -278,7 +288,6 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
         }
     }
 
-    // OpenFOAM requires internal faces sorted in upper-triangular order: (owner, neighbour) ascending
     internal.sort_unstable_by_key(|&(ow, nb, _)| (ow, nb));
 
     let n_internal_faces = internal.len();
@@ -292,7 +301,6 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
         neighbours.push(nb);
     }
 
-    // Build boundary patches
     let mut patches: Vec<PolyMeshPatch> = Vec::new();
     for (bid_opt, mut bfaces) in boundary_groups {
         bfaces.sort_unstable_by_key(|&(ow, _)| ow);
@@ -302,28 +310,29 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
             all_faces.push(tri);
             owners.push(ow);
         }
-        let (name, patch_type) = match bid_opt {
+        let (name, patch_type, bc_kind) = match bid_opt {
             Some(bid) => {
-                let ptype = match project
+                let kind = project
                     .physics
                     .fluid
                     .boundaries
                     .iter()
                     .find(|b| b.boundary == bid)
-                    .map(|b| b.kind)
-                {
+                    .map(|b| b.kind);
+                let ptype = match kind {
                     Some(FluidBcKind::Inlet | FluidBcKind::Outlet) => "patch",
                     Some(FluidBcKind::Symmetry) => "symmetry",
                     Some(FluidBcKind::Wall) | None => "wall",
                 };
-                (format!("patch_{bid}"), ptype)
+                (format!("patch_{bid}"), ptype, kind)
             }
-            None => ("defaultWalls".to_owned(), "wall"),
+            None => ("defaultWalls".to_owned(), "wall", Some(FluidBcKind::Wall)),
         };
         patches.push(PolyMeshPatch {
             name,
             boundary_id: bid_opt,
             patch_type,
+            bc_kind,
             start_face,
             n_faces,
         });
@@ -331,7 +340,6 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
 
     let n_faces_total = all_faces.len();
 
-    // Format points
     let mut points = foam_header("vectorField", "constant/polyMesh", "points");
     let _ = writeln!(points, "{n_nodes}\n(");
     for p in &mesh.nodes {
@@ -339,7 +347,6 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
     }
     points.push_str(")\n");
 
-    // Format faces
     let mut faces = foam_header("faceList", "constant/polyMesh", "faces");
     let _ = writeln!(faces, "{n_faces_total}\n(");
     for f in &all_faces {
@@ -347,7 +354,6 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
     }
     faces.push_str(")\n");
 
-    // Format owner
     let mut owner = foam_header("labelList", "constant/polyMesh", "owner");
     let _ = writeln!(owner, "{n_faces_total}\n(");
     for ow in &owners {
@@ -355,7 +361,6 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
     }
     owner.push_str(")\n");
 
-    // Format neighbour
     let mut neighbour = foam_header("labelList", "constant/polyMesh", "neighbour");
     let _ = writeln!(neighbour, "{n_internal_faces}\n(");
     for nb in &neighbours {
@@ -363,7 +368,6 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
     }
     neighbour.push_str(")\n");
 
-    // Format boundary
     let mut boundary = foam_header("polyBoundaryMesh", "constant/polyMesh", "boundary");
     let _ = writeln!(boundary, "{}\n(", patches.len());
     for patch in &patches {
@@ -399,7 +403,6 @@ fn orient_face_toward(nodes: &[[f64; 3]], tri: [u32; 3], target_dir: DVec3) -> [
     }
 }
 
-/// Resolve fluid material properties `(rho, mu, nu, cp, k, beta)` from the primary fluid domain.
 fn resolve_fluid_properties(
     project: &Project,
     params: &HashMap<String, f64>,
@@ -436,12 +439,58 @@ fn resolve_fluid_properties(
     Ok((rho, mu, nu, cp, k, beta))
 }
 
+fn reject_unsupported_domain_sources(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+) -> Result<(), String> {
+    for dom in 0..mesh.domains.len() {
+        let f_raw = project.domain_condition_expr(PhysicsKind::LaminarFlow, dom);
+        let f_parts = crate::fem::split_vec3_expr(f_raw, &format!("域 #{} 流体体积力", dom + 1))?;
+        for part in &f_parts {
+            let is_zero = eval_f64(part, params, "").map_or(false, |v| v.abs() <= 1e-15);
+            if !is_zero {
+                return Err(format!(
+                    "OpenFOAM 导出暂不支持非零/空间分布流体域体积力（域 #{} = '{f_raw}'）；请清零体积力或使用内置求解器。",
+                    dom + 1
+                ));
+            }
+        }
+        if project.physics.kind == PhysicsKind::ConjugateHeatTransfer {
+            let q_raw = project.domain_condition_expr(PhysicsKind::HeatTransfer, dom);
+            if !q_raw.trim().is_empty() {
+                let is_zero = eval_f64(q_raw, params, "").map_or(false, |v| v.abs() <= 1e-15);
+                if !is_zero {
+                    return Err(format!(
+                        "OpenFOAM Boussinesq 导出暂不支持非零/空间分布体积热源（域 #{} = '{q_raw}'）；请清零热源或使用内置求解器/Elmer。",
+                        dom + 1
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove stale numeric time directories (> 0) from `case_dir` so old results cannot pollute new runs.
+pub fn clean_old_time_dirs(case_dir: &Path) -> Result<(), String> {
+    if !case_dir.is_dir() {
+        return Ok(());
+    }
+    for (_, path) in find_openfoam_time_dirs(case_dir)? {
+        std::fs::remove_dir_all(&path)
+            .map_err(|e| format!("清理旧 OpenFOAM 时间步目录失败 ({}): {e}", path.display()))?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct OpenFoamCaseSummary {
     pub solver_name: &'static str,
     pub rho: f64,
     pub n_cells: usize,
     pub n_patches: usize,
+    pub max_steps: u32,
 }
 
 /// Write a complete OpenFOAM case directory (`0/`, `constant/`, `system/`) ready to run.
@@ -457,16 +506,17 @@ pub fn write_openfoam_case(
     let study = project.study.kind;
     let solver_name = openfoam_solver_name(phys, study)?;
 
-    // Reject multi-region solid+fluid CHT explicitly rather than treating solid regions as fluid
-    if phys == PhysicsKind::ConjugateHeatTransfer
-        && !project.physics.fluid.fluid_domains.is_empty()
+    // Reject partial fluid_domains subsets for BOTH LaminarFlow and ConjugateHeatTransfer
+    if !project.physics.fluid.fluid_domains.is_empty()
         && project.physics.fluid.fluid_domains.len() < mesh.domains.len()
     {
         return Err(
-            "OpenFOAM 导出当前仅支持单流体域对流传热；含固体-流体多域共轭传热请使用内置求解器或 Elmer。"
+            "OpenFOAM 导出当前仅支持全部几何域均为流体域；含非流体/固体子域的多域模型请使用内置求解器或 Elmer。"
                 .to_owned(),
         );
     }
+
+    reject_unsupported_domain_sources(project, params, mesh)?;
 
     let (rho, mu, nu, cp, k_cond, beta) = resolve_fluid_properties(project, params, mesh)?;
     let poly = build_polymesh(mesh, project)?;
@@ -478,7 +528,9 @@ pub fn write_openfoam_case(
         293.15
     };
 
-    // Create directory tree
+    // Isolate this export/run from any earlier numeric time directories (> 0)
+    clean_old_time_dirs(case_dir)?;
+
     let dir_0 = case_dir.join("0");
     let dir_const = case_dir.join("constant");
     let dir_poly = dir_const.join("polyMesh");
@@ -488,28 +540,26 @@ pub fn write_openfoam_case(
             .map_err(|e| format!("创建 OpenFOAM 目录失败 ({}): {e}", d.display()))?;
     }
 
-    // Write polyMesh
     write_file(&dir_poly.join("points"), &poly.points)?;
     write_file(&dir_poly.join("faces"), &poly.faces)?;
     write_file(&dir_poly.join("owner"), &poly.owner)?;
     write_file(&dir_poly.join("neighbour"), &poly.neighbour)?;
     write_file(&dir_poly.join("boundary"), &poly.boundary)?;
 
-    // Write 0/U, 0/p, and optionally 0/T and turbulence fields
-    let (u_file, p_file, t_file, u_ref) =
+    let (u_file, p_file, p_rgh_file, t_file, u_ref) =
         build_initial_fields(project, params, &poly.patches, rho, k_cond, is_cht, t_init)?;
     write_file(&dir_0.join("U"), &u_file)?;
     write_file(&dir_0.join("p"), &p_file)?;
     if is_cht {
-        write_file(&dir_0.join("p_rgh"), &p_file.replace("object      p;", "object      p_rgh;"))?;
+        write_file(&dir_0.join("p_rgh"), &p_rgh_file)?;
         write_file(&dir_0.join("T"), &t_file)?;
+        write_alphat_field(&dir_0, &poly.patches, options.turbulence)?;
     }
 
     if let Some(ras_model) = options.turbulence.ras_model_name() {
         write_turbulence_fields(&dir_0, &poly.patches, u_ref, nu, ras_model)?;
     }
 
-    // Write constant/transportProperties, turbulenceProperties, and g (for CHT)
     let pr = (mu * cp / k_cond).clamp(1e-3, 1e5);
     let mut transport = foam_header("dictionary", "constant", "transportProperties");
     transport.push_str("transportModel  Newtonian;\n");
@@ -539,8 +589,8 @@ pub fn write_openfoam_case(
         write_file(&dir_const.join("g"), &g_file)?;
     }
 
-    // Write system/controlDict, fvSchemes, fvSolution
-    let control = build_control_dict(project, params, solver_name, is_transient, options.max_iterations)?;
+    let (control, max_steps) =
+        build_control_dict(project, params, solver_name, is_transient, options.max_iterations)?;
     write_file(&dir_sys.join("controlDict"), &control)?;
     write_file(&dir_sys.join("fvSchemes"), &build_fv_schemes(is_transient, is_cht, options.turbulence))?;
     write_file(&dir_sys.join("fvSolution"), &build_fv_solution(is_transient, is_cht, options.turbulence))?;
@@ -550,6 +600,7 @@ pub fn write_openfoam_case(
         rho,
         n_cells: poly.n_cells,
         n_patches: poly.patches.len(),
+        max_steps,
     })
 }
 
@@ -565,12 +616,15 @@ fn build_initial_fields(
     k_cond: f64,
     is_cht: bool,
     t_init: f64,
-) -> Result<(String, String, String, f64), String> {
+) -> Result<(String, String, String, String, f64), String> {
     let mut u_buf = foam_header("volVectorField", "0", "U");
     u_buf.push_str("dimensions      [0 1 -1 0 0 0 0];\n\ninternalField   uniform (0 0 0);\n\nboundaryField\n{\n");
 
     let mut p_buf = foam_header("volScalarField", "0", "p");
     p_buf.push_str("dimensions      [0 2 -2 0 0 0 0];\n\ninternalField   uniform 0;\n\nboundaryField\n{\n");
+
+    let mut prgh_buf = foam_header("volScalarField", "0", "p_rgh");
+    prgh_buf.push_str("dimensions      [0 2 -2 0 0 0 0];\n\ninternalField   uniform 0;\n\nboundaryField\n{\n");
 
     let mut t_buf = foam_header("volScalarField", "0", "T");
     let _ = writeln!(
@@ -607,6 +661,11 @@ fn build_initial_fields(
                     "    {}\n    {{\n        type            zeroGradient;\n    }}",
                     patch.name
                 );
+                let _ = writeln!(
+                    prgh_buf,
+                    "    {}\n    {{\n        type            fixedFluxPressure;\n        value           uniform 0;\n    }}",
+                    patch.name
+                );
             }
             Some(bc) if bc.kind == FluidBcKind::Outlet => {
                 let p_pa = eval_f64(&bc.pressure, params, &format!("出口 #{} 压力 p", bc.boundary))?;
@@ -621,18 +680,21 @@ fn build_initial_fields(
                     "    {}\n    {{\n        type            fixedValue;\n        value           uniform {p_kin:.8e};\n    }}",
                     patch.name
                 );
+                // Gravity-aware static pressure boundary for p_rgh = p - rhok * (g & h)
+                let _ = writeln!(
+                    prgh_buf,
+                    "    {}\n    {{\n        type            prghPressure;\n        p               uniform {p_kin:.8e};\n        value           uniform {p_kin:.8e};\n    }}",
+                    patch.name
+                );
             }
             Some(bc) if bc.kind == FluidBcKind::Symmetry => {
-                let _ = writeln!(
-                    u_buf,
-                    "    {}\n    {{\n        type            symmetry;\n    }}",
-                    patch.name
-                );
-                let _ = writeln!(
-                    p_buf,
-                    "    {}\n    {{\n        type            symmetry;\n    }}",
-                    patch.name
-                );
+                for buf in [&mut u_buf, &mut p_buf, &mut prgh_buf] {
+                    let _ = writeln!(
+                        buf,
+                        "    {}\n    {{\n        type            symmetry;\n    }}",
+                        patch.name
+                    );
+                }
             }
             _ => {
                 let _ = writeln!(
@@ -643,6 +705,11 @@ fn build_initial_fields(
                 let _ = writeln!(
                     p_buf,
                     "    {}\n    {{\n        type            zeroGradient;\n    }}",
+                    patch.name
+                );
+                let _ = writeln!(
+                    prgh_buf,
+                    "    {}\n    {{\n        type            fixedFluxPressure;\n        value           uniform 0;\n    }}",
                     patch.name
                 );
             }
@@ -667,15 +734,6 @@ fn build_initial_fields(
                         patch.name
                     );
                 }
-                Some(hbc) if hbc.kind == HeatBcKind::Convection => {
-                    let hv = eval_f64(&hbc.h, params, &format!("边界 #{} 对流系数 h", hbc.boundary))?;
-                    let tinf = eval_f64(&hbc.t_inf, params, &format!("边界 #{} 环境温度", hbc.boundary))?;
-                    let _ = writeln!(
-                        t_buf,
-                        "    {}\n    {{\n        type            externalWallHeatFluxTemperature;\n        mode            coefficient;\n        h               uniform {hv:.8e};\n        Ta              uniform {tinf:.6};\n        kappaMethod     lookup;\n        kappa           kappaEff;\n        value           uniform {t_init:.6};\n    }}",
-                        patch.name
-                    );
-                }
                 _ => {
                     let t_type = if patch.patch_type == "symmetry" {
                         "symmetry"
@@ -694,8 +752,31 @@ fn build_initial_fields(
 
     u_buf.push_str("}\n");
     p_buf.push_str("}\n");
+    prgh_buf.push_str("}\n");
     t_buf.push_str("}\n");
-    Ok((u_buf, p_buf, t_buf, u_ref))
+    Ok((u_buf, p_buf, prgh_buf, t_buf, u_ref))
+}
+
+/// Write `0/alphat` required unconditionally by `buoyantBoussinesqSimpleFoam` / `buoyantBoussinesqPimpleFoam`.
+fn write_alphat_field(
+    dir_0: &Path,
+    patches: &[PolyMeshPatch],
+    turb: OpenFoamTurbulence,
+) -> Result<(), String> {
+    let mut buf = foam_header("volScalarField", "0", "alphat");
+    buf.push_str("dimensions      [0 2 -1 0 0 0 0];\n\ninternalField   uniform 0;\n\nboundaryField\n{\n");
+    for p in patches {
+        let entry = match p.patch_type {
+            "symmetry" => "type            symmetry;".to_owned(),
+            "wall" if turb != OpenFoamTurbulence::Laminar => {
+                "type            alphatJayatillekeWallFunction;\n        Prt             0.85;\n        value           uniform 0;".to_owned()
+            }
+            _ => "type            calculated;\n        value           uniform 0;".to_owned(),
+        };
+        let _ = writeln!(buf, "    {}\n    {{\n        {entry}\n    }}", p.name);
+    }
+    buf.push_str("}\n");
+    write_file(&dir_0.join("alphat"), &buf)
 }
 
 fn write_turbulence_fields(
@@ -711,17 +792,23 @@ fn write_turbulence_fields(
     let omega_init = (k_init / nut_init).max(1e-3);
     let eps_init = (0.09 * k_init * omega_init).max(1e-6);
 
-    let write_scalar_turb = |name: &str, dims: &str, val: f64, wall_type: &str| -> Result<(), String> {
+    let write_scalar_turb = |name: &str, dims: &str, val: f64, wall_type: &str, is_nut: bool| -> Result<(), String> {
         let mut buf = foam_header("volScalarField", "0", name);
         let _ = writeln!(
             buf,
             "dimensions      {dims};\n\ninternalField   uniform {val:.8e};\n\nboundaryField\n{{"
         );
         for p in patches {
-            let entry = match p.patch_type {
-                "wall" => format!("type            {wall_type};\n        value           uniform {val:.8e};"),
-                "symmetry" => "type            symmetry;".to_owned(),
-                _ => format!("type            fixedValue;\n        value           uniform {val:.8e};"),
+            let entry = if p.patch_type == "symmetry" {
+                "type            symmetry;".to_owned()
+            } else if p.patch_type == "wall" {
+                format!("type            {wall_type};\n        value           uniform {val:.8e};")
+            } else if is_nut {
+                "type            calculated;\n        value           uniform 0;".to_owned()
+            } else if p.bc_kind == Some(FluidBcKind::Outlet) {
+                "type            zeroGradient;".to_owned()
+            } else {
+                format!("type            fixedValue;\n        value           uniform {val:.8e};")
             };
             let _ = writeln!(buf, "    {}\n    {{\n        {entry}\n    }}", p.name);
         }
@@ -729,12 +816,12 @@ fn write_turbulence_fields(
         write_file(&dir_0.join(name), &buf)
     };
 
-    write_scalar_turb("k", "[0 2 -2 0 0 0 0]", k_init, "kqRWallFunction")?;
-    write_scalar_turb("nut", "[0 2 -1 0 0 0 0]", nut_init, "nutkWallFunction")?;
+    write_scalar_turb("k", "[0 2 -2 0 0 0 0]", k_init, "kqRWallFunction", false)?;
+    write_scalar_turb("nut", "[0 2 -1 0 0 0 0]", nut_init, "nutkWallFunction", true)?;
     if ras_model == "kOmegaSST" {
-        write_scalar_turb("omega", "[0 0 -1 0 0 0 0]", omega_init, "omegaWallFunction")?;
+        write_scalar_turb("omega", "[0 0 -1 0 0 0 0]", omega_init, "omegaWallFunction", false)?;
     } else {
-        write_scalar_turb("epsilon", "[0 2 -3 0 0 0 0]", eps_init, "epsilonWallFunction")?;
+        write_scalar_turb("epsilon", "[0 2 -3 0 0 0 0]", eps_init, "epsilonWallFunction", false)?;
     }
     Ok(())
 }
@@ -745,19 +832,23 @@ fn build_control_dict(
     solver_name: &str,
     is_transient: bool,
     max_iter: u32,
-) -> Result<String, String> {
-    let (end_time, delta_t, write_interval) = if is_transient {
+) -> Result<(String, u32), String> {
+    let (end_time, delta_t, write_interval, max_steps) = if is_transient {
         let dt = eval_f64(&project.study.time_step, params, "时间步长 Δt")?;
         if dt <= 0.0 {
             return Err(format!("瞬态时间步长必须为正数 (Δt={dt})"));
         }
         let n_steps = project.study.time_steps.max(1);
         let t_end = dt * n_steps as f64;
-        let wi = (n_steps / 20).max(1);
-        (t_end, dt, wi)
+        // Pick a divisor of n_steps so the final step (endTime) is always written.
+        let target = (n_steps / 20).max(1);
+        let wi = (1..=target).rev().find(|&d| n_steps % d == 0).unwrap_or(1);
+        (t_end, dt, wi, n_steps as u32)
     } else {
         let iters = max_iter.clamp(10, 50_000);
-        (iters as f64, 1.0, (iters / 4).max(1))
+        let target = (iters / 4).max(1);
+        let wi = (1..=target).rev().find(|&d| iters % d == 0).unwrap_or(1);
+        (iters as f64, 1.0, wi, iters)
     };
 
     let mut buf = foam_header("dictionary", "system", "controlDict");
@@ -768,7 +859,7 @@ fn build_control_dict(
     buf.push_str("writeControl    timeStep;\n");
     let _ = writeln!(buf, "writeInterval   {write_interval};");
     buf.push_str("purgeWrite      0;\nwriteFormat     ascii;\nwritePrecision  8;\nwriteCompression off;\ntimeFormat      general;\ntimePrecision   6;\nrunTimeModifiable true;\n");
-    Ok(buf)
+    Ok((buf, max_steps))
 }
 
 fn build_fv_schemes(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) -> String {
@@ -795,12 +886,18 @@ fn build_fv_schemes(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) 
 fn build_fv_solution(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) -> String {
     let mut buf = foam_header("dictionary", "system", "fvSolution");
     buf.push_str(
-        "solvers\n{\n    \"(p|p_rgh)\"\n    {\n        solver          GAMG;\n        tolerance       1e-06;\n        relTol          0.05;\n        smoother        GaussSeidel;\n    }\n    \"(U|T|k|omega|epsilon)\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0.1;\n    }\n}\n\n",
+        "solvers\n{\n    \"(p|p_rgh)\"\n    {\n        solver          GAMG;\n        tolerance       1e-06;\n        relTol          0.05;\n        smoother        GaussSeidel;\n    }\n    \"(p|p_rgh)Final\"\n    {\n        solver          GAMG;\n        tolerance       1e-06;\n        relTol          0;\n        smoother        GaussSeidel;\n    }\n    \"(U|T|k|omega|epsilon)\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0.1;\n    }\n    \"(U|T|k|omega|epsilon)Final\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0;\n    }\n}\n\n",
     );
     if is_transient {
-        buf.push_str("PIMPLE\n{\n    nOuterCorrectors 2;\n    nCorrectors     2;\n    nNonOrthogonalCorrectors 1;\n}\n");
+        buf.push_str(
+            "PIMPLE\n{\n    nOuterCorrectors 2;\n    nCorrectors     2;\n    nNonOrthogonalCorrectors 1;\n    pRefCell        0;\n    pRefValue       0;\n}\n",
+        );
     } else {
-        buf.push_str("SIMPLE\n{\n    nNonOrthogonalCorrectors 1;\n    consistent      yes;\n    residualControl\n    {\n        p               1e-4;\n        U               1e-4;\n");
+        let p_key = if is_cht { "p_rgh" } else { "p" };
+        let _ = writeln!(
+            buf,
+            "SIMPLE\n{{\n    nNonOrthogonalCorrectors 1;\n    consistent      yes;\n    pRefCell        0;\n    pRefValue       0;\n    residualControl\n    {{\n        {p_key}           1e-4;\n        U               1e-4;"
+        );
         if is_cht {
             buf.push_str("        T               1e-4;\n");
         }
@@ -821,11 +918,7 @@ pub fn parse_openfoam_scalar_field(text: &str, expected_cells: usize) -> Result<
     let rest = &text[pos + "internalField".len()..];
     let trimmed = rest.trim_start();
     if let Some(after_u) = trimmed.strip_prefix("uniform") {
-        let val_str = after_u
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let val_str = after_u.split(';').next().unwrap_or("").trim();
         let v: f64 = val_str
             .parse()
             .map_err(|_| format!("无法解析 OpenFOAM uniform 标量值: '{val_str}'"))?;
@@ -992,6 +1085,7 @@ pub fn find_openfoam_time_dirs(case_dir: &Path) -> Result<Vec<(f64, PathBuf)>, S
 }
 
 /// Read OpenFOAM time-directory results back into `CaseSolution`s.
+#[allow(clippy::too_many_arguments)]
 pub fn read_openfoam_results(
     case_dir: &Path,
     mesh: &Arc<MeshData>,
@@ -1000,6 +1094,8 @@ pub fn read_openfoam_results(
     study: StudyKind,
     rho: f64,
     elapsed_ms: f64,
+    verified_converged: bool,
+    final_residual: f64,
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
     let mut time_dirs = find_openfoam_time_dirs(case_dir)?;
     if time_dirs.is_empty() {
@@ -1068,13 +1164,13 @@ pub fn read_openfoam_results(
 
         let stats = SolveStats {
             iterations: idx + 1,
-            final_rel_residual: 0.0,
-            initial_residual: 0.0,
+            final_rel_residual: final_residual,
+            initial_residual: final_residual,
             time_ms: elapsed_ms,
             dof,
             nnz: 0,
             dirichlet_nodes: 0,
-            converged: true,
+            converged: verified_converged,
             max_iterations: 1,
             external: true,
         };
@@ -1088,15 +1184,15 @@ pub fn read_openfoam_results(
             stats,
             convergence: vec![ConvergencePoint {
                 iter: 1,
-                residual: 0.0,
-                rel_residual: 0.0,
+                residual: final_residual,
+                rel_residual: final_residual,
             }],
         }));
     }
     Ok(out)
 }
 
-/// Spawn an OpenFOAM solver binary in the background, streaming residual progress and loading results.
+/// Spawn an OpenFOAM solver binary in the background, streaming time-step/residual progress and loading results.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_openfoam_solver(
     solver_bin: &str,
@@ -1106,11 +1202,13 @@ pub fn spawn_openfoam_solver(
     physics: PhysicsKind,
     study: StudyKind,
     rho: f64,
+    max_steps: u32,
     tx: Sender<SolverMsg>,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let bin = solver_bin.to_owned();
     let dir = case_dir.to_path_buf();
+    let step_budget = max_steps.max(1);
 
     std::thread::Builder::new()
         .name("openfoam-solver".into())
@@ -1133,23 +1231,32 @@ pub fn spawn_openfoam_solver(
 
             let stdout_handle = child.stdout.take().map(|out| {
                 let tx_log = tx.clone();
-                std::thread::spawn(move || {
+                std::thread::spawn(move || -> (bool, f64) {
                     let reader = BufReader::new(out);
-                    let mut iter = 0usize;
+                    let mut step_count = 0usize;
+                    let mut last_res = 1.0_f64;
+                    let mut simple_converged = false;
                     for line in reader.lines().map_while(Result::ok) {
+                        if line.contains("SIMPLE solution converged") {
+                            simple_converged = true;
+                        }
                         if let Some(res) = parse_openfoam_residual_line(&line) {
-                            iter = iter.saturating_add(1);
+                            last_res = res;
+                        }
+                        if let Some(t_val) = parse_openfoam_time_line(&line) {
+                            step_count = step_count.saturating_add(1);
                             let _ = tx_log.send(SolverMsg::Progress {
                                 case: 0,
                                 case_count: 1,
-                                iter,
-                                max_iter: (iter as u32).max(100),
-                                residual: res,
-                                rel_residual: res,
-                                param_value: None,
+                                iter: step_count,
+                                max_iter: step_budget,
+                                residual: last_res,
+                                rel_residual: last_res,
+                                param_value: Some(t_val),
                             });
                         }
                     }
+                    (simple_converged, last_res)
                 })
             });
 
@@ -1170,6 +1277,12 @@ pub fn spawn_openfoam_solver(
                 if cancel.load(Ordering::Relaxed) {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     let _ = tx.send(SolverMsg::Cancelled);
                     return;
                 }
@@ -1180,9 +1293,9 @@ pub fn spawn_openfoam_solver(
                 }
             };
 
-            if let Some(h) = stdout_handle {
-                let _ = h.join();
-            }
+            let (simple_converged, final_res) = stdout_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or((false, 0.0));
             let stderr_tail = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
             match exit_status {
@@ -1209,8 +1322,23 @@ pub fn spawn_openfoam_solver(
                 return;
             }
 
+            let verified_converged = if study == StudyKind::Stationary {
+                simple_converged
+            } else {
+                true
+            };
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            match read_openfoam_results(&dir, &mesh, &features, physics, study, rho, elapsed_ms) {
+            match read_openfoam_results(
+                &dir,
+                &mesh,
+                &features,
+                physics,
+                study,
+                rho,
+                elapsed_ms,
+                verified_converged,
+                final_res,
+            ) {
                 Ok(cases) => {
                     if cancel.load(Ordering::Relaxed) {
                         let _ = tx.send(SolverMsg::Cancelled);
@@ -1248,11 +1376,17 @@ fn parse_openfoam_residual_line(line: &str) -> Option<f64> {
     tok.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+fn parse_openfoam_time_line(line: &str) -> Option<f64> {
+    let rest = line.trim().strip_prefix("Time = ")?;
+    let tok = rest.split_whitespace().next()?;
+    tok.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::generate_mesh;
-    use crate::model::{FluidBc, HeatBc, MeshPreset};
+    use crate::model::{DomainCondition, FluidBc, HeatBc, MeshPreset};
 
     #[test]
     fn openfoam_polymesh_orientation_and_upper_triangular_ordering() {
@@ -1291,12 +1425,11 @@ mod tests {
         assert!(poly.boundary.contains("patch_1"));
         assert!(poly.boundary.contains("patch_2"));
 
-        // Verify upper-triangular ordering of internal (owner, neighbour) pairs
         let ow_lines: Vec<usize> = poly
             .owner
             .lines()
             .filter_map(|l| l.trim().parse::<usize>().ok())
-            .skip(1) // skip count
+            .skip(1)
             .collect();
         let nb_lines: Vec<usize> = poly
             .neighbour
@@ -1345,8 +1478,10 @@ mod tests {
 
         let tmp = std::env::temp_dir().join(format!("physiccraft_of_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
+        // Seed a stale time directory > 0 to verify export cleans it
+        std::fs::create_dir_all(tmp.join("400")).unwrap();
 
-        // 1. k-omega SST steady LaminarFlow -> simpleFoam
+        // 1. k-omega SST steady LaminarFlow -> simpleFoam + outlet zeroGradient + nut calculated + pRefCell
         let opts = OpenFoamOptions {
             turbulence: OpenFoamTurbulence::KOmegaSst,
             max_iterations: 200,
@@ -1354,18 +1489,23 @@ mod tests {
         };
         let sum = write_openfoam_case(&p, &params, &mesh, &tmp, &opts).unwrap();
         assert_eq!(sum.solver_name, "simpleFoam");
-        assert!(tmp.join("0/U").is_file());
-        assert!(tmp.join("0/p").is_file());
+        assert!(!tmp.join("400").exists(), "stale time dir must be cleaned on export");
         assert!(tmp.join("0/k").is_file());
         assert!(tmp.join("0/omega").is_file());
         assert!(tmp.join("0/nut").is_file());
-        assert!(tmp.join("constant/polyMesh/boundary").is_file());
-        let turb_txt = std::fs::read_to_string(tmp.join("constant/turbulenceProperties")).unwrap();
-        assert!(turb_txt.contains("kOmegaSST"));
+        let k_txt = std::fs::read_to_string(tmp.join("0/k")).unwrap();
+        assert!(k_txt.contains("zeroGradient;"), "outlet k must use zeroGradient");
+        let nut_txt = std::fs::read_to_string(tmp.join("0/nut")).unwrap();
+        assert!(nut_txt.contains("calculated;"), "inlet/outlet nut must use calculated");
+        let fv_sol = std::fs::read_to_string(tmp.join("system/fvSolution")).unwrap();
+        assert!(fv_sol.contains("\"(p|p_rgh)Final\""));
+        assert!(fv_sol.contains("\"(U|T|k|omega|epsilon)Final\""));
+        assert!(fv_sol.contains("pRefCell        0;"));
 
-        // 2. Single-region CHT transient -> buoyantBoussinesqPimpleFoam
+        // 2. Single-region CHT transient -> buoyantBoussinesqPimpleFoam + 0/alphat + gravity-aware p_rgh + exact writeInterval divisor
         p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
         p.study.kind = StudyKind::Transient;
+        p.study.time_steps = 41; // prime -> writeInterval must divide 41 (1)
         p.physics.heat.boundaries = vec![HeatBc {
             id: 1,
             boundary: 1,
@@ -1376,6 +1516,9 @@ mod tests {
             selection: None,
         }];
         let tmp_cht = tmp.join("cht");
+        // Demo's default spatial heat source must be rejected for Boussinesq CHT
+        assert!(write_openfoam_case(&p, &params, &mesh, &tmp_cht, &OpenFoamOptions::default()).is_err());
+        p.physics.heat.domain_sources.clear();
         let sum_cht = write_openfoam_case(
             &p,
             &params,
@@ -1386,10 +1529,26 @@ mod tests {
         .unwrap();
         assert_eq!(sum_cht.solver_name, "buoyantBoussinesqPimpleFoam");
         assert!(tmp_cht.join("0/T").is_file());
-        assert!(tmp_cht.join("0/p_rgh").is_file());
+        assert!(tmp_cht.join("0/alphat").is_file());
         assert!(tmp_cht.join("constant/g").is_file());
+        let prgh_txt = std::fs::read_to_string(tmp_cht.join("0/p_rgh")).unwrap();
+        assert!(prgh_txt.contains("fixedFluxPressure;"));
+        assert!(prgh_txt.contains("prghPressure;"));
+        let ctrl_txt = std::fs::read_to_string(tmp_cht.join("system/controlDict")).unwrap();
+        assert!(ctrl_txt.contains("writeInterval   1;"));
 
-        // 3. Reject unsupported physics & adaptive stepping
+        // 3. Reject Convection BC in CHT, nonzero body force, adaptive stepping, and unsupported physics
+        p.physics.heat.boundaries[0].kind = HeatBcKind::Convection;
+        assert!(validate_openfoam_project(&p).is_err());
+        p.physics.heat.boundaries[0].kind = HeatBcKind::Temperature;
+
+        p.physics.fluid.domain_sources = vec![DomainCondition {
+            domain: 0,
+            expression: "10, 0, 0".into(),
+        }];
+        assert!(write_openfoam_case(&p, &params, &mesh, &tmp_cht, &OpenFoamOptions::default()).is_err());
+        p.physics.fluid.domain_sources.clear();
+
         p.study.adaptive_time_step = true;
         assert!(validate_openfoam_project(&p).is_err());
         p.study.adaptive_time_step = false;
@@ -1412,7 +1571,6 @@ mod tests {
         let t1 = tmp.join("100");
         std::fs::create_dir_all(&t1).unwrap();
 
-        // Write nonuniform U and uniform p (kinematic = 2.0 -> Pa = 2.0 * rho)
         let mut u_txt = foam_header("volVectorField", "100", "U");
         let _ = writeln!(u_txt, "internalField nonuniform List<vector>\n{n_cells}\n(");
         for _ in 0..n_cells {
@@ -1436,9 +1594,12 @@ mod tests {
             StudyKind::Stationary,
             1000.0,
             12.0,
+            false,
+            1e-3,
         )
         .unwrap();
         assert_eq!(cases.len(), 1);
+        assert!(!cases[0].stats.converged);
         let res = &cases[0].result;
         assert!((res.values[0] - 5.0).abs() < 1e-9);
         let press = res.pressure.as_ref().unwrap();

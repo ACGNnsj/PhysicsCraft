@@ -15,9 +15,12 @@ use crate::model::{
 };
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub enum GmshSource {
@@ -110,6 +113,36 @@ fn escape_geo_path(p: &Path) -> String {
         .replace('"', "\\\"")
 }
 
+/// Split an `x, y` vertex pair at the single top-level comma (parenthesis-depth-aware),
+/// so expressions such as `max(1,2), 0` are parsed without breaking on commas inside calls.
+fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
+    let mut depth: usize = 0;
+    let mut split_idx: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => {
+                if split_idx.is_some() {
+                    return None;
+                }
+                split_idx = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let idx = split_idx?;
+    Some((&s[..idx], &s[idx + 1..]))
+}
+
 struct GeoBuilder<'a> {
     params: &'a HashMap<String, f64>,
     buf: String,
@@ -136,10 +169,20 @@ impl<'a> GeoBuilder<'a> {
         id
     }
 
-    fn emit_feature(&mut self, feat: &GeometryFeature) -> Result<String, String> {
-        let cx = eval_f64(&feat.position[0], self.params, &format!("{} X", feat.name))?;
-        let cy = eval_f64(&feat.position[1], self.params, &format!("{} Y", feat.name))?;
-        let cz = eval_f64(&feat.position[2], self.params, &format!("{} Z", feat.name))?;
+    fn emit_feature(
+        &mut self,
+        feat: &GeometryFeature,
+        parent_offset: [f64; 3],
+    ) -> Result<String, String> {
+        let fx = eval_f64(&feat.position[0], self.params, &format!("{} X", feat.name))?;
+        let fy = eval_f64(&feat.position[1], self.params, &format!("{} Y", feat.name))?;
+        let fz = eval_f64(&feat.position[2], self.params, &format!("{} Z", feat.name))?;
+        let total_center = [
+            parent_offset[0] + fx,
+            parent_offset[1] + fy,
+            parent_offset[2] + fz,
+        ];
+        let (cx, cy, cz) = (total_center[0], total_center[1], total_center[2]);
 
         match &feat.kind {
             GeometryKind::Box { width, depth, height } => {
@@ -250,9 +293,8 @@ impl<'a> GeoBuilder<'a> {
                     if t.is_empty() {
                         continue;
                     }
-                    let mut xy = t.split(',');
-                    let xs = xy.next().ok_or_else(|| format!("2D 拉伸「{}」顶点格式无效", feat.name))?;
-                    let ys = xy.next().ok_or_else(|| format!("2D 拉伸「{}」顶点格式无效", feat.name))?;
+                    let (xs, ys) = split_top_level_comma(t)
+                        .ok_or_else(|| format!("2D 拉伸「{}」顶点格式无效: '{t}'", feat.name))?;
                     let x = eval_f64(xs, self.params, &format!("{} poly x", feat.name))?;
                     let y = eval_f64(ys, self.params, &format!("{} poly y", feat.name))?;
                     pts.push((cx + x, cy + y));
@@ -290,7 +332,8 @@ impl<'a> GeoBuilder<'a> {
                 Ok(format!("vol_{vid}"))
             }
             GeometryKind::Mirror { source, axis, offset } => {
-                let src_vid = self.emit_feature(source)?;
+                // Match `src/geometry.rs`: resolve source without parent offset, reflect, then translate by total_center.
+                let src_vid = self.emit_feature(source, [0.0, 0.0, 0.0])?;
                 let off = eval_f64(offset, self.params, &format!("{} mirror offset", feat.name))?;
                 let (a, b, c, d) = match axis {
                     MirrorAxis::X => (1.0, 0.0, 0.0, -off),
@@ -303,12 +346,22 @@ impl<'a> GeoBuilder<'a> {
                     "mir_{vid}[] = Symmetry {{{a}, {b}, {c}, {d:.10e}}} {{ Duplicata {{ Volume{{{src_vid}}}; }} }};"
                 );
                 let _ = writeln!(self.buf, "Delete {{ Volume{{{src_vid}}}; }}");
-                let _ = writeln!(self.buf, "vol_{vid} = mir_{vid}[0];");
-                Ok(format!("vol_{vid}"))
+                if total_center[0].abs() > 1e-12
+                    || total_center[1].abs() > 1e-12
+                    || total_center[2].abs() > 1e-12
+                {
+                    let _ = writeln!(
+                        self.buf,
+                        "Translate {{{:.10e}, {:.10e}, {:.10e}}} {{ Volume{{mir_{vid}[]}}; }}",
+                        total_center[0], total_center[1], total_center[2]
+                    );
+                }
+                Ok(format!("mir_{vid}[]"))
             }
             GeometryKind::Boolean { op, a, b } => {
-                let va = self.emit_feature(a)?;
-                let vb = self.emit_feature(b)?;
+                // Match `src/geometry.rs`: propagate total_center into both operands.
+                let va = self.emit_feature(a, total_center)?;
+                let vb = self.emit_feature(b, total_center)?;
                 let vid = self.alloc();
                 let op_kw = match op {
                     BooleanOp::Union => "BooleanUnion",
@@ -319,8 +372,7 @@ impl<'a> GeoBuilder<'a> {
                     self.buf,
                     "bool_{vid}[] = {op_kw}{{ Volume{{{va}}}; Delete; }}{{ Volume{{{vb}}}; Delete; }};"
                 );
-                let _ = writeln!(self.buf, "vol_{vid} = bool_{vid}[0];");
-                Ok(format!("vol_{vid}"))
+                Ok(format!("bool_{vid}[]"))
             }
             GeometryKind::Imported { .. } => Err(format!(
                 "几何图元「{}」为已导入网格，无法反向导出为 OpenCASCADE .geo；请直接导入 STEP/IGES CAD 文件或使用现有网格。",
@@ -358,6 +410,7 @@ pub fn build_gmsh_geo(
             let mut buf = String::new();
             buf.push_str("// Generated by PhysicsCraft Gmsh STEP/IGES CAD importer\n");
             buf.push_str("SetFactory(\"OpenCASCADE\");\n");
+            buf.push_str("Geometry.OCCTargetUnit = \"M\";\n");
             let _ = writeln!(buf, "v[] = ShapeFromFile(\"{escaped}\");");
             if project.geometry_finalization == GeometryFinalization::FormUnion {
                 buf.push_str("If (#v[] > 1)\n  BooleanFragments{ Volume{:}; Delete; }{}\nEndIf\n");
@@ -378,15 +431,36 @@ pub fn build_gmsh_geo(
             if project.geometry.is_empty() {
                 return Err("当前工程没有几何图元，无法生成 Gmsh .geo 脚本".to_owned());
             }
+            let fused_union =
+                project.geometry_finalization == GeometryFinalization::FormUnion && project.geometry.len() > 1;
+            if fused_union {
+                let first_mat = project.geometry[0].material;
+                if project.geometry.iter().any(|f| f.material != first_mat) {
+                    return Err(
+                        "Gmsh 的 FormUnion 模式暂不支持多材料几何体（BooleanFragments 会合并实体编号导致材料映射丢失）；请改用 FormAssembly 模式，或统一材料后再使用 FormUnion。"
+                            .to_owned(),
+                    );
+                }
+                if project
+                    .mesh
+                    .domain_size_factors
+                    .iter()
+                    .any(|&(_, f)| f.is_finite() && f > 0.0 && (f - 1.0).abs() > 1e-3)
+                {
+                    return Err(
+                        "Gmsh 的 FormUnion 模式暂不支持分域局部加密因子（domain_size_factors）；请清除局部加密或改用 FormAssembly 模式。"
+                            .to_owned(),
+                    );
+                }
+            }
+
             let mut gb = GeoBuilder::new(params);
             let mut dom_vols: Vec<(usize, String)> = Vec::with_capacity(project.geometry.len());
             for (di, feat) in project.geometry.iter().enumerate() {
-                let vol_expr = gb.emit_feature(feat)?;
+                let vol_expr = gb.emit_feature(feat, [0.0, 0.0, 0.0])?;
                 dom_vols.push((di, vol_expr));
             }
 
-            let fused_union =
-                project.geometry_finalization == GeometryFinalization::FormUnion && dom_vols.len() > 1;
             if fused_union {
                 gb.buf.push_str("\n// Form Union: conformal shared interfaces\n");
                 gb.buf.push_str("frag[] = BooleanFragments{ Volume{:}; Delete; }{};\n");
@@ -404,20 +478,34 @@ pub fn build_gmsh_geo(
                 (scale * preset_size_fraction(project.mesh.preset)).max(1e-6)
             });
             gb.buf.push_str("\n// Mesh sizing & output format\n");
-            let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMin = {:.8e};", base_h * 0.35);
-            let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMax = {:.8e};", base_h);
 
-            if !fused_union {
+            if fused_union {
+                let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMin = {:.8e};", base_h * 0.35);
+                let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMax = {:.8e};", base_h);
+            } else {
+                let mut factor_map: HashMap<usize, f64> = HashMap::new();
                 for &(dom_idx, factor) in &project.mesh.domain_size_factors {
-                    if factor.is_finite() && factor > 0.0 && (factor - 1.0).abs() > 1e-3 {
-                        if let Some((_, vol_expr)) = dom_vols.iter().find(|(i, _)| *i == dom_idx) {
-                            let local_h = (base_h * factor).max(1e-7);
-                            let _ = writeln!(
-                                gb.buf,
-                                "Characteristic Length {{ PointsOf{{ Volume{{{vol_expr}}}; }} }} = {local_h:.8e};"
-                            );
-                        }
+                    if factor.is_finite() && factor > 0.0 {
+                        factor_map.insert(dom_idx, factor);
                     }
+                }
+                let mut min_local_h = f64::INFINITY;
+                let mut max_local_h = 0.0_f64;
+                let mut per_dom_h: Vec<(&str, f64)> = Vec::with_capacity(dom_vols.len());
+                for (di, vol_expr) in &dom_vols {
+                    let factor = factor_map.get(di).copied().unwrap_or(1.0);
+                    let local_h = (base_h * factor).max(1e-7);
+                    min_local_h = min_local_h.min(local_h);
+                    max_local_h = max_local_h.max(local_h);
+                    per_dom_h.push((vol_expr.as_str(), local_h));
+                }
+                let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMin = {:.8e};", min_local_h * 0.35);
+                let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMax = {:.8e};", max_local_h);
+                for (vol_expr, local_h) in per_dom_h {
+                    let _ = writeln!(
+                        gb.buf,
+                        "Characteristic Length {{ PointsOf{{ Volume{{{vol_expr}}}; }} }} = {local_h:.8e};"
+                    );
                 }
             }
 
@@ -443,12 +531,14 @@ pub fn write_gmsh_geo(
     Ok(geo_path)
 }
 
-/// Run `gmsh -3 -format msh4` on the generated `.geo` and import the resulting `.msh` into `MeshData`.
-pub fn run_gmsh_mesher(
+/// Run `gmsh -3 -format msh4` on the generated `.geo` and import the resulting `.msh` into `MeshData`,
+/// polling `cancel` so callers can abort long-running meshing jobs cleanly.
+pub fn run_gmsh_mesher_cancellable(
     project: &Project,
     params: &HashMap<String, f64>,
     out_dir: &Path,
     options: &GmshOptions,
+    cancel: &AtomicBool,
 ) -> Result<(Arc<MeshData>, PathBuf, Vec<String>), String> {
     if let GmshSource::CadFile(ref cad_path) = options.source {
         if !cad_path.is_file() {
@@ -459,18 +549,61 @@ pub fn run_gmsh_mesher(
     let geo_path = write_gmsh_geo(project, params, out_dir, options)?;
     let msh_path = out_dir.join("mesh.msh");
 
-    let output = Command::new(&gmsh_bin)
+    let mut child = Command::new(&gmsh_bin)
         .arg("-3")
         .arg("-format")
         .arg("msh4")
         .arg("-o")
         .arg(&msh_path)
         .arg(&geo_path)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("执行 Gmsh ({gmsh_bin}) 失败: {e}"))?;
 
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut p) = stdout_pipe {
+            let _ = p.read_to_string(&mut s);
+        }
+        s
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = p.read_to_string(&mut s);
+        }
+        s
+    });
+
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err("已取消 Gmsh 网格划分".to_owned());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("等待 Gmsh 进程失败: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+
     let mut logs = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in stdout.lines() {
         let t = line.trim();
         if !t.is_empty() && (t.starts_with("Info") || t.starts_with("Warning") || t.starts_with("Error")) {
             logs.push(t.to_owned());
@@ -481,11 +614,10 @@ pub fn run_gmsh_mesher(
         logs.drain(0..keep_from);
     }
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
         return Err(format!(
             "Gmsh 网格划分失败 (code {:?}): {}",
-            output.status.code(),
+            status.code(),
             stderr.trim()
         ));
     }
@@ -494,14 +626,34 @@ pub fn run_gmsh_mesher(
     let mut mesh_owned = imported;
     // Preserve current parametric material assignments when meshing project.geometry
     if matches!(options.source, GmshSource::ParametricGeometry) {
-        for dom in &mut mesh_owned.domains {
-            if let Some(feat) = project.geometry.get(dom.index) {
-                dom.name = feat.name.clone();
-                dom.material = feat.material;
+        let fused_union =
+            project.geometry_finalization == GeometryFinalization::FormUnion && project.geometry.len() > 1;
+        if fused_union {
+            let shared_mat = project.geometry[0].material;
+            for dom in &mut mesh_owned.domains {
+                dom.material = shared_mat;
+            }
+        } else {
+            for dom in &mut mesh_owned.domains {
+                if let Some(feat) = project.geometry.get(dom.index) {
+                    dom.name = feat.name.clone();
+                    dom.material = feat.material;
+                }
             }
         }
     }
     Ok((Arc::new(mesh_owned), msh_path, logs))
+}
+
+/// Run `gmsh -3 -format msh4` on the generated `.geo` and import the resulting `.msh` into `MeshData`.
+pub fn run_gmsh_mesher(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    out_dir: &Path,
+    options: &GmshOptions,
+) -> Result<(Arc<MeshData>, PathBuf, Vec<String>), String> {
+    let never_cancel = AtomicBool::new(false);
+    run_gmsh_mesher_cancellable(project, params, out_dir, options, &never_cancel)
 }
 
 #[cfg(test)]
@@ -509,7 +661,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gmsh_geo_exports_primitives_booleans_mirror_and_refinement() {
+    fn gmsh_geo_exports_primitives_union_assembly_and_refinement() {
         let mut p = Project::demo();
         p.geometry_finalization = GeometryFinalization::FormUnion;
         p.geometry.push(GeometryFeature {
@@ -519,9 +671,8 @@ mod tests {
                 height: "0.08".into(),
             },
             position: ["0.05".into(), "0.05".into(), "0.04".into()],
-            material: 0,
+            material: p.geometry[0].material,
         });
-        p.mesh.domain_size_factors = vec![(0, 0.5)];
         let params = p.param_map();
         let geo = build_gmsh_geo(&p, &params, &GmshOptions::default()).unwrap();
 
@@ -530,17 +681,44 @@ mod tests {
         assert!(geo.contains("Cylinder(2)"));
         assert!(geo.contains("frag[] = BooleanFragments{ Volume{:}; Delete; }{};"));
         assert!(geo.contains("Physical Volume(1) = {Volume{:}};"));
-        // FormAssembly preserves per-domain Physical Volumes and local refinement
+        assert!(geo.contains("Mesh.MshFileVersion = 4.1;"));
+
+        // FormUnion rejects non-unit domain_size_factors
+        p.mesh.domain_size_factors = vec![(0, 0.5)];
+        assert!(build_gmsh_geo(&p, &params, &GmshOptions::default()).is_err());
+
+        // FormAssembly preserves per-domain Physical Volumes and widens sizing bounds for < 0.35 and > 1.0
         p.geometry_finalization = GeometryFinalization::FormAssembly;
-        let geo_asm = build_gmsh_geo(&p, &params, &GmshOptions::default()).unwrap();
+        p.mesh.domain_size_factors = vec![(0, 0.1), (1, 2.5)];
+        let geo_asm = build_gmsh_geo(&p, &params, &GmshOptions {
+            target_size: Some(0.01),
+            ..GmshOptions::default()
+        }).unwrap();
         assert!(geo_asm.contains("Physical Volume(1) = {1};"));
         assert!(geo_asm.contains("Physical Volume(2) = {2};"));
-        assert!(geo_asm.contains("Characteristic Length { PointsOf{ Volume{1}; } }"));
-        assert!(geo.contains("Mesh.MshFileVersion = 4.1;"));
+        assert!(geo_asm.contains("Mesh.CharacteristicLengthMin = 3.50000000e-4;"));
+        assert!(geo_asm.contains("Mesh.CharacteristicLengthMax = 2.50000000e-2;"));
+        assert!(geo_asm.contains("Characteristic Length { PointsOf{ Volume{1}; } } = 1.00000000e-3;"));
+        assert!(geo_asm.contains("Characteristic Length { PointsOf{ Volume{2}; } } = 2.50000000e-2;"));
     }
 
     #[test]
-    fn gmsh_geo_exports_step_cad_import_and_rejects_invalid_extension() {
+    fn gmsh_geo_rejects_multi_material_form_union() {
+        let mut p = Project::demo();
+        p.geometry_finalization = GeometryFinalization::FormUnion;
+        p.geometry.push(GeometryFeature {
+            name: "SecondMat".into(),
+            kind: GeometryKind::Sphere { radius: "0.02".into() },
+            position: ["0.05".into(), "0.0".into(), "0.0".into()],
+            material: p.geometry[0].material + 1,
+        });
+        let params = p.param_map();
+        let err = build_gmsh_geo(&p, &params, &GmshOptions::default()).unwrap_err();
+        assert!(err.contains("多材料"));
+    }
+
+    #[test]
+    fn gmsh_geo_exports_step_cad_import_with_meter_unit_and_rejects_invalid_extension() {
         let p = Project::demo();
         let params = p.param_map();
 
@@ -550,7 +728,9 @@ mod tests {
             ..GmshOptions::default()
         };
         let geo = build_gmsh_geo(&p, &params, &opts_ok).unwrap();
-        assert!(geo.contains("ShapeFromFile(\"/tmp/bracket.step\")"));
+        let unit_pos = geo.find("Geometry.OCCTargetUnit = \"M\";").expect("missing OCCTargetUnit");
+        let shape_pos = geo.find("ShapeFromFile(\"/tmp/bracket.step\")").expect("missing ShapeFromFile");
+        assert!(unit_pos < shape_pos);
         assert!(geo.contains("Mesh.CharacteristicLengthMax = 5.00000000e-3;"));
 
         let opts_bad = GmshOptions {
@@ -558,5 +738,79 @@ mod tests {
             ..GmshOptions::default()
         };
         assert!(build_gmsh_geo(&p, &params, &opts_bad).is_err());
+    }
+
+    #[test]
+    fn gmsh_geo_parses_extrude2d_with_function_commas() {
+        let mut p = Project::demo();
+        p.geometry = vec![GeometryFeature {
+            name: "Poly".into(),
+            kind: GeometryKind::Extrude2D {
+                polygon: "0,0; max(0.01,0.02),0; 0,min(0.02,0.03)".into(),
+                height: "0.05".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        let params = p.param_map();
+        let geo = build_gmsh_geo(&p, &params, &GmshOptions::default()).unwrap();
+        assert!(geo.contains("Point(2) = {2.0000000000e-2, 0.0000000000e0"));
+        assert!(geo.contains("Point(3) = {0.0000000000e0, 2.0000000000e-2"));
+    }
+
+    #[test]
+    fn gmsh_geo_preserves_compound_offsets_and_multibody_arrays() {
+        let mut p = Project::demo();
+        let base_box = GeometryFeature {
+            name: "A".into(),
+            kind: GeometryKind::Box {
+                width: "0.04".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.01".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let cut_box = GeometryFeature {
+            name: "B".into(),
+            kind: GeometryKind::Box {
+                width: "0.02".into(),
+                depth: "0.02".into(),
+                height: "0.06".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let bool_feat = GeometryFeature {
+            name: "Cut".into(),
+            kind: GeometryKind::Boolean {
+                op: BooleanOp::Difference,
+                a: Box::new(base_box),
+                b: Box::new(cut_box),
+            },
+            position: ["0.1".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let mirror_feat = GeometryFeature {
+            name: "Mir".into(),
+            kind: GeometryKind::Mirror {
+                source: Box::new(bool_feat),
+                axis: MirrorAxis::X,
+                offset: "0.0".into(),
+            },
+            position: ["0.2".into(), "0.05".into(), "0".into()],
+            material: 0,
+        };
+        p.geometry = vec![mirror_feat];
+        let params = p.param_map();
+        let geo = build_gmsh_geo(&p, &params, &GmshOptions::default()).unwrap();
+        // Boolean propagated its 0.1 X offset into operand A (0.1 + 0.01 - 0.02 = 0.09)
+        assert!(geo.contains("Box(1) = {9.0000000000e-2,"));
+        // Multi-body array preserved without [0] truncation
+        assert!(geo.contains("bool_3[] = BooleanDifference{ Volume{1}; Delete; }{ Volume{2}; Delete; };"));
+        assert!(geo.contains("mir_4[] = Symmetry {1, 0, 0, -0.0000000000e0} { Duplicata { Volume{bool_3[]}; } };"));
+        // Mirror translates after reflection by its own position (0.2, 0.05, 0)
+        assert!(geo.contains("Translate {2.0000000000e-1, 5.0000000000e-2, 0.0000000000e0} { Volume{mir_4[]}; }"));
+        assert!(geo.contains("Physical Volume(1) = {mir_4[]};"));
     }
 }

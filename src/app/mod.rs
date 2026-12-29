@@ -504,6 +504,9 @@ pub struct WorkbenchApp {
     pub gmsh_target_size: String,
     pub gmsh_log: Vec<String>,
     pub gmsh_bin_cache: Option<(String, Result<String, String>)>,
+    pub gmsh_running: bool,
+    pub gmsh_rx: Option<std::sync::mpsc::Receiver<Result<(Arc<MeshData>, std::path::PathBuf, Vec<String>), String>>>,
+    pub gmsh_cancel: Arc<AtomicBool>,
 }
 
 impl WorkbenchApp {
@@ -665,6 +668,9 @@ impl WorkbenchApp {
             gmsh_target_size: String::new(),
             gmsh_log: Vec::new(),
             gmsh_bin_cache: None,
+            gmsh_running: false,
+            gmsh_rx: None,
+            gmsh_cancel: Arc::new(AtomicBool::new(false)),
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -2977,11 +2983,12 @@ impl WorkbenchApp {
             self.project.physics.kind,
             self.project.study.kind,
             summary.rho,
+            summary.max_steps,
             tx,
             cancel.clone(),
         ) {
             Ok(()) => {
-                self.begin_external_solve(rx, cancel, max_iter, is_transient);
+                self.begin_external_solve(rx, cancel, summary.max_steps, is_transient);
                 self.push_log(
                     LogLevel::Success,
                     format!(
@@ -3055,6 +3062,49 @@ impl WorkbenchApp {
         self.solution = None;
         self.invalidate_results();
         self.push_log(LogLevel::Info, "已清除导入网格，恢复内置几何网格剖分。");
+    }
+
+    fn poll_gmsh(&mut self, ctx: &egui::Context) {
+        if !self.gmsh_running {
+            return;
+        }
+        ctx.request_repaint();
+        let finished = if let Some(rx) = &self.gmsh_rx {
+            match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Gmsh 后台线程意外中断".to_owned()))
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(res) = finished {
+            self.gmsh_running = false;
+            self.gmsh_rx = None;
+            match res {
+                Ok((mesh, msh_path, logs)) => {
+                    let n_nodes = mesh.nodes.len();
+                    let n_tets = mesh.tets.len();
+                    self.mesh = Some(mesh);
+                    self.mesh_stale = false;
+                    self.amr_mesh_override = None;
+                    self.project.mesh.imported_mesh_path = msh_path.to_string_lossy().into_owned();
+                    self.invalidate_results();
+                    self.gmsh_log = logs;
+                    self.gmsh_log.push(format!("已加载 Gmsh 网格: {n_nodes} 节点 / {n_tets} 四面体"));
+                    self.push_log(
+                        LogLevel::Success,
+                        format!("Gmsh 网格划分完成并加载: {n_nodes} 节点 / {n_tets} 四面体"),
+                    );
+                }
+                Err(e) => {
+                    self.gmsh_log = vec![format!("网格划分失败: {e}")];
+                    self.push_log(LogLevel::Error, format!("Gmsh 网格划分失败: {e}"));
+                }
+            }
+        }
     }
 
     fn poll_solver(&mut self, ctx: &egui::Context) {
@@ -3526,6 +3576,7 @@ impl eframe::App for WorkbenchApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_solver(&ctx);
+        self.poll_gmsh(&ctx);
         if self.transient_playing {
             let mut stepped = None;
             if let Some(sol) = &mut self.solution {

@@ -480,7 +480,13 @@ pub fn export_html_report(
     for (lbl, val) in [
         ("网格节点 / 单元", format!("{} / {}", case.mesh.nodes.len(), case.mesh.tets.len())),
         ("自由度 (DOF)", format!("{}", case.stats.dof)),
-        ("求解状态", if case.stats.converged { format!("已收敛 ({} 步)", case.stats.iterations) } else { "未完全收敛".to_owned() }),
+        ("求解状态", if case.stats.converged {
+            format!("已收敛 ({} 步)", case.stats.iterations)
+        } else if case.stats.external {
+            "外部求解完成（未校验残差）".to_owned()
+        } else {
+            "未完全收敛".to_owned()
+        }),
         ("求解耗时", format!("{:.1} ms", case.stats.time_ms)),
     ] {
         html.push_str(&format!(r#"<div class="card"><div class="lbl">{lbl}</div><div class="val">{val}</div></div>"#));

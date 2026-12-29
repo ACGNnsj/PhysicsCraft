@@ -594,7 +594,7 @@ impl WorkbenchApp {
                         cancel_clicked = true;
                     }
                     if ui
-                        .add_enabled(has_mesh && valid_project, egui::Button::new("仅导出算例"))
+                        .add_enabled(has_mesh && valid_project && !solving, egui::Button::new("仅导出算例"))
                         .clicked()
                     {
                         export_clicked = true;
@@ -636,10 +636,14 @@ impl WorkbenchApp {
                 match crate::openfoam::write_openfoam_case(&self.project, &self.params, mesh, out, &opts) {
                     Ok(sum) => {
                         let out_q = shell_quote_path(&out.display().to_string());
+                        let solver_cmd = match &of_solver {
+                            Ok(p) => shell_quote_path(p),
+                            Err(_) => sum.solver_name.to_owned(),
+                        };
                         self.openfoam_log = vec![
                             format!("已导出 OpenFOAM 案例: {}", out.display()),
                             format!("网格: {} 单元 / {} 边界面组，求解器: {}", sum.n_cells, sum.n_patches, sum.solver_name),
-                            format!("运行命令: cd {out_q} && {}", sum.solver_name),
+                            format!("运行命令: cd {out_q} && {solver_cmd}"),
                         ];
                         self.push_log(LogLevel::Success, format!("已导出 OpenFOAM 案例: {}", out.display()));
                     }
@@ -665,8 +669,10 @@ impl WorkbenchApp {
         let mut close_clicked = false;
         let mut export_geo_clicked = false;
         let mut mesh_clicked = false;
+        let mut cancel_gmsh_clicked = false;
         let pal = self.pal;
         let solving = self.solving;
+        let gmsh_running = self.gmsh_running;
 
         let need_probe = self
             .gmsh_bin_cache
@@ -774,12 +780,18 @@ impl WorkbenchApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(has_gmsh && !solving, egui::Button::new("用 Gmsh 划分并加载"))
+                        .add_enabled(has_gmsh && !solving && !gmsh_running, egui::Button::new("用 Gmsh 划分并加载"))
                         .clicked()
                     {
                         mesh_clicked = true;
                     }
-                    if ui.button("仅导出 .geo").clicked() {
+                    if gmsh_running && ui.button("取消划分").clicked() {
+                        cancel_gmsh_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(!gmsh_running, egui::Button::new("仅导出 .geo"))
+                        .clicked()
+                    {
                         export_geo_clicked = true;
                     }
                     if ui.button("关闭").clicked() {
@@ -832,9 +844,13 @@ impl WorkbenchApp {
                 crate::gmsh::write_gmsh_geo(&self.project, &self.params, out, &opts)
             }) {
                 Ok(geo) => {
+                    let gmsh_cmd = match &gmsh_probe {
+                        Ok(p) => shell_quote_path(p),
+                        Err(_) => "gmsh".to_owned(),
+                    };
                     self.gmsh_log = vec![
                         format!("已导出 OpenCASCADE 脚本: {}", geo.display()),
-                        format!("手动运行: gmsh -3 -format msh4 {}", shell_quote_path(&geo.display().to_string())),
+                        format!("手动运行: {gmsh_cmd} -3 -format msh4 {}", shell_quote_path(&geo.display().to_string())),
                     ];
                     self.push_log(LogLevel::Success, format!("已导出 Gmsh .geo: {}", geo.display()));
                 }
@@ -844,25 +860,30 @@ impl WorkbenchApp {
                 }
             }
         }
-        if mesh_clicked {
+        if cancel_gmsh_clicked {
+            self.gmsh_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.gmsh_log.push("正在取消 Gmsh 网格划分...".to_owned());
+        }
+        if mesh_clicked && !self.gmsh_running {
             let dir = self.gmsh_dir.trim().to_owned();
-            let out = std::path::Path::new(if dir.is_empty() { "physiccraft_gmsh" } else { &dir });
-            match build_opts(self).and_then(|opts| {
-                crate::gmsh::run_gmsh_mesher(&self.project, &self.params, out, &opts)
-            }) {
-                Ok((mesh, msh_path, logs)) => {
-                    let n_nodes = mesh.nodes.len();
-                    let n_tets = mesh.tets.len();
-                    self.mesh = Some(mesh);
-                    self.mesh_stale = false;
-                    self.project.mesh.imported_mesh_path = msh_path.to_string_lossy().into_owned();
-                    self.solution = None;
-                    self.gmsh_log = logs;
-                    self.gmsh_log.push(format!("已加载 Gmsh 网格: {n_nodes} 节点 / {n_tets} 四面体"));
-                    self.push_log(
-                        LogLevel::Success,
-                        format!("Gmsh 网格划分完成并加载: {n_nodes} 节点 / {n_tets} 四面体"),
-                    );
+            let out_dir = std::path::PathBuf::from(if dir.is_empty() { "physiccraft_gmsh" } else { &dir });
+            match build_opts(self) {
+                Ok(opts) => {
+                    let project = self.project.clone();
+                    let params = self.params.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    self.gmsh_cancel = cancel.clone();
+                    self.gmsh_rx = Some(rx);
+                    self.gmsh_running = true;
+                    self.gmsh_log = vec!["正在后台运行 Gmsh 网格划分...".to_owned()];
+                    std::thread::spawn(move || {
+                        let res = crate::gmsh::run_gmsh_mesher_cancellable(
+                            &project, &params, &out_dir, &opts, &cancel,
+                        );
+                        let _ = tx.send(res);
+                    });
+                    ctx.request_repaint();
                 }
                 Err(e) => {
                     self.gmsh_log = vec![format!("网格划分失败: {e}")];
