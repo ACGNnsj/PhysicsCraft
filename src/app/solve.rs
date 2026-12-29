@@ -41,6 +41,7 @@ impl WorkbenchApp {
                 self.selected_boundary = None;
                 let max_bnd = self.mesh.as_ref().map(|m| m.boundaries.len() as u32).unwrap_or(0);
                 self.gmsh_bnds_need_review = !self.out_of_range_boundary_ids(max_bnd).is_empty();
+                self.history.absorb(&self.project);
                 self.invalidate_results();
                 let pair_note = if self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly {
                     format!("，检测到 {pair_count} 个装配一致对")
@@ -603,6 +604,7 @@ impl WorkbenchApp {
                     self.solution = None;
                     self.live_convergence.clear();
                     self.selected_boundary = None;
+                    self.history.absorb(&self.project);
                     self.invalidate_results();
                     self.gmsh_log = logs;
                     self.gmsh_log.push(format!("已加载 Gmsh 网格: {n_nodes} 节点 / {n_tets} 四面体 / {n_bnds} 边界面组"));
@@ -737,6 +739,7 @@ impl WorkbenchApp {
                 if self.project.results.mode == DisplayMode::Geometry {
                     self.project.results.mode = DisplayMode::SurfaceContour;
                 }
+                self.history.absorb(&self.project);
                 self.invalidate_results();
                 if self.screenshot.is_some() && !external {
                     self.selection = Selection::Results(if self.project.results.mode == DisplayMode::SliceContour {
