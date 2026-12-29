@@ -121,9 +121,10 @@ pub fn find_openfoam_solver(solver_name: &str, override_path: &str) -> Result<St
             return Ok(absolutize_exe(p));
         }
         if p.is_dir() {
-            let candidate = p.join(&exe_name);
-            if candidate.is_file() {
-                return Ok(absolutize_exe(&candidate));
+            for candidate in [p.join(&exe_name), p.join("bin").join(&exe_name)] {
+                if candidate.is_file() {
+                    return Ok(absolutize_exe(&candidate));
+                }
             }
             return Err(format!(
                 "指定目录中未找到 OpenFOAM 求解器 {exe_name}: {trimmed}"
@@ -141,6 +142,9 @@ pub fn find_openfoam_solver(solver_name: &str, override_path: &str) -> Result<St
         }
     }
 
+    if let Some(common) = crate::toolchain::find_openfoam_in_common_dirs(&exe_name) {
+        return Ok(common);
+    }
     Err(format!(
         "未在系统 PATH 中找到 OpenFOAM 求解器 ({exe_name})，请先 source OpenFOAM 环境或在下方指定 bin 目录。"
     ))
@@ -1335,11 +1339,9 @@ fn detect_openfoam_project_dir(solver_bin: &str) -> Option<PathBuf> {
         }
     }
     // 2. Standard Debian/Ubuntu and ESI/Foundation Linux package locations.
-    for fixed in ["/usr/share/openfoam"] {
-        let p = Path::new(fixed);
-        if p.join("etc").join("controlDict").is_file() {
-            return Some(p.to_path_buf());
-        }
+    let fixed_dir = Path::new("/usr/share/openfoam");
+    if fixed_dir.join("etc").join("controlDict").is_file() {
+        return Some(fixed_dir.to_path_buf());
     }
     for base in ["/usr/lib/openfoam", "/opt"] {
         if let Ok(rd) = std::fs::read_dir(base) {

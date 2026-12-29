@@ -328,7 +328,7 @@ impl WorkbenchApp {
         let pal = self.pal;
         let has_mesh = self.mesh.is_some();
         let solving = self.solving;
-        let elmer_solver = crate::sif::find_elmer_solver();
+        let elmer_solver = crate::sif::find_elmer_solver_with_override(&self.elmer_bin);
         let has_elmer = elmer_solver.is_ok();
         egui::Window::new("导出 / 运行 Elmer")
             .open(&mut open)
