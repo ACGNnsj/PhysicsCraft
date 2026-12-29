@@ -62,13 +62,11 @@ fn absolutize_exe(p: &Path) -> String {
 
 /// Locate a `gmsh` executable from an optional override or `PATH`.
 pub fn find_gmsh_binary(override_path: &str) -> Result<String, String> {
-    let trimmed = override_path.trim();
-    if !trimmed.is_empty() {
-        let p = Path::new(trimmed);
-        if p.is_file() {
-            return Ok(absolutize_exe(p));
-        }
-        return Err(format!("指定的 Gmsh 路径不存在或不是文件: {trimmed}"));
+    if !override_path.trim().is_empty() {
+        return crate::toolchain::resolve_override_path(
+            crate::toolchain::ToolchainKind::Gmsh,
+            override_path,
+        );
     }
     if let Some(managed) = crate::toolchain::find_managed_binary(crate::toolchain::ToolchainKind::Gmsh) {
         return Ok(managed);
@@ -87,6 +85,9 @@ pub fn find_gmsh_binary(override_path: &str) -> Result<String, String> {
                 }
             }
         }
+    }
+    if let Some(common) = crate::toolchain::find_in_common_dirs(crate::toolchain::ToolchainKind::Gmsh) {
+        return Ok(common);
     }
     Err("未在系统 PATH 中找到 Gmsh (gmsh)，请安装 Gmsh 或在下方手动指定 gmsh 可执行文件路径。".to_owned())
 }

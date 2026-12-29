@@ -241,6 +241,10 @@ impl WorkbenchApp {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
             return;
         }
+        if self.toolchain_deploying == Some(crate::toolchain::ToolchainKind::Elmer) {
+            self.push_log(LogLevel::Warn, "Elmer 便携工具链正在部署中，请等待部署完成后再启动求解");
+            return;
+        }
         let solver = match crate::sif::find_elmer_solver_with_override(&self.elmer_bin) {
             Ok(p) => p,
             Err(e) => {

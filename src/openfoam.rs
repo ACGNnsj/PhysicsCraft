@@ -141,6 +141,9 @@ pub fn find_openfoam_solver(solver_name: &str, override_path: &str) -> Result<St
         }
     }
 
+    if let Some(common) = crate::toolchain::find_openfoam_in_common_dirs(&exe_name) {
+        return Ok(common);
+    }
     Err(format!(
         "未在系统 PATH 中找到 OpenFOAM 求解器 ({exe_name})，请先 source OpenFOAM 环境或在下方指定 bin 目录。"
     ))

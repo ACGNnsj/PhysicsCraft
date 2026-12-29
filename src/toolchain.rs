@@ -2,15 +2,17 @@
 //! portable archive deployment for Gmsh, Elmer, CalculiX, and OpenFOAM.
 //!
 //! Zero external crate dependencies: implements streaming FIPS 180-4 SHA-256 in
-//! pure Rust and invokes system `curl` / `tar` with Zip-Slip pre-validation.
+//! pure Rust and invokes system `curl` / `tar` / `unzip` with Zip-Slip and
+//! symlink-escape pre-validation.
 
 use std::collections::VecDeque;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Supported external simulation backends managed by PhysicsCraft.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -221,11 +223,11 @@ pub enum DeployMsg {
 }
 
 // ---------------------------------------------------------------------------
-// Managed portable directory & discovery
+// Managed portable directory & unified discovery
 // ---------------------------------------------------------------------------
 
 /// Root directory where PhysicsCraft stores managed portable toolchains.
-/// Respects `PHYSICCRAFT_TOOLS_DIR` when set (useful for portable setups & tests).
+/// Respects `PHYSICCRAFT_TOOLS_DIR` when set; never falls back to world-writable `/tmp`.
 pub fn managed_tools_root() -> PathBuf {
     if let Ok(custom) = std::env::var("PHYSICCRAFT_TOOLS_DIR") {
         let trimmed = custom.trim();
@@ -260,7 +262,9 @@ pub fn managed_tools_root() -> PathBuf {
                 .join("tools");
         }
     }
-    std::env::temp_dir().join("physiccraft_tools")
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join(".physiccraft_tools")
 }
 
 /// Subdirectory inside [`managed_tools_root`] dedicated to `kind`.
@@ -268,7 +272,30 @@ pub fn managed_tool_dir(kind: ToolchainKind) -> PathBuf {
     managed_tools_root().join(kind.id())
 }
 
-/// Search `root` up to depth 4 (BFS) for a candidate executable matching `kind`.
+fn managed_backup_dir(root: &Path, kind: ToolchainKind) -> PathBuf {
+    root.join(format!(".backup_{}", kind.id()))
+}
+
+/// Recover from an interrupted swap if `target_dir` is absent while `backup_dir` remains.
+fn recover_interrupted_backup(root: &Path, kind: ToolchainKind) {
+    let target = root.join(kind.id());
+    let backup = managed_backup_dir(root, kind);
+    if !target.exists() && backup.is_dir() {
+        let _ = fs::rename(&backup, &target);
+    }
+}
+
+/// Verify that `candidate` resolves inside `root` after canonicalization (blocks symlink escape).
+fn is_contained_in(root: &Path, candidate: &Path) -> bool {
+    let (Ok(canon_root), Ok(canon_cand)) = (fs::canonicalize(root), fs::canonicalize(candidate))
+    else {
+        return false;
+    };
+    canon_cand.starts_with(&canon_root)
+}
+
+/// Search `root` up to depth 4 (BFS) for a candidate executable matching `kind`,
+/// rejecting any symlink or directory that resolves outside `root`.
 pub fn find_executable_in_tree(root: &Path, kind: ToolchainKind) -> Option<PathBuf> {
     if !root.is_dir() {
         return None;
@@ -277,10 +304,12 @@ pub fn find_executable_in_tree(root: &Path, kind: ToolchainKind) -> Option<PathB
     let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
     queue.push_back((root.to_path_buf(), 0));
     while let Some((dir, depth)) = queue.pop_front() {
-        // Check direct children first so `bin/<exe>` wins deterministically.
+        if !is_contained_in(root, &dir) {
+            continue;
+        }
         for name in names {
             let cand = dir.join(name);
-            if cand.is_file() {
+            if cand.is_file() && is_contained_in(root, &cand) {
                 return Some(cand);
             }
         }
@@ -293,9 +322,8 @@ pub fn find_executable_in_tree(root: &Path, kind: ToolchainKind) -> Option<PathB
         let mut subdirs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.is_dir())
+            .filter(|p| p.is_dir() && is_contained_in(root, p))
             .collect();
-        // Visit `bin` directories first, then alphabetical order.
         subdirs.sort_by(|a, b| {
             let a_bin = a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"));
             let b_bin = b.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"));
@@ -308,12 +336,14 @@ pub fn find_executable_in_tree(root: &Path, kind: ToolchainKind) -> Option<PathB
     None
 }
 
-/// Locate a managed portable executable for `kind`, if deployed.
+/// Locate a managed portable executable for `kind`, recovering any interrupted backup first.
 pub fn find_managed_binary(kind: ToolchainKind) -> Option<String> {
-    find_executable_in_tree(&managed_tool_dir(kind), kind).map(|p| absolutize(&p))
+    let root = managed_tools_root();
+    recover_interrupted_backup(&root, kind);
+    find_executable_in_tree(&root.join(kind.id()), kind).map(|p| absolutize(&p))
 }
 
-fn absolutize(p: &Path) -> String {
+pub fn absolutize(p: &Path) -> String {
     let abs = if p.is_absolute() {
         p.to_path_buf()
     } else {
@@ -322,6 +352,29 @@ fn absolutize(p: &Path) -> String {
             .unwrap_or_else(|_| p.to_path_buf())
     };
     abs.to_string_lossy().into_owned()
+}
+
+/// Unified override resolver shared by both diagnostics and runtime backend finders.
+/// Accepts either an executable file path or an installation / `bin` directory and
+/// always returns an absolute path so child processes with custom working dirs succeed.
+pub fn resolve_override_path(kind: ToolchainKind, override_path: &str) -> Result<String, String> {
+    let trimmed = override_path.trim();
+    let p = Path::new(trimmed);
+    if p.is_file() {
+        return Ok(absolutize(p));
+    }
+    if p.is_dir() {
+        for sub in [p.to_path_buf(), p.join("bin")] {
+            for name in kind.candidate_executables() {
+                let cand = sub.join(name);
+                if cand.is_file() {
+                    return Ok(absolutize(&cand));
+                }
+            }
+        }
+        return Err(format!("指定目录中未找到 {} 可执行文件: {trimmed}", kind.label()));
+    }
+    Err(format!("指定的 {} 路径不存在: {trimmed}", kind.label()))
 }
 
 fn common_search_dirs(kind: ToolchainKind) -> Vec<PathBuf> {
@@ -390,7 +443,8 @@ fn common_search_dirs(kind: ToolchainKind) -> Vec<PathBuf> {
     dirs
 }
 
-fn find_in_common_dirs(kind: ToolchainKind) -> Option<String> {
+/// Search common platform install directories for `kind` (shared with runtime finders).
+pub fn find_in_common_dirs(kind: ToolchainKind) -> Option<String> {
     let names = kind.candidate_executables();
     for dir in common_search_dirs(kind) {
         for name in names {
@@ -403,23 +457,21 @@ fn find_in_common_dirs(kind: ToolchainKind) -> Option<String> {
     None
 }
 
+/// Search common OpenFOAM directories for a specific solver executable (e.g. `pimpleFoam`).
+pub fn find_openfoam_in_common_dirs(exe_name: &str) -> Option<String> {
+    for dir in common_search_dirs(ToolchainKind::OpenFoam) {
+        let cand = dir.join(exe_name);
+        if cand.is_file() {
+            return Some(absolutize(&cand));
+        }
+    }
+    None
+}
+
 fn resolve_tool_path(kind: ToolchainKind, override_path: &str) -> Result<(String, PathSource), String> {
-    let trimmed = override_path.trim();
-    if !trimmed.is_empty() {
-        let p = Path::new(trimmed);
-        if p.is_file() {
-            return Ok((absolutize(p), PathSource::Override));
-        }
-        if p.is_dir() {
-            for name in kind.candidate_executables() {
-                let cand = p.join(name);
-                if cand.is_file() {
-                    return Ok((absolutize(&cand), PathSource::Override));
-                }
-            }
-            return Err(format!("指定目录中未找到 {} 可执行文件: {trimmed}", kind.label()));
-        }
-        return Err(format!("指定的 {} 路径不存在: {trimmed}", kind.label()));
+    if !override_path.trim().is_empty() {
+        let resolved = resolve_override_path(kind, override_path)?;
+        return Ok((resolved, PathSource::Override));
     }
 
     if let Some(managed) = find_managed_binary(kind) {
@@ -433,14 +485,60 @@ fn resolve_tool_path(kind: ToolchainKind, override_path: &str) -> Result<(String
         ToolchainKind::OpenFoam => crate::openfoam::find_openfoam_solver("simpleFoam", ""),
     };
     if let Ok(found) = backend_res {
-        return Ok((found, PathSource::SystemPath));
-    }
-
-    if let Some(common) = find_in_common_dirs(kind) {
-        return Ok((common, PathSource::CommonDir));
+        let source = if find_in_common_dirs(kind).as_deref() == Some(found.as_str())
+            && !is_on_path(&found)
+        {
+            PathSource::CommonDir
+        } else {
+            PathSource::SystemPath
+        };
+        return Ok((found, source));
     }
 
     Err(backend_res.unwrap_err())
+}
+
+fn is_on_path(exe_path: &str) -> bool {
+    let Some(parent) = Path::new(exe_path).parent() else {
+        return false;
+    };
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir == parent)
+}
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<Output, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("启动进程失败: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|e| format!("读取进程输出失败: {e}"));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("探测超时（超过 {} 秒无响应）", timeout.as_secs()));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("等待进程失败: {e}"));
+            }
+        }
+    }
 }
 
 fn run_version_probe(kind: ToolchainKind, exe: &str) -> Result<String, String> {
@@ -450,12 +548,9 @@ fn run_version_probe(kind: ToolchainKind, exe: &str) -> Result<String, String> {
         ToolchainKind::CalculiX => &["-v"],
         ToolchainKind::OpenFoam => &["-help"],
     };
-    let output = Command::new(exe)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    let output = run_command_with_timeout(cmd, PROBE_TIMEOUT)
         .map_err(|e| format!("无法执行 `{exe}`: {e}"))?;
 
     let combined = format!(
@@ -463,26 +558,51 @@ fn run_version_probe(kind: ToolchainKind, exe: &str) -> Result<String, String> {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let version = extract_version_line(kind, &combined);
-    if !output.status.success() && version.is_none() {
+    let recognized = extract_recognized_version_line(kind, &combined);
+    if !output.status.success() {
+        // Some tools (e.g. OpenFOAM `-help` or `ccx -v`) may exit non-zero while
+        // still printing a recognized version banner; reject arbitrary errors (e.g. exit 127).
+        if let Some(ver) = recognized {
+            return Ok(ver);
+        }
+        let first_err = combined
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("无输出");
         return Err(format!(
-            "命令退出码 {:?}，未返回有效版本信息",
-            output.status.code()
+            "命令退出码 {:?}：{}",
+            output.status.code(),
+            truncate_chars(first_err, 96)
         ));
     }
-    Ok(version.unwrap_or_else(|| "可执行（未输出版本号）".to_owned()))
+    let fallback = combined
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| truncate_chars(l, 96));
+    Ok(recognized
+        .or(fallback)
+        .unwrap_or_else(|| "可执行（未输出版本号）".to_owned()))
 }
 
-fn extract_version_line(kind: ToolchainKind, text: &str) -> Option<String> {
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() > max_chars {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push('…');
+        out
+    } else {
+        s.to_owned()
+    }
+}
+
+fn extract_recognized_version_line(kind: ToolchainKind, text: &str) -> Option<String> {
     let lines: Vec<&str> = text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    if lines.is_empty() {
-        return None;
-    }
-    let preferred = match kind {
+    let matched = match kind {
         ToolchainKind::CalculiX => lines
             .iter()
             .find(|l| l.contains("Version") || l.contains("version") || l.contains("CalculiX")),
@@ -492,15 +612,11 @@ fn extract_version_line(kind: ToolchainKind, text: &str) -> Option<String> {
         ToolchainKind::OpenFoam => lines
             .iter()
             .find(|l| l.contains("OpenFOAM") || l.contains("Using:") || l.contains("Build")),
-        ToolchainKind::Gmsh => lines.first(),
+        ToolchainKind::Gmsh => lines
+            .iter()
+            .find(|l| l.chars().next().is_some_and(|c| c.is_ascii_digit()) && l.contains('.')),
     };
-    let chosen = preferred.or_else(|| lines.first())?;
-    let mut s = (*chosen).to_owned();
-    if s.chars().count() > 96 {
-        s = s.chars().take(96).collect();
-        s.push('…');
-    }
-    Some(s)
+    matched.map(|l| truncate_chars(l, 96))
 }
 
 fn collect_companion_details(kind: ToolchainKind, exe: &str) -> Vec<String> {
@@ -509,7 +625,9 @@ fn collect_companion_details(kind: ToolchainKind, exe: &str) -> Vec<String> {
     };
     let ext = if cfg!(windows) { ".exe" } else { "" };
     let companions: &[&str] = match kind {
-        ToolchainKind::OpenFoam => &["pimpleFoam", "buoyantBoussinesqSimpleFoam", "chtMultiRegionSimpleFoam"],
+        ToolchainKind::OpenFoam => {
+            &["pimpleFoam", "buoyantBoussinesqSimpleFoam", "chtMultiRegionSimpleFoam"]
+        }
         ToolchainKind::Elmer => &["ElmerGrid"],
         _ => &[],
     };
@@ -694,7 +812,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Stream-hash a file on disk (64 KiB chunks) and return its lowercase hex SHA-256.
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut f = File::open(path).map_err(|e| format!("无法打开文件计算 SHA-256 ({}): {e}", path.display()))?;
+    let mut f = File::open(path)
+        .map_err(|e| format!("无法打开文件计算 SHA-256 ({}): {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -710,8 +829,32 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Portable archive download, SHA-256 verification, Zip-Slip guard & extraction
+// Portable archive download, SHA-256 verification, Zip-Slip / Symlink guard
 // ---------------------------------------------------------------------------
+
+fn validate_single_relative_path(raw: &str) -> Result<(), String> {
+    let entry = raw.trim();
+    if entry.is_empty() {
+        return Ok(());
+    }
+    if entry.starts_with('/') || entry.starts_with('\\') {
+        return Err(format!("安全校验失败：压缩包包含绝对路径条目 `{entry}`"));
+    }
+    let bytes = entry.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!("安全校验失败：压缩包包含盘符路径条目 `{entry}`"));
+    }
+    let normalized = entry.replace('\\', "/");
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("安全校验失败：压缩包包含路径穿越条目 `{entry}`"));
+            }
+            Component::CurDir | Component::Normal(_) => {}
+        }
+    }
+    Ok(())
+}
 
 /// Validate archive member paths to prevent Zip-Slip / directory traversal.
 pub fn validate_archive_entries(entries: &[String]) -> Result<(), String> {
@@ -719,26 +862,32 @@ pub fn validate_archive_entries(entries: &[String]) -> Result<(), String> {
         return Err("压缩包内容为空，无法部署。".to_owned());
     }
     for raw in entries {
-        let entry = raw.trim();
-        if entry.is_empty() {
+        validate_single_relative_path(raw)?;
+    }
+    Ok(())
+}
+
+/// Validate verbose `tar -tvf` listing lines to reject unsafe link targets and special files.
+pub fn validate_tar_verbose_lines(lines: &[String]) -> Result<(), String> {
+    if lines.is_empty() {
+        return Err("压缩包内容为空，无法部署。".to_owned());
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if entry.starts_with('/') || entry.starts_with('\\') {
-            return Err(format!("安全校验失败：压缩包包含绝对路径条目 `{entry}`"));
+        let kind_char = trimmed.chars().next().unwrap_or('-');
+        if matches!(kind_char, 'b' | 'c' | 'p') {
+            return Err(format!("安全校验失败：压缩包包含设备或管道节点 `{trimmed}`"));
         }
-        // Check Windows drive-letter prefix (e.g. `C:\...` or `C:/...`).
-        let bytes = entry.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            return Err(format!("安全校验失败：压缩包包含盘符路径条目 `{entry}`"));
-        }
-        // Normalize backslashes so Windows-authored archives are checked on Unix too.
-        let normalized = entry.replace('\\', "/");
-        for comp in Path::new(&normalized).components() {
-            match comp {
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(format!("安全校验失败：压缩包包含路径穿越条目 `{entry}`"));
-                }
-                Component::CurDir | Component::Normal(_) => {}
+        if matches!(kind_char, 'l' | 'h') {
+            if let Some((_, target)) = trimmed.split_once(" -> ") {
+                validate_single_relative_path(target)?;
+            } else if let Some((_, target)) = trimmed.split_once(" link to ") {
+                validate_single_relative_path(target)?;
+            } else {
+                return Err(format!("安全校验失败：无法解析归档链接目标 `{trimmed}`"));
             }
         }
     }
@@ -753,13 +902,166 @@ fn check_cancel(cancel: &Arc<AtomicBool>) -> Result<(), String> {
     }
 }
 
+fn run_cancellable_command(
+    mut cmd: Command,
+    cancel: &Arc<AtomicBool>,
+    desc: &str,
+) -> Result<Output, String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{desc} 启动失败: {e}"))?;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("用户已取消部署任务。".to_owned());
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|e| format!("{desc} 读取输出失败: {e}"));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(80)),
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("{desc} 等待进程失败: {e}"));
+            }
+        }
+    }
+}
+
+/// Cross-process exclusive lock file guard for managed tool directory swaps.
+struct DeployLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for DeployLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_deploy_lock(root: &Path, kind: ToolchainKind) -> Result<DeployLockGuard, String> {
+    let lock_path = root.join(format!(".lock_{}", kind.id()));
+    for attempt in 0..2 {
+        match OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(mut f) => {
+                let _ = writeln!(f, "{}", std::process::id());
+                return Ok(DeployLockGuard { path: lock_path });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
+                // Recover stale lock older than 10 minutes left behind by a crashed process.
+                let is_stale = fs::metadata(&lock_path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > Duration::from_secs(600));
+                if is_stale {
+                    let _ = fs::remove_file(&lock_path);
+                    continue;
+                }
+                return Err(format!(
+                    "另一个进程正在部署或修改 {} 托管目录，请稍后重试。",
+                    kind.label()
+                ));
+            }
+            Err(e) => return Err(format!("无法获取部署锁文件: {e}")),
+        }
+    }
+    Err(format!("无法获取 {} 部署锁文件，请稍后重试。", kind.label()))
+}
+
 fn is_remote_url(source: &str) -> bool {
     source.starts_with("https://") || source.starts_with("http://")
 }
 
+fn is_zip_archive(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+}
+
+fn list_and_validate_archive(archive_path: &Path, cancel: &Arc<AtomicBool>) -> Result<(), String> {
+    // On Linux, GNU tar cannot read `.zip`; use `unzip -Z1` for `.zip` on Linux.
+    if cfg!(target_os = "linux") && is_zip_archive(archive_path) {
+        let mut cmd = Command::new("unzip");
+        cmd.arg("-Z1").arg(archive_path);
+        let out = run_cancellable_command(cmd, cancel, "列出 ZIP 压缩包")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(format!("无法读取 ZIP 压缩包（请确认已安装 unzip）: {stderr}"));
+        }
+        let entries: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(String::from)
+            .collect();
+        validate_archive_entries(&entries)?;
+        return Ok(());
+    }
+
+    let mut list_cmd = Command::new("tar");
+    list_cmd.arg("-tf").arg(archive_path);
+    let list_out = run_cancellable_command(list_cmd, cancel, "列出压缩包条目")?;
+    if !list_out.status.success() {
+        let stderr = String::from_utf8_lossy(&list_out.stderr).trim().to_owned();
+        return Err(format!(
+            "无法识别压缩包格式（支持 .tar.gz / .tgz / .zip）: {stderr}"
+        ));
+    }
+    let entries: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+        .lines()
+        .map(String::from)
+        .collect();
+    validate_archive_entries(&entries)?;
+
+    let mut verbose_cmd = Command::new("tar");
+    verbose_cmd.arg("-tvf").arg(archive_path);
+    let verbose_out = run_cancellable_command(verbose_cmd, cancel, "检查归档链接安全性")?;
+    if verbose_out.status.success() {
+        let vlines: Vec<String> = String::from_utf8_lossy(&verbose_out.stdout)
+            .lines()
+            .map(String::from)
+            .collect();
+        validate_tar_verbose_lines(&vlines)?;
+    }
+    Ok(())
+}
+
+fn extract_archive(
+    archive_path: &Path,
+    staging_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    if cfg!(target_os = "linux") && is_zip_archive(archive_path) {
+        let mut cmd = Command::new("unzip");
+        cmd.args(["-q", "-o"])
+            .arg(archive_path)
+            .arg("-d")
+            .arg(staging_dir);
+        let out = run_cancellable_command(cmd, cancel, "解压 ZIP 压缩包")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(format!("ZIP 解压失败: {stderr}"));
+        }
+        return Ok(());
+    }
+
+    let mut cmd = Command::new("tar");
+    cmd.arg("-xf").arg(archive_path).arg("-C").arg(staging_dir);
+    let out = run_cancellable_command(cmd, cancel, "解压归档")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(format!("解压失败: {stderr}"));
+    }
+    Ok(())
+}
+
 /// Download (if URL) or read local archive, verify optional SHA-256, validate
-/// archive members against Zip-Slip, extract to staging, and atomically install
-/// into [`managed_tool_dir`].
+/// archive members against Zip-Slip & symlink escape, extract to staging, and
+/// atomically install into [`managed_tool_dir`] while holding a cross-process lock.
 pub fn deploy_portable_archive(
     kind: ToolchainKind,
     source: &str,
@@ -775,12 +1077,17 @@ pub fn deploy_portable_archive(
     if !expected.is_empty()
         && (expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()))
     {
-        return Err("SHA-256 校验值格式无效：必须为 64 位十六进制字符串（或留空以仅计算并展示）。".to_owned());
+        return Err(
+            "SHA-256 校验值格式无效：必须为 64 位十六进制字符串（或留空以仅计算并展示）。"
+                .to_owned(),
+        );
     }
 
     let root = managed_tools_root();
     fs::create_dir_all(&root)
         .map_err(|e| format!("无法创建工具链托管目录 {}: {e}", root.display()))?;
+    let _lock = acquire_deploy_lock(&root, kind)?;
+    recover_interrupted_backup(&root, kind);
 
     let (archive_path, cleanup_archive) = if is_remote_url(source) {
         check_cancel(cancel)?;
@@ -789,37 +1096,27 @@ pub fn deploy_portable_archive(
             .next()
             .filter(|s| !s.is_empty() && !s.contains('?'))
             .unwrap_or(kind.default_portable_spec().archive_name);
-        let dl_path = root.join(format!(".download_{}_{fname}", kind.id()));
+        let dl_path = root.join(format!(".download_{}_{}_{fname}", kind.id(), std::process::id()));
         on_progress(format!("正在下载 {} 便携包…", kind.label()));
-        let mut child = Command::new("curl")
-            .args(["--fail", "--location", "--silent", "--show-error", "--max-time", "300", "-o"])
-            .arg(&dl_path)
-            .arg(source)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("调用 curl 下载失败（请确认系统已安装 curl）: {e}"))?;
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "300",
+            "-o",
+        ])
+        .arg(&dl_path)
+        .arg(source);
+        let status = match run_cancellable_command(cmd, cancel, "下载便携包") {
+            Ok(out) => out,
+            Err(e) => {
                 let _ = fs::remove_file(&dl_path);
-                return Err("用户已取消下载任务。".to_owned());
+                return Err(e);
             }
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = fs::remove_file(&dl_path);
-                    return Err(format!("等待下载进程失败: {e}"));
-                }
-            }
-        }
-        let status = child
-            .wait_with_output()
-            .map_err(|e| format!("读取下载结果失败: {e}"))?;
+        };
         if !status.status.success() {
             let _ = fs::remove_file(&dl_path);
             let err_txt = String::from_utf8_lossy(&status.stderr).trim().to_owned();
@@ -853,65 +1150,48 @@ pub fn deploy_portable_archive(
         };
 
         check_cancel(cancel)?;
-        on_progress("正在检查归档条目安全性（防路径穿越）…".to_owned());
-        let list_out = Command::new("tar")
-            .arg("-tf")
-            .arg(&archive_path)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("无法调用 tar 列出压缩包内容: {e}"))?;
-        if !list_out.status.success() {
-            let stderr = String::from_utf8_lossy(&list_out.stderr).trim().to_owned();
-            return Err(format!("无法识别压缩包格式（仅支持 .tar.gz / .tgz / .zip 等 tar 可读归档）: {stderr}"));
-        }
-        let entries: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
-            .lines()
-            .map(String::from)
-            .collect();
-        validate_archive_entries(&entries)?;
+        on_progress("正在检查归档条目与链接安全性…".to_owned());
+        list_and_validate_archive(&archive_path, cancel)?;
 
         check_cancel(cancel)?;
-        let target_dir = managed_tool_dir(kind);
-        let staging_dir = root.join(format!(".staging_{}", kind.id()));
-        let backup_dir = root.join(format!(".backup_{}", kind.id()));
+        let target_dir = root.join(kind.id());
+        let staging_dir = root.join(format!(".staging_{}_{}", kind.id(), std::process::id()));
+        let backup_dir = managed_backup_dir(&root, kind);
         let _ = fs::remove_dir_all(&staging_dir);
         fs::create_dir_all(&staging_dir)
             .map_err(|e| format!("无法创建临时解压目录: {e}"))?;
 
         on_progress(format!("正在解压到 {}…", staging_dir.display()));
-        let extract_out = Command::new("tar")
-            .arg("-xf")
-            .arg(&archive_path)
-            .arg("-C")
-            .arg(&staging_dir)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| {
-                let _ = fs::remove_dir_all(&staging_dir);
-                format!("解压调用 tar 失败: {e}")
-            })?;
-        if !extract_out.status.success() {
+        if let Err(e) = extract_archive(&archive_path, &staging_dir, cancel) {
             let _ = fs::remove_dir_all(&staging_dir);
-            let stderr = String::from_utf8_lossy(&extract_out.stderr).trim().to_owned();
-            return Err(format!("解压失败: {stderr}"));
+            return Err(e);
+        }
+
+        // Re-check cancellation after extraction before touching the live target directory.
+        if let Err(e) = check_cancel(cancel) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(e);
         }
 
         let staged_exe = find_executable_in_tree(&staging_dir, kind).ok_or_else(|| {
             let _ = fs::remove_dir_all(&staging_dir);
             format!(
-                "解压完成但未在归档中找到 {} 可执行文件（期望 {:?}）",
+                "解压完成但未在归档中找到受限于安装目录的 {} 可执行文件（期望 {:?}）",
                 kind.label(),
                 kind.candidate_executables()
             )
         })?;
-        ensure_executable_bit(&staged_exe);
+        ensure_executable_bit(&staging_dir, &staged_exe);
 
-        // Atomic swap: target -> backup, staging -> target, then remove backup.
+        // Atomic swap: keep backup until final post-swap validation succeeds.
         let _ = fs::remove_dir_all(&backup_dir);
         let had_existing = target_dir.exists();
         if had_existing {
             fs::rename(&target_dir, &backup_dir)
-                .map_err(|e| format!("无法备份旧版托管目录: {e}"))?;
+                .map_err(|e| {
+                    let _ = fs::remove_dir_all(&staging_dir);
+                    format!("无法备份旧版托管目录: {e}")
+                })?;
         }
         if let Err(e) = fs::rename(&staging_dir, &target_dir) {
             if had_existing {
@@ -920,11 +1200,19 @@ pub fn deploy_portable_archive(
             let _ = fs::remove_dir_all(&staging_dir);
             return Err(format!("无法切换新版本目录: {e}"));
         }
-        let _ = fs::remove_dir_all(&backup_dir);
 
-        let final_exe = find_executable_in_tree(&target_dir, kind)
-            .map(|p| absolutize(&p))
-            .ok_or_else(|| "安装后重新定位可执行文件失败".to_owned())?;
+        let final_exe = match find_executable_in_tree(&target_dir, kind) {
+            Some(p) => absolutize(&p),
+            None => {
+                // Roll back to previous managed version before deleting anything.
+                let _ = fs::remove_dir_all(&target_dir);
+                if had_existing {
+                    let _ = fs::rename(&backup_dir, &target_dir);
+                }
+                return Err("安装后校验失败（可能包含悬空绝对符号链接），已回滚至旧版本。".to_owned());
+            }
+        };
+        let _ = fs::remove_dir_all(&backup_dir);
         on_progress(format!("部署完成: {final_exe}"));
 
         Ok(DeployOutcome {
@@ -943,8 +1231,11 @@ pub fn deploy_portable_archive(
 }
 
 #[cfg(unix)]
-fn ensure_executable_bit(path: &Path) {
+fn ensure_executable_bit(root: &Path, path: &Path) {
     use std::os::unix::fs::PermissionsExt;
+    if !is_contained_in(root, path) {
+        return;
+    }
     if let Ok(meta) = fs::metadata(path) {
         let mode = meta.permissions().mode();
         if mode & 0o111 == 0 {
@@ -954,11 +1245,13 @@ fn ensure_executable_bit(path: &Path) {
 }
 
 #[cfg(not(unix))]
-fn ensure_executable_bit(_path: &Path) {}
+fn ensure_executable_bit(_root: &Path, _path: &Path) {}
 
 /// Remove the managed portable installation directory for `kind`.
 pub fn uninstall_managed_tool(kind: ToolchainKind) -> Result<(), String> {
-    let dir = managed_tool_dir(kind);
+    let root = managed_tools_root();
+    let _lock = acquire_deploy_lock(&root, kind)?;
+    let dir = root.join(kind.id());
     if !dir.exists() {
         return Ok(());
     }
@@ -974,6 +1267,14 @@ mod tests {
     // Serialize tests that touch `PHYSICCRAFT_TOOLS_DIR`.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    fn test_scratch_dir(tag: &str) -> PathBuf {
+        let base = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join(format!("physiccraft_tc_{tag}_{}", std::process::id()))
+    }
+
     #[test]
     fn sha256_matches_nist_fips_180_4_vectors() {
         assert_eq!(
@@ -988,7 +1289,6 @@ mod tests {
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
-        // Streaming chunked update produces identical result to single-shot.
         let payload = vec![b'a'; 100_000];
         let mut h = Sha256::new();
         for chunk in payload.chunks(137) {
@@ -998,7 +1298,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_archive_entries_blocks_zip_slip_and_absolute_paths() {
+    fn validate_archive_entries_blocks_zip_slip_symlinks_and_absolute_paths() {
         assert!(validate_archive_entries(&[
             "gmsh-4.13.1/bin/gmsh".into(),
             "gmsh-4.13.1/README.txt".into(),
@@ -1011,15 +1311,42 @@ mod tests {
         assert!(validate_archive_entries(&["/etc/passwd".into()]).is_err());
         assert!(validate_archive_entries(&[r"C:\Windows\system32\cmd.exe".into()]).is_err());
         assert!(validate_archive_entries(&[r"dir\..\escape.exe".into()]).is_err());
+
+        // Verbose tar symlink / hardlink checks
+        assert!(validate_tar_verbose_lines(&[
+            "-rwxr-xr-x user/user 10 2026-01-01 00:00 pkg/bin/gmsh".into(),
+            "lrwxrwxrwx user/user 0 2026-01-01 00:00 pkg/bin/gmsh4 -> gmsh".into(),
+        ])
+        .is_ok());
+        assert!(validate_tar_verbose_lines(&[
+            "lrwxrwxrwx user/user 0 2026-01-01 00:00 pkg/bin/gmsh -> /etc/passwd".into(),
+        ])
+        .is_err());
+        assert!(validate_tar_verbose_lines(&[
+            "lrwxrwxrwx user/user 0 2026-01-01 00:00 pkg/bin/gmsh -> ../../outside".into(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn failed_probe_error_output_is_not_mistaken_for_version() {
+        assert!(
+            extract_recognized_version_line(
+                ToolchainKind::Gmsh,
+                "gmsh: error while loading shared libraries: libfoo.so: cannot open"
+            )
+            .is_none()
+        );
+        assert_eq!(
+            extract_recognized_version_line(ToolchainKind::Gmsh, "4.13.1\n"),
+            Some("4.13.1".to_owned())
+        );
     }
 
     #[test]
     fn deploy_local_archive_verifies_sha256_and_probes_managed_binary() {
         let _guard = ENV_LOCK.lock().unwrap();
-        let tmp = std::env::temp_dir().join(format!(
-            "physiccraft_toolchain_test_{}",
-            std::process::id()
-        ));
+        let tmp = test_scratch_dir("deploy");
         let _ = fs::remove_dir_all(&tmp);
         let src_pkg = tmp.join("pkg").join("gmsh-mock").join("bin");
         let tools_root = tmp.join("tools");
@@ -1032,7 +1359,7 @@ mod tests {
             fs::write(&fake_exe, b"mock").unwrap();
         } else {
             fs::write(&fake_exe, "#!/bin/sh\necho 4.13.1-mock\n").unwrap();
-            ensure_executable_bit(&fake_exe);
+            ensure_executable_bit(&tmp, &fake_exe);
         }
 
         let archive = tmp.join("gmsh-mock.tar.gz");
@@ -1051,7 +1378,6 @@ mod tests {
         std::env::set_var("PHYSICCRAFT_TOOLS_DIR", &tools_root);
 
         let cancel = Arc::new(AtomicBool::new(false));
-        // 1. Wrong SHA-256 must abort cleanly without installing anything.
         let bad_sha = "0".repeat(64);
         let err = deploy_portable_archive(
             ToolchainKind::Gmsh,
@@ -1064,7 +1390,6 @@ mod tests {
         assert!(err.contains("SHA-256"), "unexpected error: {err}");
         assert!(find_managed_binary(ToolchainKind::Gmsh).is_none());
 
-        // 2. Matching SHA-256 succeeds and is discovered by probe_tool.
         let outcome = deploy_portable_archive(
             ToolchainKind::Gmsh,
             &archive.to_string_lossy(),
@@ -1089,7 +1414,6 @@ mod tests {
             }
         }
 
-        // 3. Uninstall removes managed dir cleanly.
         uninstall_managed_tool(ToolchainKind::Gmsh).unwrap();
         assert!(find_managed_binary(ToolchainKind::Gmsh).is_none());
 

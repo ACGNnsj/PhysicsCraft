@@ -48,13 +48,11 @@ fn absolutize_executable(p: &Path) -> String {
 }
 
 pub fn find_calculix_solver(override_path: &str) -> Result<String, String> {
-    let trimmed = override_path.trim();
-    if !trimmed.is_empty() {
-        let p = Path::new(trimmed);
-        if p.is_file() {
-            return Ok(absolutize_executable(p));
-        }
-        return Err(format!("指定的 CalculiX 路径不存在或不是文件: {trimmed}"));
+    if !override_path.trim().is_empty() {
+        return crate::toolchain::resolve_override_path(
+            crate::toolchain::ToolchainKind::CalculiX,
+            override_path,
+        );
     }
     if let Some(managed) = crate::toolchain::find_managed_binary(crate::toolchain::ToolchainKind::CalculiX) {
         return Ok(managed);
@@ -79,6 +77,9 @@ pub fn find_calculix_solver(override_path: &str) -> Result<String, String> {
                 }
             }
         }
+    }
+    if let Some(common) = crate::toolchain::find_in_common_dirs(crate::toolchain::ToolchainKind::CalculiX) {
+        return Ok(common);
     }
     Err("未在系统 PATH 中找到 CalculiX (ccx)，请安装 CalculiX 或在下方手动指定 ccx 可执行文件路径。".to_owned())
 }

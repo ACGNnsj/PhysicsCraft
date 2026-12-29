@@ -51,22 +51,11 @@ pub fn find_elmer_solver() -> Result<String, String> {
 /// Locate `ElmerSolver` from an explicit override path, managed portable
 /// directory, `ELMER_HOME`, common install roots, or `PATH`.
 pub fn find_elmer_solver_with_override(override_path: &str) -> Result<String, String> {
-    let trimmed = override_path.trim();
-    if !trimmed.is_empty() {
-        let p = Path::new(trimmed);
-        if p.is_file() {
-            return Ok(p.to_string_lossy().into_owned());
-        }
-        if p.is_dir() {
-            let exe = if cfg!(windows) { "ElmerSolver.exe" } else { "ElmerSolver" };
-            for cand in [p.join(exe), p.join("bin").join(exe)] {
-                if cand.is_file() {
-                    return Ok(cand.to_string_lossy().into_owned());
-                }
-            }
-            return Err(format!("指定目录中未找到 {exe}: {trimmed}"));
-        }
-        return Err(format!("指定的 ElmerSolver 路径不存在: {trimmed}"));
+    if !override_path.trim().is_empty() {
+        return crate::toolchain::resolve_override_path(
+            crate::toolchain::ToolchainKind::Elmer,
+            override_path,
+        );
     }
     if let Some(managed) = crate::toolchain::find_managed_binary(crate::toolchain::ToolchainKind::Elmer) {
         return Ok(managed);
@@ -107,6 +96,9 @@ pub fn find_elmer_solver_with_override(override_path: &str) -> Result<String, St
     }
     if let Some(path) = which(exe) {
         return Ok(path);
+    }
+    if let Some(common) = crate::toolchain::find_in_common_dirs(crate::toolchain::ToolchainKind::Elmer) {
+        return Ok(common);
     }
     Err("未找到 ElmerSolver：请安装 Elmer 并设置 ELMER_HOME，或把它加入 PATH".to_owned())
 }

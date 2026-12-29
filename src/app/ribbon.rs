@@ -602,7 +602,7 @@ impl WorkbenchApp {
                 self.show_library = true;
             }
             RibbonAction::OpenToolchain => {
-                self.open_toolchain_manager();
+                self.open_toolchain_manager(ctx);
             }
             RibbonAction::Open => self.action_open_project(),
             RibbonAction::Save => self.action_save_project(false),

@@ -1,7 +1,8 @@
 //! External Toolchain Diagnostics & Management modal window:
-//! auto-scans PATH, common install folders, and the managed portable directory,
-//! displays version & health status for Gmsh / Elmer / CalculiX / OpenFOAM, and
-//! supports one-click portable archive download + SHA-256 verification.
+//! auto-scans PATH, common install folders, and the managed portable directory
+//! on a background worker thread, displays version & health status for
+//! Gmsh / Elmer / CalculiX / OpenFOAM, and supports one-click portable archive
+//! download + SHA-256 verification.
 
 use super::widgets::with_alpha;
 use super::*;
@@ -14,29 +15,49 @@ use std::sync::mpsc::channel;
 use std::sync::Arc;
 
 impl WorkbenchApp {
-    /// Open the Toolchain Diagnostics & Management modal and refresh probe state.
-    pub(super) fn open_toolchain_manager(&mut self) {
+    /// Open the Toolchain Diagnostics & Management modal and kick off an async probe if needed.
+    pub(super) fn open_toolchain_manager(&mut self, ctx: &egui::Context) {
         self.show_toolchain = true;
-        if self.toolchain_reports.is_empty() {
-            self.refresh_toolchain_probes();
+        if self.toolchain_reports.is_empty() && !self.toolchain_probing {
+            self.start_toolchain_probe(ctx);
         }
     }
 
-    /// Re-scan all 4 external toolchains and invalidate per-dialog solver caches.
-    pub(super) fn refresh_toolchain_probes(&mut self) {
+    /// Launch a background scan of all 4 external toolchains and invalidate per-dialog caches.
+    pub(super) fn start_toolchain_probe(&mut self, ctx: &egui::Context) {
         self.gmsh_bin_cache = None;
         self.calculix_solver_cache = None;
         self.openfoam_solver_cache = None;
-        self.toolchain_reports = probe_all(
-            &self.gmsh_bin,
-            &self.elmer_bin,
-            &self.calculix_bin,
-            &self.openfoam_bin,
-        );
+        self.toolchain_override_dirty = [false; 4];
+
+        let gmsh_ov = self.gmsh_bin.clone();
+        let elmer_ov = self.elmer_bin.clone();
+        let ccx_ov = self.calculix_bin.clone();
+        let of_ov = self.openfoam_bin.clone();
+        let (tx, rx) = channel();
+        let ctx_bg = ctx.clone();
+
+        self.toolchain_probing = true;
+        self.toolchain_probe_rx = Some(rx);
+        std::thread::spawn(move || {
+            let reports = probe_all(&gmsh_ov, &elmer_ov, &ccx_ov, &of_ov);
+            let _ = tx.send(reports);
+            ctx_bg.request_repaint();
+        });
+    }
+
+    fn poll_toolchain_probe(&mut self) {
+        if let Some(rx) = &self.toolchain_probe_rx {
+            if let Ok(reports) = rx.try_recv() {
+                self.toolchain_reports = reports;
+                self.toolchain_probe_rx = None;
+                self.toolchain_probing = false;
+            }
+        }
     }
 
     /// Poll background portable deployment messages every frame.
-    pub(super) fn poll_toolchain_deploy(&mut self) {
+    pub(super) fn poll_toolchain_deploy(&mut self, ctx: &egui::Context) {
         let mut finished: Option<Result<crate::toolchain::DeployOutcome, String>> = None;
         if let Some(rx) = &self.toolchain_deploy_rx {
             while let Ok(msg) = rx.try_recv() {
@@ -67,9 +88,8 @@ impl WorkbenchApp {
                     );
                     self.toolchain_log.push(msg.clone());
                     self.push_log(LogLevel::Success, msg);
-                    // Clear any stale manual override so the newly deployed managed binary takes effect.
                     self.set_tool_override(outcome.kind, String::new());
-                    self.refresh_toolchain_probes();
+                    self.start_toolchain_probe(ctx);
                 }
                 Err(err) => {
                     let label = kind.map(ToolchainKind::label).unwrap_or("工具链");
@@ -128,12 +148,13 @@ impl WorkbenchApp {
     }
 
     pub(super) fn ui_toolchain_window(&mut self, ctx: &egui::Context) {
-        self.poll_toolchain_deploy();
+        self.poll_toolchain_probe();
+        self.poll_toolchain_deploy(ctx);
         if !self.show_toolchain {
             return;
         }
-        if self.toolchain_reports.is_empty() {
-            self.refresh_toolchain_probes();
+        if self.toolchain_reports.is_empty() && !self.toolchain_probing {
+            self.start_toolchain_probe(ctx);
         }
 
         let mut open = self.show_toolchain;
@@ -152,6 +173,7 @@ impl WorkbenchApp {
             .count();
         let managed_root_str = managed_tools_root().to_string_lossy().into_owned();
         let reports_snapshot = self.toolchain_reports.clone();
+        let probing = self.toolchain_probing;
 
         egui::Window::new("外部工具链诊断与管理")
             .open(&mut open)
@@ -169,22 +191,31 @@ impl WorkbenchApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let summary_color = if ready_count == ToolchainKind::ALL.len() {
-                        pal.success
-                    } else if ready_count > 0 {
-                        pal.accent
+                    if probing {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("正在后台探测外部工具链版本与健康状态…")
+                                .size(13.0)
+                                .color(pal.accent),
+                        );
                     } else {
-                        pal.warning
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "已就绪 {ready_count} / {} 个外部后端",
-                            ToolchainKind::ALL.len()
-                        ))
-                        .size(13.5)
-                        .strong()
-                        .color(summary_color),
-                    );
+                        let summary_color = if ready_count == ToolchainKind::ALL.len() {
+                            pal.success
+                        } else if ready_count > 0 {
+                            pal.accent
+                        } else {
+                            pal.warning
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "已就绪 {ready_count} / {} 个外部后端",
+                                ToolchainKind::ALL.len()
+                            ))
+                            .size(13.5)
+                            .strong()
+                            .color(summary_color),
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let rescan_btn = egui::Button::new(
                             RichText::new("全部重新探测")
@@ -193,7 +224,7 @@ impl WorkbenchApp {
                         )
                         .fill(pal.accent)
                         .corner_radius(egui::CornerRadius::same(6));
-                        if ui.add(rescan_btn).clicked() {
+                        if ui.add_enabled(!probing, rescan_btn).clicked() {
                             need_refresh = true;
                         }
                         if let Some(active_kind) = self.toolchain_deploying {
@@ -217,6 +248,13 @@ impl WorkbenchApp {
                     .id_salt("toolchain_cards_scroll")
                     .max_height(410.0)
                     .show(ui, |ui| {
+                        if reports_snapshot.is_empty() {
+                            ui.label(
+                                RichText::new("正在扫描 PATH、常见安装目录与托管便携目录…")
+                                    .size(12.0)
+                                    .color(pal.text_muted),
+                            );
+                        }
                         for (idx, report) in reports_snapshot.iter().enumerate() {
                             let kind = report.kind;
                             let override_orig = self.tool_override_mut(kind).clone();
@@ -224,7 +262,7 @@ impl WorkbenchApp {
                             let url_buf = &mut self.toolchain_urls[idx];
                             let sha_buf = &mut self.toolchain_sha256s[idx];
 
-                            let card_action = render_tool_card(
+                            let card_out = render_tool_card(
                                 ui,
                                 pal,
                                 report,
@@ -235,13 +273,19 @@ impl WorkbenchApp {
                             );
                             if override_buf != override_orig {
                                 self.set_tool_override(kind, override_buf);
+                                self.toolchain_override_dirty[idx] = true;
                             }
-                            match card_action {
+                            if card_out.override_lost_focus && self.toolchain_override_dirty[idx] {
+                                self.toolchain_override_dirty[idx] = false;
+                                need_refresh = true;
+                            }
+                            match card_out.action {
                                 CardAction::None => {}
                                 CardAction::Rescan => need_refresh = true,
                                 CardAction::BrowseOverride => browse_override = Some(kind),
                                 CardAction::ClearOverride => {
                                     self.set_tool_override(kind, String::new());
+                                    self.toolchain_override_dirty[idx] = false;
                                     need_refresh = true;
                                 }
                                 CardAction::BrowseArchive => browse_archive = Some(idx),
@@ -322,8 +366,8 @@ impl WorkbenchApp {
                 }
             }
         }
-        if need_refresh {
-            self.refresh_toolchain_probes();
+        if need_refresh && !self.toolchain_probing {
+            self.start_toolchain_probe(ctx);
         }
         self.show_toolchain = open;
     }
@@ -339,6 +383,11 @@ enum CardAction {
     Uninstall,
 }
 
+struct CardOutcome {
+    action: CardAction,
+    override_lost_focus: bool,
+}
+
 fn render_tool_card(
     ui: &mut egui::Ui,
     pal: Palette,
@@ -347,8 +396,9 @@ fn render_tool_card(
     url_buf: &mut String,
     sha_buf: &mut String,
     busy: bool,
-) -> CardAction {
+) -> CardOutcome {
     let mut action = CardAction::None;
+    let mut override_lost_focus = false;
     let kind = report.kind;
     let spec = kind.default_portable_spec();
 
@@ -427,15 +477,18 @@ fn render_tool_card(
                 let hint = if kind == ToolchainKind::OpenFoam {
                     "留空自动探测，或填写 FOAM_APPBIN 目录"
                 } else {
-                    "留空自动探测，或填写可执行文件路径"
+                    "留空自动探测，或填写可执行文件 / 安装目录"
                 };
                 let resp = ui.add(
                     egui::TextEdit::singleline(override_buf)
                         .desired_width(360.0)
                         .hint_text(hint),
                 );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    action = CardAction::Rescan;
+                if resp.lost_focus() {
+                    override_lost_focus = true;
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        action = CardAction::Rescan;
+                    }
                 }
                 if ui.button("浏览…").clicked() {
                     action = CardAction::BrowseOverride;
@@ -499,5 +552,8 @@ fn render_tool_card(
             }
         });
 
-    action
+    CardOutcome {
+        action,
+        override_lost_focus,
+    }
 }
