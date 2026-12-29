@@ -31,7 +31,7 @@ impl TempDirGuard {
     fn new(tag: &str) -> Self {
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+            .map(|v| std::env::current_dir().expect("resolve Cargo target directory").join(v))
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
             .join("e2e_tmp");
         let dir = base.join(format!(
