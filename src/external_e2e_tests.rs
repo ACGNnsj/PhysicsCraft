@@ -8,12 +8,13 @@
 //! when that tool is not installed in the host environment.
 
 use crate::calculix::{find_calculix_solver, spawn_calculix_solver, write_calculix_case, CalculixOptions};
+use crate::fem::benchmarks::{bnd_by_tag, box_project};
 use crate::fem::{solve_case, CaseSolution, SolverMsg};
 use crate::geometry::resolve_features;
 use crate::gmsh::{find_gmsh_binary, run_gmsh_mesher, GmshOptions, GmshSource};
 use crate::mesh::{generate_mesh, MeshData};
 use crate::model::{
-    evaluate_project_parameters, ElementOrder, FluidBc, FluidBcKind, GeometryFeature, GeometryKind,
+    evaluate_project_parameters, ElementOrder, FluidBc, FluidBcKind,
     HeatBc, HeatBcKind, MeshPreset, PhysicsKind, Project, SolidBc, SolidBcKind, StudyKind,
 };
 use crate::openfoam::{
@@ -50,31 +51,6 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-fn box_project(w: &str, d: &str, h: &str, kind: PhysicsKind, preset: MeshPreset) -> Project {
-    let mut p = Project::blank();
-    p.physics.kind = kind;
-    p.mesh.preset = preset;
-    p.geometry = vec![GeometryFeature {
-        name: "E2EBox".into(),
-        kind: GeometryKind::Box {
-            width: w.into(),
-            depth: d.into(),
-            height: h.into(),
-        },
-        position: ["0".into(), "0".into(), "0".into()],
-        material: 0,
-    }];
-    p
-}
-
-fn bnd_by_tag(mesh: &MeshData, tag: &str) -> u32 {
-    mesh.boundaries
-        .iter()
-        .find(|b| b.name.contains(tag))
-        .unwrap_or_else(|| panic!("boundary tag {tag} not found"))
-        .id
 }
 
 fn collect_cases(rx: std::sync::mpsc::Receiver<SolverMsg>) -> Result<Vec<Arc<CaseSolution>>, String> {

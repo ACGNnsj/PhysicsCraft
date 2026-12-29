@@ -21,7 +21,7 @@ fn no_cancel() -> AtomicBool {
     AtomicBool::new(false)
 }
 
-fn box_project(w: &str, d: &str, h: &str, kind: PhysicsKind, preset: MeshPreset) -> Project {
+pub(crate) fn box_project(w: &str, d: &str, h: &str, kind: PhysicsKind, preset: MeshPreset) -> Project {
     let mut p = Project::blank();
     p.physics.kind = kind;
     p.mesh.preset = preset;
@@ -38,7 +38,7 @@ fn box_project(w: &str, d: &str, h: &str, kind: PhysicsKind, preset: MeshPreset)
     p
 }
 
-fn bnd_by_tag(mesh: &MeshData, tag: &str) -> u32 {
+pub(crate) fn bnd_by_tag(mesh: &MeshData, tag: &str) -> u32 {
     mesh.boundaries
         .iter()
         .find(|b| b.name.contains(tag))
