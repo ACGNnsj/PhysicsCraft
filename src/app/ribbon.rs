@@ -38,6 +38,7 @@ pub(super) enum RibbonAction {
     BoxSelection,
     ExportElmer,
     RunElmer,
+    ExportCalculix,
     Array,
     Split,
     Mirror,
@@ -370,6 +371,7 @@ impl WorkbenchApp {
                 });
                 group(ui, pal, "外部求解器", |ui| {
                     btn(ui, Icon::Export, "导出 Elmer", true, false, false, "导出 Elmer 案例目录（case.sif + 原生网格），可用 ElmerSolver 求解", RibbonAction::ExportElmer);
+                    btn(ui, Icon::Export, "CalculiX", true, false, false, "导出或运行 CalculiX (ccx) 结构/热-力耦合案例（case.inp + .frd/.dat 回读）", RibbonAction::ExportCalculix);
                 });
                 group(ui, pal, "材料", |ui| {
                     btn(ui, Icon::Library, "材料库", true, false, false, "查看内置材料库（铜 / 铝 / 水 / 空气 / 硅 / 玻璃）", RibbonAction::OpenLibrary);
@@ -582,6 +584,10 @@ impl WorkbenchApp {
             RibbonAction::ExportElmer => {
                 self.active_ribbon = RibbonTab::Definitions;
                 self.show_export = true;
+            }
+            RibbonAction::ExportCalculix => {
+                self.active_ribbon = RibbonTab::Definitions;
+                self.show_calculix = true;
             }
             RibbonAction::Array => {
                 self.active_ribbon = RibbonTab::Definitions;

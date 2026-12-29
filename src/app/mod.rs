@@ -483,6 +483,11 @@ pub struct WorkbenchApp {
     pub elmer_steps: String,
     pub elmer_out_interval: String,
     pub elmer_bdf_order: u32,
+    pub show_calculix: bool,
+    pub calculix_dir: String,
+    pub calculix_bin: String,
+    pub calculix_nlgeom: bool,
+    pub calculix_log: Vec<String>,
 }
 
 impl WorkbenchApp {
@@ -623,6 +628,11 @@ impl WorkbenchApp {
             elmer_steps: "20".into(),
             elmer_out_interval: "1".into(),
             elmer_bdf_order: 2,
+            show_calculix: false,
+            calculix_dir: "physiccraft_calculix".into(),
+            calculix_bin: String::new(),
+            calculix_nlgeom: false,
+            calculix_log: Vec::new(),
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -2788,6 +2798,76 @@ impl WorkbenchApp {
         }
     }
 
+    pub fn start_calculix_solve(&mut self, ctx: &egui::Context) {
+        if self.solving {
+            self.push_log(LogLevel::Warn, "已有求解任务正在运行");
+            return;
+        }
+        let solver = match crate::calculix::find_calculix_solver(&self.calculix_bin) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_log(LogLevel::Error, e);
+                return;
+            }
+        };
+        if (self.mesh.is_none() || self.mesh_stale) && !self.do_generate_mesh() {
+            return;
+        }
+        let Some(mesh) = self.mesh.clone() else { return };
+        let features = self.features.clone();
+        let dir_str = self.calculix_dir.trim();
+        let raw_dir = PathBuf::from(if dir_str.is_empty() {
+            "physiccraft_calculix"
+        } else {
+            dir_str
+        });
+        let abs_dir = if raw_dir.is_absolute() {
+            raw_dir
+        } else {
+            std::env::current_dir().unwrap_or_default().join(raw_dir)
+        };
+        let opts = crate::calculix::CalculixOptions {
+            nlgeom: self.calculix_nlgeom,
+            solver_path: self.calculix_bin.clone(),
+        };
+        let inp_path = match crate::calculix::write_calculix_case(
+            &self.project,
+            &self.params,
+            &mesh,
+            &abs_dir,
+            &opts,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                self.push_log(LogLevel::Error, format!("导出 CalculiX 案例失败: {e}"));
+                return;
+            }
+        };
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        match crate::calculix::spawn_calculix_solver(
+            &solver,
+            &abs_dir,
+            mesh,
+            Arc::new(features),
+            self.project.physics.kind,
+            self.project.study.kind,
+            tx,
+            cancel.clone(),
+        ) {
+            Ok(()) => {
+                self.begin_external_solve(rx, cancel, 100);
+                self.push_log(
+                    LogLevel::Success,
+                    format!("已导出 CalculiX 案例: {}", inp_path.display()),
+                );
+                self.push_log(LogLevel::Info, format!("已启动 CalculiX (ccx): {solver}"));
+                ctx.request_repaint();
+            }
+            Err(e) => self.push_log(LogLevel::Error, format!("启动 CalculiX 失败: {e}")),
+        }
+    }
+
     pub fn action_export_job(&mut self) {
         if self.mesh.is_none() || self.mesh_stale {
             if !self.do_generate_mesh() {
@@ -3439,6 +3519,7 @@ impl eframe::App for WorkbenchApp {
         self.ui_combine_window(&ctx);
         self.ui_box_selection_window(&ctx);
         self.ui_export_window(&ctx);
+        self.ui_calculix_window(&ctx);
 
         if self.screenshot.is_some() {
             ctx.request_repaint();

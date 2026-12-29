@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 mod app;
+mod calculix;
 mod expr;
 mod external;
 mod fem;
