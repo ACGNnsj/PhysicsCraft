@@ -36,19 +36,23 @@ pub struct CalculixOptions {
 }
 
 /// Locate a CalculiX (`ccx`) executable from an optional user override or `PATH`.
+fn absolutize_executable(p: &Path) -> String {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::fs::canonicalize(p)
+            .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(p)))
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    abs.to_string_lossy().into_owned()
+}
+
 pub fn find_calculix_solver(override_path: &str) -> Result<String, String> {
     let trimmed = override_path.trim();
     if !trimmed.is_empty() {
         let p = Path::new(trimmed);
         if p.is_file() {
-            let abs = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                std::fs::canonicalize(p)
-                    .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(p)))
-                    .unwrap_or_else(|_| p.to_path_buf())
-            };
-            return Ok(abs.to_string_lossy().into_owned());
+            return Ok(absolutize_executable(p));
         }
         return Err(format!("指定的 CalculiX 路径不存在或不是文件: {trimmed}"));
     }
@@ -68,7 +72,7 @@ pub fn find_calculix_solver(override_path: &str) -> Result<String, String> {
             for name in &candidates {
                 let full = dir.join(name);
                 if full.is_file() {
-                    return Ok(full.to_string_lossy().into_owned());
+                    return Ok(absolutize_executable(&full));
                 }
             }
         }
@@ -1188,7 +1192,13 @@ pub fn build_solutions_from_frd(
         _ => n_nodes,
     };
     let mut steps = steps;
-    if study == StudyKind::LinearBuckling && !buckling_factors.is_empty() {
+    if study == StudyKind::LinearBuckling {
+        if buckling_factors.is_empty() {
+            return Err(
+                "CalculiX 线性屈曲缺少 .dat 屈曲因子数据 (BUCKLING FACTOR OUTPUT)，无法区分预载荷与屈曲模态"
+                    .to_owned(),
+            );
+        }
         if steps.len() == buckling_factors.len() + 1 {
             // CalculiX *BUCKLE writes 1 static preload displacement field before the N buckling modes.
             steps.remove(0);
@@ -1808,6 +1818,19 @@ mod tests {
         assert!((cases[0].result.values[0] - 1e-2).abs() < 1e-9);
         assert!((cases[1].result.buckling_factor.unwrap() - 5.123456).abs() < 1e-6);
         assert!((cases[1].result.values[0] - 3e-2).abs() < 1e-9);
+        // Empty .dat buckling factors must be rejected rather than fabricating factors
+        let steps_missing = parse_calculix_frd_str(frd_buckle, 2).unwrap();
+        assert!(build_solutions_from_frd(
+            steps_missing,
+            &[],
+            &[],
+            &mesh_demo,
+            &feats_demo,
+            PhysicsKind::SolidMechanics,
+            StudyKind::LinearBuckling,
+            10.0,
+        )
+        .is_err());
 
         // 2. Body force with multi-argument function max(...) + exact frequency grid + hardening 10.0
         let mut p = Project::demo();

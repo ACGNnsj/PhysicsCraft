@@ -2686,7 +2686,7 @@ impl WorkbenchApp {
             cancel.clone(),
         ) {
             Ok(()) => {
-                self.begin_external_solve(rx, cancel, 0);
+                self.begin_external_solve(rx, cancel, 0, self.project.study.kind == StudyKind::Transient);
                 self.push_log(
                     LogLevel::Success,
                     format!("已导出 job.json: {}", abs_job.display()),
@@ -2698,13 +2698,19 @@ impl WorkbenchApp {
         }
     }
 
-    fn begin_external_solve(&mut self, rx: Receiver<SolverMsg>, cancel: Arc<AtomicBool>, max_iter: u32) {
+    fn begin_external_solve(
+        &mut self,
+        rx: Receiver<SolverMsg>,
+        cancel: Arc<AtomicBool>,
+        max_iter: u32,
+        is_transient: bool,
+    ) {
         self.cancel = cancel;
         self.solver_rx = Some(rx);
         self.solving = true;
         self.solve_is_external = true;
         self.solve_started_at = Some(Instant::now());
-        self.active_solve_is_transient = self.project.study.kind == StudyKind::Transient;
+        self.active_solve_is_transient = is_transient;
         self.transient_playing = false;
         self.solution = None;
         self.sweep_plot.clear();
@@ -2776,6 +2782,7 @@ impl WorkbenchApp {
             );
             return;
         }
+        let elmer_is_transient = matches!(elmer_options.time, crate::sif::ElmerTimeMode::Transient { .. });
         match crate::sif::spawn_elmer_solver(
             &solver,
             &abs_dir,
@@ -2788,7 +2795,7 @@ impl WorkbenchApp {
             cancel.clone(),
         ) {
             Ok(()) => {
-                self.begin_external_solve(rx, cancel, 1000);
+                self.begin_external_solve(rx, cancel, 1000, elmer_is_transient);
                 self.push_log(
                     LogLevel::Success,
                     format!("已导出 Elmer 案例: {}", sif_path.display()),
@@ -2858,7 +2865,7 @@ impl WorkbenchApp {
             cancel.clone(),
         ) {
             Ok(()) => {
-                self.begin_external_solve(rx, cancel, 100);
+                self.begin_external_solve(rx, cancel, 100, self.project.study.kind == StudyKind::Transient);
                 self.push_log(
                     LogLevel::Success,
                     format!("已导出 CalculiX 案例: {}", inp_path.display()),
