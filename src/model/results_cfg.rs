@@ -84,10 +84,21 @@ pub struct ProbeDef {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct CutLineDef {
     pub start: [String; 3],
     pub end: [String; 3],
     pub samples: u32,
+}
+
+impl Default for CutLineDef {
+    fn default() -> Self {
+        Self {
+            start: ["-0.05".into(), "0".into(), "0".into()],
+            end: ["0.05".into(), "0".into(), "0".into()],
+            samples: 40,
+        }
+    }
 }
 
 /// Decoupled post-processing dataset definition (COMSOL 结果 › 数据集).
@@ -366,6 +377,7 @@ pub(super) fn default_streamline_steps() -> usize {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ResultsConfig {
     pub mode: DisplayMode,
     pub colormap: ColormapKind,
@@ -425,6 +437,42 @@ pub struct ResultsConfig {
     /// Maximum RK4 integration steps per direction.
     #[serde(default = "default_streamline_steps")]
     pub streamline_max_steps: usize,
+}
+
+impl Default for ResultsConfig {
+    fn default() -> Self {
+        Self {
+            mode: DisplayMode::SurfaceContour,
+            colormap: ColormapKind::Viridis,
+            colorbar: true,
+            clip_enabled: false,
+            clip_axis: ClipAxis::X,
+            clip_offset: 0.0,
+            clip_show_slice: true,
+            probes: Vec::new(),
+            cut_line: CutLineDef::default(),
+            active_case: 0,
+            datasets: Vec::new(),
+            plot_groups: Vec::new(),
+            active_plot_group: None,
+            next_ds_seq: 0,
+            next_pg_seq: 0,
+            derived_values: Vec::new(),
+            next_dv_seq: 0,
+            plot_quantity: PlotQuantity::Primary,
+            vector_overlay: false,
+            arrow_scale: default_arrow_scale(),
+            arrow_max_count: default_arrow_max_count(),
+            deform_enabled: true,
+            deform_scale: 0.0,
+            deform_show_undeformed: true,
+            isosurface_enabled: false,
+            isosurface_levels: default_iso_levels(),
+            streamline_enabled: false,
+            streamline_count: default_streamline_count(),
+            streamline_max_steps: default_streamline_steps(),
+        }
+    }
 }
 
 impl ResultsConfig {

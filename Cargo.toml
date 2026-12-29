@@ -3,7 +3,7 @@ name = "physiccraft"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.99"
-description = "Multiphysics simulation workbench MVP inspired by the COMSOL desktop workflow"
+description = "PhysicsCraft — Cross-platform multiphysics simulation workbench in Rust"
 
 [[bin]]
 name = "physiccraft"
@@ -20,6 +20,10 @@ serde_json = "1.0"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 rfd = "0.18.0"
 latex-rust = { version = "=3.1.0", features = ["egui"] }
+
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.36.2", default-features = false, features = ["x11"] }
 
 [profile.dev]
 opt-level = 1
