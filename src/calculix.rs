@@ -12,7 +12,8 @@ use crate::fem::{CaseSolution, ConvergencePoint, FieldResult, SolveStats, Solver
 use crate::geometry::ResolvedFeature;
 use crate::mesh::MeshData;
 use crate::model::{
-    ElementOrder, HeatBcKind, PhysicsKind, Project, SolidBcKind, StudyKind,
+    ElementOrder, HeatBcKind, MaterialDef, PhysicsKind, Project, SolidBcKind, StudyKind,
+    TimeStepperKind,
 };
 use glam::DVec3;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -87,19 +88,28 @@ pub fn validate_calculix_project(project: &Project) -> Result<(), String> {
         }
     }
     match project.study.kind {
-        StudyKind::Stationary | StudyKind::Transient => Ok(()),
-        StudyKind::Eigenfrequency | StudyKind::FrequencyDomain | StudyKind::LinearBuckling => {
-            if project.physics.kind == PhysicsKind::HeatTransfer {
-                return Err(format!(
-                    "CalculiX 的「{}」研究仅支持固体力学或热应力物理场。",
-                    project.study.kind.label()
-                ));
-            }
-            if project.study.kind == StudyKind::FrequencyDomain && project.study.freq_log_scale {
+        StudyKind::Stationary => Ok(()),
+        StudyKind::Transient => {
+            if project.study.adaptive_time_step {
                 return Err(
-                    "CalculiX 的 *STEADY STATE DYNAMICS 不支持对数频率步长，请关闭「对数频率扫描」后重试，或使用内置求解器。"
+                    "CalculiX 瞬态导出采用固定步长 (DIRECT)，不支持自适应时间步；请关闭「自适应时间步」或使用内置求解器。"
                         .to_owned(),
                 );
+            }
+            if project.study.time_stepper != TimeStepperKind::Bdf1 {
+                return Err(format!(
+                    "CalculiX 瞬态导出不支持「{}」时间积分格式，仅支持默认 BDF1 固定步长；请切换为 BDF1 或使用内置求解器。",
+                    project.study.time_stepper.label()
+                ));
+            }
+            Ok(())
+        }
+        StudyKind::Eigenfrequency | StudyKind::FrequencyDomain | StudyKind::LinearBuckling => {
+            if project.physics.kind != PhysicsKind::SolidMechanics {
+                return Err(format!(
+                    "CalculiX 的「{}」研究目前仅支持固体力学（SolidMechanics）；热应力耦合的预应力分析请使用内置求解器。",
+                    project.study.kind.label()
+                ));
             }
             Ok(())
         }
@@ -123,23 +133,12 @@ fn eval_f64(expr_str: &str, params: &HashMap<String, f64>, label: &str) -> Resul
 }
 
 fn eval_vec3_expr(raw: &str, params: &HashMap<String, f64>, label: &str) -> Result<[f64; 3], String> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return Ok([0.0; 3]);
-    }
-    let parts: Vec<&str> = s.split(',').map(|p| p.trim()).collect();
-    if parts.len() == 3 {
-        Ok([
-            eval_f64(parts[0], params, &format!("{label} X"))?,
-            eval_f64(parts[1], params, &format!("{label} Y"))?,
-            eval_f64(parts[2], params, &format!("{label} Z"))?,
-        ])
-    } else if parts.len() == 1 {
-        let v = eval_f64(parts[0], params, label)?;
-        Ok([0.0, 0.0, v])
-    } else {
-        Err(format!("CalculiX 导出「{label}」格式应为 fx, fy, fz（当前 '{raw}'）"))
-    }
+    let parts = crate::fem::split_vec3_expr(raw, label)?;
+    Ok([
+        eval_f64(parts[0], params, &format!("{label} X"))?,
+        eval_f64(parts[1], params, &format!("{label} Y"))?,
+        eval_f64(parts[2], params, &format!("{label} Z"))?,
+    ])
 }
 
 fn sorted3(a: u32, b: u32, c: u32) -> [u32; 3] {
@@ -355,10 +354,11 @@ pub fn build_calculix_inp(
         293.15
     };
     for &dom in dom_elems.keys() {
-        let mat_idx = mesh
-            .domains
+        let mat_idx = project
+            .geometry
             .get(dom)
-            .map(|d| d.material)
+            .map(|f| f.material)
+            .or_else(|| mesh.domains.get(dom).map(|d| d.material))
             .unwrap_or(0)
             .min(project.materials.len().saturating_sub(1));
         let mat = project
@@ -387,8 +387,8 @@ pub fn build_calculix_inp(
                     let _ = writeln!(inp, "*PLASTIC");
                     let _ = writeln!(inp, "{sy:.8e}, 0.0");
                     if h_mod > 0.0 {
-                        let sy_hi = sy + h_mod * 0.1;
-                        let _ = writeln!(inp, "{sy_hi:.8e}, 0.1");
+                        let sy_hi = sy + h_mod * 10.0;
+                        let _ = writeln!(inp, "{sy_hi:.8e}, 10.0");
                     }
                 }
             }
@@ -403,8 +403,29 @@ pub fn build_calculix_inp(
             if k_val <= 0.0 {
                 return Err(format!("材料「{}」导热系数必须为正数 (k={k_val})", mat.name));
             }
+            let alpha_k = if mat.k_temp_coeff.trim().is_empty() {
+                0.0
+            } else {
+                eval_f64(&mat.k_temp_coeff, params, &format!("{} 导热温度系数 α_k", mat.name))?
+            };
             let _ = writeln!(inp, "*CONDUCTIVITY");
-            let _ = writeln!(inp, "{k_val:.8e}");
+            if alpha_k.abs() <= 1e-15 {
+                let _ = writeln!(inp, "{k_val:.8e}");
+            } else {
+                let t_ref_k = if mat.ref_temp.trim().is_empty() {
+                    293.15
+                } else {
+                    eval_f64(&mat.ref_temp, params, &format!("{} 物性参考温度 T_ref", mat.name))?
+                };
+                let t1 = t_ref_k + (0.05 - 1.0) / alpha_k;
+                let t2 = t_ref_k + (20.0 - 1.0) / alpha_k;
+                let (t_lo, t_hi) = if t1 < t2 { (t1, t2) } else { (t2, t1) };
+                let k_lo = MaterialDef::eval_k(k_val, alpha_k, t_lo, t_ref_k);
+                let k_hi = MaterialDef::eval_k(k_val, alpha_k, t_hi, t_ref_k);
+                let _ = writeln!(inp, "{k_lo:.8e}, {t_lo:.6}");
+                let _ = writeln!(inp, "{k_val:.8e}, {t_ref_k:.6}");
+                let _ = writeln!(inp, "{k_hi:.8e}, {t_hi:.6}");
+            }
             let cp = eval_f64(&mat.cp, params, &format!("{} 比热容 Cp", mat.name))?;
             if cp > 0.0 {
                 let _ = writeln!(inp, "*SPECIFIC HEAT");
@@ -493,7 +514,13 @@ pub fn build_calculix_inp(
         || (phys == PhysicsKind::HeatTransfer && study == StudyKind::Transient)
     {
         let t0 = if study == StudyKind::Transient {
-            eval_f64(&project.study.initial_temp, params, "初始温度 T0")?
+            let t_init = eval_f64(&project.study.initial_temp, params, "初始温度 T0")?;
+            if phys == PhysicsKind::ThermalStress && (t_init - t_ref_global).abs() > 1e-9 {
+                return Err(format!(
+                    "CalculiX 瞬态热-结构耦合对常数 *EXPANSION 以初始温度 T0={t_init} K 为零热应变基准，要求初始温度与参考温度 T_ref={t_ref_global} K 一致；如需不同初始温度请使用内置求解器。"
+                ));
+            }
+            t_init
         } else {
             t_ref_global
         };
@@ -850,14 +877,7 @@ U, NT
             let _ = writeln!(inp, "*END STEP");
         }
         StudyKind::FrequencyDomain => {
-            let f_start = eval_f64(&project.study.freq_start_hz, params, "起始频率 f_start")?;
-            let f_end = eval_f64(&project.study.freq_end_hz, params, "终止频率 f_end")?;
-            if !(f_start >= 0.0 && f_end > f_start) {
-                return Err(format!("频域扫描频率范围无效 ([{f_start}, {f_end}] Hz)"));
-            }
-            let f_steps = project.study.freq_steps.clamp(2, 200);
-            let alpha_d = eval_f64(&project.study.damping_alpha, params, "Rayleigh 阻尼 α")?;
-            let beta_d = eval_f64(&project.study.damping_beta, params, "Rayleigh 阻尼 β")?;
+            let (freqs, alpha_d, beta_d) = crate::fem::parse_frequency_sweep(project, params)?;
             let modes = project.study.eigen_modes.clamp(6, 50);
 
             // Step 1: Extract eigenmodes with STORAGE=YES
@@ -867,18 +887,21 @@ U, NT
             emit_solid_bcs_and_loads(&mut inp, false)?;
             let _ = writeln!(inp, "*END STEP");
 
-            // Step 2: Harmonic steady-state dynamics
-            let _ = writeln!(inp, "*STEP");
-            let _ = writeln!(inp, "*STEADY STATE DYNAMICS");
-            let _ = writeln!(inp, "{f_start:.8e}, {f_end:.8e}, {f_steps}");
-            if alpha_d > 0.0 || beta_d > 0.0 {
-                let _ = writeln!(inp, "*MODAL DAMPING, RAYLEIGH");
-                let _ = writeln!(inp, "1, {modes}, {alpha_d:.8e}, {beta_d:.8e}");
+            // Subsequent steps: evaluate each exact requested frequency point so
+            // linear, logarithmic, and single-point sweeps match the native solver.
+            let mut harmonic_bcs = String::new();
+            emit_solid_bcs_and_loads(&mut harmonic_bcs, true)?;
+            for f in freqs {
+                let _ = writeln!(inp, "*STEP");
+                let _ = writeln!(inp, "*STEADY STATE DYNAMICS");
+                let _ = writeln!(inp, "{f:.8e}, {f:.8e}");
+                if alpha_d > 0.0 || beta_d > 0.0 {
+                    let _ = writeln!(inp, "*MODAL DAMPING, RAYLEIGH");
+                    let _ = writeln!(inp, "1, {modes}, {alpha_d:.8e}, {beta_d:.8e}");
+                }
+                inp.push_str(&harmonic_bcs);
+                let _ = writeln!(inp, "*NODE FILE\nU\n*END STEP");
             }
-            emit_solid_bcs_and_loads(&mut inp, true)?;
-            let _ = writeln!(inp, "*NODE FILE");
-            let _ = writeln!(inp, "U");
-            let _ = writeln!(inp, "*END STEP");
         }
         StudyKind::Parametric | StudyKind::TopologyOptimization => unreachable!(),
     }
@@ -1164,6 +1187,19 @@ pub fn build_solutions_from_frd(
         PhysicsKind::ThermalStress => 4 * n_nodes,
         _ => n_nodes,
     };
+    let mut steps = steps;
+    if study == StudyKind::LinearBuckling && !buckling_factors.is_empty() {
+        if steps.len() == buckling_factors.len() + 1 {
+            // CalculiX *BUCKLE writes 1 static preload displacement field before the N buckling modes.
+            steps.remove(0);
+        } else if steps.len() != buckling_factors.len() {
+            return Err(format!(
+                "CalculiX 线性屈曲 .frd 步数 ({}) 与 .dat 屈曲因子数 ({}) 不匹配",
+                steps.len(),
+                buckling_factors.len()
+            ));
+        }
+    }
     let mut out = Vec::with_capacity(steps.len());
     for (idx, st) in steps.into_iter().enumerate() {
         let primary_values = match physics {
@@ -1563,11 +1599,32 @@ mod tests {
         p.study.kind = StudyKind::LinearBuckling;
         assert!(validate_calculix_project(&p).is_err());
 
+        // ThermalStress is rejected for Eigenfrequency / FrequencyDomain / LinearBuckling
+        p.physics.kind = PhysicsKind::ThermalStress;
+        for unsupported in [
+            StudyKind::Eigenfrequency,
+            StudyKind::FrequencyDomain,
+            StudyKind::LinearBuckling,
+        ] {
+            p.study.kind = unsupported;
+            assert!(validate_calculix_project(&p).is_err());
+        }
+
+        // Transient adaptive stepping and non-BDF1 time steppers are rejected
+        p.physics.kind = PhysicsKind::HeatTransfer;
+        p.study.kind = StudyKind::Transient;
+        p.study.adaptive_time_step = true;
+        assert!(validate_calculix_project(&p).is_err());
+        p.study.adaptive_time_step = false;
+        p.study.time_stepper = TimeStepperKind::Bdf2;
+        assert!(validate_calculix_project(&p).is_err());
+        p.study.time_stepper = TimeStepperKind::Bdf1;
+        assert!(validate_calculix_project(&p).is_ok());
+
+        // FrequencyDomain supports both linear and log scale via explicit single-frequency steps
         p.physics.kind = PhysicsKind::SolidMechanics;
         p.study.kind = StudyKind::FrequencyDomain;
         p.study.freq_log_scale = true;
-        assert!(validate_calculix_project(&p).is_err());
-        p.study.freq_log_scale = false;
         assert!(validate_calculix_project(&p).is_ok());
     }
 
@@ -1706,5 +1763,101 @@ mod tests {
         p2.identity_pairs[0].thermal_conductance = "0".to_owned();
         let err_kn = build_calculix_inp(&p2, &params, &mesh2, &CalculixOptions::default()).unwrap_err();
         assert!(err_kn.contains("接触热导"), "unexpected err: {err_kn}");
+    }
+
+    #[test]
+    fn calculix_regressions_buckle_preload_vec3_ktemp_material_and_transient_t0() {
+        // 1. LinearBuckling FRD with 1 static preload step + 2 buckling modes aligns with 2 .dat factors
+        let frd_buckle = "\
+  100CL  101 1.000000000         2                     0    1           1
+ -4  DISP        4    1
+ -1         1 1.00000E-04 0.00000E+00 0.00000E+00
+ -1         2 2.00000E-04 0.00000E+00 0.00000E+00
+ -3
+  100CL  102 2.456789000         2                     0    1           1
+ -4  DISP        4    1
+ -1         1 1.00000E-02 0.00000E+00 0.00000E+00
+ -1         2 2.00000E-02 0.00000E+00 0.00000E+00
+ -3
+  100CL  103 5.123456000         2                     0    1           1
+ -4  DISP        4    1
+ -1         1 3.00000E-02 0.00000E+00 0.00000E+00
+ -1         2 4.00000E-02 0.00000E+00 0.00000E+00
+ -3
+";
+        let steps = parse_calculix_frd_str(frd_buckle, 2).unwrap();
+        assert_eq!(steps.len(), 3);
+        let mut p_demo = Project::demo();
+        p_demo.mesh.preset = MeshPreset::Coarser;
+        let params_demo = p_demo.param_map();
+        let mesh_demo = generate_mesh(&p_demo, &params_demo).unwrap();
+        let feats_demo = Arc::new(Vec::new());
+        let cases = build_solutions_from_frd(
+            steps,
+            &[],
+            &[2.456789, 5.123456],
+            &mesh_demo,
+            &feats_demo,
+            PhysicsKind::SolidMechanics,
+            StudyKind::LinearBuckling,
+            10.0,
+        )
+        .unwrap();
+        assert_eq!(cases.len(), 2);
+        assert!((cases[0].result.buckling_factor.unwrap() - 2.456789).abs() < 1e-6);
+        assert!((cases[0].result.values[0] - 1e-2).abs() < 1e-9);
+        assert!((cases[1].result.buckling_factor.unwrap() - 5.123456).abs() < 1e-6);
+        assert!((cases[1].result.values[0] - 3e-2).abs() < 1e-9);
+
+        // 2. Body force with multi-argument function max(...) + exact frequency grid + hardening 10.0
+        let mut p = Project::demo();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.physics.kind = PhysicsKind::SolidMechanics;
+        p.study.kind = StudyKind::FrequencyDomain;
+        p.study.freq_start_hz = "10".into();
+        p.study.freq_end_hz = "100".into();
+        p.study.freq_steps = 3;
+        p.study.freq_log_scale = true;
+        p.physics.solid.domain_sources = vec![crate::model::DomainCondition { domain: 0, expression: "max(5, 10), 0, 0".into() }];
+        p.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: 1,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        }];
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let inp_freq = build_calculix_inp(&p, &params, &mesh, &CalculixOptions::default()).unwrap();
+        assert_eq!(inp_freq.matches("*STEADY STATE DYNAMICS").count(), 3);
+        assert!(inp_freq.contains("1.00000000e1, 1.00000000e1"));
+        assert!(inp_freq.contains("1.00000000e2, 1.00000000e2"));
+
+        // 3. Reassigned material on project.geometry overrides stale mesh.domains[0].material,
+        //    and nonzero k_temp_coeff emits tabular *CONDUCTIVITY.
+        let mut p_heat = Project::demo();
+        p_heat.mesh.preset = MeshPreset::Coarser;
+        p_heat.physics.kind = PhysicsKind::ThermalStress;
+        p_heat.study.kind = StudyKind::Stationary;
+        let mesh_h = generate_mesh(&p_heat, &params).unwrap();
+        assert!(p_heat.materials.len() >= 2);
+        let new_mat = if mesh_h.domains[0].material == 0 { 1 } else { 0 };
+        p_heat.geometry[0].material = new_mat;
+        p_heat.materials[new_mat].k = "123.4".into();
+        p_heat.materials[new_mat].k_temp_coeff = "0.01".into();
+        p_heat.materials[new_mat].ref_temp = "300".into();
+        p_heat.materials[new_mat].yield_stress = "250e6".into();
+        p_heat.materials[new_mat].hardening_modulus = "1e9".into();
+        let inp_h = build_calculix_inp(&p_heat, &params, &mesh_h, &CalculixOptions::default()).unwrap();
+        assert!(inp_h.contains("1.23400000e2, 300.000000"), "expected tabular k(T) from reassigned material");
+        assert!(inp_h.contains(", 10.0\n"), "expected extended *PLASTIC hardening endpoint");
+
+        // 4. Transient ThermalStress rejects initial_temp != ref_temperature
+        p_heat.study.kind = StudyKind::Transient;
+        p_heat.study.initial_temp = "400".into();
+        p_heat.physics.solid.ref_temperature = "300".into();
+        let err_t0 = build_calculix_inp(&p_heat, &params, &mesh_h, &CalculixOptions::default()).unwrap_err();
+        assert!(err_t0.contains("初始温度"), "unexpected err: {err_t0}");
     }
 }

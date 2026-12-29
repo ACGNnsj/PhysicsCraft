@@ -264,7 +264,7 @@ fn solve_complex_bicgstab(
 }
 
 /// Build frequency sweep samples [Hz] from `StudyConfig`.
-pub(super) fn parse_frequency_sweep(
+pub(crate) fn parse_frequency_sweep(
     project: &Project,
     params: &HashMap<String, f64>,
 ) -> Result<(Vec<f64>, f64, f64), String> {

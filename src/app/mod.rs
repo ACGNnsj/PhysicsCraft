@@ -488,6 +488,7 @@ pub struct WorkbenchApp {
     pub calculix_bin: String,
     pub calculix_nlgeom: bool,
     pub calculix_log: Vec<String>,
+    pub calculix_solver_cache: Option<(String, Result<String, String>)>,
 }
 
 impl WorkbenchApp {
@@ -633,6 +634,7 @@ impl WorkbenchApp {
             calculix_bin: String::new(),
             calculix_nlgeom: false,
             calculix_log: Vec::new(),
+            calculix_solver_cache: None,
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));

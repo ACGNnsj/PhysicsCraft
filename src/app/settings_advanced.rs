@@ -292,7 +292,19 @@ impl WorkbenchApp {
         let pal = self.pal;
         let has_mesh = self.mesh.is_some();
         let solving = self.solving;
-        let ccx_solver = crate::calculix::find_calculix_solver(&self.calculix_bin);
+        let need_probe = self
+            .calculix_solver_cache
+            .as_ref()
+            .map_or(true, |(k, _)| k != &self.calculix_bin);
+        if need_probe {
+            let probed = crate::calculix::find_calculix_solver(&self.calculix_bin);
+            self.calculix_solver_cache = Some((self.calculix_bin.clone(), probed));
+        }
+        let ccx_solver = self
+            .calculix_solver_cache
+            .as_ref()
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| crate::calculix::find_calculix_solver(&self.calculix_bin));
         let has_ccx = ccx_solver.is_ok();
         let validation = crate::calculix::validate_calculix_project(&self.project);
         let valid_project = validation.is_ok();
@@ -436,6 +448,9 @@ impl WorkbenchApp {
                     }
                 }
             }
+        }
+        if !open {
+            self.calculix_solver_cache = None;
         }
         self.show_calculix = open;
     }

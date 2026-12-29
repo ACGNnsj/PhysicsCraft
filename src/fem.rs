@@ -22,6 +22,7 @@ pub mod topology;
 pub mod transient;
 mod fluid;
 mod freq;
+pub(crate) use freq::parse_frequency_sweep;
 mod p2;
 pub mod plasticity;
 mod solver;
