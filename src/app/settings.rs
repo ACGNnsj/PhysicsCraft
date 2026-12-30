@@ -510,19 +510,25 @@ impl WorkbenchApp {
                 );
                 changed |= resp.changed();
                 // Live LaTeX preview of the function body.
-                let preview = expr::to_latex_opt(&f.expression);
-                let preview: Option<String> = preview.map(|body| {
-                    let args = if f.args.is_empty() {
-                        " ".to_owned()
-                    } else {
-                        f.args
+                let fn_name_tex = expr::format_ident_latex(&f.name);
+                let preview: Option<String> = if fn_name_tex.is_empty() {
+                    None
+                } else {
+                    expr::to_latex_opt(&f.expression).map(|body| {
+                        let args_vec: Vec<String> = f
+                            .args
                             .iter()
                             .map(|a| expr::format_ident_latex(a))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    };
-                    format!(r"{}({}) = {}", expr::format_ident_latex(&f.name), args, body)
-                });
+                            .filter(|a| !a.is_empty())
+                            .collect();
+                        let args = if args_vec.is_empty() {
+                            " ".to_owned()
+                        } else {
+                            args_vec.join(", ")
+                        };
+                        format!(r"{}({}) = {}", fn_name_tex, args, body)
+                    })
+                };
                 if let Some(latex) = preview {
                     crate::math_render::equation_box(
                         ui,
@@ -632,18 +638,20 @@ impl WorkbenchApp {
                     changed |= resp.changed();
                 });
                 // Live LaTeX preview of the variable definition.
-                if let Some(body) = expr::to_latex_opt(&self.project.variables[i].expression) {
-                    let name = expr::format_ident_latex(&self.project.variables[i].name);
-                    let preview = format!(r"{} = {}", name, body);
-                    crate::math_render::equation_box(
-                        ui,
-                        &mut self.math_cache,
-                        &preview,
-                        12.5,
-                        pal.text,
-                        pal.input_bg,
-                        pal.stroke,
-                    );
+                let var_name_tex = expr::format_ident_latex(&self.project.variables[i].name);
+                if !var_name_tex.is_empty() {
+                    if let Some(body) = expr::to_latex_opt(&self.project.variables[i].expression) {
+                        let preview = format!(r"{} = {}", var_name_tex, body);
+                        crate::math_render::equation_box(
+                            ui,
+                            &mut self.math_cache,
+                            &preview,
+                            12.5,
+                            pal.text,
+                            pal.input_bg,
+                            pal.stroke,
+                        );
+                    }
                 }
                 let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
                 ui.painter().rect_filled(sep, 0.0, pal.stroke.gamma_multiply(0.55));

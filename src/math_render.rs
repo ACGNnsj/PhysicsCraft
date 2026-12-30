@@ -269,25 +269,45 @@ pub(crate) fn physics_equations(
                 r"\int_{\Omega} \boldsymbol{\sigma}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \,\mathrm{d}S",
             )
         }
-        (PhysicsKind::ThermalStress, _) if solid_form == SolidFormulation::Axisymmetric2D => (
-            "热应力耦合 (ts · 2D 轴对称 ht + solid)",
+        (PhysicsKind::ThermalStress, false) if solid_form == SolidFormulation::Axisymmetric2D => (
+            "热应力耦合 (ts · 2D 轴对称稳态 ht + solid)",
             r"\begin{aligned}-\frac{1}{r}\frac{\partial}{\partial r}\left(r k\frac{\partial T}{\partial r}\right) - \frac{\partial}{\partial z}\left(k\frac{\partial T}{\partial z}\right) &= Q \\ -\nabla_{\mathrm{axi}} \cdot \boldsymbol{\sigma} &= \mathbf{f} \\ \boldsymbol{\sigma} &= \mathbf{D}:\left(\boldsymbol{\varepsilon}(\mathbf{u}) - \alpha(T - T_{\mathrm{ref}})\mathbf{I}\right)\end{aligned}",
-            r"\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}} : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z",
+            r"\begin{aligned}\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}} : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z \\ + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}s\end{aligned}",
         ),
-        (PhysicsKind::ThermalStress, _) => (
-            "热应力耦合 (ts · ht + solid)",
+        (PhysicsKind::ThermalStress, true) if solid_form == SolidFormulation::Axisymmetric2D => (
+            "热应力耦合 (ts · 2D 轴对称瞬态 ht + solid)",
+            r"\begin{aligned}\rho C_p \frac{\partial T}{\partial t} - \frac{1}{r}\frac{\partial}{\partial r}\left(r k\frac{\partial T}{\partial r}\right) - \frac{\partial}{\partial z}\left(k\frac{\partial T}{\partial z}\right) &= Q \\ -\nabla_{\mathrm{axi}} \cdot \boldsymbol{\sigma} &= \mathbf{f} \\ \boldsymbol{\sigma} &= \mathbf{D}:\left(\boldsymbol{\varepsilon}(\mathbf{u}) - \alpha(T - T_{\mathrm{ref}})\mathbf{I}\right)\end{aligned}",
+            r"\begin{aligned}\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}} : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z \\ + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}s\end{aligned}",
+        ),
+        (PhysicsKind::ThermalStress, false) => (
+            "热应力耦合 (ts · 稳态 ht + solid)",
             r"\begin{aligned}-\nabla \cdot (k\nabla T) &= Q \\ -\nabla \cdot \boldsymbol{\sigma} &= \mathbf{f} \\ \boldsymbol{\sigma} &= \mathbf{D}:\left(\boldsymbol{\varepsilon}(\mathbf{u}) - \alpha(T - T_{\mathrm{ref}})\mathbf{I}\right)\end{aligned}",
-            r"\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}} : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega",
+            r"\begin{aligned}\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}} : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega \\ + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \,\mathrm{d}S\end{aligned}",
         ),
-        (PhysicsKind::ElectroThermalStress, _) if solid_form == SolidFormulation::Axisymmetric2D => (
-            "焦耳热应力耦合 (ets · 2D 轴对称 ec + ht + solid)",
+        (PhysicsKind::ThermalStress, true) => (
+            "热应力耦合 (ts · 瞬态 ht + solid)",
+            r"\begin{aligned}\rho C_p \frac{\partial T}{\partial t} - \nabla \cdot (k\nabla T) &= Q \\ -\nabla \cdot \boldsymbol{\sigma} &= \mathbf{f} \\ \boldsymbol{\sigma} &= \mathbf{D}:\left(\boldsymbol{\varepsilon}(\mathbf{u}) - \alpha(T - T_{\mathrm{ref}})\mathbf{I}\right)\end{aligned}",
+            r"\begin{aligned}\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}} : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega \\ + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \,\mathrm{d}S\end{aligned}",
+        ),
+        (PhysicsKind::ElectroThermalStress, false) if solid_form == SolidFormulation::Axisymmetric2D => (
+            "焦耳热应力耦合 (ets · 2D 轴对称稳态 ec + ht + solid)",
             r"\begin{aligned}-\nabla_{\mathrm{axi}} \cdot (\sigma \nabla V) &= Q_j \\ -\nabla_{\mathrm{axi}} \cdot (k\nabla T) &= Q + \sigma|\nabla V|^2 \\ -\nabla_{\mathrm{axi}} \cdot \boldsymbol{\sigma}(\mathbf{u}, T) &= \mathbf{f}\end{aligned}",
-            r"\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}}(T) : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z",
+            r"\begin{aligned}\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}}(T) : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z \\ + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}s\end{aligned}",
         ),
-        (PhysicsKind::ElectroThermalStress, _) => (
-            "焦耳热应力耦合 (ets · ec + ht + solid)",
+        (PhysicsKind::ElectroThermalStress, true) if solid_form == SolidFormulation::Axisymmetric2D => (
+            "焦耳热应力耦合 (ets · 2D 轴对称瞬态 ec + ht + solid)",
+            r"\begin{aligned}-\nabla_{\mathrm{axi}} \cdot (\sigma \nabla V) &= Q_j \\ \rho C_p \frac{\partial T}{\partial t} - \nabla_{\mathrm{axi}} \cdot (k\nabla T) &= Q + \sigma|\nabla V|^2 \\ -\nabla_{\mathrm{axi}} \cdot \boldsymbol{\sigma}(\mathbf{u}, T) &= \mathbf{f}\end{aligned}",
+            r"\begin{aligned}\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}}(T) : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z \\ + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}s\end{aligned}",
+        ),
+        (PhysicsKind::ElectroThermalStress, false) => (
+            "焦耳热应力耦合 (ets · 稳态 ec + ht + solid)",
             r"\begin{aligned}-\nabla \cdot (\sigma \nabla V) &= Q_j \\ -\nabla \cdot (k\nabla T) &= Q + \sigma|\nabla V|^2 \\ -\nabla \cdot \boldsymbol{\sigma}(\mathbf{u}, T) &= \mathbf{f}\end{aligned}",
-            r"\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}}(T) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega",
+            r"\begin{aligned}\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}}(T) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega \\ + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \,\mathrm{d}S\end{aligned}",
+        ),
+        (PhysicsKind::ElectroThermalStress, true) => (
+            "焦耳热应力耦合 (ets · 瞬态 ec + ht + solid)",
+            r"\begin{aligned}-\nabla \cdot (\sigma \nabla V) &= Q_j \\ \rho C_p \frac{\partial T}{\partial t} - \nabla \cdot (k\nabla T) &= Q + \sigma|\nabla V|^2 \\ -\nabla \cdot \boldsymbol{\sigma}(\mathbf{u}, T) &= \mathbf{f}\end{aligned}",
+            r"\begin{aligned}\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}}(T) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega \\ + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \,\mathrm{d}S\end{aligned}",
         ),
         (PhysicsKind::LaminarFlow, _) => (
             "层流 (spf · 不可压缩 Navier-Stokes)",
@@ -435,6 +455,20 @@ mod tests {
                             assert!(
                                 size.x > 5.0 && size.y > 5.0,
                                 "Physics equation `{title}` failed sanity bounds: {size:?} for `{eq}`"
+                            );
+                        }
+                        if matches!(
+                            kind,
+                            PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress
+                        ) {
+                            assert_eq!(
+                                pde_latex.contains(r"\rho C_p \frac{\partial T}{\partial t}"),
+                                is_transient,
+                                "transient storage mismatch for `{title}`"
+                            );
+                            assert!(
+                                weak_latex.contains(r"\int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v}"),
+                                "missing boundary traction integral for `{title}`"
                             );
                         }
                     }

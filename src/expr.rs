@@ -45,6 +45,15 @@ pub fn clear_user_functions() {
     USER_FUNCTIONS.with(|f| f.borrow_mut().clear());
 }
 
+fn has_user_function(name: &str, arity: usize) -> bool {
+    let lower = name.to_ascii_lowercase();
+    USER_FUNCTIONS.with(|f| {
+        f.borrow()
+            .iter()
+            .any(|u| u.name == lower && u.args.len() == arity)
+    })
+}
+
 fn call_user_function(name: &str, vals: &[f64]) -> Option<Result<f64, String>> {
     let lower = name.to_ascii_lowercase();
     let func = USER_FUNCTIONS.with(|f| {
@@ -141,7 +150,7 @@ fn write_latex(ast: &Expr, out: &mut String) {
                 let lhs_parens = matches!(a.as_ref(), Expr::Bin(BinOp::Add | BinOp::Sub, _, _));
                 let rhs_parens = matches!(
                     b.as_ref(),
-                    Expr::Bin(BinOp::Add | BinOp::Sub, _, _) | Expr::Neg(_)
+                    Expr::Bin(BinOp::Add | BinOp::Sub | BinOp::Rem, _, _) | Expr::Neg(_)
                 );
                 write_wrapped(a, lhs_parens, out);
                 out.push_str(" \\cdot ");
@@ -175,6 +184,13 @@ fn write_latex(ast: &Expr, out: &mut String) {
             }
         },
         Expr::Call(name, args) => {
+            if has_user_function(name, args.len()) {
+                out.push_str(&format_ident_latex(name));
+                out.push('(');
+                write_arg_list(args, out);
+                out.push(')');
+                return;
+            }
             match name.as_str() {
                 "sqrt" => {
                     out.push_str(r"\sqrt{");
@@ -245,43 +261,107 @@ fn write_arg_list(args: &[Expr], out: &mut String) {
     }
 }
 
+fn greek_unicode_to_latex(c: char) -> Option<&'static str> {
+    Some(match c {
+        'α' => r"\alpha",
+        'β' => r"\beta",
+        'γ' => r"\gamma",
+        'δ' => r"\delta",
+        'ε' | 'ϵ' => r"\varepsilon",
+        'ζ' => r"\zeta",
+        'η' => r"\eta",
+        'θ' => r"\theta",
+        'ι' => r"\iota",
+        'κ' => r"\kappa",
+        'λ' => r"\lambda",
+        'μ' => r"\mu",
+        'ν' => r"\nu",
+        'ξ' => r"\xi",
+        'π' => r"\pi",
+        'ρ' => r"\rho",
+        'σ' => r"\sigma",
+        'τ' => r"\tau",
+        'υ' => r"\upsilon",
+        'φ' | 'ϕ' => r"\phi",
+        'χ' => r"\chi",
+        'ψ' => r"\psi",
+        'ω' => r"\omega",
+        'Γ' => r"\Gamma",
+        'Δ' => r"\Delta",
+        'Θ' => r"\Theta",
+        'Λ' => r"\Lambda",
+        'Ξ' => r"\Xi",
+        'Π' => r"\Pi",
+        'Σ' => r"\Sigma",
+        'Υ' => r"\Upsilon",
+        'Φ' => r"\Phi",
+        'Ψ' => r"\Psi",
+        'Ω' => r"\Omega",
+        _ => return None,
+    })
+}
+
 fn escape_latex_ident(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for c in name.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-        } else {
-            out.push_str(r"\_");
+        match c {
+            '_' => out.push_str(r"\_"),
+            '%' => out.push_str(r"\%"),
+            '#' => out.push_str(r"\#"),
+            '$' => out.push_str(r"\$"),
+            '&' => out.push_str(r"\&"),
+            '{' => out.push_str(r"\{"),
+            '}' => out.push_str(r"\}"),
+            '\\' => out.push_str(r"\backslash "),
+            '~' => out.push_str(r"\sim "),
+            '^' => out.push_str(r"\wedge "),
+            _ if c.is_alphanumeric() => {
+                if let Some(cmd) = greek_unicode_to_latex(c) {
+                    out.push_str(cmd);
+                    out.push(' ');
+                } else {
+                    out.push(c);
+                }
+            }
+            _ => out.push_str(r"\_"),
         }
     }
     out
+}
+
+fn format_ident_part(part: &str) -> String {
+    let mut chars = part.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        if let Some(cmd) = greek_unicode_to_latex(c) {
+            return cmd.to_owned();
+        }
+        if c.is_ascii_alphabetic() {
+            return c.to_string();
+        }
+    }
+    format!(r"\mathrm{{{}}}", escape_latex_ident(part))
 }
 
 /// Format an identifier safely for LaTeX math mode (handling multi-underscore names
 /// such as `q_heat_1` without triggering `Double subscript` errors).
 pub fn format_ident_latex(name: &str) -> String {
     let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
     match trimmed {
-        "pi" | "PI" => return r"\pi".to_owned(),
+        "pi" | "PI" | "π" => return r"\pi".to_owned(),
         "e" => return "e".to_owned(),
-        "tau" => return r"\tau".to_owned(),
+        "tau" | "τ" => return r"\tau".to_owned(),
         _ => {}
     }
     if let Some((head, tail)) = trimmed.split_once('_') {
         if !head.is_empty() && !tail.is_empty() {
-            let head_tex = if head.len() == 1 && head.chars().all(|c| c.is_ascii_alphabetic()) {
-                head.to_owned()
-            } else {
-                format!(r"\mathrm{{{}}}", escape_latex_ident(head))
-            };
+            let head_tex = format_ident_part(head);
             return format!(r"{head_tex}_{{\mathrm{{{}}}}}", escape_latex_ident(tail));
         }
     }
-    if trimmed.len() == 1 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
-        trimmed.to_owned()
-    } else {
-        format!(r"\mathrm{{{}}}", escape_latex_ident(trimmed))
-    }
+    format_ident_part(trimmed)
 }
 
 /// LaTeX for a whole expression string, or None when it does not parse.
@@ -767,6 +847,12 @@ mod tests {
         assert_eq!(to_latex_opt("min(a, b)").unwrap(), r"\min(a, b)");
         assert_eq!(to_latex_opt("max(a, b)").unwrap(), r"\max(a, b)");
         assert_eq!(to_latex_opt("q_heat_1 + 1").unwrap(), r"q_{\mathrm{heat\_1}} + 1");
+        assert_eq!(to_latex_opt("2 * (5 % 3)").unwrap(), r"2 \cdot (5\,\mathrm{mod}\,3)");
+        assert_eq!(to_latex_opt("π").unwrap(), r"\pi");
+        assert_eq!(to_latex_opt("α_ref + β_ref").unwrap(), r"\alpha_{\mathrm{ref}} + \beta_{\mathrm{ref}}");
+        assert_ne!(format_ident_latex("α_ref"), format_ident_latex("β_ref"));
+        assert_eq!(format_ident_latex(""), "");
+        assert_eq!(format_ident_latex("   "), "");
         assert_eq!(to_latex_opt("1 +"), None);
         assert_eq!(to_latex_opt(""), None);
         // Every rendered expression must stay valid for the LaTeX engine.
@@ -787,6 +873,8 @@ mod tests {
             "abs(x - y)",
             "q_heat_1 + 1",
             "_lead + trail_",
+            "2 * (5 % 3)",
+            "π * α_ref + β_ref",
         ] {
             let latex = to_latex_opt(src).unwrap();
             let font = crate::math_render::test_font();
@@ -800,5 +888,16 @@ mod tests {
             .unwrap_or_else(|e| panic!("LaTeX `{latex}` (from {src}) failed: {e}"));
             assert!(!shapes.is_empty(), "LaTeX `{latex}` produced no shapes");
         }
+    }
+
+    #[test]
+    fn user_function_shadows_builtin_latex_notation() {
+        clear_user_functions();
+        assert_eq!(to_latex_opt("asin(0.5)").unwrap(), r"\arcsin(0.5)");
+        set_user_functions(&[("asin".to_owned(), vec!["t".to_owned()], "2 * t".to_owned())]);
+        assert_eq!(to_latex_opt("asin(0.5)").unwrap(), r"\mathrm{asin}(0.5)");
+        // Different arity still uses built-in notation.
+        assert_eq!(to_latex_opt("sin(x)").unwrap(), r"\sin(x)");
+        clear_user_functions();
     }
 }
