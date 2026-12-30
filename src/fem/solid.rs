@@ -1112,9 +1112,6 @@ pub(super) fn solve_solid_steady(
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let formulation = project.physics.solid.formulation;
     if plasticity::has_plasticity(project, features, params)? {
-        if formulation.is_2d() {
-            return Err("2D 平面应力/平面应变/轴对称模式当前支持线性弹性与热应力求解，请关闭弹塑性或切换为 3D 实体".to_owned());
-        }
         if p2::uses_p2(project) {
             return Err("J2 弹塑性非线性求解当前仅支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
         }
@@ -1130,9 +1127,6 @@ pub(super) fn solve_solid_steady(
         );
     }
     if p2::uses_p2(project) {
-        if formulation.is_2d() {
-            return Err("2D 平面应力/平面应变/轴对称模式当前支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
-        }
         return p2::solve_solid_p2_steady(
             project,
             params,
@@ -1639,15 +1633,12 @@ pub fn solve_eigenfrequency_cases(
     let mat_exprs = parse_solid_materials(project)?;
 
     let use_p2 = p2::uses_p2(project);
-    if use_p2 && formulation.is_2d() {
-        return Err("2D 平面应力/平面应变/轴对称特征频率分析当前支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
-    }
     let (p2_mesh_opt, sys, mass_triplets) = if use_p2 {
         let (p2_mesh, p2_sys) = p2::assemble_solid_p2_system(
             project, params, mesh, features, &mat_exprs, None, None, cancel,
         )?;
         if sigma == 0.0 {
-            p2::validate_p2_rigid_body_constraints(mesh, &p2_sys)
+            p2::validate_p2_rigid_body_constraints(formulation, mesh, &p2_sys)
                 .map_err(|e| format!("{e}（也可设置正移频 f₀ > 0 进行自由模态分析）"))?;
         }
         let p2_mass = p2::assemble_solid_p2_mass_triplets(project, params, mesh, features, &p2_mesh, cancel)?;
@@ -1668,10 +1659,15 @@ pub fn solve_eigenfrequency_cases(
         (None, p1_sys, p1_mass)
     };
 
-    let red_2d = if !use_p2 {
-        solid_2d::ExtrusionReduction::build(formulation, mesh)?
+    let red_2d = if let Some(ref p2_mesh) = p2_mesh_opt {
+        solid_2d::ExtrusionReduction::build_from_nodes_and_elements(
+            formulation,
+            &p2_mesh.nodes,
+            &p2_mesh.tets10,
+            &mesh.tet_domain,
+        )?
     } else {
-        None
+        solid_2d::ExtrusionReduction::build(formulation, mesh)?
     };
     let (n_total_nodes, k_triplets, m_triplets, is_dirichlet) = if let Some(ref red) = red_2d {
         (
@@ -1899,7 +1895,7 @@ pub fn solve_eigenfrequency_cases(
         }
         let vm = if let Some(ref p2_mesh) = p2_mesh_opt {
             let scaled_u: Vec<f64> = vec_m.iter().map(|&v| v * inv_max).collect();
-            p2::compute_solid_p2_von_mises(mesh, p2_mesh, &scaled_u, &mat_exprs, None, features, params)?
+            p2::compute_solid_p2_von_mises(formulation, mesh, p2_mesh, &scaled_u, &mat_exprs, None, features, params)?
         } else {
             compute_solid_von_mises(project.physics.solid.formulation, mesh, &disp, &mat_exprs, None, features, params)?
         };
@@ -1907,6 +1903,7 @@ pub fn solve_eigenfrequency_cases(
         result.displacement = Some(Arc::new(disp));
         result.von_mises = Some(Arc::new(vm));
         result.eigenfrequency_hz = Some(freq_hz);
+        result.is_p2 = p2_mesh_opt.is_some();
 
         let stats = SolveStats {
             iterations: subspace_iters,

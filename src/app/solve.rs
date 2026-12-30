@@ -385,6 +385,7 @@ impl WorkbenchApp {
             Arc::new(features),
             self.project.physics.kind,
             self.project.study.kind,
+            self.project.mesh.element_order == crate::model::ElementOrder::QuadraticP2,
             tx,
             cancel.clone(),
         ) {

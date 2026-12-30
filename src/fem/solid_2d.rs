@@ -59,19 +59,35 @@ pub(crate) fn apply_2d_out_of_plane_constraints(
     is_dirichlet: &mut [bool],
     dir_value: &mut [f64],
 ) -> Result<(), String> {
+    apply_2d_out_of_plane_constraints_nodes(
+        formulation,
+        &mesh.nodes,
+        triplets,
+        is_dirichlet,
+        dir_value,
+    )
+}
+
+pub(crate) fn apply_2d_out_of_plane_constraints_nodes(
+    formulation: SolidFormulation,
+    nodes: &[[f64; 3]],
+    triplets: &mut Vec<(u32, u32, f64)>,
+    is_dirichlet: &mut [bool],
+    dir_value: &mut [f64],
+) -> Result<(), String> {
     let (fixed_comp, label) = match formulation {
         SolidFormulation::Full3D => return Ok(()),
         SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain => (2usize, "2D 平面假定自动面外约束 (u_z = 0)"),
         SolidFormulation::Axisymmetric2D => (1usize, "2D 轴对称假定自动面外约束 (u_y = 0)"),
     };
-    for (i, pos) in mesh.nodes.iter().enumerate() {
+    for (i, pos) in nodes.iter().enumerate() {
         let dof = 3 * i + fixed_comp;
         assign_solid_dirichlet(is_dirichlet, dir_value, i as u32, fixed_comp, 0.0, label)?;
         // Always ensure a diagonal slot exists in the CSR matrix even if a boundary
         // condition (e.g. FixedSupport) already marked this DOF Dirichlet without
         // emitting a stiffness entry.
         triplets.push((dof as u32, dof as u32, 1.0));
-        if formulation == SolidFormulation::Axisymmetric2D && (pos[0] as f64).abs() <= 1e-7 {
+        if formulation == SolidFormulation::Axisymmetric2D && pos[0].abs() <= 1e-7 {
             let r_dof = 3 * i;
             assign_solid_dirichlet(
                 is_dirichlet,
@@ -90,7 +106,7 @@ pub(crate) fn apply_2d_out_of_plane_constraints(
 /// 4-point symmetric Gauss quadrature rule on a reference tetrahedron (exact for degree 2).
 const TET_GAUSS4_A: f64 = 0.5854101966249685; // (5 + 3*sqrt(5)) / 20
 const TET_GAUSS4_B: f64 = 0.1381966011250105; // (5 - sqrt(5)) / 20
-const TET_GAUSS4_N: [[f64; 4]; 4] = [
+pub(crate) const TET_GAUSS4_N: [[f64; 4]; 4] = [
     [TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_B],
     [TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B],
     [TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B],
@@ -270,14 +286,23 @@ pub(crate) struct ExtrusionReduction {
 
 impl ExtrusionReduction {
     pub(crate) fn build(formulation: SolidFormulation, mesh: &MeshData) -> Result<Option<Self>, String> {
-        if !formulation.is_2d() || mesh.nodes.is_empty() {
+        Self::build_from_nodes_and_elements(formulation, &mesh.nodes, &mesh.tets, &mesh.tet_domain)
+    }
+
+    pub(crate) fn build_from_nodes_and_elements<const K: usize>(
+        formulation: SolidFormulation,
+        nodes: &[[f64; 3]],
+        elements: &[[u32; K]],
+        elem_domain: &[u32],
+    ) -> Result<Option<Self>, String> {
+        if !formulation.is_2d() || nodes.is_empty() {
             return Ok(None);
         }
         let mut min_p = [f64::INFINITY; 3];
         let mut max_p = [f64::NEG_INFINITY; 3];
-        for p in &mesh.nodes {
+        for p in nodes {
             for k in 0..3 {
-                let v = p[k] as f64;
+                let v = p[k];
                 min_p[k] = min_p[k].min(v);
                 max_p[k] = max_p[k].max(v);
             }
@@ -288,11 +313,11 @@ impl ExtrusionReduction {
         .sqrt();
         let eps = (diag * 1e-6).max(1e-11);
 
-        let n = mesh.nodes.len();
+        let n = nodes.len();
         let mut node_doms: Vec<Vec<u32>> = vec![Vec::new(); n];
-        for (ti, &tet) in mesh.tets.iter().enumerate() {
-            let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0);
-            for &ni in &tet {
+        for (ti, elem) in elements.iter().enumerate() {
+            let dom = elem_domain.get(ti).copied().unwrap_or(0);
+            for &ni in elem {
                 let list = &mut node_doms[ni as usize];
                 if !list.contains(&dom) {
                     list.push(dom);
@@ -309,12 +334,10 @@ impl ExtrusionReduction {
             std::collections::HashMap::new();
         let mut col_of_node = vec![0usize; n];
 
-        for (i, pos) in mesh.nodes.iter().enumerate() {
+        for (i, pos) in nodes.iter().enumerate() {
             let (u, v) = match formulation {
-                SolidFormulation::Axisymmetric2D => (pos[0] as f64, pos[2] as f64),
-                SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain => {
-                    (pos[0] as f64, pos[1] as f64)
-                }
+                SolidFormulation::Axisymmetric2D => (pos[0], pos[2]),
+                SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain => (pos[0], pos[1]),
                 SolidFormulation::Full3D => unreachable!(),
             };
             let qu = (u / eps).floor() as i64;
@@ -837,7 +860,7 @@ mod tests {
         let mesh = std::sync::Arc::new(generate_mesh(&p, &params).unwrap());
         let cancel = AtomicBool::new(false);
 
-        // Eigenfrequency, frequency domain, linear buckling, and topology optimization must reject 2D P2
+        // Linear buckling, topology optimization, and J2 plasticity must still reject P2
         // across all 2D formulations with explicit P1/一阶 error messages.
         for form in [
             SolidFormulation::Axisymmetric2D,
@@ -847,13 +870,18 @@ mod tests {
             p.physics.solid.formulation = form;
             p.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
             for err in [
-                crate::fem::solid::solve_eigenfrequency_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).unwrap_err(),
-                crate::fem::freq::solve_frequency_domain_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).unwrap_err(),
                 crate::fem::buckling::solve_linear_buckling_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).unwrap_err(),
                 crate::fem::topology::solve_topology_optimization(&p, &params, &mesh, &feats, &cancel, |_, _, _, _, _| {}).unwrap_err(),
             ] {
                 assert!(err.contains("P1") || err.contains("一阶"), "Expected P1 message for {form:?}, got: {err}");
             }
+            p.materials[0].yield_stress = "2.5e8".into();
+            let p2_plast_err = solve_case(&p, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).unwrap_err();
+            assert!(
+                p2_plast_err.contains("P1") || p2_plast_err.contains("一阶"),
+                "Expected P1 message for 2D P2 plasticity ({form:?}), got: {p2_plast_err}"
+            );
+            p.materials[0].yield_stress = "0".into();
         }
         p.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
         p.mesh.element_order = crate::model::ElementOrder::LinearP1;
@@ -2020,5 +2048,816 @@ mod tests {
         bad_mesh.tet_domain.push(0);
         let err = ExtrusionReduction::build(SolidFormulation::PlaneStrain, &bad_mesh).unwrap_err();
         assert!(err.contains("未配对节点"), "Expected unmatched-node error, got: {err}");
+    }
+
+    #[test]
+    fn two_d_and_axisymmetric_j2_elastoplasticity_benchmarks() {
+        use crate::model::{DerivedValueDef, DerivedValueKind};
+        use crate::results::evaluate_derived_values;
+
+        let cancel = AtomicBool::new(false);
+        let e = 200.0e9_f64;
+        let nu = 0.3_f64;
+        let sy = 250.0e6_f64;
+        let h = 20.0e9_f64;
+        let lx = 0.10_f64;
+        let ly = 0.04_f64;
+        let sigma_x = 350.0e6_f64;
+
+        // 1. PlaneStress uniaxial tension: exact analytical isotropic hardening solution
+        let mut p_ps = make_slab_project(
+            SolidFormulation::PlaneStress,
+            "0.10",
+            "0.04",
+            "0.01",
+            ["0.05", "0.02", "0.005"],
+            vec![
+                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                SolidBc { id: 2, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
+                SolidBc { id: 3, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["3.5e8".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+            ],
+        );
+        p_ps.materials[0].yield_stress = "2.5e8".into();
+        p_ps.materials[0].hardening_modulus = "2.0e10".into();
+        let params = p_ps.param_map();
+        let feats = resolve_features(&p_ps, &params).unwrap();
+        let mesh = generate_mesh(&p_ps, &params).unwrap();
+        let (res_ps, st_ps, _) = solve_case(&p_ps, &params, &mesh, &feats, &cancel, &mut |_, _, _| {})
+            .expect("PlaneStress J2 elastoplasticity must succeed");
+        assert!(st_ps.converged, "PlaneStress J2 must converge");
+
+        let ep_exact = (sigma_x - sy) / h; // 5.0e-3
+        let ux_exact = (sigma_x / e + ep_exact) * lx;
+        let uy_exact = (-nu * sigma_x / e - 0.5 * ep_exact) * ly;
+
+        let disp_ps = res_ps.displacement.as_deref().unwrap();
+        let vm_ps = res_ps.von_mises.as_deref().unwrap();
+        let ep_ps = res_ps.plastic_strain.as_deref().unwrap();
+
+        let mut ux_end = Vec::new();
+        let mut uy_top = Vec::new();
+        for (i, pt) in mesh.nodes.iter().enumerate() {
+            assert!(disp_ps[i][2].abs() < 1e-15, "PlaneStress J2 u_z must be 0");
+            if (pt[0] - lx).abs() < 1e-6 { ux_end.push(disp_ps[i][0]); }
+            if (pt[1] - ly).abs() < 1e-6 { uy_top.push(disp_ps[i][1]); }
+        }
+        let ux_mean = ux_end.iter().sum::<f64>() / ux_end.len() as f64;
+        let uy_mean = uy_top.iter().sum::<f64>() / uy_top.len() as f64;
+        let vm_mean = vm_ps.iter().sum::<f64>() / vm_ps.len() as f64;
+        let ep_mean = ep_ps.iter().sum::<f64>() / ep_ps.len() as f64;
+
+        assert!((ux_mean - ux_exact).abs() / ux_exact < 0.015, "PlaneStress J2 ux={ux_mean:.6e}, exact={ux_exact:.6e}");
+        assert!((uy_mean - uy_exact).abs() / uy_exact.abs() < 0.015, "PlaneStress J2 uy={uy_mean:.6e}, exact={uy_exact:.6e}");
+        assert!((vm_mean - sigma_x).abs() / sigma_x < 0.015, "PlaneStress J2 vm={vm_mean:.3e}, exact={sigma_x:.3e}");
+        assert!((ep_mean - ep_exact).abs() / ep_exact < 0.02, "PlaneStress J2 eq_p={ep_mean:.6e}, exact={ep_exact:.6e}");
+
+        // Derived surface flux MUST reject yielded 2D plastic results rather than computing wrong elastic traction
+        let flux_def = vec![DerivedValueDef {
+            id: "f_react".into(),
+            name: "Reaction".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            domain: None,
+            boundary: Some(2),
+            point: ["0".into(), "0".into(), "0".into()],
+        }];
+        let ps_case = crate::fem::CaseSolution {
+            mesh: mesh.clone(),
+            features: std::sync::Arc::new(feats.clone()),
+            result: res_ps.clone(),
+            stats: st_ps.clone(),
+            convergence: Vec::new(),
+            param_value: None,
+            physics: p_ps.physics.kind,
+            case_label: "ps_j2".into(),
+        };
+        let flux_ps = evaluate_derived_values(&flux_def, &p_ps, &params, &ps_case);
+        assert!(flux_ps[0].value.is_none() && flux_ps[0].message.is_some(), "Yielded 2D J2 surface flux must return unsupported message, got: {:?}", flux_ps[0]);
+
+        // 2. PlaneStrain uniaxial tension under same sigma_x: verify quantitative yield surface & triaxiality
+        let mut p_pe = p_ps.clone();
+        p_pe.physics.solid.formulation = SolidFormulation::PlaneStrain;
+        let (res_pe, st_pe, _) = solve_case(&p_pe, &params, &mesh, &feats, &cancel, &mut |_, _, _| {})
+            .expect("PlaneStrain J2 elastoplasticity must succeed");
+        assert!(st_pe.converged, "PlaneStrain J2 must converge");
+        let ep_pe = res_pe.plastic_strain.as_deref().unwrap();
+        let vm_pe = res_pe.von_mises.as_deref().unwrap();
+        let ep_pe_mean = ep_pe.iter().sum::<f64>() / ep_pe.len() as f64;
+        let vm_pe_mean = vm_pe.iter().sum::<f64>() / vm_pe.len() as f64;
+        // Quantitative isotropic hardening consistency: σ_vm == σ_y + H * ε̄_p
+        let vm_pe_yield = sy + h * ep_pe_mean;
+        assert!(
+            (vm_pe_mean - vm_pe_yield).abs() / vm_pe_yield < 0.015,
+            "PlaneStrain J2 yield surface violated: vm={vm_pe_mean:.3e} vs sy+H*ep={vm_pe_yield:.3e}"
+        );
+        // Under plane strain (ε_zz=0, σ_yy=0, σ_xx=350 MPa), σ_zz lies between ν*σ_xx (elastic) and 0.5*σ_xx (fully plastic),
+        // so q_pe = sqrt(σ_xx^2 - σ_xx σ_zz + σ_zz^2) lies in [0.866*σ_xx, 0.889*σ_xx] -> eq_p in [2.65e-3, 3.06e-3].
+        assert!(
+            ep_pe_mean > 2.4e-3 && ep_pe_mean < 3.3e-3,
+            "PlaneStrain J2 eq_p={ep_pe_mean:.4e} outside analytical triaxiality bounds [2.4e-3, 3.3e-3]"
+        );
+        let max_uz_pe = res_pe.displacement.as_deref().unwrap().iter().map(|u| u[2].abs()).fold(0.0_f64, f64::max);
+        assert!(max_uz_pe < 1e-15, "PlaneStrain J2 u_z must be 0");
+
+        // 3. Axisymmetric2D thick-walled cylinder: exact Lamé yield pressure p_y bracket + post-yield softening
+        // For r_i=0.02, r_o=0.04, ν=0.3, u_z=0: at r_i, σ_rr=-p_i, σ_θθ=(5/3)p_i, σ_zz=0.2*p_i,
+        // so q(r_i) = 2.313247 * p_i => initial yield pressure p_y = σ_y / 2.313247 ≈ 108.07 MPa.
+        let mut p_axi = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.02",
+            "0.004",
+            "0.04",
+            ["0.03", "0.002", "0.02"],
+            vec![
+                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+                SolidBc { id: 3, boundary: 1, kind: SolidBcKind::BoundaryLoad, values: ["8.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+            ],
+        );
+        p_axi.materials[0].yield_stress = "2.5e8".into();
+        p_axi.materials[0].hardening_modulus = "2.0e10".into();
+        let pr_axi = p_axi.param_map();
+        let f_axi = resolve_features(&p_axi, &pr_axi).unwrap();
+        let m_axi = generate_mesh(&p_axi, &pr_axi).unwrap();
+
+        // 3a. Below yield pressure (p_i = 80 MPa < p_y ≈ 108 MPa): strictly elastic (eq_p == 0)
+        //     and derived surface flux must still succeed (not blocked when plastic_strain is all zero).
+        let (res_below, st_below, _) = solve_case(&p_axi, &pr_axi, &m_axi, &f_axi, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(st_below.converged);
+        let max_ep_below = res_below.plastic_strain.as_deref().unwrap().iter().copied().fold(0.0_f64, f64::max);
+        assert!(max_ep_below < 1e-12, "Below Lamé yield pressure p_y, eq_p must be 0, got {max_ep_below:.3e}");
+        let below_case = crate::fem::CaseSolution {
+            mesh: m_axi.clone(),
+            features: std::sync::Arc::new(f_axi.clone()),
+            result: res_below,
+            stats: st_below,
+            convergence: Vec::new(),
+            param_value: None,
+            physics: p_axi.physics.kind,
+            case_label: "axi_below_py".into(),
+        };
+        let axi_flux_def = vec![DerivedValueDef {
+            id: "f_axi".into(),
+            name: "InnerForce".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            domain: None,
+            boundary: Some(1),
+            point: ["0".into(), "0".into(), "0".into()],
+        }];
+        let flux_below = evaluate_derived_values(&axi_flux_def, &p_axi, &pr_axi, &below_case);
+        assert!(flux_below[0].message.is_none() && flux_below[0].value.is_some(), "Elastic-only J2 solve must allow surface flux: {:?}", flux_below[0]);
+
+        // 3b. Above yield pressure (p_i = 220 MPa > p_y): inner wall yields & softens vs elastic reference
+        p_axi.physics.solid.boundaries[2].values = ["2.2e8".into(), "0".into(), "0".into()];
+        let mut p_axi_el = p_axi.clone();
+        p_axi_el.materials[0].yield_stress = "0".into();
+        let (res_axi_el, st_axi_el, _) = solve_case(&p_axi_el, &pr_axi, &m_axi, &f_axi, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(st_axi_el.converged);
+        let (res_axi_pl, st_axi_pl, _) = solve_case(&p_axi, &pr_axi, &m_axi, &f_axi, &cancel, &mut |_, _, _| {})
+            .expect("Axisymmetric2D J2 elastoplasticity must succeed");
+        assert!(st_axi_pl.converged, "Axisymmetric2D J2 must converge");
+        let disp_el = res_axi_el.displacement.as_deref().unwrap();
+        let disp_pl = res_axi_pl.displacement.as_deref().unwrap();
+        let ep_axi = res_axi_pl.plastic_strain.as_deref().unwrap();
+
+        let (mut ur_el_in, mut ur_pl_in, mut ep_in, mut ep_out) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (i, pt) in m_axi.nodes.iter().enumerate() {
+            assert!(disp_pl[i][1].abs() < 1e-15, "Axisymmetric2D J2 u_y must be 0");
+            if (pt[0] - 0.02).abs() < 1e-6 {
+                ur_el_in.push(disp_el[i][0]);
+                ur_pl_in.push(disp_pl[i][0]);
+                ep_in.push(ep_axi[i]);
+            }
+            if (pt[0] - 0.04).abs() < 1e-6 {
+                ep_out.push(ep_axi[i]);
+            }
+        }
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        assert!(mean(&ep_in) > 1e-4, "Inner wall must yield significantly, got eq_p={}", mean(&ep_in));
+        assert!(mean(&ep_in) > mean(&ep_out), "Plastic strain must peak at inner wall: in={}, out={}", mean(&ep_in), mean(&ep_out));
+        assert!(mean(&ur_pl_in) > mean(&ur_el_in) * 1.05, "Plastic softening must increase inner radial expansion: pl={}, el={}", mean(&ur_pl_in), mean(&ur_el_in));
+    }
+
+    #[test]
+    fn two_d_and_axisymmetric_p2_steady_thermal_eigen_and_freq_benchmarks() {
+        use crate::model::{DerivedValueDef, DerivedValueKind, HeatBc, HeatBcKind};
+        use crate::results::evaluate_derived_values;
+
+        let cancel = AtomicBool::new(false);
+        let e = 200.0e9_f64;
+        let nu = 0.3_f64;
+        let rho = 7850.0_f64;
+
+        // 1. PlaneStress & PlaneStrain P2 cantilever bending, analytical eigenfrequencies, and frequency domain
+        let mut p_beam = make_slab_project(
+            SolidFormulation::PlaneStress,
+            "0.20",
+            "0.02",
+            "0.005",
+            ["0.10", "0.01", "0.0025"],
+            vec![
+                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+                SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "-1.0e6".into(), "0".into()], mask: [false, true, false], selection: None },
+            ],
+        );
+        p_beam.materials[0].rho = "7850".into();
+        p_beam.study.eigen_modes = 2;
+        p_beam.study.freq_start_hz = "0.1".into();
+        p_beam.study.freq_end_hz = "0.1".into();
+        p_beam.study.freq_steps = 1;
+        let pr_b = p_beam.param_map();
+        let f_b = resolve_features(&p_beam, &pr_b).unwrap();
+        let m_b = generate_mesh(&p_beam, &pr_b).unwrap();
+        let (res_p1, st_p1, _) = solve_case(&p_beam, &pr_b, &m_b, &f_b, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(st_p1.converged, "PlaneStress P1 reference must converge");
+        p_beam.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        let (res_p2, st_p2, _) = solve_case(&p_beam, &pr_b, &m_b, &f_b, &cancel, &mut |_, _, _| {})
+            .expect("PlaneStress P2 cantilever must succeed");
+        assert!(st_p2.converged);
+        let delta_eb = 4.0 * 1.0e6 * 0.20_f64.powi(3) / (e * 0.02_f64.powi(2));
+        let tip_uy = |res: &crate::fem::FieldResult| -> f64 {
+            let d = res.displacement.as_deref().unwrap();
+            let vals: Vec<f64> = m_b.nodes.iter().enumerate()
+                .filter(|(_, pt)| (pt[0] - 0.20).abs() < 1e-6)
+                .map(|(i, _)| -d[i][1])
+                .collect();
+            vals.iter().sum::<f64>() / vals.len() as f64
+        };
+        let err_p1 = (tip_uy(&res_p1) - delta_eb).abs() / delta_eb;
+        let err_p2 = (tip_uy(&res_p2) - delta_eb).abs() / delta_eb;
+        assert!(err_p2 < 0.05, "PlaneStress P2 tip deflection error too large: err_p2={err_p2:.3}");
+        assert!(err_p2 < err_p1, "PlaneStress P2 must beat P1 shear locking: err_p2={err_p2:.3} vs err_p1={err_p1:.3}");
+        let max_uz_beam = res_p2.displacement.as_deref().unwrap().iter().map(|u| u[2].abs()).fold(0.0_f64, f64::max);
+        assert!(max_uz_beam < 1e-15, "PlaneStress P2 u_z must be 0");
+
+        // Derived surface flux must reject 2D P2 rather than using P1 corner interpolation
+        let p2_case = crate::fem::CaseSolution {
+            mesh: m_b.clone(),
+            features: std::sync::Arc::new(f_b.clone()),
+            result: res_p2.clone(),
+            stats: st_p2.clone(),
+            convergence: Vec::new(),
+            param_value: None,
+            physics: p_beam.physics.kind,
+            case_label: "ps_p2".into(),
+        };
+        let flux_p2_def = vec![DerivedValueDef {
+            id: "f_p2".into(),
+            name: "TipForce".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            domain: None,
+            boundary: Some(2),
+            point: ["0".into(), "0".into(), "0".into()],
+        }];
+        let flux_p2 = evaluate_derived_values(&flux_p2_def, &p_beam, &pr_b, &p2_case);
+        assert!(flux_p2[0].value.is_none() && flux_p2[0].message.is_some(), "2D P2 surface flux must return unsupported message");
+
+        // Analytical 1st cantilever bending frequency: f1 = (1.875104^2 / (2*pi*L^2)) * sqrt(E*H^2 / (12*rho))
+        let f1_ps_exact = (1.875104_f64.powi(2) / (2.0 * std::f64::consts::PI * 0.20_f64.powi(2)))
+            * (e * 0.02_f64.powi(2) / (12.0 * rho)).sqrt();
+        let f1_pe_exact = f1_ps_exact / (1.0 - nu * nu).sqrt();
+        let eig_ps = crate::fem::solid::solve_eigenfrequency_cases(&p_beam, &pr_b, &m_b, &f_b, &cancel, |_, _, _| {}).unwrap();
+        assert!(eig_ps[0].stats.converged);
+        let f1_ps = eig_ps[0].param_value.unwrap();
+        assert!((f1_ps - f1_ps_exact).abs() / f1_ps_exact < 0.04, "PlaneStress P2 f1={f1_ps:.2} vs exact={f1_ps_exact:.2}");
+
+        let fr_ps = crate::fem::freq::solve_frequency_domain_cases(&p_beam, &pr_b, &m_b, &f_b, &cancel, |_, _, _| {}).unwrap();
+        assert!(fr_ps[0].stats.converged);
+        let ps_smax = res_p2.values.iter().copied().fold(0.0_f64, f64::max);
+        let ps_fmax = fr_ps[0].result.values.iter().copied().fold(0.0_f64, f64::max);
+        assert!((ps_fmax - ps_smax).abs() / ps_smax < 0.01, "PlaneStress P2 freq static limit mismatch: {ps_fmax} vs {ps_smax}");
+
+        // PlaneStrain P2 cantilever eigenfrequency & frequency domain
+        let mut p_beam_pe = p_beam.clone();
+        p_beam_pe.physics.solid.formulation = SolidFormulation::PlaneStrain;
+        let (res_bpe, st_bpe, _) = solve_case(&p_beam_pe, &pr_b, &m_b, &f_b, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(st_bpe.converged);
+        let eig_pe = crate::fem::solid::solve_eigenfrequency_cases(&p_beam_pe, &pr_b, &m_b, &f_b, &cancel, |_, _, _| {}).unwrap();
+        assert!(eig_pe[0].stats.converged);
+        let f1_pe = eig_pe[0].param_value.unwrap();
+        assert!((f1_pe - f1_pe_exact).abs() / f1_pe_exact < 0.04, "PlaneStrain P2 f1={f1_pe:.2} vs exact={f1_pe_exact:.2}");
+        assert!(f1_pe > f1_ps * 1.03, "PlaneStrain P2 bending stiffness must raise f1: pe={f1_pe:.2} vs ps={f1_ps:.2}");
+        let fr_pe = crate::fem::freq::solve_frequency_domain_cases(&p_beam_pe, &pr_b, &m_b, &f_b, &cancel, |_, _, _| {}).unwrap();
+        assert!(fr_pe[0].stats.converged);
+        let pe_smax = res_bpe.values.iter().copied().fold(0.0_f64, f64::max);
+        let pe_fmax = fr_pe[0].result.values.iter().copied().fold(0.0_f64, f64::max);
+        assert!((pe_fmax - pe_smax).abs() / pe_smax < 0.01, "PlaneStrain P2 freq static limit mismatch: {pe_fmax} vs {pe_smax}");
+
+        // 2. PlaneStrain P2 uniaxial tension + P2 Thermal Stress (PlaneStress, PlaneStrain, Axisymmetric2D)
+        let mut p_pe = make_slab_project(
+            SolidFormulation::PlaneStrain,
+            "0.10",
+            "0.04",
+            "0.01",
+            ["0.05", "0.02", "0.005"],
+            vec![
+                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                SolidBc { id: 2, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
+                SolidBc { id: 3, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+            ],
+        );
+        p_pe.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        let pr_pe = p_pe.param_map();
+        let f_pe = resolve_features(&p_pe, &pr_pe).unwrap();
+        let m_pe = generate_mesh(&p_pe, &pr_pe).unwrap();
+        let (res_pe, st_pe, _) = solve_case(&p_pe, &pr_pe, &m_pe, &f_pe, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(st_pe.converged);
+        let ux_pe_exact = (1.0 - nu * nu) * 1.0e7 * 0.10 / e;
+        let vm_pe_exact = 1.0e7 * (1.0 - nu + nu * nu).sqrt();
+        let d_pe = res_pe.displacement.as_deref().unwrap();
+        let max_uz_pe = d_pe.iter().map(|u| u[2].abs()).fold(0.0_f64, f64::max);
+        assert!(max_uz_pe < 1e-15, "PlaneStrain P2 u_z must be 0, got {max_uz_pe}");
+        let ux_pe: Vec<f64> = m_pe.nodes.iter().enumerate()
+            .filter(|(_, pt)| (pt[0] - 0.10).abs() < 1e-6)
+            .map(|(i, _)| d_pe[i][0])
+            .collect();
+        let ux_pe_mean = ux_pe.iter().sum::<f64>() / ux_pe.len() as f64;
+        let vm_pe = res_pe.von_mises.as_deref().unwrap();
+        let vm_pe_mean = vm_pe.iter().sum::<f64>() / vm_pe.len() as f64;
+        assert!((ux_pe_mean - ux_pe_exact).abs() / ux_pe_exact < 1e-3, "PlaneStrain P2 ux mismatch: {ux_pe_mean} vs {ux_pe_exact}");
+        assert!((vm_pe_mean - vm_pe_exact).abs() / vm_pe_exact < 1e-3, "PlaneStrain P2 vm mismatch: {vm_pe_mean} vs {vm_pe_exact}");
+
+        // 2b. P2 Thermal Stress: PlaneStress (free expansion: u_x = αΔT*L, σ_vm = 0) & PlaneStrain (u_x = (1+ν)αΔT*L, σ_vm = EαΔT)
+        let alpha_cte = 1.2e-5_f64;
+        let dt = 100.0_f64;
+        for form in [SolidFormulation::PlaneStress, SolidFormulation::PlaneStrain] {
+            let mut p_th = p_pe.clone();
+            p_th.physics.kind = PhysicsKind::ThermalStress;
+            p_th.physics.solid.formulation = form;
+            p_th.physics.solid.boundaries.pop(); // free expansion
+            p_th.physics.solid.ref_temperature = "293.15".into();
+            p_th.physics.heat.domain_sources.clear();
+            p_th.physics.heat.boundaries = vec![HeatBc {
+                id: 1,
+                boundary: 1,
+                kind: HeatBcKind::Temperature,
+                value: "393.15".into(),
+                h: "0".into(),
+                t_inf: "293.15".into(),
+                selection: None,
+            }];
+            p_th.materials[0].thermal_expansion = "1.2e-5".into();
+            let (res_th, st_th, _) = solve_case(&p_th, &pr_pe, &m_pe, &f_pe, &cancel, &mut |_, _, _| {}).unwrap();
+            assert!(st_th.converged, "{form:?} P2 thermal stress must converge");
+            let d_th = res_th.displacement.as_deref().unwrap();
+            let ux_th: Vec<f64> = m_pe.nodes.iter().enumerate()
+                .filter(|(_, pt)| (pt[0] - 0.10).abs() < 1e-6)
+                .map(|(i, _)| d_th[i][0])
+                .collect();
+            let ux_th_mean = ux_th.iter().sum::<f64>() / ux_th.len() as f64;
+            let vm_th_mean = res_th.von_mises.as_deref().unwrap().iter().sum::<f64>() / m_pe.nodes.len() as f64;
+            if form == SolidFormulation::PlaneStress {
+                let ux_exp = alpha_cte * dt * 0.10;
+                assert!((ux_th_mean - ux_exp).abs() / ux_exp < 1e-3, "PlaneStress P2 thermal ux={ux_th_mean} vs {ux_exp}");
+                assert!(vm_th_mean < 1e-3 * e * alpha_cte * dt, "PlaneStress P2 free thermal stress must vanish, got {vm_th_mean}");
+            } else {
+                let ux_exp = (1.0 + nu) * alpha_cte * dt * 0.10;
+                let vm_exp = e * alpha_cte * dt;
+                assert!((ux_th_mean - ux_exp).abs() / ux_exp < 1e-3, "PlaneStrain P2 thermal ux={ux_th_mean} vs {ux_exp}");
+                assert!((vm_th_mean - vm_exp).abs() / vm_exp < 1e-3, "PlaneStrain P2 thermal vm={vm_th_mean} vs {vm_exp}");
+            }
+        }
+
+        // 3. Axisymmetric2D P2 Lamé thick-walled cylinder + thermal expansion + frequency domain + thickness invariance
+        let mut p_axi = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.02",
+            "0.004",
+            "0.04",
+            ["0.03", "0.002", "0.02"],
+            vec![
+                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+                SolidBc { id: 3, boundary: 1, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+            ],
+        );
+        p_axi.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        p_axi.materials[0].rho = "7850".into();
+        p_axi.study.eigen_modes = 3;
+        p_axi.study.freq_start_hz = "0.1".into();
+        p_axi.study.freq_end_hz = "0.1".into();
+        p_axi.study.freq_steps = 1;
+        let pr_a = p_axi.param_map();
+        let f_a = resolve_features(&p_axi, &pr_a).unwrap();
+        let m_a = generate_mesh(&p_axi, &pr_a).unwrap();
+        let (res_a, st_a, _) = solve_case(&p_axi, &pr_a, &m_a, &f_a, &cancel, &mut |_, _, _| {})
+            .expect("Axisymmetric2D P2 Lamé must succeed");
+        assert!(st_a.converged);
+        let (ri, ro, pi) = (0.02_f64, 0.04_f64, 1.0e7_f64);
+        let lame_ur = |r: f64| (1.0 + nu) * pi * ri * ri / (e * (ro * ro - ri * ri)) * ((1.0 - 2.0 * nu) * r + ro * ro / r);
+        let d_a = res_a.displacement.as_deref().unwrap();
+        let (mut ur_in, mut ur_out) = (Vec::new(), Vec::new());
+        for (i, pt) in m_a.nodes.iter().enumerate() {
+            assert!(d_a[i][1].abs() < 1e-15, "Axisymmetric2D P2 u_y must be 0");
+            if (pt[0] - ri).abs() < 1e-6 { ur_in.push(d_a[i][0]); }
+            if (pt[0] - ro).abs() < 1e-6 { ur_out.push(d_a[i][0]); }
+        }
+        let ur_in_mean = ur_in.iter().sum::<f64>() / ur_in.len() as f64;
+        let ur_out_mean = ur_out.iter().sum::<f64>() / ur_out.len() as f64;
+        assert!((ur_in_mean - lame_ur(ri)).abs() / lame_ur(ri) < 0.005, "Axi P2 Lamé inner u_r mismatch: {ur_in_mean} vs {}", lame_ur(ri));
+        assert!((ur_out_mean - lame_ur(ro)).abs() / lame_ur(ro) < 0.005, "Axi P2 Lamé outer u_r mismatch: {ur_out_mean} vs {}", lame_ur(ro));
+
+        // 3b. Axisymmetric2D P2 free thermal expansion: u_r = αΔT*r, u_z = αΔT*z, σ_vm = 0
+        let mut p_axi_th = p_axi.clone();
+        p_axi_th.physics.kind = PhysicsKind::ThermalStress;
+        p_axi_th.physics.heat.axisymmetric = true;
+        p_axi_th.physics.solid.boundaries = vec![
+            SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+        ];
+        p_axi_th.physics.solid.ref_temperature = "293.15".into();
+        p_axi_th.physics.heat.domain_sources.clear();
+        p_axi_th.physics.heat.boundaries = vec![HeatBc {
+            id: 1,
+            boundary: 1,
+            kind: HeatBcKind::Temperature,
+            value: "393.15".into(),
+            h: "0".into(),
+            t_inf: "293.15".into(),
+            selection: None,
+        }];
+        p_axi_th.materials[0].thermal_expansion = "1.2e-5".into();
+        let (res_ath, st_ath, _) = solve_case(&p_axi_th, &pr_a, &m_a, &f_a, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(st_ath.converged, "Axisymmetric2D P2 thermal stress must converge");
+        let d_ath = res_ath.displacement.as_deref().unwrap();
+        let ur_th_out: Vec<f64> = m_a.nodes.iter().enumerate()
+            .filter(|(_, pt)| (pt[0] - ro).abs() < 1e-6)
+            .map(|(i, _)| d_ath[i][0])
+            .collect();
+        let ur_th_mean = ur_th_out.iter().sum::<f64>() / ur_th_out.len() as f64;
+        let ur_th_exp = alpha_cte * dt * ro;
+        assert!((ur_th_mean - ur_th_exp).abs() / ur_th_exp < 1e-3, "Axi P2 thermal u_r={ur_th_mean} vs {ur_th_exp}");
+        let vm_ath_max = res_ath.von_mises.as_deref().unwrap().iter().copied().fold(0.0_f64, f64::max);
+        assert!(vm_ath_max < 1e-3 * e * alpha_cte * dt, "Axi P2 free thermal stress must vanish, got {vm_ath_max}");
+
+        // 3c. Axisymmetric2D P2 Frequency Domain static limit
+        let freq_a = crate::fem::freq::solve_frequency_domain_cases(&p_axi, &pr_a, &m_a, &f_a, &cancel, |_, _, _| {})
+            .expect("Axisymmetric2D P2 frequency domain must succeed");
+        assert!(freq_a[0].stats.converged);
+        let s_max = res_a.values.iter().copied().fold(0.0_f64, f64::max);
+        let f_max = freq_a[0].result.values.iter().copied().fold(0.0_f64, f64::max);
+        assert!((f_max - s_max).abs() / s_max < 0.01, "Axi P2 freq static limit mismatch: {f_max} vs {s_max}");
+
+        // 3d. Near-axis (r = 0) solid Axisymmetric2D P2 cylinder:
+        //     - Uniform radial traction p = 10 MPa at r = R with u_z = 0 => exact u_r(r) = (1+ν)(1-2ν) p r / E,
+        //       σ_vm(r) = (1 - 2ν) p everywhere including on the r = 0 axis (tests 15-pt quadrature & L'Hôpital limit).
+        //     - Longitudinal 1st eigenfrequency (fixed z=0, free z=L, ν=0.01) vs analytical f1 = 1/(4L)*sqrt(E/ρ)
+        //       (breaks K, M scaling blind spot!) + 10x Y-thickness invariance.
+        let mut p_solid = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.02",
+            "0.004",
+            "0.12",
+            ["0.01", "0.002", "0.06"],
+            vec![
+                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+                SolidBc { id: 3, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+            ],
+        );
+        p_solid.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        p_solid.materials[0].rho = "7850".into();
+        p_solid.study.eigen_modes = 2;
+        let pr_s = p_solid.param_map();
+        let f_s = resolve_features(&p_solid, &pr_s).unwrap();
+        let m_s = generate_mesh(&p_solid, &pr_s).unwrap();
+        let (res_sol, st_sol, _) = solve_case(&p_solid, &pr_s, &m_s, &f_s, &cancel, &mut |_, _, _| {})
+            .expect("Near-axis r=0 solid Axisymmetric2D P2 must succeed");
+        assert!(st_sol.converged);
+        let ur_solid_exact = (1.0 + nu) * (1.0 - 2.0 * nu) * 1.0e7 * 0.02 / e;
+        let vm_solid_exact = (1.0 - 2.0 * nu) * 1.0e7;
+        let d_sol = res_sol.displacement.as_deref().unwrap();
+        let vm_sol = res_sol.von_mises.as_deref().unwrap();
+        let (mut ur_r_vals, mut vm_axis_vals) = (Vec::new(), Vec::new());
+        for (i, pt) in m_s.nodes.iter().enumerate() {
+            if (pt[0] - 0.02).abs() < 1e-6 { ur_r_vals.push(d_sol[i][0]); }
+            if pt[0].abs() <= 1e-7 {
+                assert!(d_sol[i][0].abs() < 1e-15, "r=0 axis must enforce u_r=0");
+                vm_axis_vals.push(vm_sol[i]);
+            }
+        }
+        let ur_r_mean = ur_r_vals.iter().sum::<f64>() / ur_r_vals.len() as f64;
+        let vm_axis_mean = vm_axis_vals.iter().sum::<f64>() / vm_axis_vals.len() as f64;
+        assert!((ur_r_mean - ur_solid_exact).abs() / ur_solid_exact < 0.005, "r=0 solid Axi P2 u_r={ur_r_mean} vs {ur_solid_exact}");
+        assert!((vm_axis_mean - vm_solid_exact).abs() / vm_solid_exact < 0.01, "r=0 axis L'Hopital vm={vm_axis_mean} vs {vm_solid_exact}");
+
+        // Analytical 1st longitudinal mode of slender solid cylinder (ν = 0.01): f1 = 1 / (4 L) * sqrt(E / ρ)
+        let mut p_rod = p_solid.clone();
+        p_rod.materials[0].poisson_ratio = "0.01".into();
+        p_rod.physics.solid.boundaries = vec![
+            SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+        ];
+        let f1_rod_exact = (1.0 / (4.0 * 0.12)) * (e / rho).sqrt();
+        let eig_rod1 = crate::fem::solid::solve_eigenfrequency_cases(&p_rod, &pr_s, &m_s, &f_s, &cancel, |_, _, _| {}).unwrap();
+        assert!(eig_rod1[0].stats.converged);
+        let f1_rod = eig_rod1[0].param_value.unwrap();
+        assert!((f1_rod - f1_rod_exact).abs() / f1_rod_exact < 0.02, "Axi P2 rod analytical f1={f1_rod:.2} vs exact={f1_rod_exact:.2}");
+
+        // Thickness invariance (scale virtual Y by 10x)
+        let mut m_s_thick_data = (*m_s).clone();
+        for node in &mut m_s_thick_data.nodes {
+            node[1] *= 10.0;
+        }
+        let m_s_thick = std::sync::Arc::new(m_s_thick_data);
+        let eig_rod2 = crate::fem::solid::solve_eigenfrequency_cases(&p_rod, &pr_s, &m_s_thick, &f_s, &cancel, |_, _, _| {}).unwrap();
+        assert!(eig_rod2[0].stats.converged);
+        let f1_rod_thick = eig_rod2[0].param_value.unwrap();
+        assert!((f1_rod_thick - f1_rod).abs() / f1_rod < 0.01, "Axi P2 rod mode leaked Y thickness: thin={f1_rod}, thick={f1_rod_thick}");
+    }
+
+    #[test]
+    fn p2_positive_quadrature_normal_contact_sliding_and_is_p2_snapshot_guard() {
+        use crate::model::{DerivedValueDef, DerivedValueKind, GeometryFinalization, GeometryKind};
+        use crate::results::evaluate_derived_values;
+
+        let cancel = AtomicBool::new(false);
+
+        // 1. Localized positive Gaussian traction peaked at face center (in X-Y plane) must produce
+        //    positive displacement (regression for negative-weight TRI_Q4 reversing localized positive loads).
+        let mut p_loc = make_slab_project(
+            SolidFormulation::PlaneStress,
+            "0.04",
+            "0.04",
+            "0.01",
+            ["0.02", "0.02", "0.005"],
+            vec![
+                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+                SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["1e7 * exp(-((y - 0.02) / 0.002)^2)".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+            ],
+        );
+        p_loc.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        let pr_loc = p_loc.param_map();
+        let f_loc = resolve_features(&p_loc, &pr_loc).unwrap();
+        let m_loc = generate_mesh(&p_loc, &pr_loc).unwrap();
+        let (res_loc, st_loc, _) = solve_case(&p_loc, &pr_loc, &m_loc, &f_loc, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(st_loc.converged);
+        assert!(res_loc.is_p2, "P2 solve must tag FieldResult.is_p2 = true");
+        let d_loc = res_loc.displacement.as_deref().unwrap();
+        let mean_ux_right: f64 = m_loc.nodes.iter().enumerate()
+            .filter(|(_, pt)| (pt[0] - 0.04).abs() < 1e-6)
+            .map(|(i, _)| d_loc[i][0])
+            .sum::<f64>();
+        assert!(mean_ux_right > 0.0, "Localized positive traction must yield positive displacement, got {mean_ux_right:.3e}");
+
+        // 2. is_p2 snapshot guard: switching project.mesh.element_order to LinearP1 after solving
+        //    must STILL block eval_derived_surface_flux on the P2 result.
+        let mut p_toggled = p_loc.clone();
+        p_toggled.mesh.element_order = crate::model::ElementOrder::LinearP1;
+        let loc_case = crate::fem::CaseSolution {
+            mesh: m_loc.clone(),
+            features: std::sync::Arc::new(f_loc.clone()),
+            result: res_loc,
+            stats: st_loc,
+            convergence: Vec::new(),
+            param_value: None,
+            physics: p_loc.physics.kind,
+            case_label: "p2_snapshot".into(),
+        };
+        let flux_def = vec![DerivedValueDef {
+            id: "f_snap".into(),
+            name: "Flux".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            domain: None,
+            boundary: Some(2),
+            point: ["0".into(), "0".into(), "0".into()],
+        }];
+        let eval_snap = evaluate_derived_values(&flux_def, &p_toggled, &pr_loc, &loc_case);
+        assert!(
+            eval_snap[0].value.is_none() && eval_snap[0].message.is_some(),
+            "P2 result must remain guarded even if UI element_order is toggled to P1: {:?}",
+            eval_snap[0]
+        );
+
+        // 3. P2 identity pair with normal-only contact_stiffness preserves tangential (Y) sliding freedom
+        //    in PlaneStress (in-plane axes X-Y, out-of-plane Z).
+        //    Two touching blocks x in [-0.025, 0.025] and [0.025, 0.075] in FormAssembly with X-normal contact kn:
+        //    Left block fixed on x=-0.025; right block prescribed uy = 1e-4 on x=0.075 (ux free).
+        //    With normal-only contact (n = +/-X), right block slides freely in Y (right interface uy ~ 1e-4)
+        //    while left block interface uy stays near 0 (no tangential locking from P2 edge midpoints).
+        let mut p_asm = Project::demo();
+        p_asm.mesh.preset = MeshPreset::Coarser;
+        p_asm.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        p_asm.physics.kind = PhysicsKind::SolidMechanics;
+        p_asm.physics.solid.formulation = SolidFormulation::PlaneStress;
+        p_asm.geometry_finalization = GeometryFinalization::FormAssembly;
+        p_asm.geometry.truncate(1);
+        p_asm.geometry[0].kind = GeometryKind::Box {
+            width: "0.05".into(),
+            depth: "0.04".into(),
+            height: "0.01".into(),
+        };
+        p_asm.geometry[0].position = ["0".into(), "0".into(), "0".into()];
+        let mut b2 = p_asm.geometry[0].clone();
+        b2.name = "Right".into();
+        b2.position = ["0.05".into(), "0".into(), "0".into()];
+        p_asm.geometry.push(b2);
+        let pr_asm = p_asm.param_map();
+        let f_asm = resolve_features(&p_asm, &pr_asm).unwrap();
+        let m_asm = generate_mesh(&p_asm, &pr_asm).unwrap();
+        assert!(!m_asm.identity_pairs.is_empty(), "FormAssembly must detect interface identity pair");
+        p_asm.sync_identity_pairs(m_asm.identity_pairs.clone());
+        p_asm.identity_pairs_initialized = true;
+        for pair in &mut p_asm.identity_pairs {
+            pair.enabled = true;
+            pair.contact_stiffness = "1e13".into();
+        }
+        let find_bnd = |dom: u32, x_target: f64| -> u32 {
+            m_asm.boundary_faces.iter()
+                .find(|bf| {
+                    bf.domain == dom
+                        && bf.tri.iter().all(|&ni| (m_asm.nodes[ni as usize][0] - x_target).abs() < 1e-6)
+                })
+                .map(|bf| bf.boundary_id)
+                .unwrap()
+        };
+        let b_left_x0 = find_bnd(0, -0.025);
+        let b_right_x1 = find_bnd(1, 0.075);
+        p_asm.physics.solid.boundaries = vec![
+            SolidBc { id: 1, boundary: b_left_x0, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+            SolidBc { id: 2, boundary: b_right_x1, kind: SolidBcKind::PrescribedDisplacement, values: ["0".into(), "1e-4".into(), "0".into()], mask: [false, true, false], selection: None },
+        ];
+        let (res_asm, st_asm, _) = solve_case(&p_asm, &pr_asm, &m_asm, &f_asm, &cancel, &mut |_, _, _| {})
+            .expect("P2 normal-only contact sliding must succeed");
+        assert!(st_asm.converged);
+        let d_asm = res_asm.displacement.as_deref().unwrap();
+        // Check left-block interface nodes (dom 0, x = 0.025): must remain near uy = 0 (no tangential locking!)
+        let mut left_iface_uy = Vec::new();
+        let mut right_iface_uy = Vec::new();
+        for bf in &m_asm.boundary_faces {
+            if bf.tri.iter().all(|&ni| (m_asm.nodes[ni as usize][0] - 0.025).abs() < 1e-6) {
+                for &ni in &bf.tri {
+                    let uy = d_asm[ni as usize][1];
+                    if bf.domain == 0 { left_iface_uy.push(uy.abs()); } else { right_iface_uy.push(uy); }
+                }
+            }
+        }
+        assert!(!left_iface_uy.is_empty() && !right_iface_uy.is_empty());
+        let max_left_uy = left_iface_uy.iter().copied().fold(0.0_f64, f64::max);
+        let mean_right_uy = right_iface_uy.iter().sum::<f64>() / right_iface_uy.len() as f64;
+        assert!(
+            max_left_uy < 1e-7 && (mean_right_uy - 1e-4).abs() < 1e-6,
+            "Normal-only P2 contact must allow tangential Y sliding: left_uy_max={max_left_uy:.3e}, right_uy_mean={mean_right_uy:.3e}"
+        );
+
+        // 3b. Quantitative normal contact stiffness check (PlaneStress):
+        //     Uniform normal compression tx = -1e6 Pa on x = 0.075 with kn = 1e11 N/m^3 must produce
+        //     exact interface normal jump delta_x = tx / kn = -1.0e-5 m (not -0.5e-5 m from double-counting).
+        for pair in &mut p_asm.identity_pairs {
+            pair.contact_stiffness = "1e11".into();
+        }
+        p_asm.physics.solid.boundaries = vec![
+            SolidBc { id: 1, boundary: b_left_x0, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+            SolidBc { id: 2, boundary: b_right_x1, kind: SolidBcKind::PrescribedDisplacement, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
+            SolidBc { id: 3, boundary: b_right_x1, kind: SolidBcKind::BoundaryLoad, values: ["-1e6".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+        ];
+        let (res_norm, st_norm, _) = solve_case(&p_asm, &pr_asm, &m_asm, &f_asm, &cancel, &mut |_, _, _| {})
+            .expect("P2 PlaneStress normal contact compression must succeed");
+        assert!(st_norm.converged);
+        let d_norm = res_norm.displacement.as_deref().unwrap();
+        let (mut l_ux, mut r_ux) = (Vec::new(), Vec::new());
+        for bf in &m_asm.boundary_faces {
+            if bf.tri.iter().all(|&ni| (m_asm.nodes[ni as usize][0] - 0.025).abs() < 1e-6) {
+                for &ni in &bf.tri {
+                    let ux = d_norm[ni as usize][0];
+                    if bf.domain == 0 { l_ux.push(ux); } else { r_ux.push(ux); }
+                }
+            }
+        }
+        let jump_x = (r_ux.iter().sum::<f64>() / r_ux.len() as f64)
+            - (l_ux.iter().sum::<f64>() / l_ux.len() as f64);
+        let exact_jump = -1e6 / 1e11; // -1.0e-5 m
+        assert!(
+            ((jump_x - exact_jump) / exact_jump).abs() < 0.01,
+            "PlaneStress P2 normal contact jump must match tx/kn={exact_jump:.3e} m, got {jump_x:.3e} m"
+        );
+
+        // 4. Quantitative normal contact stiffness check (Axisymmetric2D):
+        //    Two stacked annular cylinders r in [0.01, 0.05], z in [0, 0.05] and [0.05, 0.10]
+        //    with kn = 1e11 N/m^3 and uniform axial compression tz = -1e6 Pa at z = 0.10.
+        //    By 2*pi*r weighted equilibrium, axial jump across z = 0.05 must equal tz / kn = -1.0e-5 m.
+        let mut p_axi = Project::demo();
+        p_axi.mesh.preset = MeshPreset::Coarser;
+        p_axi.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        p_axi.physics.kind = PhysicsKind::SolidMechanics;
+        p_axi.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+        p_axi.geometry_finalization = GeometryFinalization::FormAssembly;
+        p_axi.geometry.truncate(1);
+        p_axi.geometry[0].kind = GeometryKind::Box {
+            width: "0.04".into(),
+            depth: "0.01".into(),
+            height: "0.05".into(),
+        };
+        p_axi.geometry[0].position = ["0.03".into(), "0".into(), "0.025".into()];
+        let mut top = p_axi.geometry[0].clone();
+        top.name = "Top".into();
+        top.position = ["0.03".into(), "0".into(), "0.075".into()];
+        p_axi.geometry.push(top);
+        let pr_axi = p_axi.param_map();
+        let f_axi = resolve_features(&p_axi, &pr_axi).unwrap();
+        let m_axi = generate_mesh(&p_axi, &pr_axi).unwrap();
+        assert!(!m_axi.identity_pairs.is_empty(), "Axi FormAssembly must detect z=0.05 identity pair");
+        p_axi.sync_identity_pairs(m_axi.identity_pairs.clone());
+        p_axi.identity_pairs_initialized = true;
+        for pair in &mut p_axi.identity_pairs {
+            pair.enabled = true;
+            pair.contact_stiffness = "1e11".into();
+        }
+        let find_z_bnd = |dom: u32, z_target: f64| -> u32 {
+            m_axi.boundary_faces.iter()
+                .find(|bf| {
+                    bf.domain == dom
+                        && bf.tri.iter().all(|&ni| (m_axi.nodes[ni as usize][2] - z_target).abs() < 1e-6)
+                })
+                .map(|bf| bf.boundary_id)
+                .unwrap()
+        };
+        let b_bot = find_z_bnd(0, 0.0);
+        let b_top = find_z_bnd(1, 0.10);
+        p_axi.physics.solid.boundaries = vec![
+            SolidBc { id: 1, boundary: b_bot, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+            SolidBc { id: 2, boundary: b_top, kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "0".into(), "-1e6".into()], mask: [false, false, true], selection: None },
+        ];
+        let (res_axi, st_axi, _) = solve_case(&p_axi, &pr_axi, &m_axi, &f_axi, &cancel, &mut |_, _, _| {})
+            .expect("P2 Axisymmetric2D normal contact compression must succeed");
+        assert!(st_axi.converged);
+        let d_axi = res_axi.displacement.as_deref().unwrap();
+        let (mut lo_uz, mut hi_uz) = (Vec::new(), Vec::new());
+        for bf in &m_axi.boundary_faces {
+            if bf.tri.iter().all(|&ni| (m_axi.nodes[ni as usize][2] - 0.05).abs() < 1e-6) {
+                for &ni in &bf.tri {
+                    let uz = d_axi[ni as usize][2];
+                    if bf.domain == 0 { lo_uz.push(uz); } else { hi_uz.push(uz); }
+                }
+            }
+        }
+        assert!(!lo_uz.is_empty() && !hi_uz.is_empty());
+        let jump_z = (hi_uz.iter().sum::<f64>() / hi_uz.len() as f64)
+            - (lo_uz.iter().sum::<f64>() / lo_uz.len() as f64);
+        assert!(
+            ((jump_z - exact_jump) / exact_jump).abs() < 0.01,
+            "Axisymmetric2D P2 normal contact jump must match tz/kn={exact_jump:.3e} m, got {jump_z:.3e} m"
+        );
+
+        // 5. Nonmatching-mesh P2 continuity pair under transverse bending (quadratic/cubic displacement):
+        //    Domain 1 uses domain_size_factors = [(1, 0.5)] so interface triangles are nonmatching.
+        //    Single-pass P2 tri6 overlap continuity must keep tip bending deflection within 5% of
+        //    conforming FormUnion without artificial P1-interpolation locking.
+        let mut p_nm = Project::demo();
+        p_nm.mesh.preset = MeshPreset::Coarser;
+        p_nm.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        p_nm.mesh.domain_size_factors = vec![(1, 0.5)];
+        p_nm.physics.kind = PhysicsKind::SolidMechanics;
+        p_nm.physics.solid.formulation = SolidFormulation::PlaneStress;
+        p_nm.geometry_finalization = GeometryFinalization::FormAssembly;
+        p_nm.geometry.truncate(1);
+        p_nm.geometry[0].kind = GeometryKind::Box {
+            width: "0.05".into(),
+            depth: "0.02".into(),
+            height: "0.01".into(),
+        };
+        let nm_mat = p_nm.geometry[0].material;
+        p_nm.materials[nm_mat].youngs_modulus = "200e9".into();
+        p_nm.materials[nm_mat].poisson_ratio = "0.3".into();
+        p_nm.geometry[0].position = ["0".into(), "0".into(), "0".into()];
+        let mut nm2 = p_nm.geometry[0].clone();
+        nm2.name = "RightNM".into();
+        nm2.position = ["0.05".into(), "0".into(), "0".into()];
+        p_nm.geometry.push(nm2);
+        let pr_nm = p_nm.param_map();
+        let f_nm = resolve_features(&p_nm, &pr_nm).unwrap();
+        let m_nm = generate_mesh(&p_nm, &pr_nm).unwrap();
+        assert!(!m_nm.identity_pairs.is_empty());
+        p_nm.sync_identity_pairs(m_nm.identity_pairs.clone());
+        p_nm.identity_pairs_initialized = true;
+        for pair in &mut p_nm.identity_pairs {
+            pair.enabled = true;
+            pair.contact_stiffness.clear();
+        }
+        let find_x_nm = |dom: u32, x_t: f64| -> u32 {
+            m_nm.boundary_faces.iter()
+                .find(|bf| bf.domain == dom && bf.tri.iter().all(|&ni| (m_nm.nodes[ni as usize][0] - x_t).abs() < 1e-6))
+                .map(|bf| bf.boundary_id)
+                .unwrap()
+        };
+        p_nm.physics.solid.boundaries = vec![
+            SolidBc { id: 1, boundary: find_x_nm(0, -0.025), kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+            SolidBc { id: 2, boundary: find_x_nm(1, 0.075), kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "-1e6".into(), "0".into()], mask: [false, true, false], selection: None },
+        ];
+        let (res_nm, st_nm, _) = solve_case(&p_nm, &pr_nm, &m_nm, &f_nm, &cancel, &mut |_, _, _| {})
+            .expect("Nonmatching P2 continuity bending solve must succeed");
+        assert!(st_nm.converged);
+        let d_nm = res_nm.displacement.as_deref().unwrap();
+        let tip_uy_nm: f64 = {
+            let vals: Vec<f64> = m_nm.nodes.iter().enumerate()
+                .filter(|(_, pt)| (pt[0] - 0.075).abs() < 1e-6)
+                .map(|(i, _)| d_nm[i][1])
+                .collect();
+            vals.iter().sum::<f64>() / vals.len() as f64
+        };
+        // Euler-Bernoulli + Timoshenko cantilever reference: L=0.10, h=0.02, E=200e9, nu=0.3, tau=-1e6 => F=tau*h*t
+        // delta_EB = F*L^3 / (3*E*I) = (tau*h)*L^3 / (3*E*(h^3/12)) = 4*tau*L^3 / (E*h^2) = -5.0e-5 m
+        let eb_ref = -4.0 * 1e6 * 0.10_f64.powi(3) / (200e9 * 0.02_f64.powi(2));
+        assert!(
+            ((tip_uy_nm - eb_ref) / eb_ref).abs() < 0.08,
+            "Nonmatching P2 continuity bending tip uy={tip_uy_nm:.3e} m should match cantilever ref {eb_ref:.3e} m"
+        );
     }
 }

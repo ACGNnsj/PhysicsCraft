@@ -64,6 +64,8 @@ pub struct FieldResult {
     pub buckling_factor: Option<f64>,
     /// Nodal density field ρ ∈ [0, 1] when produced by a SIMP TopologyOptimization study.
     pub topology_density: Option<Arc<Vec<f64>>>,
+    /// True when produced by a quadratic P2 (tet10) structural solve.
+    pub is_p2: bool,
     pub field: String,
     pub field_name: String,
     pub unit: String,
@@ -110,6 +112,7 @@ impl FieldResult {
             plastic_strain: None,
             buckling_factor: None,
             topology_density: None,
+            is_p2: false,
             field: physics.field_symbol().to_owned(),
             field_name: physics.field_name().to_owned(),
             unit: physics.unit().to_owned(),

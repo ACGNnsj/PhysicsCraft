@@ -720,6 +720,25 @@ pub(super) fn eval_derived_surface_flux(
                 Some("拓扑优化结果的单元刚度按 SIMP 密度惩罚缩放，暂不支持直接用满密度弹性矩阵计算边界面法向合力".to_owned()),
             );
         }
+        if case
+            .result
+            .plastic_strain
+            .as_deref()
+            .is_some_and(|ep| ep.iter().any(|&v| v.abs() > 1e-12))
+        {
+            return (
+                None,
+                None,
+                Some("弹塑性结果已发生屈服，暂不支持基于线弹性本构直接重构边界面法向合力（请参考节点 von Mises 应力与等效塑性应变）".to_owned()),
+            );
+        }
+        if case.result.is_p2 {
+            return (
+                None,
+                None,
+                Some("二阶 P2 单元结果暂不支持基于角点一阶插值的边界面法向合力积分（请切换为一阶 P1 单元或查看节点应力）".to_owned()),
+            );
+        }
         if case.result.displacement.is_none() {
             return (None, None, Some("缺少节点位移矢量场，无法计算面法向合力".to_owned()));
         }

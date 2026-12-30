@@ -1,17 +1,21 @@
 //! J2 von Mises elastoplasticity with linear isotropic hardening, exact radial return mapping,
 //! consistent algorithmic elastoplastic tangent C_ep, and incremental Newton-Raphson load stepping.
 
+use super::solid_2d::{
+    apply_2d_out_of_plane_constraints, axisymmetric_b_matrix, TET_GAUSS4_N,
+};
 use super::{
-    assemble_identity_pairs, assemble_solid_bcs, collect_explicit_bc_boundaries,
-    eval_solid_body_loads, eval_spatial, eval_tet_elasticity, eval_tet_thermal_strain, parse_solid_cte,
-    parse_solid_materials, solve_cg_block3, tet_b_matrix, tet_shape_grads,
-    validate_solid_rigid_body_constraints, ConvergencePoint, Csr, FieldResult, SolveStats,
-    CANCELLED_MSG,
+    assemble_identity_pairs_with_measure, assemble_solid_bcs, collect_explicit_bc_boundaries,
+    eval_solid_body_loads, eval_spatial, eval_tet_elasticity_with_formulation,
+    eval_tet_thermal_strain, parse_solid_cte, parse_solid_materials, solve_cg_block3, tet_b_matrix,
+    tet_shape_grads, validate_solid_rigid_body_constraints_for_formulation, ConvergencePoint, Csr,
+    FieldResult, SolveStats, CANCELLED_MSG,
 };
 use crate::expr;
 use crate::geometry::ResolvedFeature;
 use crate::mesh::MeshData;
-use crate::model::{PhysicsKind, Project};
+use crate::model::{PhysicsKind, Project, SolidFormulation};
+use std::f64::consts::TAU;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -222,6 +226,263 @@ fn j2_radial_return(
     }
 }
 
+
+/// Exact 2D plane-stress J2 return mapping (`σ_zz = τ_yz = τ_xz = 0`) with linear isotropic
+/// hardening and exact symmetric consistent algorithmic tangent (Simo & Taylor 1986).
+///
+/// Out-of-plane shear stabilization (`γ_yz`, `γ_xz`) is kept purely elastic with modulus `G`
+/// so thin 3D slab meshes remain z-invariant without polluting the 2D yield surface.
+fn j2_plane_stress_return(
+    strain_total: &[f64; 6],
+    eps_th_iso: f64,
+    prev: TetPlasticState,
+    youngs_e: f64,
+    nu: f64,
+    d_elastic: &[[f64; 6]; 6],
+    plast: Option<PlasticityParams>,
+) -> ReturnOutput {
+    let g = youngs_e / (2.0 * (1.0 + nu));
+    let c_ps = youngs_e / (1.0 - nu * nu);
+    let e_xx = strain_total[0] - prev.eps_p[0] - eps_th_iso;
+    let e_yy = strain_total[1] - prev.eps_p[1] - eps_th_iso;
+    let g_xy = strain_total[3] - prev.eps_p[3];
+
+    let s_xx_tr = c_ps * (e_xx + nu * e_yy);
+    let s_yy_tr = c_ps * (nu * e_xx + e_yy);
+    let t_xy_tr = g * g_xy;
+    let q_tr = (s_xx_tr * s_xx_tr - s_xx_tr * s_yy_tr + s_yy_tr * s_yy_tr + 3.0 * t_xy_tr * t_xy_tr)
+        .max(0.0)
+        .sqrt();
+
+    let s_yz_stab = g * strain_total[4];
+    let s_xz_stab = g * strain_total[5];
+
+    let Some(pp) = plast else {
+        return ReturnOutput {
+            stress: [s_xx_tr, s_yy_tr, 0.0, t_xy_tr, s_yz_stab, s_xz_stab],
+            c_ep: *d_elastic,
+            new_state: prev,
+            vm_stress: q_tr,
+        };
+    };
+
+    let yield_cur = pp.sigma_y + pp.hardening_h * prev.eq_p;
+    if q_tr <= yield_cur || q_tr <= 1e-24 {
+        return ReturnOutput {
+            stress: [s_xx_tr, s_yy_tr, 0.0, t_xy_tr, s_yz_stab, s_xz_stab],
+            c_ep: *d_elastic,
+            new_state: prev,
+            vm_stress: q_tr,
+        };
+    }
+
+    // Diagonalized plane-stress basis: a = (σ_xx + σ_yy)/2, b = (σ_xx - σ_yy)/2, c = τ_xy.
+    // Yield surface: q(η)^2 = a(η)^2 + 3 (b(η)^2 + c(η)^2), η = Δγ / q >= 0.
+    let h_eff = pp.hardening_h.max(1e-6 * youngs_e);
+    let a0 = 0.5 * (s_xx_tr + s_yy_tr);
+    let b0 = 0.5 * (s_xx_tr - s_yy_tr);
+    let c0 = t_xy_tr;
+    let alpha_a = youngs_e / (2.0 * (1.0 - nu));
+    let three_g = 3.0 * g;
+
+    // Bracketed 1D Newton-Raphson for f(η) = (1 - H_eff * η) * q(η) - yield_cur = 0.
+    let mut lo = 0.0f64;
+    let mut hi = (1.0 / h_eff).min((q_tr / yield_cur - 1.0) / alpha_a.min(three_g) + 1e-12);
+    // Ensure f(hi) <= 0
+    for _ in 0..32 {
+        let da = 1.0 + alpha_a * hi;
+        let db = 1.0 + three_g * hi;
+        let qh = ((a0 / da).powi(2) + 3.0 * ((b0 / db).powi(2) + (c0 / db).powi(2))).sqrt();
+        if (1.0 - h_eff * hi) * qh - yield_cur <= 0.0 {
+            break;
+        }
+        hi = (hi * 2.0).min(1.0 / h_eff);
+    }
+    let mut eta = (q_tr - yield_cur) / ((three_g + h_eff) * q_tr);
+    if eta <= lo || eta >= hi {
+        eta = 0.5 * (lo + hi);
+    }
+    let tol_f = 1e-13 * yield_cur.max(1.0);
+    for _ in 0..30 {
+        let da = 1.0 + alpha_a * eta;
+        let db = 1.0 + three_g * eta;
+        let a = a0 / da;
+        let b = b0 / db;
+        let c = c0 / db;
+        let q = (a * a + 3.0 * (b * b + c * c)).max(1e-48).sqrt();
+        let f = (1.0 - h_eff * eta) * q - yield_cur;
+        if f.abs() <= tol_f {
+            break;
+        }
+        if f > 0.0 {
+            lo = eta;
+        } else {
+            hi = eta;
+        }
+        let dq = -(alpha_a * a * a / da + 3.0 * three_g * (b * b + c * c) / db) / q;
+        let df = (1.0 - h_eff * eta) * dq - h_eff * q;
+        let next = if df.abs() > 1e-30 { eta - f / df } else { 0.5 * (lo + hi) };
+        eta = if next > lo && next < hi { next } else { 0.5 * (lo + hi) };
+    }
+
+    let da = 1.0 + alpha_a * eta;
+    let db = 1.0 + three_g * eta;
+    let a = a0 / da;
+    let b = b0 / db;
+    let c = c0 / db;
+    let q = (a * a + 3.0 * (b * b + c * c)).max(1e-48).sqrt();
+    let dgamma = eta * q;
+
+    let s_xx = a + b;
+    let s_yy = a - b;
+    let t_xy = c;
+
+    // Plastic strain increment: Δε_p = η P_ps s (with Δε_zz_p = -(Δε_xx_p + Δε_yy_p)).
+    let deps_xx = eta * 0.5 * (a + 3.0 * b);
+    let deps_yy = eta * 0.5 * (a - 3.0 * b);
+    let deps_zz = -(deps_xx + deps_yy);
+    let dgam_xy = eta * 3.0 * c;
+    let new_state = TetPlasticState {
+        eps_p: [
+            prev.eps_p[0] + deps_xx,
+            prev.eps_p[1] + deps_yy,
+            prev.eps_p[2] + deps_zz,
+            prev.eps_p[3] + dgam_xy,
+            prev.eps_p[4],
+            prev.eps_p[5],
+        ],
+        eq_p: prev.eq_p + dgamma,
+    };
+
+    // Exact symmetric 3x3 consistent tangent in (xx, yy, xy):
+    // Ξ = (D_ps^{-1} + η P_ps)^{-1}, C_ep = Ξ - (Ξ n ⊗ Ξ n) / (n^T Ξ n + H_eff / (1 - H_eff η))
+    let lam_a = (youngs_e / (1.0 - nu)) / da;
+    let lam_b = (2.0 * g) / db;
+    let lam_c = g / db;
+    let xi = [
+        [0.5 * (lam_a + lam_b), 0.5 * (lam_a - lam_b), 0.0],
+        [0.5 * (lam_a - lam_b), 0.5 * (lam_a + lam_b), 0.0],
+        [0.0, 0.0, lam_c],
+    ];
+    let n_vec = [0.5 * (a + 3.0 * b) / q, 0.5 * (a - 3.0 * b) / q, 3.0 * c / q];
+    let mut xi_n = [0.0f64; 3];
+    for i in 0..3 {
+        xi_n[i] = xi[i][0] * n_vec[0] + xi[i][1] * n_vec[1] + xi[i][2] * n_vec[2];
+    }
+    let n_xi_n = n_vec[0] * xi_n[0] + n_vec[1] * xi_n[1] + n_vec[2] * xi_n[2];
+    let one_minus_h_eta = (1.0 - h_eff * eta).max(1e-12);
+    let denom = n_xi_n + h_eff / one_minus_h_eta;
+
+    let mut c_ep = [[0.0f64; 6]; 6];
+    let map = [0usize, 1, 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            c_ep[map[i]][map[j]] = xi[i][j] - (xi_n[i] * xi_n[j]) / denom;
+        }
+    }
+    c_ep[4][4] = g;
+    c_ep[5][5] = g;
+
+    ReturnOutput {
+        stress: [s_xx, s_yy, 0.0, t_xy, s_yz_stab, s_xz_stab],
+        c_ep,
+        new_state,
+        vm_stress: q,
+    }
+}
+
+fn j2_return_for_formulation(
+    formulation: SolidFormulation,
+    strain_total: &[f64; 6],
+    eps_th_iso: f64,
+    prev: TetPlasticState,
+    youngs_e: f64,
+    nu: f64,
+    d_elastic: &[[f64; 6]; 6],
+    plast: Option<PlasticityParams>,
+) -> ReturnOutput {
+    match formulation {
+        SolidFormulation::PlaneStress => {
+            j2_plane_stress_return(strain_total, eps_th_iso, prev, youngs_e, nu, d_elastic, plast)
+        }
+        SolidFormulation::Axisymmetric2D => {
+            // Exclude y-stabilization shears (indices 3, 4) from the J2 yield surface;
+            // retain elastic shear stabilization μ on those two components.
+            let mu = youngs_e / (2.0 * (1.0 + nu));
+            let s_clean = [
+                strain_total[0],
+                strain_total[1],
+                strain_total[2],
+                0.0,
+                0.0,
+                strain_total[5],
+            ];
+            let mut ret = j2_radial_return(&s_clean, eps_th_iso, prev, youngs_e, nu, d_elastic, plast);
+            ret.stress[3] = mu * strain_total[3];
+            ret.stress[4] = mu * strain_total[4];
+            for k in 0..6 {
+                ret.c_ep[3][k] = 0.0;
+                ret.c_ep[k][3] = 0.0;
+                ret.c_ep[4][k] = 0.0;
+                ret.c_ep[k][4] = 0.0;
+            }
+            ret.c_ep[3][3] = mu;
+            ret.c_ep[4][4] = mu;
+            ret
+        }
+        SolidFormulation::Full3D | SolidFormulation::PlaneStrain => {
+            j2_radial_return(strain_total, eps_th_iso, prev, youngs_e, nu, d_elastic, plast)
+        }
+    }
+}
+
+fn accumulate_gp_internal_and_tangent(
+    b: &[[f64; 12]; 6],
+    weight: f64,
+    stress: &[f64; 6],
+    c_ep: &[[f64; 6]; 6],
+    tet: [u32; 4],
+    f_int: &mut [f64],
+    kt_triplets: &mut Vec<(u32, u32, f64)>,
+) {
+    for c in 0..12 {
+        let mut s = 0.0;
+        for r in 0..6 {
+            s += b[r][c] * stress[r];
+        }
+        let node_idx = tet[c / 3] as usize;
+        f_int[3 * node_idx + (c % 3)] += s * weight;
+    }
+
+    let mut db = [[0.0f64; 12]; 6];
+    for i in 0..6 {
+        for j in 0..12 {
+            let mut s = 0.0;
+            for k in 0..6 {
+                s += c_ep[i][k] * b[k][j];
+            }
+            db[i][j] = s;
+        }
+    }
+    for i in 0..12 {
+        let ri = 3 * tet[i / 3] + (i % 3) as u32;
+        for j in i..12 {
+            let cj = 3 * tet[j / 3] + (j % 3) as u32;
+            let mut s = 0.0;
+            for k in 0..6 {
+                s += b[k][i] * db[k][j];
+            }
+            let val = s * weight;
+            if val.abs() > 1e-30 {
+                kt_triplets.push((ri, cj, val));
+                if i != j {
+                    kt_triplets.push((cj, ri, val));
+                }
+            }
+        }
+    }
+}
+
 /// Solve a nonlinear J2 elastoplastic structural problem using incremental Newton-Raphson
 /// load stepping with automatic substepping fallback.
 #[allow(clippy::too_many_arguments)]
@@ -260,14 +521,22 @@ pub fn solve_solid_elastoplastic(
     };
     let thermal_ref = thermal_owned.as_ref().map(|(t, tr, a)| (*t, *tr, a.as_slice()));
 
-    // Precompute per-tet geometry, elasticity, body load, and thermal strain once.
+    let formulation = project.physics.solid.formulation;
+    let is_axi = formulation == SolidFormulation::Axisymmetric2D;
+
+    // Precompute per-tet geometry, Gauss points, elasticity, body load, and thermal strain once.
     let dom_loads = eval_solid_body_loads(project, features)?;
     let mut dom_e = vec![0.0f64; features.len()];
     let mut f_body = vec![0.0f64; dof];
+    struct GaussPoint {
+        b: [[f64; 12]; 6],
+        weight: f64,
+    }
     struct TetCache {
         tet: [u32; 4],
         vol: f64,
-        b: [[f64; 12]; 6],
+        gp_start: usize,
+        gp_len: usize,
         e: f64,
         nu: f64,
         d_el: [[f64; 6]; 6],
@@ -275,6 +544,7 @@ pub fn solve_solid_elastoplastic(
         plast: Option<PlasticityParams>,
     }
     let mut tet_cache = Vec::with_capacity(mesh.tets.len());
+    let mut gp_list = Vec::with_capacity(mesh.tets.len() * if is_axi { 4 } else { 1 });
     for (ti, &tet) in mesh.tets.iter().enumerate() {
         let pts = [
             mesh.node_vec(tet[0]),
@@ -282,13 +552,31 @@ pub fn solve_solid_elastoplastic(
             mesh.node_vec(tet[2]),
             mesh.node_vec(tet[3]),
         ];
+        if is_axi {
+            for p in &pts {
+                if p.x < -1e-7 {
+                    return Err(format!(
+                        "2D 轴对称网格节点径向坐标 r = X 必须 >= 0（检测到 X = {:.4e} m）",
+                        p.x
+                    ));
+                }
+            }
+        }
         let Some((vol, grads)) = tet_shape_grads(pts) else {
             continue;
         };
         let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
         let dom = mesh.tet_domain[ti] as usize;
         let mat_idx = features.get(dom).map(|f| f.material).unwrap_or(0);
-        let (e_val, d_el) = eval_tet_elasticity(mesh, features, &mat_exprs, params, ti, centroid)?;
+        let (e_val, d_el) = eval_tet_elasticity_with_formulation(
+            formulation,
+            mesh,
+            features,
+            &mat_exprs,
+            params,
+            ti,
+            centroid,
+        )?;
         if dom < dom_e.len() {
             dom_e[dom] = e_val;
         }
@@ -299,6 +587,29 @@ pub fn solve_solid_elastoplastic(
         } else {
             0.0
         };
+        let gp_start = gp_list.len();
+        if is_axi {
+            let w_tet = vol * 0.25;
+            for n_vals in &TET_GAUSS4_N {
+                let r_q = (n_vals[0] * pts[0].x
+                    + n_vals[1] * pts[1].x
+                    + n_vals[2] * pts[2].x
+                    + n_vals[3] * pts[3].x)
+                    .max(1e-12);
+                let weight = TAU * r_q * w_tet;
+                gp_list.push(GaussPoint {
+                    b: axisymmetric_b_matrix(&grads, n_vals, r_q),
+                    weight,
+                });
+            }
+        } else {
+            gp_list.push(GaussPoint {
+                b: tet_b_matrix(&grads),
+                weight: vol,
+            });
+        }
+        let gp_len = gp_list.len() - gp_start;
+
         if let Some(load_exprs) = dom_loads.get(dom) {
             let fx = eval_spatial(&load_exprs[0], params, centroid)
                 .map_err(|e| format!("域 #{} 体积力 X 分量求值失败: {e}", dom + 1))?;
@@ -306,18 +617,36 @@ pub fn solve_solid_elastoplastic(
                 .map_err(|e| format!("域 #{} 体积力 Y 分量求值失败: {e}", dom + 1))?;
             let fz = eval_spatial(&load_exprs[2], params, centroid)
                 .map_err(|e| format!("域 #{} 体积力 Z 分量求值失败: {e}", dom + 1))?;
-            let w = vol * 0.25;
-            for &ni in &tet {
-                let b = 3 * ni as usize;
-                f_body[b] += fx * w;
-                f_body[b + 1] += fy * w;
-                f_body[b + 2] += fz * w;
+            if is_axi {
+                let w_tet = vol * 0.25;
+                for n_vals in &TET_GAUSS4_N {
+                    let r_q = (n_vals[0] * pts[0].x
+                        + n_vals[1] * pts[1].x
+                        + n_vals[2] * pts[2].x
+                        + n_vals[3] * pts[3].x)
+                        .max(1e-12);
+                    let weight = TAU * r_q * w_tet;
+                    for a in 0..4 {
+                        let b_idx = 3 * tet[a] as usize;
+                        f_body[b_idx] += weight * n_vals[a] * fx;
+                        f_body[b_idx + 2] += weight * n_vals[a] * fz;
+                    }
+                }
+            } else {
+                let w = vol * 0.25;
+                for &ni in &tet {
+                    let b_idx = 3 * ni as usize;
+                    f_body[b_idx] += fx * w;
+                    f_body[b_idx + 1] += fy * w;
+                    f_body[b_idx + 2] += fz * w;
+                }
             }
         }
         tet_cache.push(TetCache {
             tet,
             vol,
-            b: tet_b_matrix(&grads),
+            gp_start,
+            gp_len,
             e: e_val,
             nu: nu_val,
             d_el,
@@ -345,19 +674,33 @@ pub fn solve_solid_elastoplastic(
     let active_pairs = project.active_identity_pairs(&mesh.identity_pairs);
     if !active_pairs.is_empty() {
         let explicit_bcs = collect_explicit_bc_boundaries(project, PhysicsKind::SolidMechanics);
-        assemble_identity_pairs(
+        assemble_identity_pairs_with_measure(
             mesh,
             &active_pairs,
             &explicit_bcs,
             &dom_e,
             3,
             false,
+            is_axi,
             params,
             &mut bc_triplets,
             &mut coupled_edges,
         )?;
     }
-    validate_solid_rigid_body_constraints(mesh, &coupled_edges, &is_dirichlet, &oblique_rollers)?;
+    apply_2d_out_of_plane_constraints(
+        formulation,
+        mesh,
+        &mut bc_triplets,
+        &mut is_dirichlet,
+        &mut dir_value,
+    )?;
+    validate_solid_rigid_body_constraints_for_formulation(
+        formulation,
+        mesh,
+        &coupled_edges,
+        &is_dirichlet,
+        &oblique_rollers,
+    )?;
 
     let k_bc = if bc_triplets.is_empty() {
         None
@@ -380,7 +723,7 @@ pub fn solve_solid_elastoplastic(
     let inner_tol = (nl_tol * 0.1).clamp(1e-10, 1e-6);
 
     let mut u = vec![0.0f64; dof];
-    let mut committed_states = vec![TetPlasticState::default(); tet_cache.len()];
+    let mut committed_states = vec![TetPlasticState::default(); gp_list.len()];
     let mut final_vm_elem = vec![0.0f64; tet_cache.len()];
     let mut convergence = Vec::new();
     let mut total_newton_iters = 0usize;
@@ -421,69 +764,47 @@ pub fn solve_solid_elastoplastic(
             for (ei, tc) in tet_cache.iter().enumerate() {
                 let mut u_loc = [0.0f64; 12];
                 for a in 0..4 {
-                    let b = 3 * tc.tet[a] as usize;
-                    u_loc[3 * a] = u[b];
-                    u_loc[3 * a + 1] = u[b + 1];
-                    u_loc[3 * a + 2] = u[b + 2];
+                    let b_idx = 3 * tc.tet[a] as usize;
+                    u_loc[3 * a] = u[b_idx];
+                    u_loc[3 * a + 1] = u[b_idx + 1];
+                    u_loc[3 * a + 2] = u[b_idx + 2];
                 }
-                let mut strain = [0.0f64; 6];
-                for r in 0..6 {
-                    let mut s = 0.0;
-                    for c in 0..12 {
-                        s += tc.b[r][c] * u_loc[c];
-                    }
-                    strain[r] = s;
-                }
-                let ret = j2_radial_return(
-                    &strain,
-                    next_alpha * tc.eps_th,
-                    committed_states[ei],
-                    tc.e,
-                    tc.nu,
-                    &tc.d_el,
-                    tc.plast,
-                );
-                trial_states[ei] = ret.new_state;
-                trial_vm[ei] = ret.vm_stress;
-
-                // Internal nodal force f_int_e = V B^T σ
-                for c in 0..12 {
-                    let mut s = 0.0;
+                let mut vm_w_sum = 0.0;
+                let mut w_sum = 0.0;
+                for gp_idx in tc.gp_start..(tc.gp_start + tc.gp_len) {
+                    let gp = &gp_list[gp_idx];
+                    let mut strain = [0.0f64; 6];
                     for r in 0..6 {
-                        s += tc.b[r][c] * ret.stress[r];
-                    }
-                    let node_idx = tc.tet[c / 3] as usize;
-                    f_int[3 * node_idx + (c % 3)] += s * tc.vol;
-                }
-
-                // Consistent element tangent stiffness K_T_e = V B^T C_ep B
-                let mut db = [[0.0f64; 12]; 6];
-                for i in 0..6 {
-                    for j in 0..12 {
                         let mut s = 0.0;
-                        for k in 0..6 {
-                            s += ret.c_ep[i][k] * tc.b[k][j];
+                        for c in 0..12 {
+                            s += gp.b[r][c] * u_loc[c];
                         }
-                        db[i][j] = s;
+                        strain[r] = s;
                     }
+                    let ret = j2_return_for_formulation(
+                        formulation,
+                        &strain,
+                        next_alpha * tc.eps_th,
+                        committed_states[gp_idx],
+                        tc.e,
+                        tc.nu,
+                        &tc.d_el,
+                        tc.plast,
+                    );
+                    trial_states[gp_idx] = ret.new_state;
+                    vm_w_sum += ret.vm_stress * gp.weight;
+                    w_sum += gp.weight;
+                    accumulate_gp_internal_and_tangent(
+                        &gp.b,
+                        gp.weight,
+                        &ret.stress,
+                        &ret.c_ep,
+                        tc.tet,
+                        &mut f_int,
+                        &mut kt_triplets,
+                    );
                 }
-                for i in 0..12 {
-                    let ri = 3 * tc.tet[i / 3] + (i % 3) as u32;
-                    for j in i..12 {
-                        let cj = 3 * tc.tet[j / 3] + (j % 3) as u32;
-                        let mut s = 0.0;
-                        for k in 0..6 {
-                            s += tc.b[k][i] * db[k][j];
-                        }
-                        let val = s * tc.vol;
-                        if val.abs() > 1e-30 {
-                            kt_triplets.push((ri, cj, val));
-                            if i != j {
-                                kt_triplets.push((cj, ri, val));
-                            }
-                        }
-                    }
-                }
+                trial_vm[ei] = if w_sum > 0.0 { vm_w_sum / w_sum } else { 0.0 };
             }
 
             // Add linear BC penalty / spring forces K_bc u.
@@ -574,12 +895,20 @@ pub fn solve_solid_elastoplastic(
     let mut vol_acc = vec![0.0f64; n];
     for (ei, tc) in tet_cache.iter().enumerate() {
         let vm = final_vm_elem[ei];
-        let ep = committed_states[ei].eq_p;
+        let mut ep_w_sum = 0.0;
+        let mut w_sum = 0.0;
+        for gp_idx in tc.gp_start..(tc.gp_start + tc.gp_len) {
+            let w = gp_list[gp_idx].weight;
+            ep_w_sum += committed_states[gp_idx].eq_p * w;
+            w_sum += w;
+        }
+        let ep = if w_sum > 0.0 { ep_w_sum / w_sum } else { 0.0 };
+        let w_elem = if w_sum > 0.0 { w_sum } else { tc.vol };
         for &ni in &tc.tet {
             let idx = ni as usize;
-            vm_acc[idx] += vm * tc.vol;
-            ep_acc[idx] += ep * tc.vol;
-            vol_acc[idx] += tc.vol;
+            vm_acc[idx] += vm * w_elem;
+            ep_acc[idx] += ep * w_elem;
+            vol_acc[idx] += w_elem;
         }
     }
     let vm_nodal: Vec<f64> = vm_acc
@@ -672,5 +1001,52 @@ mod tests {
             out.vm_stress,
             expected_vm
         );
+    }
+
+    #[test]
+    fn j2_plane_stress_return_exact_stress_and_consistent_tangent() {
+        let e = 210e9;
+        let nu = 0.3;
+        let sy = 250e6;
+        let h = 15e9;
+        let d_el = super::super::solid_2d::plane_stress_elasticity_matrix(e, nu).unwrap();
+        let pp = Some(PlasticityParams {
+            sigma_y: sy,
+            hardening_h: h,
+        });
+        // General biaxial + shear plastic strain state
+        let eps = [0.004, -0.0015, 0.0, 0.003, 0.0, 0.0];
+        let out = j2_plane_stress_return(&eps, 0.0, TetPlasticState::default(), e, nu, &d_el, pp);
+        assert!(out.new_state.eq_p > 0.0);
+        assert_eq!(out.stress[2], 0.0, "Plane stress must enforce sigma_zz == 0");
+        let yield_expected = sy + h * out.new_state.eq_p;
+        assert!(
+            (out.vm_stress - yield_expected).abs() < 1e-6 * yield_expected,
+            "Yield condition violated: vm={} vs expected={}",
+            out.vm_stress,
+            yield_expected
+        );
+
+        // Verify exact consistent tangent C_ep against central finite differences
+        let delta = 1e-8;
+        let active = [0usize, 1, 3];
+        for &j in &active {
+            let mut ep = eps;
+            let mut em = eps;
+            ep[j] += delta;
+            em[j] -= delta;
+            let sp = j2_plane_stress_return(&ep, 0.0, TetPlasticState::default(), e, nu, &d_el, pp).stress;
+            let sm = j2_plane_stress_return(&em, 0.0, TetPlasticState::default(), e, nu, &d_el, pp).stress;
+            for &i in &active {
+                let fd = (sp[i] - sm[i]) / (2.0 * delta);
+                let rel = (fd - out.c_ep[i][j]).abs() / e;
+                assert!(
+                    rel < 1e-6,
+                    "Plane-stress C_ep[{i}][{j}] mismatch: analytic={} vs fd={} (rel={rel:.2e})",
+                    out.c_ep[i][j],
+                    fd
+                );
+            }
+        }
     }
 }

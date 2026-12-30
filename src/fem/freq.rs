@@ -322,38 +322,40 @@ pub fn solve_frequency_domain_cases(
     let (freqs, alpha_d, beta_d) = parse_frequency_sweep(project, params)?;
     let mat_exprs = parse_solid_materials(project)?;
 
+    let formulation = project.physics.solid.formulation;
     let p2_mode = uses_p2(project);
-    if p2_mode && project.physics.solid.formulation.is_2d() {
-        return Err("2D 平面应力/平面应变/轴对称频域谐响应分析当前支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
-    }
-    let red_2d = if !p2_mode {
-        super::solid_2d::ExtrusionReduction::build(project.physics.solid.formulation, mesh)?
-    } else {
-        None
-    };
-    let (p2_opt, k_triplets, m_triplets, rhs_base, is_dir, dir_val, n_nodes_sys) = if p2_mode {
+    let (p2_opt, sys, m_trips_raw) = if p2_mode {
         let (p2, sys) = assemble_solid_p2_system(project, params, mesh, features, &mat_exprs, None, None, cancel)?;
         let m_trips = assemble_solid_p2_mass_triplets(project, params, mesh, features, &p2, cancel)?;
-        let nn = p2.nodes.len();
-        (Some(p2), sys.triplets, m_trips, sys.rhs, sys.is_dirichlet, sys.dir_value, nn)
+        (Some(p2), sys, m_trips)
     } else {
         let sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, None, cancel)?;
         let m_trips = assemble_solid_mass_triplets(project, params, mesh, features)?;
-        if let Some(ref red) = red_2d {
-            let (rd, rv) = red.remap_dirichlet_values(&sys.is_dirichlet, &sys.dir_value)?;
-            (
-                None,
-                red.remap_triplets(&sys.triplets),
-                red.remap_triplets(&m_trips),
-                red.remap_rhs(&sys.rhs),
-                rd,
-                rv,
-                red.n_cols,
-            )
-        } else {
-            let nn = mesh.nodes.len();
-            (None, sys.triplets, m_trips, sys.rhs, sys.is_dirichlet, sys.dir_value, nn)
-        }
+        (None, sys, m_trips)
+    };
+    let red_2d = if let Some(ref p2) = p2_opt {
+        super::solid_2d::ExtrusionReduction::build_from_nodes_and_elements(
+            formulation,
+            &p2.nodes,
+            &p2.tets10,
+            &mesh.tet_domain,
+        )?
+    } else {
+        super::solid_2d::ExtrusionReduction::build(formulation, mesh)?
+    };
+    let (k_triplets, m_triplets, rhs_base, is_dir, dir_val, n_nodes_sys) = if let Some(ref red) = red_2d {
+        let (rd, rv) = red.remap_dirichlet_values(&sys.is_dirichlet, &sys.dir_value)?;
+        (
+            red.remap_triplets(&sys.triplets),
+            red.remap_triplets(&m_trips_raw),
+            red.remap_rhs(&sys.rhs),
+            rd,
+            rv,
+            red.n_cols,
+        )
+    } else {
+        let nn = p2_opt.as_ref().map(|p2| p2.nodes.len()).unwrap_or(mesh.nodes.len());
+        (sys.triplets, m_trips_raw, sys.rhs, sys.is_dirichlet, sys.dir_value, nn)
     };
 
     let dof = 3 * n_nodes_sys;
@@ -449,11 +451,16 @@ pub fn solve_frequency_domain_cases(
 
         // Phase-invariant von Mises stress amplitude: sqrt(vm_re^2 + vm_im^2)
         let (vm_re, vm_im) = if let Some(p2) = &p2_opt {
-            let ure_full: Vec<f64> = u_c.iter().map(|c| c.re).collect();
-            let uim_full: Vec<f64> = u_c.iter().map(|c| c.im).collect();
+            let ure_sys: Vec<f64> = u_c.iter().map(|c| c.re).collect();
+            let uim_sys: Vec<f64> = u_c.iter().map(|c| c.im).collect();
+            let (ure_full, uim_full) = if let Some(ref red) = red_2d {
+                (red.prolong(&ure_sys), red.prolong(&uim_sys))
+            } else {
+                (ure_sys, uim_sys)
+            };
             (
-                compute_solid_p2_von_mises(mesh, p2, &ure_full, &mat_exprs, None, features, params)?,
-                compute_solid_p2_von_mises(mesh, p2, &uim_full, &mat_exprs, None, features, params)?,
+                compute_solid_p2_von_mises(formulation, mesh, p2, &ure_full, &mat_exprs, None, features, params)?,
+                compute_solid_p2_von_mises(formulation, mesh, p2, &uim_full, &mat_exprs, None, features, params)?,
             )
         } else {
             (
@@ -472,6 +479,7 @@ pub fn solve_frequency_domain_cases(
         result.displacement_imag = Some(Arc::new(disp_im));
         result.von_mises = Some(Arc::new(vm));
         result.frequency_hz = Some(f_hz);
+        result.is_p2 = p2_opt.is_some();
 
         let stats = SolveStats {
             iterations: iters,

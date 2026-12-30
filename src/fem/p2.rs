@@ -2,7 +2,8 @@
 //! for shear-locking-free bending, thermal stress, eigenfrequency, and frequency-domain solves.
 
 use super::*;
-use crate::model::ElementOrder;
+use crate::model::{ElementOrder, SolidFormulation};
+use std::f64::consts::TAU;
 
 /// Canonical 6 edges of a linear tetrahedron `[v0, v1, v2, v3]`.
 pub(super) const TET_EDGES: [(usize, usize); 6] = [
@@ -109,12 +110,47 @@ pub(super) fn p2_tet_grads(l: [f64; 4], gl: [DVec3; 4]) -> [DVec3; 10] {
 /// 4-point symmetric Gauss quadrature on a reference tetrahedron (exact for degree <= 2).
 const TET_GAUSS4_A: f64 = 0.5854101966249685;
 const TET_GAUSS4_B: f64 = 0.1381966011250105;
-const TET_GAUSS4_PTS: [[f64; 4]; 4] = [
-    [TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_B],
-    [TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B],
-    [TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B],
-    [TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_A],
+const TET_GAUSS4_PTS: [([f64; 4], f64); 4] = [
+    ([TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_B], 0.25),
+    ([TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B], 0.25),
+    ([TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B], 0.25),
+    ([TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_A], 0.25),
 ];
+
+/// 15-point symmetric positive-weight tetrahedral quadrature rule (Keast 1986 / Stroud T3:5-1),
+/// exact for all polynomials of degree <= 5 with strictly interior nodes (`L_i >= 0.0406`).
+/// Used in `Axisymmetric2D` P2 assembly where the `2πr` measure raises stiffness and body-load
+/// integrands to degree 3 and hoop terms contain `N_a / r`.
+fn tet_gauss15_deg5() -> [([f64; 4], f64); 15] {
+    let s15 = 15.0_f64.sqrt();
+    let w0 = 16.0 / 135.0;
+    let b1 = (7.0 + s15) / 34.0;
+    let a1 = 1.0 - 3.0 * b1;
+    let w1 = (2665.0 - 14.0 * s15) / 37800.0;
+    let b2 = (7.0 - s15) / 34.0;
+    let a2 = 1.0 - 3.0 * b2;
+    let w2 = (2665.0 + 14.0 * s15) / 37800.0;
+    let c3 = (10.0 - 2.0 * s15) / 40.0;
+    let d3 = 0.5 - c3;
+    let w3 = 20.0 / 378.0;
+    [
+        ([0.25, 0.25, 0.25, 0.25], w0),
+        ([a1, b1, b1, b1], w1),
+        ([b1, a1, b1, b1], w1),
+        ([b1, b1, a1, b1], w1),
+        ([b1, b1, b1, a1], w1),
+        ([a2, b2, b2, b2], w2),
+        ([b2, a2, b2, b2], w2),
+        ([b2, b2, a2, b2], w2),
+        ([b2, b2, b2, a2], w2),
+        ([c3, c3, d3, d3], w3),
+        ([c3, d3, c3, d3], w3),
+        ([c3, d3, d3, c3], w3),
+        ([d3, c3, c3, d3], w3),
+        ([d3, c3, d3, c3], w3),
+        ([d3, d3, c3, c3], w3),
+    ]
+}
 
 /// Exact closed-form integral of `L0^p0 * L1^p1 * L2^p2 * L3^p3` over unit-volume tetrahedron:
 /// `6 * p0! p1! p2! p3! / (p0+p1+p2+p3+3)!`.
@@ -161,6 +197,68 @@ pub(super) fn p2_tet_ref_mass_matrix() -> [[f64; 10]; 10] {
     m
 }
 
+/// Exact `4 x 10 x 10` barycentric-weighted reference mass matrices for axisymmetric P2 tets:
+/// `M_L[k][a][b] = (1/vol) * int_T L_k * N_a * N_b dV`, so
+/// `int_T 2*pi*r * N_a * N_b dV = 2*pi*vol * sum_{k=0..4} r_k * M_L[k][a][b]`.
+fn p2_tet_ref_mass_weighted_by_l() -> [[[f64; 10]; 10]; 4] {
+    let mut terms: [Vec<(f64, [usize; 4])>; 10] = std::array::from_fn(|_| Vec::new());
+    for i in 0..4 {
+        let mut p2 = [0; 4];
+        p2[i] = 2;
+        let mut p1 = [0; 4];
+        p1[i] = 1;
+        terms[i].push((2.0, p2));
+        terms[i].push((-1.0, p1));
+    }
+    for (ei, &(i, j)) in TET_EDGES.iter().enumerate() {
+        let mut p = [0; 4];
+        p[i] += 1;
+        p[j] += 1;
+        terms[4 + ei].push((4.0, p));
+    }
+    let mut ml = [[[0.0f64; 10]; 10]; 4];
+    for k in 0..4 {
+        for a in 0..10 {
+            for b in a..10 {
+                let mut s = 0.0;
+                for &(ca, pa) in &terms[a] {
+                    for &(cb, pb) in &terms[b] {
+                        let mut p = [pa[0] + pb[0], pa[1] + pb[1], pa[2] + pb[2], pa[3] + pb[3]];
+                        p[k] += 1;
+                        s += ca * cb * tet_monomial_int(p);
+                    }
+                }
+                ml[k][a][b] = s;
+                ml[k][b][a] = s;
+            }
+        }
+    }
+    ml
+}
+
+#[inline]
+fn p2_node_b_matrix(is_axi: bool, g: DVec3, na: f64, r_q: f64) -> [[f64; 3]; 6] {
+    if is_axi {
+        [
+            [g.x, 0.0, 0.0],
+            [na / r_q, 0.0, 0.0],
+            [0.0, 0.0, g.z],
+            [g.y, 0.0, 0.0],
+            [0.0, 0.0, g.y],
+            [g.z, 0.0, g.x],
+        ]
+    } else {
+        [
+            [g.x, 0.0, 0.0],
+            [0.0, g.y, 0.0],
+            [0.0, 0.0, g.z],
+            [g.y, g.x, 0.0],
+            [0.0, g.z, g.y],
+            [g.z, 0.0, g.x],
+        ]
+    }
+}
+
 fn p2_tet_geom_and_mat(
     mesh: &MeshData,
     features: &[ResolvedFeature],
@@ -189,6 +287,7 @@ fn p2_tet_geom_and_mat(
 
 /// Validate rigid-body constraints on the P2 assembly's vertex DOFs + coupled interfaces.
 pub(super) fn validate_p2_rigid_body_constraints(
+    formulation: SolidFormulation,
     mesh: &MeshData,
     sys: &SolidAssembly,
 ) -> Result<(), String> {
@@ -199,7 +298,8 @@ pub(super) fn validate_p2_rigid_body_constraints(
         .copied()
         .filter(|&(nid, _)| (nid as usize) < n_v)
         .collect();
-    validate_solid_rigid_body_constraints(
+    validate_solid_rigid_body_constraints_for_formulation(
+        formulation,
         mesh,
         &sys.coupled_edges,
         &sys.is_dirichlet[..3 * n_v],
@@ -219,6 +319,8 @@ pub(super) fn assemble_solid_p2_system(
     thermal_ctx: Option<&(&[Expr], f64)>,
     cancel: &AtomicBool,
 ) -> Result<(P2Mesh, SolidAssembly), String> {
+    let formulation = project.physics.solid.formulation;
+    let is_axi = formulation == SolidFormulation::Axisymmetric2D;
     let p2 = P2Mesh::from_mesh(mesh);
     let n_p2 = p2.nodes.len();
     let dof = 3 * n_p2;
@@ -237,6 +339,7 @@ pub(super) fn assemble_solid_p2_system(
     let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(mesh.tets.len() * 10 * 10 * 9);
     let mut rhs = vec![0.0f64; dof];
     let mut dom_e = vec![1.0e11f64; n_domains];
+    let axi_quad = if is_axi { Some(tet_gauss15_deg5()) } else { None };
     let mut avg_h = 0.0f64;
     let mut tet_cnt = 0usize;
 
@@ -245,11 +348,21 @@ pub(super) fn assemble_solid_p2_system(
             return Err(CANCELLED_MSG.to_owned());
         }
         let vnodes = *t;
-        let Some((_pts, vol, gl, centroid, dom, mid)) =
+        let Some((pts, vol, gl, centroid, dom, mid)) =
             p2_tet_geom_and_mat(mesh, features, ti, vnodes, mat_exprs.len())
         else {
             continue;
         };
+        if is_axi {
+            for p in &pts {
+                if p.x < -1e-7 {
+                    return Err(format!(
+                        "2D 轴对称网格节点径向坐标 r = X 必须 >= 0（检测到 X = {:.4e} m）",
+                        p.x
+                    ));
+                }
+            }
+        }
         avg_h += (6.0 * vol / std::f64::consts::PI).cbrt().max(1e-9);
         tet_cnt += 1;
         let (e_expr, nu_expr) = &mat_exprs[mid];
@@ -264,8 +377,9 @@ pub(super) fn assemble_solid_p2_system(
         if dom < dom_e.len() {
             dom_e[dom] = e_val;
         }
-        let dmat = lame_elasticity_matrix(e_val, nu_val)?;
+        let dmat = solid_2d::elasticity_matrix_for_formulation(formulation, e_val, nu_val)?;
         let d_th = dmat[0][0] + dmat[0][1] + dmat[0][2];
+        let d_th_z = dmat[2][0] + dmat[2][1] + dmat[2][2];
         let eps_th = match (temperature, thermal_ctx) {
             (Some(temp), Some((cte_exprs, t_ref))) => {
                 eval_tet_thermal_strain(mesh, features, cte_exprs, params, ti, vnodes, centroid, temp, *t_ref)?
@@ -279,31 +393,39 @@ pub(super) fn assemble_solid_p2_system(
             eval_spatial(&bf[2], params, centroid)?,
         ];
         let t10 = p2.tets10[ti];
-        let w = 0.25 * vol;
+        let quad_pts: &[([f64; 4], f64)] = match &axi_quad {
+            Some(q) => q.as_slice(),
+            None => &TET_GAUSS4_PTS,
+        };
 
-        // 4-point Gauss quadrature for K_e, thermal load, and body force.
+        // 4-point degree-2 Gauss quadrature for Cartesian; 15-point degree-5 positive-weight
+        // quadrature for Axisymmetric2D (exact for 2πr-weighted stiffness/body loads & accurate near r = 0).
         let mut ke = [[0.0f64; 30]; 30];
         let mut fe = [0.0f64; 30];
-        for &l in &TET_GAUSS4_PTS {
+        for &(l, qw) in quad_pts {
+            let r_q = if is_axi {
+                (l[0] * pts[0].x + l[1] * pts[1].x + l[2] * pts[2].x + l[3] * pts[3].x).max(1e-12)
+            } else {
+                1.0
+            };
+            let w = if is_axi { TAU * r_q * vol * qw } else { vol * qw };
             let nvals = p2_tet_values(l);
             let grads = p2_tet_grads(l, gl);
             for a in 0..10 {
                 let ga = grads[a];
-                let ba = [
-                    [ga.x, 0.0, 0.0],
-                    [0.0, ga.y, 0.0],
-                    [0.0, 0.0, ga.z],
-                    [ga.y, ga.x, 0.0],
-                    [0.0, ga.z, ga.y],
-                    [ga.z, 0.0, ga.x],
-                ];
-                // Thermal & body force
                 let na = nvals[a];
-                fe[3 * a] += w * (na * f_vec[0] + d_th * eps_th * ga.x);
-                fe[3 * a + 1] += w * (na * f_vec[1] + d_th * eps_th * ga.y);
-                fe[3 * a + 2] += w * (na * f_vec[2] + d_th * eps_th * ga.z);
+                let ba = p2_node_b_matrix(is_axi, ga, na, r_q);
+                // Thermal & body force
+                if is_axi {
+                    fe[3 * a] += w * (na * f_vec[0] + d_th * eps_th * (ga.x + na / r_q));
+                    fe[3 * a + 2] += w * (na * f_vec[2] + d_th * eps_th * ga.z);
+                } else {
+                    fe[3 * a] += w * (na * f_vec[0] + d_th * eps_th * ga.x);
+                    fe[3 * a + 1] += w * (na * f_vec[1] + d_th * eps_th * ga.y);
+                    fe[3 * a + 2] += w * (na * f_vec[2] + d_th_z * eps_th * ga.z);
+                }
 
-                // Compute D * B_a^T? Actually compute B_a^T * D (3 x 6)
+                // Compute B_a^T * D (3 x 6)
                 let mut btd = [[0.0f64; 6]; 3];
                 for c in 0..3 {
                     for r in 0..6 {
@@ -315,15 +437,7 @@ pub(super) fn assemble_solid_p2_system(
                     }
                 }
                 for b in a..10 {
-                    let gb = grads[b];
-                    let bb = [
-                        [gb.x, 0.0, 0.0],
-                        [0.0, gb.y, 0.0],
-                        [0.0, 0.0, gb.z],
-                        [gb.y, gb.x, 0.0],
-                        [0.0, gb.z, gb.y],
-                        [gb.z, 0.0, gb.x],
-                    ];
+                    let bb = p2_node_b_matrix(is_axi, grads[b], nvals[b], r_q);
                     for ca in 0..3 {
                         for cb in 0..3 {
                             let mut s = 0.0;
@@ -368,8 +482,42 @@ pub(super) fn assemble_solid_p2_system(
     }
     let face_normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
 
-    // 3-point mid-edge quadrature on triangle (exact for degree 2).
-    const TRI_Q3: [[f64; 3]; 3] = [[0.5, 0.5, 0.0], [0.0, 0.5, 0.5], [0.5, 0.0, 0.5]];
+    // 6-point degree-4 symmetric Dunavant triangle quadrature (all positive weights, exact for degree <= 4).
+    // Integrates axisymmetric 2*pi*r * N_6 exactly while guaranteeing nonnegative tractions never reverse sign.
+    const A1: f64 = 0.816_847_572_980_458_5;
+    const B1: f64 = 0.091_576_213_509_770_75;
+    const W1: f64 = 0.109_951_743_655_321_87;
+    const A2: f64 = 0.108_103_018_168_070_23;
+    const B2: f64 = 0.445_948_490_915_964_9;
+    const W2: f64 = 0.223_381_589_678_011_46;
+    const TRI_Q6: [([f64; 3], f64); 6] = [
+        ([A1, B1, B1], W1),
+        ([B1, A1, B1], W1),
+        ([B1, B1, A1], W1),
+        ([A2, B2, B2], W2),
+        ([B2, A2, B2], W2),
+        ([B2, B2, A2], W2),
+    ];
+    // 7-point degree-5 symmetric positive-weight Dunavant triangle quadrature (exact for degree <= 5).
+    // Used for axisymmetric P2 interface integrals where r * N_a * N_b has polynomial degree 5.
+    const Q7_A1: f64 = 0.101_286_507_323_456_33;
+    const Q7_B1: f64 = 0.797_426_985_353_087_20;
+    const Q7_W1: f64 = 0.125_939_180_544_827_17;
+    const Q7_A2: f64 = 0.470_142_064_105_115_05;
+    const Q7_B2: f64 = 0.059_715_871_789_769_81;
+    const Q7_W2: f64 = 0.132_394_152_788_506_16;
+    const TRI_Q7: [([f64; 3], f64); 7] = [
+        ([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], 0.225),
+        ([Q7_B1, Q7_A1, Q7_A1], Q7_W1),
+        ([Q7_A1, Q7_B1, Q7_A1], Q7_W1),
+        ([Q7_A1, Q7_A1, Q7_B1], Q7_W1),
+        ([Q7_B2, Q7_A2, Q7_A2], Q7_W2),
+        ([Q7_A2, Q7_B2, Q7_A2], Q7_W2),
+        ([Q7_A2, Q7_A2, Q7_B2], Q7_W2),
+    ];
+    let is_virtual_axi_face = |fi: usize| -> bool {
+        is_axi && face_normals[fi].map(|n| n.y.abs() > 0.5).unwrap_or(false)
+    };
 
     let max_e = dom_e.iter().copied().fold(1.0e9f64, f64::max);
     let h_ref = if tet_cnt > 0 { avg_h / tet_cnt as f64 } else { 0.05 };
@@ -382,6 +530,9 @@ pub(super) fn assemble_solid_p2_system(
             SolidBcKind::FixedConstraint => {
                 let lbl = format!("边界 {} 固定约束", bc.boundary);
                 for &fi in faces {
+                    if is_virtual_axi_face(fi) {
+                        continue;
+                    }
                     let t6 = p2.tri6(mesh.boundary_faces[fi].tri);
                     for &nid in &t6 {
                         for c in 0..3 {
@@ -403,6 +554,9 @@ pub(super) fn assemble_solid_p2_system(
                 }
                 let lbl = format!("边界 {} 指定位移", bc.boundary);
                 for &fi in faces {
+                    if is_virtual_axi_face(fi) {
+                        continue;
+                    }
                     let t6 = p2.tri6(mesh.boundary_faces[fi].tri);
                     for &nid in &t6 {
                         let pt = DVec3::from_array(p2.nodes[nid as usize]);
@@ -419,6 +573,9 @@ pub(super) fn assemble_solid_p2_system(
                 let lbl = format!("边界 {} 辊支承", bc.boundary);
                 let mut node_nrm: HashMap<u32, DVec3> = HashMap::new();
                 for &fi in faces {
+                    if is_virtual_axi_face(fi) {
+                        continue;
+                    }
                     let Some(nrm) = face_normals[fi] else { continue };
                     let tri = mesh.boundary_faces[fi].tri;
                     let p0 = DVec3::from_array(mesh.nodes[tri[0] as usize]);
@@ -443,9 +600,20 @@ pub(super) fn assemble_solid_p2_system(
                     } else {
                         let base = 3 * (nid as usize);
                         let n_arr = [u_n.x, u_n.y, u_n.z];
+                        let pen = if is_axi {
+                            roller_penalty * TAU * p2.nodes[nid as usize][0].max(h_ref * 0.1)
+                        } else {
+                            roller_penalty
+                        };
                         for ci in 0..3 {
+                            if is_axi && ci == 1 {
+                                continue;
+                            }
                             for cj in 0..3 {
-                                let v = roller_penalty * n_arr[ci] * n_arr[cj];
+                                if is_axi && cj == 1 {
+                                    continue;
+                                }
+                                let v = pen * n_arr[ci] * n_arr[cj];
                                 if v != 0.0 {
                                     triplets.push(((base + ci) as u32, (base + cj) as u32, v));
                                 }
@@ -462,6 +630,9 @@ pub(super) fn assemble_solid_p2_system(
                     expr::parse(&bc.values[2]).map_err(|e| format!("边界 {} 载荷 tz: {e}", bc.boundary))?,
                 ];
                 for &fi in faces {
+                    if is_virtual_axi_face(fi) {
+                        continue;
+                    }
                     let f = &mesh.boundary_faces[fi];
                     let p0 = DVec3::from_array(mesh.nodes[f.tri[0] as usize]);
                     let p1 = DVec3::from_array(mesh.nodes[f.tri[1] as usize]);
@@ -471,7 +642,7 @@ pub(super) fn assemble_solid_p2_system(
                         continue;
                     }
                     let t6 = p2.tri6(f.tri);
-                    for &l in &TRI_Q3 {
+                    for &(l, qw) in &TRI_Q6 {
                         let pt = p0 * l[0] + p1 * l[1] + p2v * l[2];
                         let tval = [
                             eval_spatial(&ex[0], params, pt)?,
@@ -486,11 +657,17 @@ pub(super) fn assemble_solid_p2_system(
                             4.0 * l[1] * l[2],
                             4.0 * l[2] * l[0],
                         ];
-                        let w = area / 3.0;
+                        let w = if is_axi {
+                            TAU * pt.x.max(0.0) * area * qw
+                        } else {
+                            area * qw
+                        };
                         for (k, &nid) in t6.iter().enumerate() {
                             let base = 3 * (nid as usize);
                             rhs[base] += w * n6[k] * tval[0];
-                            rhs[base + 1] += w * n6[k] * tval[1];
+                            if !is_axi {
+                                rhs[base + 1] += w * n6[k] * tval[1];
+                            }
                             rhs[base + 2] += w * n6[k] * tval[2];
                         }
                     }
@@ -499,87 +676,205 @@ pub(super) fn assemble_solid_p2_system(
         }
     }
 
-    // Couple enabled FormAssembly identity pairs (vertices + coincident P2 edge midpoints)
+    // Couple enabled FormAssembly identity pairs using P2 6-node face shape functions over exact
+    // coplanar overlap sub-triangles (single-pass integration for both continuity and finite
+    // normal-only contact_stiffness, avoiding P1 interpolation error on nonmatching meshes and
+    // avoiding double-counting). Axisymmetric interfaces use degree-5 positive-weight TRI_Q7
+    // to integrate r * N_a * N_b exactly.
     let mut coupled_edges = Vec::new();
     let active_pairs = project.active_identity_pairs(&mesh.identity_pairs);
     if !active_pairs.is_empty() {
         let explicit_bcs = collect_explicit_bc_boundaries(project, PhysicsKind::SolidMechanics);
-        assemble_identity_pairs(
-            mesh,
-            &active_pairs,
-            &explicit_bcs,
-            &dom_e,
-            3,
-            false,
-            params,
-            &mut triplets,
-            &mut coupled_edges,
-        )?;
-        let tol2 = (mesh.contact_tol.max(1e-7)).powi(2);
-        let pair_pen = 1e6 * max_e * h_ref.max(1e-6);
+        struct P2TriRec {
+            nodes6: [u32; 6],
+            pts: [DVec3; 3],
+            outward: DVec3,
+            mn: DVec3,
+            mx: DVec3,
+        }
+        let tri6_shape = |l: [f64; 3]| -> [f64; 6] {
+            [
+                l[0] * (2.0 * l[0] - 1.0),
+                l[1] * (2.0 * l[1] - 1.0),
+                l[2] * (2.0 * l[2] - 1.0),
+                4.0 * l[0] * l[1],
+                4.0 * l[1] * l[2],
+                4.0 * l[2] * l[0],
+            ]
+        };
+        let build_p2_tris = |dom: usize, bnds: &[u32]| -> Vec<P2TriRec> {
+            let mut out = Vec::new();
+            for (fi, (f, opt_n)) in mesh.boundary_faces.iter().zip(&face_normals).enumerate() {
+                if is_virtual_axi_face(fi) {
+                    continue;
+                }
+                let Some(outward) = *opt_n else { continue };
+                if f.domain as usize != dom
+                    || !bnds.contains(&f.boundary_id)
+                    || explicit_bcs.contains(&f.boundary_id)
+                {
+                    continue;
+                }
+                let p0 = DVec3::from_array(mesh.nodes[f.tri[0] as usize]);
+                let p1 = DVec3::from_array(mesh.nodes[f.tri[1] as usize]);
+                let p2v = DVec3::from_array(mesh.nodes[f.tri[2] as usize]);
+                out.push(P2TriRec {
+                    nodes6: p2.tri6(f.tri),
+                    pts: [p0, p1, p2v],
+                    outward,
+                    mn: p0.min(p1).min(p2v),
+                    mx: p0.max(p1).max(p2v),
+                });
+            }
+            out
+        };
+
+        let tol = mesh.contact_tol;
+        let pad = DVec3::splat(tol);
+        let q_rule: &[([f64; 3], f64)] = if is_axi { &TRI_Q7 } else { &TRI_Q6 };
+
         for pair in &active_pairs {
-            let src_mids: Vec<u32> = pair
-                .source_boundaries
-                .iter()
-                .filter(|b| !explicit_bcs.contains(b))
-                .filter_map(|b| bnd_faces.get(b))
-                .flat_map(|fs| fs.iter().flat_map(|&fi| p2.tri6(mesh.boundary_faces[fi].tri)[3..6].to_vec()))
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
-            let dst_mids: Vec<u32> = pair
-                .destination_boundaries
-                .iter()
-                .filter(|b| !explicit_bcs.contains(b))
-                .filter_map(|b| bnd_faces.get(b))
-                .flat_map(|fs| fs.iter().flat_map(|&fi| p2.tri6(mesh.boundary_faces[fi].tri)[3..6].to_vec()))
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
-            if src_mids.is_empty() || dst_mids.is_empty() {
+            let src_tris = build_p2_tris(pair.domain_a, &pair.source_boundaries);
+            let dst_tris = build_p2_tris(pair.domain_b, &pair.destination_boundaries);
+            if src_tris.is_empty() || dst_tris.is_empty() {
                 continue;
             }
-            let tol = tol2.sqrt();
-            // Pick the coordinate axis with the largest spread on dst_mids so
-            // binary-search windowing stays O(S log D) even on axis-aligned YZ/XZ planes.
-            let mut min_c = [f64::INFINITY; 3];
-            let mut max_c = [f64::NEG_INFINITY; 3];
-            for &d in &dst_mids {
-                let pt = p2.nodes[d as usize];
-                for k in 0..3 {
-                    min_c[k] = min_c[k].min(pt[k]);
-                    max_c[k] = max_c[k].max(pt[k]);
-                }
+            let mut h_sum = 0.0;
+            let mut h_cnt = 0usize;
+            let mut c_min = DVec3::splat(f64::INFINITY);
+            let mut c_max = DVec3::splat(f64::NEG_INFINITY);
+            for t in src_tris.iter().chain(dst_tris.iter()) {
+                h_sum += (t.pts[1] - t.pts[0]).length()
+                    + (t.pts[2] - t.pts[1]).length()
+                    + (t.pts[0] - t.pts[2]).length();
+                h_cnt += 3;
+                c_min = c_min.min(t.mn);
+                c_max = c_max.max(t.mx);
             }
-            let axis = (0..3)
-                .max_by(|&a, &b| (max_c[a] - min_c[a]).total_cmp(&(max_c[b] - min_c[b])))
-                .unwrap_or(0);
-            let mut dst_sorted: Vec<(f64, u32)> = dst_mids
-                .iter()
-                .map(|&d| (p2.nodes[d as usize][axis], d))
-                .collect();
-            dst_sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for &sm in &src_mids {
-                let ps = DVec3::from_array(p2.nodes[sm as usize]);
-                let key = p2.nodes[sm as usize][axis];
-                let lo = dst_sorted.partition_point(|e| e.0 < key - tol);
-                if let Some(&(_, dm)) = dst_sorted[lo..]
-                    .iter()
-                    .take_while(|e| e.0 <= key + tol)
-                    .find(|e| ps.distance_squared(DVec3::from_array(p2.nodes[e.1 as usize])) <= tol2)
-                {
-                    let bs = 3 * (sm as usize);
-                    let bd = 3 * (dm as usize);
-                    for c in 0..3 {
-                        triplets.push(((bs + c) as u32, (bs + c) as u32, pair_pen));
-                        triplets.push(((bd + c) as u32, (bd + c) as u32, pair_pen));
-                        triplets.push(((bs + c) as u32, (bd + c) as u32, -pair_pen));
-                        triplets.push(((bd + c) as u32, (bs + c) as u32, -pair_pen));
-                    }
+            let h_avg = (h_sum / h_cnt.max(1) as f64).max(1e-9);
+            let ka = dom_e.get(pair.domain_a).copied().unwrap_or(1.0);
+            let kb = dom_e.get(pair.domain_b).copied().unwrap_or(1.0);
+            let k_pair = (0.5 * (ka + kb)).max(1e-30);
+            let normal_only_kn = if !pair.contact_stiffness.trim().is_empty() {
+                let kn = expr::eval(&pair.contact_stiffness, params)
+                    .map_err(|e| format!("一致对 '{}' 的法向接触刚度 kn '{}': {e}", pair.name, pair.contact_stiffness))?;
+                if !(kn.is_finite() && kn > 0.0) {
+                    return Err(format!("一致对 '{}' 的法向接触刚度 kn 必须为正数（当前 {kn}）", pair.name));
                 }
+                Some(kn)
+            } else {
+                None
+            };
+            let eff_gamma = normal_only_kn.unwrap_or(2.0e3 * k_pair / h_avg);
+
+            let mut grid = UniformGrid3D::new(c_min - pad, c_max + pad, dst_tris.len(), 24);
+            for (ti, t) in dst_tris.iter().enumerate() {
+                grid.insert(t.mn - pad, t.mx + pad, ti);
+            }
+            let mut visited = vec![0u32; dst_tris.len()];
+            let mut stamp = 0u32;
+
+            for st in &src_tris {
+                grid.query_unique(st.mn - pad, st.mx + pad, &mut visited, &mut stamp, |ti| {
+                    let dt = &dst_tris[ti];
+                    if st.outward.dot(dt.outward) > -0.7 {
+                        return false;
+                    }
+                    let Some(poly) = coplanar_triangle_overlap(st.pts, dt.pts, tol) else {
+                        return false;
+                    };
+                    coupled_edges.push((st.nodes6[0], dt.nodes6[0]));
+                    let idx12 = [
+                        st.nodes6[0], st.nodes6[1], st.nodes6[2],
+                        st.nodes6[3], st.nodes6[4], st.nodes6[5],
+                        dt.nodes6[0], dt.nodes6[1], dt.nodes6[2],
+                        dt.nodes6[3], dt.nodes6[4], dt.nodes6[5],
+                    ];
+                    let n_vec = [st.outward.x, st.outward.y, st.outward.z];
+                    for k in 1..(poly.len() - 1) {
+                        let v0 = poly[0];
+                        let v1 = poly[k];
+                        let v2 = poly[k + 1];
+                        let sub_area = (v1 - v0).cross(v2 - v0).length() * 0.5;
+                        if sub_area <= 0.0 {
+                            continue;
+                        }
+                        for &(q, w_q) in q_rule {
+                            let qp = v0 * q[0] + v1 * q[1] + v2 * q[2];
+                            let Some(bs) = triangle_barycentric(qp, st.pts[0], st.pts[1], st.pts[2]) else {
+                                continue;
+                            };
+                            let Some(bd) = triangle_barycentric(qp, dt.pts[0], dt.pts[1], dt.pts[2]) else {
+                                continue;
+                            };
+                            let ns = tri6_shape(bs);
+                            let nd = tri6_shape(bd);
+                            let q_scale = if is_axi {
+                                sub_area * w_q * eff_gamma * TAU * qp.x.max(0.0)
+                            } else {
+                                sub_area * w_q * eff_gamma
+                            };
+                            let c12 = [
+                                ns[0], ns[1], ns[2], ns[3], ns[4], ns[5],
+                                -nd[0], -nd[1], -nd[2], -nd[3], -nd[4], -nd[5],
+                            ];
+                            for a in 0..12 {
+                                let ca = c12[a];
+                                if ca == 0.0 {
+                                    continue;
+                                }
+                                for b in 0..12 {
+                                    let cb = c12[b];
+                                    if cb == 0.0 {
+                                        continue;
+                                    }
+                                    if normal_only_kn.is_some() {
+                                        for d1 in 0..3u32 {
+                                            if is_axi && d1 == 1 {
+                                                continue;
+                                            }
+                                            for d2 in 0..3u32 {
+                                                if is_axi && d2 == 1 {
+                                                    continue;
+                                                }
+                                                let nn = n_vec[d1 as usize] * n_vec[d2 as usize];
+                                                if nn.abs() > 1e-18 {
+                                                    triplets.push((
+                                                        idx12[a] * 3 + d1,
+                                                        idx12[b] * 3 + d2,
+                                                        q_scale * ca * cb * nn,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        for d in 0..3u32 {
+                                            if is_axi && d == 1 {
+                                                continue;
+                                            }
+                                            triplets.push((
+                                                idx12[a] * 3 + d,
+                                                idx12[b] * 3 + d,
+                                                q_scale * ca * cb,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    false
+                });
             }
         }
     }
+    solid_2d::apply_2d_out_of_plane_constraints_nodes(
+        formulation,
+        &p2.nodes,
+        &mut triplets,
+        &mut is_dirichlet,
+        &mut dir_value,
+    )?;
 
     Ok((
         p2,
@@ -603,6 +898,13 @@ pub(super) fn assemble_solid_p2_mass_triplets(
     p2: &P2Mesh,
     cancel: &AtomicBool,
 ) -> Result<Vec<(u32, u32, f64)>, String> {
+    let formulation = project.physics.solid.formulation;
+    let is_axi = formulation == SolidFormulation::Axisymmetric2D;
+    let active_comps: &[usize] = match formulation {
+        SolidFormulation::Full3D => &[0, 1, 2],
+        SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain => &[0, 1],
+        SolidFormulation::Axisymmetric2D => &[0, 2],
+    };
     let mut rho_exprs = Vec::with_capacity(project.materials.len());
     for mat in &project.materials {
         let re = expr::parse(&mat.rho)
@@ -610,29 +912,55 @@ pub(super) fn assemble_solid_p2_mass_triplets(
         rho_exprs.push(re);
     }
     let m_ref = p2_tet_ref_mass_matrix();
-    let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(mesh.tets.len() * 10 * 10 * 3);
+    let m_l = if is_axi { Some(p2_tet_ref_mass_weighted_by_l()) } else { None };
+    let dof = 3 * p2.nodes.len();
+    let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(mesh.tets.len() * 10 * 10 * active_comps.len() + dof);
+    // Seed zero diagonals for every DOF so CSR always contains full diagonal slots
+    // even when out-of-plane DOFs are omitted in 2D formulations.
+    for d in 0..dof {
+        triplets.push((d as u32, d as u32, 0.0));
+    }
     for (ti, t) in mesh.tets.iter().enumerate() {
         if ti % 1024 == 0 && cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED_MSG.to_owned());
         }
-        let Some((_pts, vol, _, centroid, _dom, mid)) =
+        let Some((pts, vol, _, centroid, _dom, mid)) =
             p2_tet_geom_and_mat(mesh, features, ti, *t, rho_exprs.len())
         else {
             continue;
         };
+        if is_axi {
+            for p in &pts {
+                if p.x < -1e-7 {
+                    return Err(format!(
+                        "2D 轴对称网格节点径向坐标 r = X 必须 >= 0（检测到 X = {:.4e} m）",
+                        p.x
+                    ));
+                }
+            }
+        }
         let rho = eval_spatial(&rho_exprs[mid], params, centroid)?;
         if !(rho > 0.0 && rho.is_finite()) {
             return Err(format!("材料密度 ρ 必须为正数（当前 {rho:.3e}）"));
         }
-        let scale = rho * vol;
+        let scale = if is_axi { TAU * rho * vol } else { rho * vol };
         let t10 = p2.tets10[ti];
+        let r_verts = [pts[0].x.max(0.0), pts[1].x.max(0.0), pts[2].x.max(0.0), pts[3].x.max(0.0)];
         for a in 0..10 {
             let ga = (t10[a] as usize) * 3;
             for b in 0..10 {
-                let val = scale * m_ref[a][b];
+                let m_ab = if let Some(ref ml) = m_l {
+                    r_verts[0] * ml[0][a][b]
+                        + r_verts[1] * ml[1][a][b]
+                        + r_verts[2] * ml[2][a][b]
+                        + r_verts[3] * ml[3][a][b]
+                } else {
+                    m_ref[a][b]
+                };
+                let val = scale * m_ab;
                 if val.abs() > 1e-30 {
                     let gb = (t10[b] as usize) * 3;
-                    for c in 0..3 {
+                    for &c in active_comps {
                         triplets.push(((ga + c) as u32, (gb + c) as u32, val));
                     }
                 }
@@ -643,7 +971,9 @@ pub(super) fn assemble_solid_p2_mass_triplets(
 }
 
 /// Compute volume-averaged vertex von Mises stress [Pa] from a P2 displacement vector `u_p2` (len `3 * p2.nodes.len()`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_solid_p2_von_mises(
+    formulation: SolidFormulation,
     mesh: &MeshData,
     p2: &P2Mesh,
     u_p2: &[f64],
@@ -664,14 +994,14 @@ pub(super) fn compute_solid_p2_von_mises(
 
     for (ti, t) in mesh.tets.iter().enumerate() {
         let vnodes = *t;
-        let Some((_pts, vol, gl, centroid, _dom, mid)) =
+        let Some((pts, vol, gl, centroid, _dom, mid)) =
             p2_tet_geom_and_mat(mesh, features, ti, vnodes, mat_exprs.len())
         else {
             continue;
         };
         let e_val = eval_spatial(&mat_exprs[mid].0, params, centroid)?;
         let nu_val = eval_spatial(&mat_exprs[mid].1, params, centroid)?;
-        let dmat = lame_elasticity_matrix(e_val, nu_val)?;
+        let dmat = solid_2d::elasticity_matrix_for_formulation(formulation, e_val, nu_val)?;
         let eps_th = match thermal {
             Some((temp, cte_exprs, t_ref)) => {
                 eval_tet_thermal_strain(mesh, features, cte_exprs, params, ti, vnodes, centroid, temp, t_ref)?
@@ -700,7 +1030,18 @@ pub(super) fn compute_solid_p2_von_mises(
                 gyz += g.z * uy + g.y * uz;
                 gzx += g.z * ux + g.x * uz;
             }
-            let eps = [exx - eps_th, eyy - eps_th, ezz - eps_th, gxy, gyz, gzx];
+            let eps = match formulation {
+                SolidFormulation::Axisymmetric2D => {
+                    let rv = pts[vi].x;
+                    let ur_v = u_p2[3 * (vnodes[vi] as usize)];
+                    let ett = if rv > 1e-7 { ur_v / rv } else { exx };
+                    [exx - eps_th, ett - eps_th, ezz - eps_th, 0.0, 0.0, gzx]
+                }
+                SolidFormulation::PlaneStress => [exx - eps_th, eyy - eps_th, 0.0, gxy, 0.0, 0.0],
+                SolidFormulation::Full3D | SolidFormulation::PlaneStrain => {
+                    [exx - eps_th, eyy - eps_th, ezz - eps_th, gxy, gyz, gzx]
+                }
+            };
             let mut sig = [0.0f64; 6];
             for r in 0..6 {
                 for c in 0..6 {
@@ -718,9 +1059,14 @@ pub(super) fn compute_solid_p2_von_mises(
                 + 3.0 * (sxy * sxy + syz * syz + szx * szx))
                 .max(0.0)
                 .sqrt();
+            let w_elem = if formulation == SolidFormulation::Axisymmetric2D {
+                TAU * centroid.x.max(1e-12) * vol
+            } else {
+                vol
+            };
             let nid = vnodes[vi] as usize;
-            vm_acc[nid] += vol * vm;
-            vol_acc[nid] += vol;
+            vm_acc[nid] += w_elem * vm;
+            vol_acc[nid] += w_elem;
         }
     }
     for i in 0..n {
@@ -764,7 +1110,8 @@ pub(super) fn solve_solid_p2_steady(
         thermal_ctx.as_ref(),
         cancel,
     )?;
-    validate_p2_rigid_body_constraints(mesh, &sys)?;
+    let formulation = project.physics.solid.formulation;
+    validate_p2_rigid_body_constraints(formulation, mesh, &sys)?;
     let dof = 3 * p2.nodes.len();
     let mut k_mat = Csr::from_triplets(dof, sys.triplets)?;
     k_mat.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut sys.rhs);
@@ -795,11 +1142,12 @@ pub(super) fn solve_solid_p2_steady(
         (Some(t), Some((c, r))) => Some((t, c.as_slice(), *r)),
         _ => None,
     };
-    let vm = compute_solid_p2_von_mises(mesh, &p2, &u_p2, &mat_exprs, thermal_vm, features, params)?;
+    let vm = compute_solid_p2_von_mises(formulation, mesh, &p2, &u_p2, &mat_exprs, thermal_vm, features, params)?;
     let mut result = FieldResult::from_values(mag, project.physics.kind)?;
     result.displacement = Some(Arc::new(disp));
     result.von_mises = Some(Arc::new(vm));
     result.secondary_values = potential;
+    result.is_p2 = true;
     let dir_count = sys.is_dirichlet.iter().filter(|&&d| d).count();
     let stats = SolveStats {
         iterations: conv.last().map(|c| c.iter).unwrap_or(0),
