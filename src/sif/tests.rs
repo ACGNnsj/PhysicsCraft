@@ -1739,3 +1739,23 @@ fn elmer_export_supports_temperature_dependent_nonlinear_materials() {
         "NaN k_temp_coeff must fail validation"
     );
 }
+
+#[test]
+fn elmer_export_rejects_coupled_thermal_frequency_domain() {
+    let (mut p, params, mesh) = demo_case();
+    p.study.kind = crate::model::StudyKind::FrequencyDomain;
+    p.study.freq_start_hz = "50.0".into();
+    p.study.freq_steps = 1;
+
+    p.physics.kind = PhysicsKind::ThermalStress;
+    let err_ts = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap_err();
+    assert!(err_ts.contains("频域谐响应") || err_ts.contains("纯固体力学"), "unexpected err: {err_ts}");
+
+    p.physics.kind = PhysicsKind::ElectroThermalStress;
+    let err_ets = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap_err();
+    assert!(err_ets.contains("频域谐响应") || err_ets.contains("纯固体力学"), "unexpected err: {err_ets}");
+
+    // Pure SolidMechanics FrequencyDomain remains supported
+    p.physics.kind = PhysicsKind::SolidMechanics;
+    assert!(build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).is_ok());
+}

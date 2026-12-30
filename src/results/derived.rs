@@ -627,7 +627,7 @@ fn eval_tet_elastic_and_thermal(
         + mesh.node_vec(tet[2])
         + mesh.node_vec(tet[3]))
         * 0.25;
-    let (_, d_mat) = crate::fem::eval_tet_elasticity_with_formulation(
+    let (_, mut d_mat) = crate::fem::eval_tet_elasticity_with_formulation(
         formulation,
         mesh,
         &case.features,
@@ -636,6 +636,14 @@ fn eval_tet_elastic_and_thermal(
         ti,
         centroid,
     )?;
+    if let Some(scales) = case.result.topology_elem_scale.as_deref() {
+        let s = scales[ti];
+        for row in &mut d_mat {
+            for cell in row.iter_mut() {
+                *cell *= s;
+            }
+        }
+    }
     let eps_th = if let Some((temp, t_ref, alpha_exprs)) = thermal_ctx {
         crate::fem::eval_tet_thermal_strain(
             mesh,
@@ -740,11 +748,17 @@ pub(super) fn eval_derived_surface_flux(
     };
     let mut p2_ctx: Option<(crate::fem::p2::P2Mesh, &[[f64; 3]])> = None;
     let solid_mats = if case.physics.is_structural() {
-        if case.result.topology_density.is_some() {
+        if case.result.topology_density.is_some()
+            && case
+                .result
+                .topology_elem_scale
+                .as_deref()
+                .is_none_or(|s| s.len() != mesh.tets.len())
+        {
             return (
                 None,
                 None,
-                Some("拓扑优化结果的单元刚度按 SIMP 密度惩罚缩放，暂不支持直接用满密度弹性矩阵计算边界面法向合力".to_owned()),
+                Some("拓扑优化结果缺少逐单元 SIMP 刚度惩罚系数，暂不支持计算边界面法向合力".to_owned()),
             );
         }
         if is_yielded_plastic && elem_stress_voigt.is_none() {

@@ -1100,6 +1100,46 @@ pub(super) fn solve_linear_solid_symmetric(
     )
 }
 
+/// Pre-solve steady thermal or electro-thermal field for coupled structural studies
+/// (linear buckling and frequency-domain harmonic response).
+pub(super) fn solve_coupled_thermal_presolve(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    study_label: &str,
+    cancel: &AtomicBool,
+) -> Result<(Option<Vec<f64>>, Option<Arc<Vec<f64>>>), String> {
+    match project.physics.kind {
+        PhysicsKind::ThermalStress => {
+            let nl_c = parse_temp_coeffs_for_kind(project, params, PhysicsKind::ThermalStress)?;
+            let (tr, t_stats, _) = if has_nonlinear_coeffs(&nl_c, PhysicsKind::ThermalStress) {
+                solve_heat_nonlinear_picard(project, params, mesh, features, None, &nl_c, cancel, &mut |_, _, _| {})?
+            } else {
+                solve_single_steady(
+                    project, params, mesh, features, PhysicsKind::HeatTransfer,
+                    None, None, cancel, &mut |_, _, _| {},
+                )?
+            };
+            if !t_stats.converged {
+                return Err(format!("{study_label}热预求解未收敛，无法继续求解"));
+            }
+            Ok((Some(tr.values), None))
+        }
+        PhysicsKind::ElectroThermalStress => {
+            let nl_c = parse_temp_coeffs_for_kind(project, params, PhysicsKind::ElectroThermalStress)?;
+            let (jr, j_stats, _) = solve_joule_nonlinear_picard(
+                project, params, mesh, features, &nl_c, cancel, &mut |_, _, _| {},
+            )?;
+            if !j_stats.converged {
+                return Err(format!("{study_label}电热耦合预求解未收敛，无法继续求解"));
+            }
+            Ok((Some(jr.values), jr.secondary_values))
+        }
+        _ => Ok((None, None)),
+    }
+}
+
 pub(super) fn solve_solid_steady(
     project: &Project,
     params: &HashMap<String, f64>,
@@ -1110,18 +1150,44 @@ pub(super) fn solve_solid_steady(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    solve_solid_steady_with_history(
+        project,
+        params,
+        mesh,
+        features,
+        temperature,
+        potential,
+        None,
+        cancel,
+        progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_solid_steady_with_history(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    temperature: Option<&[f64]>,
+    potential: Option<Arc<Vec<f64>>>,
+    plastic_history: Option<&mut Option<plasticity::PlasticHistory>>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let formulation = project.physics.solid.formulation;
     if plasticity::has_plasticity(project, features, params)? {
         if p2::uses_p2(project) {
             return Err("J2 弹塑性非线性求解当前仅支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
         }
-        return plasticity::solve_solid_elastoplastic(
+        return plasticity::solve_solid_elastoplastic_with_history(
             project,
             params,
             mesh,
             features,
             temperature,
             potential,
+            plastic_history,
             cancel,
             progress,
         );

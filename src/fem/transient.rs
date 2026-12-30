@@ -4,7 +4,7 @@
 use super::{
     assemble_scalar_system, compute_joule_heating_per_tet, eval_spatial, fluid, fmt_num,
     has_nonlinear_coeffs, parse_ctx, parse_temp_coeffs_for_kind, plasticity, 
-    solve_single_steady, solve_solid_steady, CaseSolution, ConvergencePoint, Csr, FieldResult,
+    solve_single_steady, solve_solid_steady_with_history, CaseSolution, ConvergencePoint, Csr, FieldResult,
     SolveStats, CANCELLED_MSG,
 };
 use crate::expr::{self, Expr};
@@ -135,16 +135,18 @@ fn build_transient_step_solution(
     conv: Vec<ConvergencePoint>,
     t_now: f64,
     case_label: String,
+    plastic_history: &mut Option<plasticity::PlasticHistory>,
     cancel: &AtomicBool,
 ) -> Result<Arc<CaseSolution>, String> {
     if kind.is_structural() {
-        let (mut s_res, mut s_stats, s_conv) = solve_solid_steady(
+        let (mut s_res, mut s_stats, s_conv) = solve_solid_steady_with_history(
             project,
             params,
             mesh,
             features,
             Some(&temp),
             v_values.clone(),
+            Some(plastic_history),
             cancel,
             &mut |_, _, _| {},
         )?;
@@ -340,12 +342,13 @@ pub fn solve_transient_cases(
             progress,
         );
     }
-    if cfg.kind.is_structural() && plasticity::has_plasticity(project, features, params)? {
-        return Err(
-            "瞬态热应力/电热力暂不支持 J2 弹塑性历史累积（请将屈服强度 σ_y 留空或设为 0，或改用稳态/参数化扫描进行弹塑性分析）"
-                .to_owned(),
-        );
+    if cfg.kind.is_structural()
+        && plasticity::has_plasticity(project, features, params)?
+        && super::p2::uses_p2(project)
+    {
+        return Err("J2 弹塑性非线性求解当前仅支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
     }
+    let mut plastic_history: Option<plasticity::PlasticHistory> = None;
     let stepper = project.study.time_stepper;
     let adaptive = project.study.adaptive_time_step;
     let time_tol = if adaptive {
@@ -414,6 +417,7 @@ pub fn solve_transient_cases(
         Vec::new(),
         0.0,
         "t = 0 s".to_owned(),
+        &mut plastic_history,
         cancel,
     )?;
     on_step(0, total_cases, case0.clone());
@@ -593,6 +597,7 @@ pub fn solve_transient_cases(
             conv,
             t_cur,
             format!("t = {} s", fmt_num(t_cur)),
+            &mut plastic_history,
             cancel,
         )?;
         on_step(step_idx, total_cases.max(step_idx + 1), case.clone());

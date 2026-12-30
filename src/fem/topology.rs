@@ -30,6 +30,7 @@ const OC_MOVE: f64 = 0.2;
 const OC_DAMP: f64 = 0.5;
 
 struct TetData {
+    tet_idx: usize,
     tet: [u32; 4],
     vol: f64,
     centroid: DVec3,
@@ -267,6 +268,7 @@ pub fn solve_topology_optimization(
         }
         total_vol += elem_vol;
         tets_data.push(TetData {
+            tet_idx: ti,
             tet,
             vol: elem_vol,
             centroid: proj(centroid),
@@ -560,8 +562,10 @@ pub fn solve_topology_optimization(
     let mut nodal_rho_num = vec![0.0f64; n];
     let mut nodal_vm_num = vec![0.0f64; n];
     let mut nodal_vol = vec![0.0f64; n];
+    let mut elem_scale = vec![0.0f64; mesh.tets.len()];
     for (ei, td) in tets_data.iter().enumerate() {
         let scale = E_MIN_RATIO + (1.0 - E_MIN_RATIO) * rho[ei].powf(penalty);
+        elem_scale[td.tet_idx] = scale;
         let mut ue = [0.0f64; 12];
         for k in 0..4 {
             let b = 3 * td.tet[k] as usize;
@@ -639,6 +643,7 @@ pub fn solve_topology_optimization(
     result.displacement = Some(Arc::new(disp));
     result.von_mises = Some(Arc::new(nodal_vm));
     result.topology_density = Some(Arc::new(nodal_rho));
+    result.topology_elem_scale = Some(Arc::new(elem_scale));
 
     let dirichlet_nodes = is_dirichlet.iter().filter(|b| **b).count();
     let stats = SolveStats {

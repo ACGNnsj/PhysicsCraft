@@ -8,16 +8,15 @@ use super::solid_2d::{
 use super::{
     assemble_solid_system, compute_solid_von_mises, eval_tet_elasticity_with_formulation,
     eval_tet_thermal_strain,
-    has_nonlinear_coeffs, jacobi_symmetric_eigen, parse_solid_cte, parse_solid_materials,
-    parse_temp_coeffs_for_kind, solve_cg_block3, solve_heat_nonlinear_picard,
-    solve_joule_nonlinear_picard, solve_single_steady, tet_shape_grads,
+    jacobi_symmetric_eigen, parse_solid_cte, parse_solid_materials,
+    solve_cg_block3, solve_coupled_thermal_presolve, tet_shape_grads,
     validate_solid_rigid_body_constraints_for_formulation, CaseSolution, ConvergencePoint, Csr,
     FieldResult, SolveStats, CANCELLED_MSG,
 };
 use crate::expr;
 use crate::geometry::ResolvedFeature;
 use crate::mesh::MeshData;
-use crate::model::{PhysicsKind, Project, SolidFormulation};
+use crate::model::{Project, SolidFormulation};
 use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -227,34 +226,8 @@ pub fn solve_linear_buckling_cases(
     let mat_exprs = parse_solid_materials(project)?;
 
     // Optional coupled thermal / electro-thermal pre-stress field (honoring nonlinear temp coeffs & convergence).
-    let (temp_opt, pot_opt): (Option<Vec<f64>>, Option<Arc<Vec<f64>>>) = match project.physics.kind {
-        PhysicsKind::ThermalStress => {
-            let nl_c = parse_temp_coeffs_for_kind(project, params, PhysicsKind::ThermalStress)?;
-            let (tr, t_stats, _) = if has_nonlinear_coeffs(&nl_c, PhysicsKind::ThermalStress) {
-                solve_heat_nonlinear_picard(project, params, mesh, features, None, &nl_c, cancel, &mut |_, _, _| {})?
-            } else {
-                solve_single_steady(
-                    project, params, mesh, features, PhysicsKind::HeatTransfer,
-                    None, None, cancel, &mut |_, _, _| {},
-                )?
-            };
-            if !t_stats.converged {
-                return Err("线性屈曲热预求解未收敛，无法计算屈曲载荷因子".to_owned());
-            }
-            (Some(tr.values), None)
-        }
-        PhysicsKind::ElectroThermalStress => {
-            let nl_c = parse_temp_coeffs_for_kind(project, params, PhysicsKind::ElectroThermalStress)?;
-            let (jr, j_stats, _) = solve_joule_nonlinear_picard(
-                project, params, mesh, features, &nl_c, cancel, &mut |_, _, _| {},
-            )?;
-            if !j_stats.converged {
-                return Err("线性屈曲电热耦合预求解未收敛，无法计算屈曲载荷因子".to_owned());
-            }
-            (Some(jr.values), jr.secondary_values)
-        }
-        _ => (None, None),
-    };
+    let (temp_opt, pot_opt) =
+        solve_coupled_thermal_presolve(project, params, mesh, features, "线性屈曲", cancel)?;
 
     let thermal_owned = if let Some(ref temp) = temp_opt {
         let t_ref = expr::eval(&project.physics.solid.ref_temperature, params)
