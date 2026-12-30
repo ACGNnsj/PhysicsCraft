@@ -1077,6 +1077,52 @@ pub(crate) fn p2_tet_face_normal_traction_corners(
     Some(out)
 }
 
+fn integrate_axi_sub_tris(
+    r_face: [f64; 3],
+    sub_tris: &[([f64; 3], [f64; 3], [f64; 3], f64)],
+    inv_ty_tau: f64,
+    eval_tn: impl Fn([f64; 3], f64) -> f64,
+) -> Option<(f64, f64)> {
+    const A1: f64 = 0.816_847_572_980_458_5;
+    const B1: f64 = 0.091_576_213_509_770_75;
+    const W1: f64 = 0.109_951_743_655_321_87;
+    const A2: f64 = 0.108_103_018_168_070_23;
+    const B2: f64 = 0.445_948_490_915_964_9;
+    const W2: f64 = 0.223_381_589_678_011_46;
+    const TRI_Q6: [([f64; 3], f64); 6] = [
+        ([A1, B1, B1], W1),
+        ([B1, A1, B1], W1),
+        ([B1, B1, A1], W1),
+        ([A2, B2, B2], W2),
+        ([B2, A2, B2], W2),
+        ([B2, B2, A2], W2),
+    ];
+    let mut area_sum = 0.0;
+    let mut flux_sum = 0.0;
+    for &(ba, bb, bc, sub_area) in sub_tris {
+        if sub_area < 1e-26 || !sub_area.is_finite() {
+            continue;
+        }
+        for &(q, qw) in &TRI_Q6 {
+            let wf = [
+                ba[0] * q[0] + bb[0] * q[1] + bc[0] * q[2],
+                ba[1] * q[0] + bb[1] * q[1] + bc[1] * q[2],
+                ba[2] * q[0] + bb[2] * q[1] + bc[2] * q[2],
+            ];
+            let rq = (r_face[0] * wf[0] + r_face[1] * wf[1] + r_face[2] * wf[2]).max(0.0);
+            let tn = eval_tn(wf, rq);
+            let da = rq * sub_area * qw * inv_ty_tau;
+            area_sum += da;
+            flux_sum += tn * da;
+        }
+    }
+    if area_sum <= 1e-26 {
+        None
+    } else {
+        Some((area_sum, flux_sum))
+    }
+}
+
 /// Integrate axisymmetric P2 normal traction `∫ (σ · n)·n * (2πr / t_y) dA` over one or more
 /// exposed sub-triangles (expressed in barycentric coordinates of `face_tri`) using 6-point
 /// degree-4 positive-weight interior Dunavant quadrature (`TRI_Q6`). Returns `(eff_area, face_int)`.
@@ -1093,20 +1139,6 @@ pub(crate) fn p2_tet_face_axi_normal_traction_integral(
     eps_th: f64,
     outward: DVec3,
 ) -> Option<(f64, f64)> {
-    const A1: f64 = 0.816_847_572_980_458_5;
-    const B1: f64 = 0.091_576_213_509_770_75;
-    const W1: f64 = 0.109_951_743_655_321_87;
-    const A2: f64 = 0.108_103_018_168_070_23;
-    const B2: f64 = 0.445_948_490_915_964_9;
-    const W2: f64 = 0.223_381_589_678_011_46;
-    const TRI_Q6: [([f64; 3], f64); 6] = [
-        ([A1, B1, B1], W1),
-        ([B1, A1, B1], W1),
-        ([B1, B1, A1], W1),
-        ([A2, B2, B2], W2),
-        ([B2, A2, B2], W2),
-        ([B2, B2, A2], W2),
-    ];
     let (vnodes, pts) = tet_vertex_pts(mesh, ti);
     let (_, gl) = tet_shape_grads(pts)?;
     let t10 = p2.tets10[ti];
@@ -1114,42 +1146,72 @@ pub(crate) fn p2_tet_face_axi_normal_traction_integral(
     let c1 = vnodes.iter().position(|&v| v == face_tri[1])?;
     let c2 = vnodes.iter().position(|&v| v == face_tri[2])?;
     let r_face = [pts[c0].x, pts[c1].x, pts[c2].x];
-    let mut area_sum = 0.0;
-    let mut flux_sum = 0.0;
-    for &(ba, bb, bc, sub_area) in sub_tris {
-        if sub_area < 1e-26 || !sub_area.is_finite() {
-            continue;
-        }
-        for &(q, qw) in &TRI_Q6 {
-            let wf0 = ba[0] * q[0] + bb[0] * q[1] + bc[0] * q[2];
-            let wf1 = ba[1] * q[0] + bb[1] * q[1] + bc[1] * q[2];
-            let wf2 = ba[2] * q[0] + bb[2] * q[1] + bc[2] * q[2];
-            let mut l = [0.0f64; 4];
-            l[c0] = wf0;
-            l[c1] = wf1;
-            l[c2] = wf2;
-            let rq = (r_face[0] * wf0 + r_face[1] * wf1 + r_face[2] * wf2).max(0.0);
-            let sig = p2_tet_stress_voigt_at_bary(
-                SolidFormulation::Axisymmetric2D,
-                pts,
-                gl,
-                t10,
-                u_p2,
-                dmat,
-                eps_th,
-                l,
-            );
-            let tn = voigt_normal_traction(sig, outward);
-            let da = rq * sub_area * qw * inv_ty_tau;
-            area_sum += da;
-            flux_sum += tn * da;
-        }
+    integrate_axi_sub_tris(r_face, sub_tris, inv_ty_tau, |wf, _| {
+        let mut l = [0.0f64; 4];
+        l[c0] = wf[0];
+        l[c1] = wf[1];
+        l[c2] = wf[2];
+        let sig = p2_tet_stress_voigt_at_bary(
+            SolidFormulation::Axisymmetric2D,
+            pts,
+            gl,
+            t10,
+            u_p2,
+            dmat,
+            eps_th,
+            l,
+        );
+        voigt_normal_traction(sig, outward)
+    })
+}
+
+/// Integrate axisymmetric P1 elastic (including below-yield J2) normal traction
+/// `∫ (σ · n)·n * (2πr / t_y) dA` over exposed sub-triangles using exact boundary hoop strain
+/// `ε_θθ(q) = u_r(q) / r_q` rather than tet-centroid averaging.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn p1_tet_face_axi_normal_traction_integral(
+    mesh: &MeshData,
+    disp: &[[f64; 3]],
+    ti: usize,
+    face_tri: [u32; 3],
+    sub_tris: &[([f64; 3], [f64; 3], [f64; 3], f64)],
+    inv_ty_tau: f64,
+    dmat: &[[f64; 6]; 6],
+    eps_th: f64,
+    outward: DVec3,
+) -> Option<(f64, f64)> {
+    let (vnodes, pts) = tet_vertex_pts(mesh, ti);
+    let (_, gl) = tet_shape_grads(pts)?;
+    let c0 = vnodes.iter().position(|&v| v == face_tri[0])?;
+    let c1 = vnodes.iter().position(|&v| v == face_tri[1])?;
+    let c2 = vnodes.iter().position(|&v| v == face_tri[2])?;
+    let mut eps_rr = 0.0;
+    let mut eps_zz = 0.0;
+    let mut gamma_rz = 0.0;
+    for a in 0..4 {
+        let u = disp[vnodes[a] as usize];
+        eps_rr += gl[a].x * u[0];
+        eps_zz += gl[a].z * u[2];
+        gamma_rz += gl[a].z * u[0] + gl[a].x * u[2];
     }
-    if area_sum <= 1e-26 {
-        None
-    } else {
-        Some((area_sum, flux_sum))
-    }
+    let r_face = [pts[c0].x, pts[c1].x, pts[c2].x];
+    let ur_face = [
+        disp[vnodes[c0] as usize][0],
+        disp[vnodes[c1] as usize][0],
+        disp[vnodes[c2] as usize][0],
+    ];
+    integrate_axi_sub_tris(r_face, sub_tris, inv_ty_tau, |wf, rq| {
+        let ur_q = ur_face[0] * wf[0] + ur_face[1] * wf[1] + ur_face[2] * wf[2];
+        let eps_tt = if rq > 1e-12 { ur_q / rq } else { eps_rr };
+        let strain = [eps_rr - eps_th, eps_tt - eps_th, eps_zz - eps_th, 0.0, 0.0, gamma_rz];
+        let mut sig = [0.0f64; 6];
+        for i in 0..6 {
+            for k in 0..6 {
+                sig[i] += dmat[i][k] * strain[k];
+            }
+        }
+        voigt_normal_traction(sig, outward)
+    })
 }
 
 /// Compute volume-averaged vertex von Mises stress [Pa] from a P2 displacement vector `u_p2` (len `3 * p2.nodes.len()`).

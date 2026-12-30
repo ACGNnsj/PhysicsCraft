@@ -612,17 +612,15 @@ pub(super) fn eval_derived_surface(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_solid_face_normal_traction(
+fn eval_tet_elastic_and_thermal(
     formulation: crate::model::SolidFormulation,
     mesh: &MeshData,
     case: &CaseSolution,
     mat_exprs: &[(expr::Expr, expr::Expr)],
     thermal_ctx: Option<(&[f64], f64, &[expr::Expr])>,
-    disp: &[[f64; 3]],
     params: &HashMap<String, f64>,
     ti: usize,
-    outward: DVec3,
-) -> Result<Option<f64>, String> {
+) -> Result<([[f64; 6]; 6], f64), String> {
     let tet = mesh.tets[ti];
     let centroid = (mesh.node_vec(tet[0])
         + mesh.node_vec(tet[1])
@@ -653,21 +651,34 @@ fn eval_solid_face_normal_traction(
     } else {
         0.0
     };
+    Ok((d_mat, eps_th))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_solid_face_normal_traction(
+    formulation: crate::model::SolidFormulation,
+    mesh: &MeshData,
+    case: &CaseSolution,
+    mat_exprs: &[(expr::Expr, expr::Expr)],
+    thermal_ctx: Option<(&[f64], f64, &[expr::Expr])>,
+    disp: &[[f64; 3]],
+    params: &HashMap<String, f64>,
+    ti: usize,
+    outward: DVec3,
+) -> Result<Option<f64>, String> {
+    let (d_mat, eps_th) =
+        eval_tet_elastic_and_thermal(formulation, mesh, case, mat_exprs, thermal_ctx, params, ti)?;
     let Some((_, s)) = crate::fem::tet_stress_voigt_for_formulation(
         formulation,
         mesh,
         disp,
-        tet,
+        mesh.tets[ti],
         &d_mat,
         eps_th,
     ) else {
         return Ok(None);
     };
-    let (nx, ny, nz) = (outward.x, outward.y, outward.z);
-    let tx = s[0] * nx + s[3] * ny + s[5] * nz;
-    let ty = s[3] * nx + s[1] * ny + s[4] * nz;
-    let tz = s[5] * nx + s[4] * ny + s[2] * nz;
-    Ok(Some(tx * nx + ty * ny + tz * nz))
+    Ok(Some(crate::fem::p2::voigt_normal_traction(s, outward)))
 }
 
 fn eval_scalar_face_normal_flux(
@@ -843,44 +854,20 @@ pub(super) fn eval_derived_surface_flux(
             count += 1;
             continue;
         }
+        let th_ref = thermal_ctx.as_ref().map(|(t, tr, a)| (t.as_slice(), *tr, a.as_slice()));
         // Path 2: Quadratic P2 (tet10) exact traction recovery over exposed face
-        // (material elasticity & thermal strain evaluated at tet centroid, matching P2 assembly)
         if let (Some((ref p2_mesh, p2_disp)), Some(mat_exprs)) = (&p2_ctx, solid_mats.as_deref()) {
-            let tet = mesh.tets[ti];
-            let centroid = (mesh.node_vec(tet[0])
-                + mesh.node_vec(tet[1])
-                + mesh.node_vec(tet[2])
-                + mesh.node_vec(tet[3]))
-                * 0.25;
-            let (_, d_mat) = match crate::fem::eval_tet_elasticity_with_formulation(
+            let (d_mat, eps_th) = match eval_tet_elastic_and_thermal(
                 formulation,
                 mesh,
-                &case.features,
+                case,
                 mat_exprs,
+                th_ref,
                 params,
                 ti,
-                centroid,
             ) {
                 Ok(v) => v,
                 Err(e) => return (None, None, Some(e)),
-            };
-            let eps_th = if let Some((temp, t_ref, alpha_exprs)) = thermal_ctx.as_ref() {
-                match crate::fem::eval_tet_thermal_strain(
-                    mesh,
-                    &case.features,
-                    alpha_exprs,
-                    params,
-                    ti,
-                    tet,
-                    centroid,
-                    temp,
-                    *t_ref,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => return (None, None, Some(e)),
-                }
-            } else {
-                0.0
             };
             if let Some(scale) = inv_ty {
                 let Some(sub_tris) = exposed_subtriangles([p0, p1, p2], raw_area, polys) else {
@@ -928,6 +915,42 @@ pub(super) fn eval_derived_surface_flux(
             count += 1;
             continue;
         }
+        // Path 2b: Axisymmetric2D P1 elastic (including below-yield J2) exact boundary hoop quadrature
+        if let (Some(scale), Some(mat_exprs)) = (inv_ty, solid_mats.as_deref()) {
+            let (d_mat, eps_th) = match eval_tet_elastic_and_thermal(
+                formulation,
+                mesh,
+                case,
+                mat_exprs,
+                th_ref,
+                params,
+                ti,
+            ) {
+                Ok(v) => v,
+                Err(e) => return (None, None, Some(e)),
+            };
+            let Some(sub_tris) = exposed_subtriangles([p0, p1, p2], raw_area, polys) else {
+                continue;
+            };
+            let disp = case.result.displacement.as_deref().unwrap();
+            let Some((eff_area, face_int)) = crate::fem::p2::p1_tet_face_axi_normal_traction_integral(
+                mesh,
+                disp,
+                ti,
+                face.tri,
+                &sub_tris,
+                scale,
+                &d_mat,
+                eps_th,
+                outward,
+            ) else {
+                continue;
+            };
+            flux_sum += face_int;
+            area_sum += eff_area;
+            count += 1;
+            continue;
+        }
         let Some((eff_area, _, _, _)) =
             exposed_triangle_contribution([p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol, inv_ty)
         else {
@@ -935,7 +958,6 @@ pub(super) fn eval_derived_surface_flux(
         };
         let density = if let Some(mat_exprs) = solid_mats.as_deref() {
             let disp = case.result.displacement.as_deref().unwrap();
-            let th_ref = thermal_ctx.as_ref().map(|(t, tr, a)| (t.as_slice(), *tr, a.as_slice()));
             match eval_solid_face_normal_traction(
                 formulation,
                 mesh,
