@@ -731,30 +731,39 @@ pub(super) fn emit_sif_materials(
             let cp = eval_material_prop(name, "比热容 Cp", &mat.cp, params)?;
             mat_rho.insert(mid, rho);
             let ak = eval_temp_coeff(name, "导热温度系数 α_k", &mat.k_temp_coeff, params)?;
+            let mut emitted_k_table = false;
             if ak.abs() > 0.0 {
                 // Exact clamped piecewise-linear table matching MaterialDef::eval_k over all T,
                 // with flat outer segments so Elmer's linear extrapolation stays constant at clamps.
                 let t_ref_nl = resolve_t_ref()?;
                 let t_a = t_ref_nl + (0.05 - 1.0) / ak;
                 let t_b = t_ref_nl + (20.0 - 1.0) / ak;
-                let (t_lo, k_lo, t_hi, k_hi) = if t_a <= t_b {
-                    (t_a, (0.05 * k).max(1e-9), t_b, (20.0 * k).max(1e-9))
-                } else {
-                    (t_b, (20.0 * k).max(1e-9), t_a, (0.05 * k).max(1e-9))
-                };
-                let pad = (t_hi - t_lo).max(1.0);
-                s.push_str(&format!(
-                    "  Heat Conductivity = Variable Temperature\n    Real\n      {} {}\n      {} {}\n      {} {}\n      {} {}\n    End\n",
-                    fmt_sif(t_lo - pad),
-                    fmt_sif(k_lo),
-                    fmt_sif(t_lo),
-                    fmt_sif(k_lo),
-                    fmt_sif(t_hi),
-                    fmt_sif(k_hi),
-                    fmt_sif(t_hi + pad),
-                    fmt_sif(k_hi)
-                ));
-            } else {
+                if t_a.is_finite() && t_b.is_finite() && (t_b - t_a).is_finite() {
+                    let (t_lo, k_lo, t_hi, k_hi) = if t_a <= t_b {
+                        (t_a, (0.05 * k).max(1e-9), t_b, (20.0 * k).max(1e-9))
+                    } else {
+                        (t_b, (20.0 * k).max(1e-9), t_a, (0.05 * k).max(1e-9))
+                    };
+                    let pad = (t_hi - t_lo).max(1.0);
+                    let t_pad_lo = t_lo - pad;
+                    let t_pad_hi = t_hi + pad;
+                    if t_pad_lo.is_finite() && t_pad_hi.is_finite() {
+                        s.push_str(&format!(
+                            "  Heat Conductivity = Variable Temperature\n    Real\n      {} {}\n      {} {}\n      {} {}\n      {} {}\n    End\n",
+                            fmt_sif(t_pad_lo),
+                            fmt_sif(k_lo),
+                            fmt_sif(t_lo),
+                            fmt_sif(k_lo),
+                            fmt_sif(t_hi),
+                            fmt_sif(k_hi),
+                            fmt_sif(t_pad_hi),
+                            fmt_sif(k_hi)
+                        ));
+                        emitted_k_table = true;
+                    }
+                }
+            }
+            if !emitted_k_table {
                 s.push_str(&format!("  Heat Conductivity = Real {}\n", fmt_sif(k)));
             }
             s.push_str(&format!(
@@ -776,13 +785,18 @@ pub(super) fn emit_sif_materials(
             };
             if asig.abs() > 0.0 {
                 let t_ref_nl = resolve_t_ref()?;
-                let dt = format!("({}) * (tx - {})", fmt_sif(asig), fmt_sif(t_ref_nl));
+                let dt = format!("({})*(tx-{})", fmt_sif(asig), fmt_sif(t_ref_nl));
                 let raw_sig = format!(
-                    "{} / (0.5 * (50.05 + abs(0.95 + {dt}) - abs(-49.0 + {dt})))",
+                    "{}/(0.5*(50.05+abs(0.95+{dt})-abs(-49.0+{dt})))",
                     fmt_sif(sigma)
                 );
+                let matc_sig = if sigma / 50.0 >= 1e-18 {
+                    raw_sig
+                } else {
+                    format!("0.5*(({raw_sig})+1e-18+abs(({raw_sig})-1e-18))")
+                };
                 s.push_str(&format!(
-                    "  Electric Conductivity = Variable Temperature\n    Real MATC \"0.5 * (({raw_sig}) + 1e-18 + abs(({raw_sig}) - 1e-18))\"\n"
+                    "  Electric Conductivity = Variable Temperature\n    Real MATC \"{matc_sig}\"\n"
                 ));
             } else {
                 s.push_str(&format!("  Electric Conductivity = Real {}\n", fmt_sif(sigma)));
@@ -797,13 +811,18 @@ pub(super) fn emit_sif_materials(
             };
             if bmu.abs() > 0.0 {
                 let t_ref_nl = resolve_t_ref()?;
-                let ex = format!("-({}) * (tx - {})", fmt_sif(bmu), fmt_sif(t_ref_nl));
+                let ex = format!("-({})*(tx-{})", fmt_sif(bmu), fmt_sif(t_ref_nl));
                 let raw_mu = format!(
-                    "{} * exp(0.5 * (abs({ex} + 3.0) - abs({ex} - 3.0)))",
+                    "{}*exp(0.5*(abs({ex}+3.0)-abs({ex}-3.0)))",
                     fmt_sif(mu)
                 );
+                let matc_mu = if mu * (-3.0_f64).exp() >= 1e-9 {
+                    raw_mu
+                } else {
+                    format!("0.5*(({raw_mu})+1e-9+abs(({raw_mu})-1e-9))")
+                };
                 s.push_str(&format!(
-                    "  Viscosity = Variable Temperature\n    Real MATC \"0.5 * (({raw_mu}) + 1e-9 + abs(({raw_mu}) - 1e-9))\"\n"
+                    "  Viscosity = Variable Temperature\n    Real MATC \"{matc_mu}\"\n"
                 ));
             } else {
                 s.push_str(&format!("  Viscosity = Real {}\n", fmt_sif(mu)));
