@@ -903,11 +903,12 @@ pub fn solve_solid_elastoplastic(
             w_sum += w;
         }
         let ep = if w_sum > 0.0 { ep_w_sum / w_sum } else { 0.0 };
+        let w_elem = if w_sum > 0.0 { w_sum } else { tc.vol };
         for &ni in &tc.tet {
             let idx = ni as usize;
-            vm_acc[idx] += vm * tc.vol;
-            ep_acc[idx] += ep * tc.vol;
-            vol_acc[idx] += tc.vol;
+            vm_acc[idx] += vm * w_elem;
+            ep_acc[idx] += ep * w_elem;
+            vol_acc[idx] += w_elem;
         }
     }
     let vm_nodal: Vec<f64> = vm_acc

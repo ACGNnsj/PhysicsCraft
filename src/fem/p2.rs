@@ -110,12 +110,47 @@ pub(super) fn p2_tet_grads(l: [f64; 4], gl: [DVec3; 4]) -> [DVec3; 10] {
 /// 4-point symmetric Gauss quadrature on a reference tetrahedron (exact for degree <= 2).
 const TET_GAUSS4_A: f64 = 0.5854101966249685;
 const TET_GAUSS4_B: f64 = 0.1381966011250105;
-const TET_GAUSS4_PTS: [[f64; 4]; 4] = [
-    [TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_B],
-    [TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B],
-    [TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B],
-    [TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_A],
+const TET_GAUSS4_PTS: [([f64; 4], f64); 4] = [
+    ([TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_B], 0.25),
+    ([TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B, TET_GAUSS4_B], 0.25),
+    ([TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_A, TET_GAUSS4_B], 0.25),
+    ([TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_B, TET_GAUSS4_A], 0.25),
 ];
+
+/// 15-point symmetric positive-weight tetrahedral quadrature rule (Keast 1986 / Stroud T3:5-1),
+/// exact for all polynomials of degree <= 5 with strictly interior nodes (`L_i >= 0.0406`).
+/// Used in `Axisymmetric2D` P2 assembly where the `2πr` measure raises stiffness and body-load
+/// integrands to degree 3 and hoop terms contain `N_a / r`.
+fn tet_gauss15_deg5() -> [([f64; 4], f64); 15] {
+    let s15 = 15.0_f64.sqrt();
+    let w0 = 16.0 / 135.0;
+    let b1 = (7.0 + s15) / 34.0;
+    let a1 = 1.0 - 3.0 * b1;
+    let w1 = (2665.0 - 14.0 * s15) / 37800.0;
+    let b2 = (7.0 - s15) / 34.0;
+    let a2 = 1.0 - 3.0 * b2;
+    let w2 = (2665.0 + 14.0 * s15) / 37800.0;
+    let c3 = (10.0 - 2.0 * s15) / 40.0;
+    let d3 = 0.5 - c3;
+    let w3 = 20.0 / 378.0;
+    [
+        ([0.25, 0.25, 0.25, 0.25], w0),
+        ([a1, b1, b1, b1], w1),
+        ([b1, a1, b1, b1], w1),
+        ([b1, b1, a1, b1], w1),
+        ([b1, b1, b1, a1], w1),
+        ([a2, b2, b2, b2], w2),
+        ([b2, a2, b2, b2], w2),
+        ([b2, b2, a2, b2], w2),
+        ([b2, b2, b2, a2], w2),
+        ([c3, c3, d3, d3], w3),
+        ([c3, d3, c3, d3], w3),
+        ([c3, d3, d3, c3], w3),
+        ([d3, c3, c3, d3], w3),
+        ([d3, c3, d3, c3], w3),
+        ([d3, d3, c3, c3], w3),
+    ]
+}
 
 /// Exact closed-form integral of `L0^p0 * L1^p1 * L2^p2 * L3^p3` over unit-volume tetrahedron:
 /// `6 * p0! p1! p2! p3! / (p0+p1+p2+p3+3)!`.
@@ -304,6 +339,7 @@ pub(super) fn assemble_solid_p2_system(
     let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(mesh.tets.len() * 10 * 10 * 9);
     let mut rhs = vec![0.0f64; dof];
     let mut dom_e = vec![1.0e11f64; n_domains];
+    let axi_quad = if is_axi { Some(tet_gauss15_deg5()) } else { None };
     let mut avg_h = 0.0f64;
     let mut tet_cnt = 0usize;
 
@@ -357,18 +393,22 @@ pub(super) fn assemble_solid_p2_system(
             eval_spatial(&bf[2], params, centroid)?,
         ];
         let t10 = p2.tets10[ti];
-        let w_tet = 0.25 * vol;
+        let quad_pts: &[([f64; 4], f64)] = match &axi_quad {
+            Some(q) => q.as_slice(),
+            None => &TET_GAUSS4_PTS,
+        };
 
-        // 4-point Gauss quadrature for K_e, thermal load, and body force.
+        // 4-point degree-2 Gauss quadrature for Cartesian; 15-point degree-5 positive-weight
+        // quadrature for Axisymmetric2D (exact for 2πr-weighted stiffness/body loads & accurate near r = 0).
         let mut ke = [[0.0f64; 30]; 30];
         let mut fe = [0.0f64; 30];
-        for &l in &TET_GAUSS4_PTS {
+        for &(l, qw) in quad_pts {
             let r_q = if is_axi {
                 (l[0] * pts[0].x + l[1] * pts[1].x + l[2] * pts[2].x + l[3] * pts[3].x).max(1e-12)
             } else {
                 1.0
             };
-            let w = if is_axi { TAU * r_q * w_tet } else { w_tet };
+            let w = if is_axi { TAU * r_q * vol * qw } else { vol * qw };
             let nvals = p2_tet_values(l);
             let grads = p2_tet_grads(l, gl);
             for a in 0..10 {
@@ -534,9 +574,20 @@ pub(super) fn assemble_solid_p2_system(
                     } else {
                         let base = 3 * (nid as usize);
                         let n_arr = [u_n.x, u_n.y, u_n.z];
+                        let pen = if is_axi {
+                            roller_penalty * TAU * p2.nodes[nid as usize][0].max(h_ref * 0.1)
+                        } else {
+                            roller_penalty
+                        };
                         for ci in 0..3 {
+                            if is_axi && ci == 1 {
+                                continue;
+                            }
                             for cj in 0..3 {
-                                let v = roller_penalty * n_arr[ci] * n_arr[cj];
+                                if is_axi && cj == 1 {
+                                    continue;
+                                }
+                                let v = pen * n_arr[ci] * n_arr[cj];
                                 if v != 0.0 {
                                     triplets.push(((base + ci) as u32, (base + cj) as u32, v));
                                 }
@@ -856,7 +907,7 @@ pub(super) fn compute_solid_p2_von_mises(
                 SolidFormulation::Axisymmetric2D => {
                     let rv = pts[vi].x;
                     let ur_v = u_p2[3 * (vnodes[vi] as usize)];
-                    let ett = if rv > 1e-10 { ur_v / rv } else { exx };
+                    let ett = if rv > 1e-7 { ur_v / rv } else { exx };
                     [exx - eps_th, ett - eps_th, ezz - eps_th, 0.0, 0.0, gzx]
                 }
                 SolidFormulation::PlaneStress => [exx - eps_th, eyy - eps_th, 0.0, gxy, 0.0, 0.0],
@@ -881,9 +932,14 @@ pub(super) fn compute_solid_p2_von_mises(
                 + 3.0 * (sxy * sxy + syz * syz + szx * szx))
                 .max(0.0)
                 .sqrt();
+            let w_elem = if formulation == SolidFormulation::Axisymmetric2D {
+                TAU * centroid.x.max(1e-12) * vol
+            } else {
+                vol
+            };
             let nid = vnodes[vi] as usize;
-            vm_acc[nid] += vol * vm;
-            vol_acc[nid] += vol;
+            vm_acc[nid] += w_elem * vm;
+            vol_acc[nid] += w_elem;
         }
     }
     for i in 0..n {
