@@ -316,6 +316,9 @@ pub fn solve_frequency_domain_cases(
     if project.physics.kind != PhysicsKind::SolidMechanics {
         return Err("频域谐响应分析目前仅支持固体力学（SolidMechanics）；热应力/电热力谐波耦合尚未支持".to_owned());
     }
+    if super::plasticity::has_plasticity(project, features, params)? {
+        return Err("频域谐响应分析当前仅支持线弹性材料，请先关闭弹塑性本构".to_owned());
+    }
     let (freqs, alpha_d, beta_d) = parse_frequency_sweep(project, params)?;
     let mat_exprs = parse_solid_materials(project)?;
 

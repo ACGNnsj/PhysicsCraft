@@ -250,14 +250,25 @@ pub fn solve_topology_optimization(
             }
             (ke0, b, vol)
         };
-        // Estimate average edge length for automatic filter radius.
-        edge_sum += (pts[1] - pts[0]).length() + (pts[2] - pts[0]).length() + (pts[3] - pts[0]).length();
-        edge_cnt += 3;
+        // Estimate average in-plane edge length and project centroid onto the physical plane for 2D filtering.
+        let proj = |p: DVec3| match formulation {
+            SolidFormulation::Full3D => p,
+            SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain => DVec3::new(p.x, p.y, 0.0),
+            SolidFormulation::Axisymmetric2D => DVec3::new(p.x, 0.0, p.z),
+        };
+        let p0_f = proj(pts[0]);
+        for &pk in &pts[1..] {
+            let len = (proj(pk) - p0_f).length();
+            if len > 1e-12 {
+                edge_sum += len;
+                edge_cnt += 1;
+            }
+        }
         total_vol += elem_vol;
         tets_data.push(TetData {
             tet,
             vol: elem_vol,
-            centroid,
+            centroid: proj(centroid),
             ke0,
             b,
             d_el,
