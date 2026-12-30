@@ -812,6 +812,21 @@ fn axisymmetric_revolved_3d_view_generates_cutaway_and_full_revolution_meshes() 
     assert!((bbox_360.max.x - 0.05).abs() < 1e-3);
     assert!(tris_360.len() < tris_270.len(), "360° omits the 2 cutaway caps");
 
+    // Perimeter triangles must carry real physical boundary IDs (never the virtual ±Y slab face IDs)
+    let y_bids: std::collections::HashSet<u32> = mesh
+        .boundaries
+        .iter()
+        .filter(|b| b.name.contains("-Y") || b.name.contains("+Y"))
+        .map(|b| b.id)
+        .collect();
+    assert!(
+        tris_360.iter().all(|t| t.boundary_id != 0 && !y_bids.contains(&t.boundary_id)),
+        "revolved perimeter walls must carry physical boundary IDs instead of virtual ±Y IDs"
+    );
+    // Near-full angle (359.7°) snaps to closed 360° (TAU) with no cutaway caps
+    let (tris_snap, _) = build_axisymmetric_revolved_tris(&mesh, &feats, &scalars, None, 359.7, 36);
+    assert_eq!(tris_snap.len(), tris_360.len());
+
     // 3. Deformed radial expansion (+0.01 m radial shift) enlarges outer radius to 0.06 m
     let disp = vec![[0.01, 0.0, 0.0]; mesh.nodes.len()];
     let (_tris_def, bbox_def) = build_axisymmetric_revolved_tris(&mesh, &feats, &scalars, Some((&disp, 1.0)), 360.0, 36);

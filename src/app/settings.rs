@@ -1554,7 +1554,7 @@ impl WorkbenchApp {
                         rows.push(("镜像平面".into(), format!("{} @ {}", axis.label(), show_eval(offset, &params))));
                         rows.push(("源对象".into(), source.name.clone()));
                     }
-                    GeometryKind::Imported { source, triangles } => {
+                    GeometryKind::Imported { source, triangles, .. } => {
                         rows.push(("来源".into(), source.clone()));
                         rows.push(("三角形数".into(), format!("{}", triangles.len())));
                     }
@@ -1694,7 +1694,7 @@ impl WorkbenchApp {
                 | GeometryKind::Mirror { .. }) => {
                     changed |= Self::ui_advanced_geometry_fields(ui, pal, kind, &params);
                 }
-                GeometryKind::Imported { source, triangles } => {
+                GeometryKind::Imported { source, triangles, .. } => {
                     ui.label(RichText::new(format!("来源文件: {source}")).size(12.0).color(pal.text));
                     ui.label(RichText::new(format!("三角形数量: {}", triangles.len())).size(12.0).color(pal.text_muted));
                     hint_card(ui, pal, "导入网格在预览中按原始三角面片显示；生成体积网格时采用封闭表面体素化 + 四面体剖分。若提示无法生成体素，请确认网格是封闭的并尝试不同预设。");

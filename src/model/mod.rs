@@ -380,6 +380,9 @@ pub enum GeometryKind {
         #[serde(default)]
         source: String,
         triangles: Vec<[[f32; 3]; 3]>,
+        /// Symbolic uniform scale expression applied at geometry resolution (default "1").
+        #[serde(default = "default_imported_scale")]
+        scale: String,
     },
     Cone {
         bottom_radius: String,
@@ -432,6 +435,10 @@ pub enum GeometryKind {
         a: Box<GeometryFeature>,
         b: Box<GeometryFeature>,
     },
+}
+
+fn default_imported_scale() -> String {
+    "1".to_owned()
 }
 
 fn default_revolve_angle() -> String {

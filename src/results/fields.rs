@@ -986,9 +986,13 @@ pub fn build_axisymmetric_revolved_tris(
         return (mesh.surface_tris(features, Some(scalars)), mesh.bbox);
     }
     let angle_clamped = angle_deg.clamp(15.0, 360.0) as f64;
-    let angle_rad = angle_clamped.to_radians();
     let segs = segments.clamp(8, 128);
     let closed_full = angle_clamped >= 359.5;
+    let angle_rad = if closed_full {
+        std::f64::consts::TAU
+    } else {
+        angle_clamped.to_radians()
+    };
 
     let disp_valid = displacement.and_then(|(d, s)| {
         if d.len() == mesh.nodes.len() {
@@ -1046,6 +1050,24 @@ pub fn build_axisymmetric_revolved_tris(
         return (mesh.surface_tris(features, Some(scalars)), mesh.bbox);
     }
 
+    // Map undirected edges on physical (non-±Y) boundary faces to their real boundary_id so
+    // clicking a revolved wall selects its true physical boundary instead of the virtual ±Y face.
+    let mut edge_phys_bnd: HashMap<(u32, u32), u32> = HashMap::new();
+    for face in &mesh.boundary_faces {
+        let [ia, ib, ic] = face.tri;
+        let pa = mesh.node_vec(ia);
+        let pb = mesh.node_vec(ib);
+        let pc = mesh.node_vec(ic);
+        let cross = (pb - pa).cross(pc - pa);
+        let len = cross.length();
+        if len <= 1e-24 || (cross.y / len).abs() > 0.9 {
+            continue;
+        }
+        for (e0, e1) in [(ia, ib), (ib, ic), (ic, ia)] {
+            edge_phys_bnd.entry((e0.min(e1), e0.max(e1))).or_insert(face.boundary_id);
+        }
+    }
+
     // Collect directed edges of the 2D r-z cross-section to find exterior perimeter edges.
     let mut directed_edges: HashSet<(u32, u32)> = HashSet::with_capacity(sec_tris.len() * 3);
     for &(a, b, c, _, _, _) in &sec_tris {
@@ -1071,7 +1093,7 @@ pub fn build_axisymmetric_revolved_tris(
         let sin_e = angle_rad.sin();
         let n_start = [0.0f32, -1.0, 0.0];
         let n_end = [(-sin_e) as f32, cos_e as f32, 0.0];
-        for &(a, b, c, domain, boundary_id, color) in &sec_tris {
+        for &(a, b, c, domain, _slice_bid, color) in &sec_tris {
             let (ra, za) = node_rz(a);
             let (rb, zb) = node_rz(b);
             let (rc, zc) = node_rz(c);
@@ -1087,7 +1109,7 @@ pub fn build_axisymmetric_revolved_tris(
                     [rc as f32, 0.0, zc as f32],
                 ],
                 n: [n_start; 3],
-                boundary_id,
+                boundary_id: 0,
                 domain,
                 color,
                 scalar: [sa, sb, sc],
@@ -1100,7 +1122,7 @@ pub fn build_axisymmetric_revolved_tris(
                     [(rb * cos_e) as f32, (rb * sin_e) as f32, zb as f32],
                 ],
                 n: [n_end; 3],
-                boundary_id,
+                boundary_id: 0,
                 domain,
                 color,
                 scalar: [sa, sc, sb],
@@ -1109,11 +1131,15 @@ pub fn build_axisymmetric_revolved_tris(
     }
 
     // 2. Revolved outer perimeter surface.
-    for &(a, b, c, domain, boundary_id, color) in &sec_tris {
+    for &(a, b, c, domain, _slice_bid, color) in &sec_tris {
         for (u, v) in [(a, b), (b, c), (c, a)] {
             if directed_edges.contains(&(v, u)) {
                 continue;
             }
+            let boundary_id = edge_phys_bnd
+                .get(&(u.min(v), u.max(v)))
+                .copied()
+                .unwrap_or(0);
             let (ru, zu) = node_rz(u);
             let (rv, zv) = node_rz(v);
             if ru <= 1e-12 && rv <= 1e-12 {

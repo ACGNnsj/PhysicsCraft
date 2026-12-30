@@ -857,7 +857,7 @@ impl WorkbenchApp {
                 self.invalidate_results();
             }
         });
-        let bbox = self.active_bbox();
+        let bbox = self.display_bbox();
         let coord_text = if bbox.is_empty() {
             "—".to_owned()
         } else {

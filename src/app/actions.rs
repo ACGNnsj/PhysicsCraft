@@ -513,7 +513,7 @@ impl WorkbenchApp {
                 let mat = if self.project.materials.len() > 1 { 1 } else { 0 };
                 let feat = GeometryFeature {
                     name: format!("导入: {source}"),
-                    kind: GeometryKind::Imported { source, triangles: triangles.clone() },
+                    kind: GeometryKind::Imported { source, triangles: triangles.clone(), scale: "1".to_owned() },
                     position: ["0".into(), "0".into(), "0".into()],
                     material: mat,
                 };
@@ -1186,15 +1186,9 @@ pub(crate) fn scale_geometry_feature(
                 *fillet_radius = format!("({fillet_radius})*({f})");
             }
         }
-        GeometryKind::Imported { triangles, .. } => {
-            let sf = scale_val as f32;
-            for tri in triangles.iter_mut() {
-                for v in tri.iter_mut() {
-                    v[0] *= sf;
-                    v[1] *= sf;
-                    v[2] *= sf;
-                }
-            }
+        GeometryKind::Imported { scale, .. } => {
+            let base_s = if scale.trim().is_empty() { "1" } else { scale.as_str() };
+            *scale = format!("({base_s})*({f})");
         }
         GeometryKind::Mirror { source, offset, .. } => {
             *offset = format!("({offset})*({f})");
@@ -1358,23 +1352,31 @@ mod cad_ops_tests {
         assert!(((rb1.extents().x / rb0.extents().x) - 1.5).abs() < 1e-5);
         assert!(((rb1.extents().z / rb0.extents().z) - 1.5).abs() < 1e-5);
 
-        // 3. Imported triangle soup scales vertices directly
+        // 3. Imported triangle soup preserves original vertices & scales symbolically with parameters
+        let mut p_scale: HashMap<String, f64> = [("S".into(), 2.0)].into_iter().collect();
         let mut imp = GeometryFeature {
             name: "stl".into(),
             kind: GeometryKind::Imported {
                 source: "tri.stl".into(),
                 triangles: vec![[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 1.0]]],
+                scale: "1".into(),
             },
             position: ["0.5".into(), "0".into(), "0".into()],
             material: 0,
         };
-        scale_geometry_feature(&mut imp, "0.5", &params).unwrap();
+        scale_geometry_feature(&mut imp, "S", &p_scale).unwrap();
+        // Original vertex coordinate remains unbaked (1.0)
         if let GeometryKind::Imported { triangles, .. } = &imp.kind {
-            assert!((triangles[0][1][0] - 0.5).abs() < 1e-6);
-            assert!((triangles[0][2][2] - 0.5).abs() < 1e-6);
+            assert!((triangles[0][1][0] - 1.0).abs() < 1e-6);
         } else {
             panic!("expected Imported");
         }
+        // At S=2: x_max = 1*2 + 0.5*2 = 3.0; after updating S=3: x_max = 1*3 + 0.5*3 = 4.5
+        let ib2 = resolve_slice(&[imp.clone()], &p_scale)[0].bbox;
+        assert!((ib2.max.x - 3.0).abs() < 1e-5, "at S=2 expected 3.0, got {}", ib2.max.x);
+        p_scale.insert("S".into(), 3.0);
+        let ib3 = resolve_slice(&[imp], &p_scale)[0].bbox;
+        assert!((ib3.max.x - 4.5).abs() < 1e-5, "at S=3 expected 4.5, got {}", ib3.max.x);
 
         // 4. Boolean recursively scales both operands
         let mut boolean = GeometryFeature {

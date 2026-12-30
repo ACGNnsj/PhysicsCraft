@@ -681,15 +681,24 @@ impl WorkbenchApp {
         let mut close_clicked = false;
         let mut apply_clicked = false;
         let pal = self.pal;
-        let target = match self.selection {
+        let (target, axial_only_label) = match self.selection {
             Selection::GeometryFeature(i) if i < self.project.geometry.len() => {
                 let g = &self.project.geometry[i];
                 match &g.kind {
-                    GeometryKind::Box { .. } => format!("{}（域 {}）", g.name, i + 1),
-                    _ => format!("{}（不是长方体，无法分割）", g.name),
+                    GeometryKind::Box { .. } => (format!("{}（域 {}，支持 X/Y/Z 三向分割）", g.name, i + 1), None),
+                    GeometryKind::Cylinder { .. } => (format!("{}（域 {}，支持 Z 轴向分段）", g.name, i + 1), Some("轴向分段 (Z)")),
+                    GeometryKind::Extrude2D { plane, .. } => {
+                        let (axis_lbl, ctrl_lbl) = match plane {
+                            crate::model::WorkPlane::XY => ("Z", "拉伸法向分段 (Z)"),
+                            crate::model::WorkPlane::XZ => ("Y", "拉伸法向分段 (Y)"),
+                            crate::model::WorkPlane::YZ => ("X", "拉伸法向分段 (X)"),
+                        };
+                        (format!("{}（域 {}，支持沿 {axis_lbl} 拉伸法向分段）", g.name, i + 1), Some(ctrl_lbl))
+                    }
+                    _ => (format!("{}（仅支持长方体、圆柱体与 2D 拉伸体分割）", g.name), None),
                 }
             }
-            _ => "（未选中几何图元，请先在模型树中点击一个长方体）".to_owned(),
+            _ => ("（未选中几何图元，请先在模型树中点击长方体、圆柱体或 2D 拉伸体）".to_owned(), None),
         };
         let mono = egui::FontId::monospace(12.5);
         egui::Window::new("分割")
@@ -707,21 +716,31 @@ impl WorkbenchApp {
             )
             .show(ctx, |ui| {
                 ui.label(RichText::new("分割").size(15.0).strong().color(pal.text));
-                ui.label(RichText::new("定义 › 建模操作 › 分割 · 把选中的长方体沿 X / Y / Z 等分成多个子块，原图元被替换，每个子块成为独立域").size(11.5).color(pal.text_muted));
+                ui.label(RichText::new("定义 › 建模操作 › 分割 · 长方体支持三向分割，圆柱体与 2D 拉伸体支持沿轴向/拉伸法向分段，原图元被替换").size(11.5).color(pal.text_muted));
                 ui.add_space(6.0);
                 ui.label(RichText::new(format!("目标：{target}")).size(12.0).color(pal.text));
                 ui.add_space(4.0);
-                egui::Grid::new("split_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-                    for (label, n) in [
-                        ("X 方向分段", &mut self.split_nx),
-                        ("Y 方向分段", &mut self.split_ny),
-                        ("Z 方向分段", &mut self.split_nz),
-                    ] {
-                        ui.label(RichText::new(label).size(12.5).color(pal.text_muted));
-                        ui.add(egui::DragValue::new(n).range(1..=9).speed(0.1).prefix("").suffix(" 段"));
+                if let Some(axial_label) = axial_only_label {
+                    self.split_nx = 1;
+                    self.split_ny = 1;
+                    egui::Grid::new("split_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                        ui.label(RichText::new(axial_label).size(12.5).color(pal.text_muted));
+                        ui.add(egui::DragValue::new(&mut self.split_nz).range(1..=9).speed(0.1).prefix("").suffix(" 段"));
                         ui.end_row();
-                    }
-                });
+                    });
+                } else {
+                    egui::Grid::new("split_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+                        for (label, n) in [
+                            ("X 方向分段", &mut self.split_nx),
+                            ("Y 方向分段", &mut self.split_ny),
+                            ("Z 方向分段", &mut self.split_nz),
+                        ] {
+                            ui.label(RichText::new(label).size(12.5).color(pal.text_muted));
+                            ui.add(egui::DragValue::new(n).range(1..=9).speed(0.1).prefix("").suffix(" 段"));
+                            ui.end_row();
+                        }
+                    });
+                }
                 let total = self.split_nx.max(1) * self.split_ny.max(1) * self.split_nz.max(1);
                 ui.add_space(4.0);
                 ui.label(
