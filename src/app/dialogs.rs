@@ -721,11 +721,15 @@ impl WorkbenchApp {
                 ui.label(RichText::new(format!("目标：{target}")).size(12.0).color(pal.text));
                 ui.add_space(4.0);
                 if let Some(axial_label) = axial_only_label {
-                    self.split_nx = 1;
-                    self.split_ny = 1;
+                    let mut axial_n = self.split_nz.max(2);
                     egui::Grid::new("split_grid").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                         ui.label(RichText::new(axial_label).size(12.5).color(pal.text_muted));
-                        ui.add(egui::DragValue::new(&mut self.split_nz).range(1..=9).speed(0.1).prefix("").suffix(" 段"));
+                        if ui
+                            .add(egui::DragValue::new(&mut axial_n).range(2..=9).speed(0.1).prefix("").suffix(" 段"))
+                            .changed()
+                        {
+                            self.split_nz = axial_n;
+                        }
                         ui.end_row();
                     });
                 } else {
@@ -741,7 +745,11 @@ impl WorkbenchApp {
                         }
                     });
                 }
-                let total = self.split_nx.max(1) * self.split_ny.max(1) * self.split_nz.max(1);
+                let total = if axial_only_label.is_some() {
+                    self.split_nz.max(2)
+                } else {
+                    self.split_nx.max(1) * self.split_ny.max(1) * self.split_nz.max(1)
+                };
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("将分成 {total} 个子块（{}）", if total > 27 { "超过上限 27" } else { "替换原图元" }))
@@ -763,7 +771,11 @@ impl WorkbenchApp {
             open = false;
         }
         if apply_clicked {
-            let (nx, ny, nz) = (self.split_nx, self.split_ny, self.split_nz);
+            let (nx, ny, nz) = if axial_only_label.is_some() {
+                (1, 1, self.split_nz.max(2))
+            } else {
+                (self.split_nx, self.split_ny, self.split_nz)
+            };
             self.action_split(nx, ny, nz);
             open = false;
         }

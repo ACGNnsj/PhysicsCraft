@@ -1576,6 +1576,7 @@ impl WorkbenchApp {
                 } else {
                     0.0
                 };
+                let mut revolve_3d_active = false;
                 if results.isosurface_enabled {
                     let levels = compute_auto_iso_levels(&active_values, results.isosurface_levels);
                     let disp_pair = if deform_active {
@@ -1602,6 +1603,7 @@ impl WorkbenchApp {
                     && results.axisym_revolve_3d
                     && mode != DisplayMode::SliceContour
                 {
+                    revolve_3d_active = true;
                     let disp_pair = if deform_active {
                         disp_ref.map(|d| (d, eff_deform_scale))
                     } else {
@@ -1688,7 +1690,7 @@ impl WorkbenchApp {
                         }
                     }
                 }
-                if !anim_only {
+                if !anim_only && !revolve_3d_active {
                     if results.vector_overlay {
                         match build_vector_arrows(
                             &case,
