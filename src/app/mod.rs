@@ -1136,7 +1136,7 @@ impl WorkbenchApp {
     pub fn display_bbox(&self) -> Bounds {
         self.scene_cache
             .display_bbox
-            .filter(|b| !b.is_empty())
+            .filter(|b| self.scene_cache.rev == self.scene_rev && !b.is_empty())
             .unwrap_or_else(|| self.active_bbox())
     }
 

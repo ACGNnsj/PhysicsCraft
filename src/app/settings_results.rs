@@ -872,10 +872,25 @@ impl WorkbenchApp {
             format!("{} = {} m（相对包围盒 {:+.0}%）", self.project.results.clip_axis.label(), fmt_smart(coord), self.project.results.clip_offset * 100.0)
         };
         ui.label(RichText::new(coord_text).size(11.5).color(pal.text_muted));
+        let revolve_clip_no_slice =
+            self.project.physics.is_axisymmetric_active() && self.project.results.axisym_revolve_3d;
         let mut show_slice = self.project.results.clip_show_slice;
-        if ui.checkbox(&mut show_slice, "显示剖切面云图").changed() {
+        if ui
+            .add_enabled(
+                !revolve_clip_no_slice,
+                egui::Checkbox::new(&mut show_slice, "显示剖切面云图"),
+            )
+            .changed()
+        {
             self.project.results.clip_show_slice = show_slice;
             self.invalidate_results();
+        }
+        if revolve_clip_no_slice {
+            ui.label(
+                RichText::new("提示：3D 旋转视图暂不填充裁剪剖面云图；如需查看内部截面，可使用 270° 剖切或关闭 3D 旋转。")
+                    .size(11.0)
+                    .color(pal.text_faint),
+            );
         }
         if ui.button("以剖切面云图显示").clicked() {
             self.select_node(Selection::Results(ResultView::Slice), RibbonTab::Results);
