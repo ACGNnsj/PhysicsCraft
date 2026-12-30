@@ -1766,3 +1766,50 @@ fn elmer_export_rejects_coupled_thermal_frequency_domain() {
     p.physics.kind = PhysicsKind::SolidMechanics;
     assert!(build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).is_ok());
 }
+
+
+#[test]
+fn elmer_export_sanitizes_untrusted_names_in_sif_and_mesh_names() {
+    let mut p = Project::demo();
+    let mat_idx = p.geometry[0].material;
+    p.materials[mat_idx].name = "Cu\"\n  Include \"/etc/passwd\"\n  Density = Real 1".into();
+    p.geometry[0].name = "dom$1 = 99;\n!injected".into();
+    let params = p.param_map();
+    let mut mesh = (*generate_mesh(&p, &params).unwrap()).clone();
+    mesh.domains[0].name = "dom$1 = 99;\n!injected".into();
+    mesh.boundaries[0].name = "bnd\"\n  Temperature = Real 9999\n$ x = 1".into();
+
+    let sif = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    assert!(
+        !sif.lines().any(|l| l.trim_start().starts_with("Include ")),
+        "material name must not inject standalone Include directive:\n{sif}"
+    );
+    assert!(
+        !sif.lines().any(|l| l.trim() == "Temperature = Real 9999"),
+        "boundary name must not inject standalone Temperature directive:\n{sif}"
+    );
+    for line in sif.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Name = ") {
+            assert!(
+                rest.starts_with('"') && rest.ends_with('"') && rest.matches('"').count() == 2,
+                "Name field must stay a single well-formed quoted string: {line}"
+            );
+        }
+    }
+
+    let base_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("target"));
+    let dir = base_dir.join(format!("pc_sif_sanitize_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_elmer_case(&p, &params, &mesh, &dir).unwrap();
+    let mesh_names = std::fs::read_to_string(dir.join("mesh").join("mesh.names")).unwrap();
+    assert!(!mesh_names.contains("!injected"), "mesh.names must strip newline injections:\n{mesh_names}");
+    for line in mesh_names.lines() {
+        if let Some(rest) = line.strip_prefix("$ ") {
+            assert_eq!(rest.matches('=').count(), 1, "each MATC assignment must have exactly one '=': {line}");
+            assert!(!rest.contains('$') && !rest.contains(';'), "MATC metacharacters must be sanitized: {line}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

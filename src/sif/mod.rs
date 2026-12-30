@@ -393,6 +393,42 @@ impl ElmerExportOptions {
 }
 
 /// Format a mesh coordinate: enough precision to round-trip without exponent noise.
+/// Sanitize a body or boundary name for Elmer `mesh.names` (`$ <name> = <id>`),
+/// preventing newline/MATC metacharacter injection from untrusted project files.
+pub(super) fn sanitize_elmer_mesh_name(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(80));
+    let mut n_chars = 0usize;
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if n_chars >= 80 {
+            break;
+        }
+        let forbidden = ch.is_control()
+            || ch.is_whitespace()
+            || matches!(
+                ch,
+                '"' | '\'' | '$' | '=' | ';' | '!' | '(' | ')' | '[' | ']' | '{' | '}' | '#' | '\\'
+            );
+        if forbidden {
+            if !prev_sep && !out.is_empty() {
+                out.push('_');
+                n_chars += 1;
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch);
+            n_chars += 1;
+            prev_sep = false;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn fmt(v: f64) -> String {
     format!("{v:.9}")
 }
@@ -571,11 +607,13 @@ fn write_elmer_mesh(mesh: &MeshData, mortar_plan: &ElmerMortarPlan, dir: &Path) 
     }
     let mut named = String::from("! ----- names for bodies -----\n");
     for (i, d) in mesh.domains.iter().enumerate() {
-        named.push_str(&format!("$ {} = {}\n", d.name, i + 1));
+        let safe = sanitize_elmer_mesh_name(&d.name, &format!("body_{}", i + 1));
+        named.push_str(&format!("$ {safe} = {}\n", i + 1));
     }
     named.push_str("! ----- names for boundaries -----\n");
     for b in &mesh.boundaries {
-        named.push_str(&format!("$ {} = {}\n", b.name, b.id));
+        let safe = sanitize_elmer_mesh_name(&b.name, &format!("boundary_{}", b.id));
+        named.push_str(&format!("$ {safe} = {}\n", b.id));
     }
     for (bid, name) in &mortar_plan.extra_names {
         named.push_str(&format!("$ {name} = {bid}\n"));

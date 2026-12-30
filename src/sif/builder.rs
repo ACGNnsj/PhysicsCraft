@@ -1,5 +1,45 @@
 //! Elmer SIF section emitters and boundary-condition formatters.
 
+/// Sanitize a user-controlled label before embedding inside an Elmer SIF quoted
+/// `Name = "..."` field so untrusted project names cannot break out of quotes or
+/// inject newline-delimited SIF directives.
+pub(super) fn sanitize_sif_quoted_name(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(120));
+    let mut n_chars = 0usize;
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if n_chars >= 120 {
+            break;
+        }
+        if ch.is_control() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                n_chars += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        let mapped = if ch == '"' { '\'' } else { ch };
+        if mapped.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                n_chars += 1;
+                prev_space = true;
+            }
+        } else {
+            out.push(mapped);
+            n_chars += 1;
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 use super::*;
 
 /// Build the ElmerSolver input deck using default options (auto physics, steady state).
@@ -711,7 +751,8 @@ pub(super) fn emit_sif_materials(
             .get(mid)
             .ok_or_else(|| format!("缺少材料定义（索引 {mid}）"))?;
         let name = mat.name.as_str();
-        s.push_str(&format!("Material {}\n  Name = \"{name}\"\n", i + 1));
+        let safe_name = sanitize_sif_quoted_name(name, &format!("Material {}", i + 1));
+        s.push_str(&format!("Material {}\n  Name = \"{safe_name}\"\n", i + 1));
         let mut t_ref_cached: Option<f64> = None;
         let mut resolve_t_ref = || -> Result<f64, String> {
             if let Some(v) = t_ref_cached {
@@ -1349,9 +1390,10 @@ pub(super) fn emit_sif_boundaries_and_mortar(
         if resolved.uses_fluid() {
             clauses.push_str(&format_fluid_bc_clauses(project, params, mesh, &face_normals, b.id)?);
         }
+        let safe_bname = sanitize_sif_quoted_name(&b.name, &format!("Boundary {}", b.id));
         s.push_str(&format!(
-            "Boundary Condition {bc_no}\n  Name = \"{}\"\n  Target Boundaries(1) = {}\n{clauses}End\n\n",
-            b.name, b.id
+            "Boundary Condition {bc_no}\n  Name = \"{safe_bname}\"\n  Target Boundaries(1) = {}\n{clauses}End\n\n",
+            b.id
         ));
         bc_no += 1;
     }
@@ -1417,8 +1459,9 @@ pub(super) fn build_sif_with_plan(
         } else {
             1
         };
+        let safe_body_name = sanitize_sif_quoted_name(name, &format!("Body {d}"));
         s.push_str(&format!(
-            "Body {d}\n  Name = \"{name}\"\n  Target Bodies(1) = {d}\n  Equation = {eq_no}\n{bf_line}  Initial Condition = {d}\n  Material = {mat_no}\nEnd\n\n"
+            "Body {d}\n  Name = \"{safe_body_name}\"\n  Target Bodies(1) = {d}\n  Equation = {eq_no}\n{bf_line}  Initial Condition = {d}\n  Material = {mat_no}\nEnd\n\n"
         ));
     }
 
