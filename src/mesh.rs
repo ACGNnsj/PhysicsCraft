@@ -2043,7 +2043,7 @@ mod tests {
         project.mesh.preset = MeshPreset::Coarser;
         project.geometry = vec![GeometryFeature {
             name: "导入立方体".into(),
-            kind: GeometryKind::Imported { source, triangles },
+            kind: GeometryKind::Imported { source, triangles, scale: "1".to_owned() },
             position: ["0".into(), "0".into(), "0".into()],
             material: 1,
         }];

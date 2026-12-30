@@ -916,7 +916,8 @@ pub use derived::{
 };
 #[allow(unused_imports)]
 pub use fields::{
-    build_deformed_slice_tris, build_deformed_surface_tris, build_deformed_wire_segments,
+    build_axisymmetric_revolved_tris, build_deformed_slice_tris, build_deformed_surface_tris,
+    build_deformed_wire_segments,
     build_isosurface_tris, build_streamline_segments, build_vector_arrows,
     compute_auto_deform_scale, compute_auto_iso_levels, compute_nodal_vector_field,
     compute_plot_nodal_values, deformed_bbox, resolve_deform_scale,

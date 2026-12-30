@@ -712,6 +712,62 @@ impl WorkbenchApp {
                         .changed();
                 });
             }
+            if self.project.physics.is_axisymmetric_active() {
+                ui.add_space(3.0);
+                vec_changed |= ui
+                    .checkbox(&mut self.project.results.axisym_revolve_3d, "2D 轴对称 3D 旋转视图 (Revolve 3D)")
+                    .changed();
+                if self.project.results.axisym_revolve_3d {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("旋转角度 (°)").size(11.5).color(pal.text_muted));
+                        if pill_button(
+                            ui,
+                            pal,
+                            "270° 剖切",
+                            (self.project.results.axisym_revolve_angle_deg - 270.0).abs() < 1.0,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.project.results.axisym_revolve_angle_deg = 270.0;
+                            vec_changed = true;
+                        }
+                        if pill_button(
+                            ui,
+                            pal,
+                            "360° 整周",
+                            (self.project.results.axisym_revolve_angle_deg - 360.0).abs() < 1.0,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.project.results.axisym_revolve_angle_deg = 360.0;
+                            vec_changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        vec_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.project.results.axisym_revolve_angle_deg, 15.0..=360.0)
+                                    .suffix("°"),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("周向分段").size(11.5).color(pal.text_muted));
+                        vec_changed |= ui
+                            .add(egui::Slider::new(&mut self.project.results.axisym_revolve_segments, 16..=96))
+                            .changed();
+                    });
+                    if self.project.results.vector_overlay || self.project.results.streamline_enabled {
+                        ui.label(
+                            RichText::new("提示：矢量箭头与流线仅在 2D 平面视图中叠加显示。")
+                                .size(11.0)
+                                .color(pal.text_faint),
+                        );
+                    }
+                }
+            }
             ui.add_space(3.0);
             vec_changed |= ui
                 .checkbox(&mut self.project.results.isosurface_enabled, "3D 等值面 (Isosurface)")
@@ -808,7 +864,7 @@ impl WorkbenchApp {
                 self.invalidate_results();
             }
         });
-        let bbox = self.active_bbox();
+        let bbox = self.display_bbox();
         let coord_text = if bbox.is_empty() {
             "—".to_owned()
         } else {
@@ -816,10 +872,25 @@ impl WorkbenchApp {
             format!("{} = {} m（相对包围盒 {:+.0}%）", self.project.results.clip_axis.label(), fmt_smart(coord), self.project.results.clip_offset * 100.0)
         };
         ui.label(RichText::new(coord_text).size(11.5).color(pal.text_muted));
+        let revolve_clip_no_slice =
+            self.project.physics.is_axisymmetric_active() && self.project.results.axisym_revolve_3d;
         let mut show_slice = self.project.results.clip_show_slice;
-        if ui.checkbox(&mut show_slice, "显示剖切面云图").changed() {
+        if ui
+            .add_enabled(
+                !revolve_clip_no_slice,
+                egui::Checkbox::new(&mut show_slice, "显示剖切面云图"),
+            )
+            .changed()
+        {
             self.project.results.clip_show_slice = show_slice;
             self.invalidate_results();
+        }
+        if revolve_clip_no_slice {
+            ui.label(
+                RichText::new("提示：3D 旋转视图暂不填充裁剪剖面云图；如需查看内部截面，可使用 270° 剖切或关闭 3D 旋转。")
+                    .size(11.0)
+                    .color(pal.text_faint),
+            );
         }
         if ui.button("以剖切面云图显示").clicked() {
             self.select_node(Selection::Results(ResultView::Slice), RibbonTab::Results);

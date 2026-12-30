@@ -513,7 +513,7 @@ impl WorkbenchApp {
                 let mat = if self.project.materials.len() > 1 { 1 } else { 0 };
                 let feat = GeometryFeature {
                     name: format!("导入: {source}"),
-                    kind: GeometryKind::Imported { source, triangles: triangles.clone() },
+                    kind: GeometryKind::Imported { source, triangles: triangles.clone(), scale: "1".to_owned() },
                     position: ["0".into(), "0".into(), "0".into()],
                     material: mat,
                 };
@@ -812,39 +812,21 @@ impl WorkbenchApp {
             return;
         }
         let base = self.project.geometry[src].clone();
-        let GeometryKind::Box { width, depth, height } = base.kind.clone() else {
-            self.push_log(LogLevel::Warn, "分割: 目前只支持长方体（圆柱、球、导入网格暂不支持分割）。".to_owned());
-            return;
-        };
         let name = base.name.clone();
-        let pos = base.position.clone();
-        let mat = base.material;
+        let parts = match split_geometry_feature(&base, nx, ny, nz) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.push_log(LogLevel::Warn, msg);
+                return;
+            }
+        };
         self.project.remove_domain(src);
         self.project.geometry.remove(src);
-        let mut added = 0usize;
-        for k in 0..nx {
-            for j in 0..ny {
-                for l in 0..nz {
-                    let feat = GeometryFeature {
-                        name: format!("{name} ({},{},{})", k + 1, j + 1, l + 1),
-                        kind: GeometryKind::Box {
-                            width: format!("({width})/({nx})"),
-                            depth: format!("({depth})/({ny})"),
-                            height: format!("({height})/({nz})"),
-                        },
-                        position: [
-                            format!("({})+(({width})/({nx}))*({k} + 0.5 - ({nx})/2.0)", pos[0]),
-                            format!("({})+(({depth})/({ny}))*({j} + 0.5 - ({ny})/2.0)", pos[1]),
-                            format!("({})+(({height})/({nz}))*({l} + 0.5 - ({nz})/2.0)", pos[2]),
-                        ],
-                        material: mat,
-                    };
-                    let idx = self.project.geometry.len();
-                    self.project.geometry.push(feat);
-                    self.project.add_domain_defaults(idx);
-                    added += 1;
-                }
-            }
+        let added = parts.len();
+        for feat in parts {
+            let idx = self.project.geometry.len();
+            self.project.geometry.push(feat);
+            self.project.add_domain_defaults(idx);
         }
         self.selection = Selection::Geometry;
         self.active_ribbon = RibbonTab::Definitions;
@@ -937,56 +919,11 @@ impl WorkbenchApp {
                 return;
             }
         }
-        fn scale_feature_rec(feat: &mut GeometryFeature, f: &str) -> bool {
-            let ok = match &mut feat.kind {
-                GeometryKind::Box { width, depth, height } => {
-                    *width = format!("({width})*({f})");
-                    *depth = format!("({depth})*({f})");
-                    *height = format!("({height})*({f})");
-                    true
-                }
-                GeometryKind::Cylinder { radius, height } => {
-                    *radius = format!("({radius})*({f})");
-                    *height = format!("({height})*({f})");
-                    true
-                }
-                GeometryKind::Sphere { radius } => {
-                    *radius = format!("({radius})*({f})");
-                    true
-                }
-                GeometryKind::Cone { bottom_radius, top_radius, height } => {
-                    *bottom_radius = format!("({bottom_radius})*({f})");
-                    *top_radius = format!("({top_radius})*({f})");
-                    *height = format!("({height})*({f})");
-                    true
-                }
-                GeometryKind::Torus { major_radius, minor_radius } => {
-                    *major_radius = format!("({major_radius})*({f})");
-                    *minor_radius = format!("({minor_radius})*({f})");
-                    true
-                }
-                GeometryKind::Mirror { source, offset, .. } => {
-                    *offset = format!("({offset})*({f})");
-                    scale_feature_rec(source, f)
-                }
-                GeometryKind::Fillet { source, radius } => {
-                    *radius = format!("({radius})*({f})");
-                    scale_feature_rec(source, f)
-                }
-                GeometryKind::Extrude2D { .. } | GeometryKind::Revolve2D { .. } | GeometryKind::Imported { .. } | GeometryKind::Boolean { .. } => false,
-            };
-            if ok {
-                for p in &mut feat.position {
-                    *p = format!("({p})*({f})");
-                }
-            }
-            ok
-        }
         let base = self.project.geometry[src].clone();
         let mut copy = base.clone();
         copy.name = format!("{} (缩放 {f})", base.name);
-        if !scale_feature_rec(&mut copy, f) {
-            self.push_log(LogLevel::Warn, "缩放: 目前支持长方体、圆柱体、球体、圆台、圆环及其镜像（2D拉伸、导入网格与布尔体暂不支持直接缩放）。".to_owned());
+        if let Err(msg) = scale_geometry_feature(&mut copy, f, &self.params) {
+            self.push_log(LogLevel::Warn, format!("缩放失败: {msg}"));
             return;
         }
         let idx = self.project.geometry.len();
@@ -1184,5 +1121,331 @@ impl WorkbenchApp {
             );
         }
         self.push_log(LogLevel::Info, format!("组合: 已将 {count} 个对象合并为“{name}”。"));
+    }
+}
+
+pub(crate) fn scale_polygon_expr(polygon: &str, f: &str) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for raw in polygon.split(';') {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (u, v) = crate::geometry::split_top_level_comma(trimmed)
+            .ok_or_else(|| format!("2D 多边形顶点 '{trimmed}' 缺少合法的 u,v 分隔逗号"))?;
+        parts.push(format!("({})*({f}), ({})*({f})", u.trim(), v.trim()));
+    }
+    if parts.len() < 3 {
+        return Err("2D 多边形至少需要 3 个顶点才能缩放".to_owned());
+    }
+    Ok(parts.join("; "))
+}
+
+pub(crate) fn scale_geometry_feature(
+    feat: &mut GeometryFeature,
+    f: &str,
+    params: &HashMap<String, f64>,
+) -> Result<(), String> {
+    let scale_val = crate::expr::eval(f, params)
+        .map_err(|e| format!("缩放因子 '{f}' 求值失败: {e}"))?;
+    if !scale_val.is_finite() || scale_val <= 0.0 {
+        return Err(format!("缩放因子必须为正有限数（当前 {scale_val}）"));
+    }
+    match &mut feat.kind {
+        GeometryKind::Box { width, depth, height } => {
+            *width = format!("({width})*({f})");
+            *depth = format!("({depth})*({f})");
+            *height = format!("({height})*({f})");
+        }
+        GeometryKind::Cylinder { radius, height } => {
+            *radius = format!("({radius})*({f})");
+            *height = format!("({height})*({f})");
+        }
+        GeometryKind::Sphere { radius } => {
+            *radius = format!("({radius})*({f})");
+        }
+        GeometryKind::Cone { bottom_radius, top_radius, height } => {
+            *bottom_radius = format!("({bottom_radius})*({f})");
+            *top_radius = format!("({top_radius})*({f})");
+            *height = format!("({height})*({f})");
+        }
+        GeometryKind::Torus { major_radius, minor_radius } => {
+            *major_radius = format!("({major_radius})*({f})");
+            *minor_radius = format!("({minor_radius})*({f})");
+        }
+        GeometryKind::Extrude2D { polygon, height, fillet_radius, .. } => {
+            *polygon = scale_polygon_expr(polygon, f)?;
+            *height = format!("({height})*({f})");
+            if !fillet_radius.trim().is_empty() {
+                *fillet_radius = format!("({fillet_radius})*({f})");
+            }
+        }
+        GeometryKind::Revolve2D { polygon, fillet_radius, .. } => {
+            *polygon = scale_polygon_expr(polygon, f)?;
+            if !fillet_radius.trim().is_empty() {
+                *fillet_radius = format!("({fillet_radius})*({f})");
+            }
+        }
+        GeometryKind::Imported { scale, .. } => {
+            let base_s = if scale.trim().is_empty() { "1" } else { scale.as_str() };
+            *scale = format!("({base_s})*({f})");
+        }
+        GeometryKind::Mirror { source, offset, .. } => {
+            *offset = format!("({offset})*({f})");
+            scale_geometry_feature(source, f, params)?;
+        }
+        GeometryKind::Fillet { source, radius } => {
+            *radius = format!("({radius})*({f})");
+            scale_geometry_feature(source, f, params)?;
+        }
+        GeometryKind::Boolean { a, b, .. } => {
+            scale_geometry_feature(a, f, params)?;
+            scale_geometry_feature(b, f, params)?;
+        }
+    }
+    for p in &mut feat.position {
+        *p = format!("({p})*({f})");
+    }
+    Ok(())
+}
+
+pub(crate) fn split_geometry_feature(
+    base: &GeometryFeature,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+) -> Result<Vec<GeometryFeature>, String> {
+    let name = base.name.as_str();
+    let pos = &base.position;
+    let mat = base.material;
+    match &base.kind {
+        GeometryKind::Box { width, depth, height } => {
+            let mut out = Vec::with_capacity(nx * ny * nz);
+            for k in 0..nx {
+                for j in 0..ny {
+                    for l in 0..nz {
+                        out.push(GeometryFeature {
+                            name: format!("{name} ({},{},{})", k + 1, j + 1, l + 1),
+                            kind: GeometryKind::Box {
+                                width: format!("({width})/({nx})"),
+                                depth: format!("({depth})/({ny})"),
+                                height: format!("({height})/({nz})"),
+                            },
+                            position: [
+                                format!("({})+(({width})/({nx}))*({k} + 0.5 - ({nx})/2.0)", pos[0]),
+                                format!("({})+(({depth})/({ny}))*({j} + 0.5 - ({ny})/2.0)", pos[1]),
+                                format!("({})+(({height})/({nz}))*({l} + 0.5 - ({nz})/2.0)", pos[2]),
+                            ],
+                            material: mat,
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        }
+        GeometryKind::Cylinder { radius, height } => {
+            if nx != 1 || ny != 1 || nz <= 1 {
+                return Err("分割: 圆柱体仅支持沿轴向 Z 分段（请将 nx=1, ny=1, nz>1）。".to_owned());
+            }
+            let mut out = Vec::with_capacity(nz);
+            for l in 0..nz {
+                out.push(GeometryFeature {
+                    name: format!("{name} (Z {}/{nz})", l + 1),
+                    kind: GeometryKind::Cylinder {
+                        radius: radius.clone(),
+                        height: format!("({height})/({nz})"),
+                    },
+                    position: [
+                        pos[0].clone(),
+                        pos[1].clone(),
+                        format!("({})+(({height})/({nz}))*({l} + 0.5 - ({nz})/2.0)", pos[2]),
+                    ],
+                    material: mat,
+                });
+            }
+            Ok(out)
+        }
+        GeometryKind::Extrude2D { polygon, height, plane, fillet_radius } => {
+            if nx != 1 || ny != 1 || nz <= 1 {
+                return Err("分割: 2D 拉伸体仅支持沿拉伸法向分段（请将 nx=1, ny=1, nz>1）。".to_owned());
+            }
+            let (axis_idx, sign_str) = match plane {
+                crate::model::WorkPlane::XY => (2usize, "+"),
+                crate::model::WorkPlane::XZ => (1usize, "-"),
+                crate::model::WorkPlane::YZ => (0usize, "+"),
+            };
+            let mut out = Vec::with_capacity(nz);
+            for l in 0..nz {
+                let mut child_pos = pos.clone();
+                child_pos[axis_idx] = format!(
+                    "({}){sign_str}(({height})/({nz}))*({l} + 0.5 - ({nz})/2.0)",
+                    pos[axis_idx]
+                );
+                out.push(GeometryFeature {
+                    name: format!("{name} ({}/{nz})", l + 1),
+                    kind: GeometryKind::Extrude2D {
+                        polygon: polygon.clone(),
+                        height: format!("({height})/({nz})"),
+                        plane: *plane,
+                        fillet_radius: fillet_radius.clone(),
+                    },
+                    position: child_pos,
+                    material: mat,
+                });
+            }
+            Ok(out)
+        }
+        _ => Err("分割: 目前支持长方体（三向分割）以及圆柱体、2D 拉伸体（沿轴向分段）。".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod cad_ops_tests {
+    use super::*;
+    use crate::geometry::resolve_features;
+    use crate::model::{BooleanOp, Project, WorkPlane};
+
+    fn resolve_slice(feats: &[GeometryFeature], params: &HashMap<String, f64>) -> Vec<crate::geometry::ResolvedFeature> {
+        let mut p = Project::demo();
+        p.geometry = feats.to_vec();
+        resolve_features(&p, params).unwrap()
+    }
+
+    #[test]
+    fn scale_geometry_supports_extrude2d_revolve2d_imported_and_boolean() {
+        let params: HashMap<String, f64> = [("W".into(), 0.04)].into_iter().collect();
+
+        // 1. Extrude2D with function-comma expression & fillet
+        let mut ext = GeometryFeature {
+            name: "ext".into(),
+            kind: GeometryKind::Extrude2D {
+                polygon: "0, 0; max(W, 0.02), 0; W, 0.03; 0, 0.03".into(),
+                height: "0.02".into(),
+                plane: WorkPlane::XY,
+                fillet_radius: "0.002".into(),
+            },
+            position: ["0.01".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let b0 = resolve_slice(&[ext.clone()], &params)[0].bbox;
+        scale_geometry_feature(&mut ext, "2.0", &params).unwrap();
+        let b1 = resolve_slice(&[ext], &params)[0].bbox;
+        assert!(((b1.extents().x / b0.extents().x) - 2.0).abs() < 1e-6);
+        assert!(((b1.extents().z / b0.extents().z) - 2.0).abs() < 1e-6);
+
+        // 2. Revolve2D preserves angle_deg while scaling profile & radius
+        let mut rev = GeometryFeature {
+            name: "rev".into(),
+            kind: GeometryKind::Revolve2D {
+                polygon: "0.01, 0; 0.03, 0; 0.03, 0.04; 0.01, 0.04".into(),
+                angle_deg: "270".into(),
+                plane: WorkPlane::XZ,
+                fillet_radius: "".into(),
+                segments: 24,
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let rb0 = resolve_slice(&[rev.clone()], &params)[0].bbox;
+        scale_geometry_feature(&mut rev, "1.5", &params).unwrap();
+        let rb1 = resolve_slice(&[rev], &params)[0].bbox;
+        assert!(((rb1.extents().x / rb0.extents().x) - 1.5).abs() < 1e-5);
+        assert!(((rb1.extents().z / rb0.extents().z) - 1.5).abs() < 1e-5);
+
+        // 3. Imported triangle soup preserves original vertices & scales symbolically with parameters
+        let mut p_scale: HashMap<String, f64> = [("S".into(), 2.0)].into_iter().collect();
+        let mut imp = GeometryFeature {
+            name: "stl".into(),
+            kind: GeometryKind::Imported {
+                source: "tri.stl".into(),
+                triangles: vec![[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 1.0]]],
+                scale: "1".into(),
+            },
+            position: ["0.5".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        scale_geometry_feature(&mut imp, "S", &p_scale).unwrap();
+        // Original vertex coordinate remains unbaked (1.0)
+        if let GeometryKind::Imported { triangles, .. } = &imp.kind {
+            assert!((triangles[0][1][0] - 1.0).abs() < 1e-6);
+        } else {
+            panic!("expected Imported");
+        }
+        // At S=2: x_max = 1*2 + 0.5*2 = 3.0; after updating S=3: x_max = 1*3 + 0.5*3 = 4.5
+        let ib2 = resolve_slice(&[imp.clone()], &p_scale)[0].bbox;
+        assert!((ib2.max.x - 3.0).abs() < 1e-5, "at S=2 expected 3.0, got {}", ib2.max.x);
+        p_scale.insert("S".into(), 3.0);
+        let ib3 = resolve_slice(&[imp], &p_scale)[0].bbox;
+        assert!((ib3.max.x - 4.5).abs() < 1e-5, "at S=3 expected 4.5, got {}", ib3.max.x);
+
+        // 4. Boolean recursively scales both operands
+        let mut boolean = GeometryFeature {
+            name: "bool".into(),
+            kind: GeometryKind::Boolean {
+                op: BooleanOp::Union,
+                a: Box::new(GeometryFeature {
+                    name: "a".into(),
+                    kind: GeometryKind::Box { width: "0.04".into(), depth: "0.04".into(), height: "0.04".into() },
+                    position: ["0".into(), "0".into(), "0".into()],
+                    material: 0,
+                }),
+                b: Box::new(GeometryFeature {
+                    name: "b".into(),
+                    kind: GeometryKind::Cylinder { radius: "0.01".into(), height: "0.06".into() },
+                    position: ["0.02".into(), "0".into(), "0".into()],
+                    material: 0,
+                }),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let bb0 = resolve_slice(&[boolean.clone()], &params)[0].bbox;
+        scale_geometry_feature(&mut boolean, "2.0", &params).unwrap();
+        let bb1 = resolve_slice(&[boolean], &params)[0].bbox;
+        assert!(((bb1.extents().x / bb0.extents().x) - 2.0).abs() < 1e-5);
+        assert!(((bb1.extents().z / bb0.extents().z) - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn split_geometry_supports_cylinder_and_extrude2d_along_axis() {
+        let params = HashMap::new();
+
+        // Cylinder Z-split preserves exact union bounding box
+        let cyl = GeometryFeature {
+            name: "cyl".into(),
+            kind: GeometryKind::Cylinder { radius: "0.02".into(), height: "0.12".into() },
+            position: ["0.01".into(), "-0.02".into(), "0.05".into()],
+            material: 0,
+        };
+        assert!(split_geometry_feature(&cyl, 2, 1, 2).is_err());
+        let c_parts = split_geometry_feature(&cyl, 1, 1, 3).unwrap();
+        assert_eq!(c_parts.len(), 3);
+        let c_orig = resolve_slice(&[cyl], &params)[0].bbox;
+        let c_res = resolve_slice(&c_parts, &params);
+        let z_min = c_res.iter().map(|f| f.bbox.min.z).fold(f64::INFINITY, f64::min);
+        let z_max = c_res.iter().map(|f| f.bbox.max.z).fold(f64::NEG_INFINITY, f64::max);
+        assert!((z_min - c_orig.min.z).abs() < 1e-9);
+        assert!((z_max - c_orig.max.z).abs() < 1e-9);
+
+        // Extrude2D on XZ plane splits along W = -Y
+        let ext = GeometryFeature {
+            name: "slab".into(),
+            kind: GeometryKind::Extrude2D {
+                polygon: "0, 0; 0.04, 0; 0.04, 0.03; 0, 0.03".into(),
+                height: "0.08".into(),
+                plane: WorkPlane::XZ,
+                fillet_radius: "".into(),
+            },
+            position: ["0".into(), "0.02".into(), "0".into()],
+            material: 0,
+        };
+        let e_orig = resolve_slice(&[ext.clone()], &params)[0].bbox;
+        let e_parts = split_geometry_feature(&ext, 1, 1, 4).unwrap();
+        assert_eq!(e_parts.len(), 4);
+        let e_res = resolve_slice(&e_parts, &params);
+        let y_min = e_res.iter().map(|f| f.bbox.min.y).fold(f64::INFINITY, f64::min);
+        let y_max = e_res.iter().map(|f| f.bbox.max.y).fold(f64::NEG_INFINITY, f64::max);
+        assert!((y_min - e_orig.min.y).abs() < 1e-9);
+        assert!((y_max - e_orig.max.y).abs() < 1e-9);
     }
 }

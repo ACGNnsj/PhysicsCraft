@@ -33,7 +33,8 @@ use crate::model::{
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
-    build_deformed_slice_tris, build_deformed_surface_tris, build_deformed_wire_segments, deformed_bbox, build_isosurface_tris,
+    build_axisymmetric_revolved_tris, build_deformed_slice_tris, build_deformed_surface_tris,
+    build_deformed_wire_segments, deformed_bbox, build_isosurface_tris,
     build_slice_tris, build_streamline_segments, build_vector_arrows, compute_auto_iso_levels,
     compute_cut_line, compute_plot_nodal_values, evaluate_plot_group, evaluate_probes,
     resolve_deform_scale, slice_plane_coord, CutLineResult, DatasetSource, DerivedSweepRow,
@@ -327,6 +328,7 @@ pub struct SceneCache {
     pub mode: DisplayMode,
     pub clip_active: bool,
     pub clip_plane: Option<(ClipAxis, f32, Bounds)>,
+    pub display_bbox: Option<Bounds>,
     pub wire_color: [f32; 4],
     pub highlight: f32,
 }
@@ -348,6 +350,7 @@ impl Default for SceneCache {
             mode: DisplayMode::Geometry,
             clip_active: false,
             clip_plane: None,
+            display_bbox: None,
             wire_color: [1.0, 1.0, 1.0, 0.3],
             highlight: 0.0,
         }
@@ -1128,6 +1131,15 @@ impl WorkbenchApp {
         }
     }
 
+    /// Bounding box of the currently displayed geometry (uses revolved 3D bounds when
+    /// 2D axisymmetric 3D revolution view is active, while `active_bbox()` retains slab bounds).
+    pub fn display_bbox(&self) -> Bounds {
+        self.scene_cache
+            .display_bbox
+            .filter(|b| self.scene_cache.rev == self.scene_rev && !b.is_empty())
+            .unwrap_or_else(|| self.active_bbox())
+    }
+
     pub fn active_bbox(&self) -> Bounds {
         if self.solution_active() {
             if let Some(c) = self.active_case() {
@@ -1468,6 +1480,7 @@ impl WorkbenchApp {
         let mut vmax = 1.0f32;
         let mut clip_active = false;
         let mut clip_plane: Option<(ClipAxis, f32, Bounds)> = None;
+        let mut display_bbox: Option<Bounds> = None;
         let mut mode = DisplayMode::Geometry;
         let mut highlight = 0.0f32;
         let mut used_solution = false;
@@ -1563,6 +1576,7 @@ impl WorkbenchApp {
                 } else {
                     0.0
                 };
+                let mut revolve_3d_active = false;
                 if results.isosurface_enabled {
                     let levels = compute_auto_iso_levels(&active_values, results.isosurface_levels);
                     let disp_pair = if deform_active {
@@ -1584,6 +1598,38 @@ impl WorkbenchApp {
                     clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
                     if clip_active {
                         clip_plane = Some((results.clip_axis, results.clip_offset, active_bbox));
+                    }
+                } else if self.project.physics.is_axisymmetric_active()
+                    && results.axisym_revolve_3d
+                    && mode != DisplayMode::SliceContour
+                {
+                    revolve_3d_active = true;
+                    let disp_pair = if deform_active {
+                        disp_ref.map(|d| (d, eff_deform_scale))
+                    } else {
+                        None
+                    };
+                    let (rev_tris, rev_bbox) = build_axisymmetric_revolved_tris(
+                        mesh,
+                        features,
+                        &active_values,
+                        disp_pair,
+                        results.axisym_revolve_angle_deg,
+                        results.axisym_revolve_segments,
+                    );
+                    if self.project.mesh.show_wireframe {
+                        wire.reserve(rev_tris.len() * 3);
+                        for t in &rev_tris {
+                            wire.push((t.p[0], t.p[1]));
+                            wire.push((t.p[1], t.p[2]));
+                            wire.push((t.p[2], t.p[0]));
+                        }
+                    }
+                    tris = rev_tris;
+                    display_bbox = Some(rev_bbox);
+                    clip_active = results.clip_enabled;
+                    if clip_active {
+                        clip_plane = Some((results.clip_axis, results.clip_offset, rev_bbox));
                     }
                 } else {
                     if deform_active {
@@ -1644,7 +1690,7 @@ impl WorkbenchApp {
                         }
                     }
                 }
-                if !anim_only {
+                if !anim_only && !revolve_3d_active {
                     if results.vector_overlay {
                         match build_vector_arrows(
                             &case,
@@ -1720,6 +1766,7 @@ impl WorkbenchApp {
             mode,
             clip_active,
             clip_plane,
+            display_bbox,
             wire_color,
             highlight,
         };
@@ -1777,7 +1824,7 @@ impl WorkbenchApp {
     }
 
     pub fn fit_view(&mut self) {
-        let bbox = self.active_bbox();
+        let bbox = self.display_bbox();
         let aspect = if self.last_viewport_size[1] > 1.0 {
             self.last_viewport_size[0] / self.last_viewport_size[1]
         } else {

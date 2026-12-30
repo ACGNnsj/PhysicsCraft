@@ -291,7 +291,7 @@ fn normal_to_bin(n: DVec3) -> usize {
 }
 
 /// Split a `"x,y"` coordinate pair at its single top-level comma, ignoring commas inside `(...)`.
-fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
     let mut depth = 0i32;
     let mut split_idx = None;
     for (i, ch) in s.char_indices() {
@@ -755,16 +755,30 @@ fn resolve_single_feature(
                 bbox,
             )
         }
-        GeometryKind::Imported { triangles, .. } => {
+        GeometryKind::Imported { triangles, scale, .. } => {
             if triangles.is_empty() {
                 return Err(format!("[{label}] 导入的网格不包含任何三角形"));
             }
+            let s_val = if scale.trim().is_empty() {
+                1.0
+            } else {
+                let v = expr::eval(scale, params)
+                    .map_err(|e| format!("[{label}] 导入网格缩放因子 '{scale}': {e}"))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("[{label}] 导入网格缩放因子必须为正有限数（当前 {v}）"));
+                }
+                v
+            };
             let mut bbox = Bounds::empty();
             let mut world = Vec::with_capacity(triangles.len());
             for tri in triangles {
                 let mut t = [[0.0f32; 3]; 3];
                 for k in 0..3 {
-                    let p = DVec3::new(tri[k][0] as f64, tri[k][1] as f64, tri[k][2] as f64) + center;
+                    let p = DVec3::new(
+                        tri[k][0] as f64 * s_val,
+                        tri[k][1] as f64 * s_val,
+                        tri[k][2] as f64 * s_val,
+                    ) + center;
                     t[k] = [p.x as f32, p.y as f32, p.z as f32];
                     bbox.union_point(p);
                 }

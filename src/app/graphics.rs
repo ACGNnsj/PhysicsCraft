@@ -275,9 +275,6 @@ impl WorkbenchApp {
         let cd = uniforms.clip_d;
         let mut best: Option<(f32, u32, u32)> = None;
         for tri in &self.scene_cache.tris {
-            if tri.boundary_id == 0 {
-                continue;
-            }
             let p0 = Vec3::from_array(tri.p[0]);
             let p1 = Vec3::from_array(tri.p[1]);
             let p2 = Vec3::from_array(tri.p[2]);
@@ -294,7 +291,7 @@ impl WorkbenchApp {
             }
         }
         match best {
-            Some((_t, bid, dom)) => {
+            Some((_t, bid, dom)) if bid > 0 => {
                 self.selected_boundary = Some(bid);
                 self.selected_domain = Some(dom as usize);
                 let name = self
@@ -311,7 +308,7 @@ impl WorkbenchApp {
                 self.push_log(LogLevel::Info, format!("拾取: {name}（边界 {bid}）"));
                 self.invalidate_results();
             }
-            None => {
+            _ => {
                 if self.selected_boundary.is_some() {
                     self.selected_boundary = None;
                     self.invalidate_results();
