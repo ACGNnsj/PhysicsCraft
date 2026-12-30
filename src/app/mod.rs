@@ -1602,7 +1602,6 @@ impl WorkbenchApp {
                     }
                 } else if self.project.physics.is_axisymmetric_active()
                     && results.axisym_revolve_3d
-                    && mode != DisplayMode::SliceContour
                 {
                     revolve_3d_active = true;
                     let disp_pair = if deform_active {
@@ -1628,20 +1627,29 @@ impl WorkbenchApp {
                     }
                     tris = rev_tris;
                     display_bbox = Some(rev_bbox);
-                    clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
-                    if clip_active {
-                        clip_plane = Some((results.clip_axis, results.clip_offset, rev_bbox));
-                        if results.clip_show_slice || mode == DisplayMode::SliceContour {
-                            tris.extend(build_axisymmetric_revolved_slice_tris(
-                                mesh,
-                                &active_values,
-                                disp_pair,
-                                results.axisym_revolve_angle_deg,
-                                results.axisym_revolve_segments,
-                                rev_bbox,
-                                results.clip_axis,
-                                results.clip_offset,
-                            ));
+                    let make_rev_slice = |axis: ClipAxis, offset: f32| {
+                        build_axisymmetric_revolved_slice_tris(
+                            mesh,
+                            &active_values,
+                            disp_pair,
+                            results.axisym_revolve_angle_deg,
+                            results.axisym_revolve_segments,
+                            rev_bbox,
+                            axis,
+                            offset,
+                        )
+                    };
+                    if let Some((s_axis, s_offset, _)) = precomputed_slice {
+                        clip_active = true;
+                        clip_plane = Some((s_axis, s_offset, rev_bbox));
+                        tris.extend(make_rev_slice(s_axis, s_offset));
+                    } else {
+                        clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
+                        if clip_active {
+                            clip_plane = Some((results.clip_axis, results.clip_offset, rev_bbox));
+                        }
+                        if clip_active && (results.clip_show_slice || mode == DisplayMode::SliceContour) {
+                            tris.extend(make_rev_slice(results.clip_axis, results.clip_offset));
                         }
                     }
                 } else {

@@ -875,8 +875,13 @@ fn axisymmetric_revolved_slice_tris_fill_clip_planes() {
         0.0,
     );
     assert!(!z_slice.is_empty(), "Z mid-plane must produce filled slice triangles");
+    let mut total_area = 0.0f64;
     for tri in &z_slice {
         assert_eq!(tri.boundary_id, 0, "slice triangles must use boundary_id 0");
+        let a = glam::DVec3::new(tri.p[0][0] as f64, tri.p[0][1] as f64, tri.p[0][2] as f64);
+        let b = glam::DVec3::new(tri.p[1][0] as f64, tri.p[1][1] as f64, tri.p[1][2] as f64);
+        let c = glam::DVec3::new(tri.p[2][0] as f64, tri.p[2][1] as f64, tri.p[2][2] as f64);
+        total_area += 0.5 * (b - a).cross(c - a).length();
         for pt in &tri.p {
             assert!((pt[2] - 0.04).abs() < 1e-4, "slice vertex must lie on z=0.04, got {}", pt[2]);
             let r = (pt[0] * pt[0] + pt[1] * pt[1]).sqrt();
@@ -886,6 +891,14 @@ fn axisymmetric_revolved_slice_tris_fill_clip_planes() {
             assert!((s - 340.0).abs() < 0.5, "linear field on z=0.04 expected ~340, got {s}");
         }
     }
+    let expected_area = 0.5
+        * 24.0
+        * (std::f64::consts::TAU / 24.0).sin()
+        * (0.05_f64 * 0.05 - 0.02_f64 * 0.02);
+    assert!(
+        (total_area - expected_area).abs() / expected_area < 1e-3,
+        "Z-slice filled area {total_area:.6e} must match 24-gon annulus {expected_area:.6e}"
+    );
 
     // 2. X and Y clip planes also produce non-empty slices on the exact plane
     let x_slice = build_axisymmetric_revolved_slice_tris(

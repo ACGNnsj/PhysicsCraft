@@ -1804,6 +1804,7 @@ fn elmer_export_supports_coupled_thermal_frequency_domain() {
   </DataArray>
 </PointData>
 </Piece></UnstructuredGrid></VTKFile>"#;
+    std::fs::create_dir_all(&base_dir).unwrap();
     std::fs::write(&vtu_path, vtu).unwrap();
     let res = super::runner::load_elmer_harmonic_vtu_result(
         &vtu_path,
