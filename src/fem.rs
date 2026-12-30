@@ -24,7 +24,7 @@ pub mod transient;
 mod fluid;
 mod freq;
 pub(crate) use freq::parse_frequency_sweep;
-mod p2;
+pub(crate) mod p2;
 pub mod plasticity;
 mod solid;
 mod solid_2d;
@@ -64,6 +64,11 @@ pub struct FieldResult {
     pub buckling_factor: Option<f64>,
     /// Nodal density field ρ ∈ [0, 1] when produced by a SIMP TopologyOptimization study.
     pub topology_density: Option<Arc<Vec<f64>>>,
+    /// Converged per-tetrahedron Cauchy stress tensor [σ_xx, σ_yy, σ_zz, σ_xy, σ_yz, σ_xz] [Pa]
+    /// stored by nonlinear constitutive solvers (e.g. J2 elastoplasticity) for exact surface-traction recovery.
+    pub element_stress_voigt: Option<Arc<Vec<[f64; 6]>>>,
+    /// Full quadratic P2 (tet10) nodal displacement field [m] (corners + edge midpoints) for exact P2 traction recovery.
+    pub p2_displacement: Option<Arc<Vec<[f64; 3]>>>,
     /// True when produced by a quadratic P2 (tet10) structural solve.
     pub is_p2: bool,
     pub field: String,
@@ -112,6 +117,8 @@ impl FieldResult {
             plastic_strain: None,
             buckling_factor: None,
             topology_density: None,
+            element_stress_voigt: None,
+            p2_displacement: None,
             is_p2: false,
             field: physics.field_symbol().to_owned(),
             field_name: physics.field_name().to_owned(),
