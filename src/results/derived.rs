@@ -712,6 +712,15 @@ pub(super) fn eval_derived_surface_flux(
         None
     };
     let values = &case.result.values;
+    let elem_stress_voigt = if case.physics.is_structural() {
+        case.result
+            .element_stress_voigt
+            .as_deref()
+            .filter(|v| v.len() == mesh.tets.len())
+    } else {
+        None
+    };
+    let mut p2_ctx: Option<(crate::fem::p2::P2Mesh, &[[f64; 3]])> = None;
     let solid_mats = if case.physics.is_structural() {
         if case.result.topology_density.is_some() {
             return (
@@ -725,31 +734,51 @@ pub(super) fn eval_derived_surface_flux(
             .plastic_strain
             .as_deref()
             .is_some_and(|ep| ep.iter().any(|&v| v.abs() > 1e-12))
+            && elem_stress_voigt.is_none()
         {
             return (
                 None,
                 None,
-                Some("弹塑性结果已发生屈服，暂不支持基于线弹性本构直接重构边界面法向合力（请参考节点 von Mises 应力与等效塑性应变）".to_owned()),
+                Some("外部弹塑性结果已发生屈服且缺少收敛单元应力张量，暂不支持基于线弹性本构重构边界面法向合力".to_owned()),
             );
         }
         if case.result.is_p2 {
-            return (
-                None,
-                None,
-                Some("二阶 P2 单元结果暂不支持基于角点一阶插值的边界面法向合力积分（请切换为一阶 P1 单元或查看节点应力）".to_owned()),
-            );
+            let Some(p2_disp) = case.result.p2_displacement.as_deref() else {
+                return (
+                    None,
+                    None,
+                    Some("该二阶 P2 结果缺少完整边中点位移场（如外部求解器或模态/频域结果），暂不支持边界面法向合力积分".to_owned()),
+                );
+            };
+            let p2_mesh = crate::fem::p2::P2Mesh::from_mesh(mesh);
+            if p2_disp.len() != p2_mesh.nodes.len() {
+                return (
+                    None,
+                    None,
+                    Some(format!(
+                        "P2 位移场节点数 ({}) 与网格 P2 节点数 ({}) 不匹配",
+                        p2_disp.len(),
+                        p2_mesh.nodes.len()
+                    )),
+                );
+            }
+            p2_ctx = Some((p2_mesh, p2_disp));
         }
-        if case.result.displacement.is_none() {
+        if elem_stress_voigt.is_none() && p2_ctx.is_none() && case.result.displacement.is_none() {
             return (None, None, Some("缺少节点位移矢量场，无法计算面法向合力".to_owned()));
         }
-        match crate::fem::parse_solid_materials(ctx.project) {
-            Ok(m) => Some(m),
-            Err(e) => return (None, None, Some(e)),
+        if elem_stress_voigt.is_some() {
+            None
+        } else {
+            match crate::fem::parse_solid_materials(ctx.project) {
+                Ok(m) => Some(m),
+                Err(e) => return (None, None, Some(e)),
+            }
         }
     } else {
         None
     };
-    let thermal_ctx = if case.physics.is_structural() {
+    let thermal_ctx = if case.physics.is_structural() && elem_stress_voigt.is_none() {
         if let Some(temp) = case.result.temperature.as_deref() {
             let t_ref = match expr::eval(&ctx.project.physics.solid.ref_temperature, params) {
                 Ok(v) if v.is_finite() => v,
@@ -799,6 +828,107 @@ pub(super) fn eval_derived_surface_flux(
         } else {
             &[]
         };
+        // Path 1: Nonlinear constitutive converged stress tensor (e.g. J2 elastoplasticity)
+        if let Some(elem_sig) = elem_stress_voigt {
+            let Some((eff_area, _, _, _)) =
+                exposed_triangle_contribution([p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol, inv_ty)
+            else {
+                continue;
+            };
+            let s = elem_sig[ti];
+            let (nx, ny, nz) = (outward.x, outward.y, outward.z);
+            let tx = s[0] * nx + s[3] * ny + s[5] * nz;
+            let ty = s[3] * nx + s[1] * ny + s[4] * nz;
+            let tz = s[5] * nx + s[4] * ny + s[2] * nz;
+            let density = tx * nx + ty * ny + tz * nz;
+            flux_sum += density * eff_area;
+            area_sum += eff_area;
+            count += 1;
+            continue;
+        }
+        // Path 2: Quadratic P2 (tet10) exact traction recovery over exposed face
+        if let (Some((ref p2_mesh, p2_disp)), Some(mat_exprs)) = (&p2_ctx, solid_mats.as_deref()) {
+            let tet = mesh.tets[ti];
+            let centroid = (mesh.node_vec(tet[0])
+                + mesh.node_vec(tet[1])
+                + mesh.node_vec(tet[2])
+                + mesh.node_vec(tet[3]))
+                * 0.25;
+            let (_, d_mat) = match crate::fem::eval_tet_elasticity_with_formulation(
+                formulation,
+                mesh,
+                &case.features,
+                mat_exprs,
+                params,
+                ti,
+                centroid,
+            ) {
+                Ok(v) => v,
+                Err(e) => return (None, None, Some(e)),
+            };
+            let eps_th = if let Some((temp, t_ref, alpha_exprs)) = thermal_ctx.as_ref() {
+                match crate::fem::eval_tet_thermal_strain(
+                    mesh,
+                    &case.features,
+                    alpha_exprs,
+                    params,
+                    ti,
+                    tet,
+                    centroid,
+                    temp,
+                    *t_ref,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return (None, None, Some(e)),
+                }
+            } else {
+                0.0
+            };
+            if let (Some(scale), true) = (inv_ty, polys.is_empty()) {
+                let r_sum = p0.x.max(0.0) + p1.x.max(0.0) + p2.x.max(0.0);
+                let eff_area = raw_area * (r_sum / 3.0) * scale;
+                let Some(face_int) = crate::fem::p2::p2_tet_face_axi_normal_traction_integral(
+                    mesh,
+                    p2_mesh,
+                    p2_disp,
+                    ti,
+                    face.tri,
+                    raw_area,
+                    scale,
+                    &d_mat,
+                    eps_th,
+                    outward,
+                ) else {
+                    continue;
+                };
+                flux_sum += face_int;
+                area_sum += eff_area;
+                count += 1;
+                continue;
+            }
+            let Some(tn_corners) = crate::fem::p2::p2_tet_face_normal_traction_corners(
+                formulation,
+                mesh,
+                p2_mesh,
+                p2_disp,
+                ti,
+                face.tri,
+                &d_mat,
+                eps_th,
+                outward,
+            ) else {
+                continue;
+            };
+            let Some((eff_area, eff_int, _, _)) =
+                exposed_triangle_contribution([p0, p1, p2], tn_corners, raw_area, polys, mesh.contact_tol, inv_ty)
+            else {
+                continue;
+            };
+            flux_sum += eff_int;
+            area_sum += eff_area;
+            count += 1;
+            continue;
+        }
         let Some((eff_area, _, _, _)) =
             exposed_triangle_contribution([p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol, inv_ty)
         else {

@@ -16,7 +16,7 @@ pub(super) const TET_EDGES: [(usize, usize); 6] = [
 ];
 
 /// Upgraded 10-node quadratic tetrahedral mesh built on demand from a P1 `MeshData`.
-pub(super) struct P2Mesh {
+pub(crate) struct P2Mesh {
     pub nodes: Vec<[f64; 3]>,
     pub tets10: Vec<[u32; 10]>,
     pub n_vertices: usize,
@@ -972,6 +972,173 @@ pub(super) fn assemble_solid_p2_mass_triplets(
 
 /// Compute volume-averaged vertex von Mises stress [Pa] from a P2 displacement vector `u_p2` (len `3 * p2.nodes.len()`).
 #[allow(clippy::too_many_arguments)]
+
+/// Evaluate P2 tet10 Voigt stress `[σ_xx, σ_yy, σ_zz, σ_xy, σ_yz, σ_xz]` at barycentric coordinates `l`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn p2_tet_stress_voigt_at_bary(
+    formulation: SolidFormulation,
+    pts: [DVec3; 4],
+    gl: [DVec3; 4],
+    t10: [u32; 10],
+    u_p2: &[[f64; 3]],
+    dmat: &[[f64; 6]; 6],
+    eps_th: f64,
+    l: [f64; 4],
+) -> [f64; 6] {
+    let grads = p2_tet_grads(l, gl);
+    let mut exx = 0.0;
+    let mut eyy = 0.0;
+    let mut ezz = 0.0;
+    let mut gxy = 0.0;
+    let mut gyz = 0.0;
+    let mut gzx = 0.0;
+    for a in 0..10 {
+        let u = u_p2[t10[a] as usize];
+        let g = grads[a];
+        exx += g.x * u[0];
+        eyy += g.y * u[1];
+        ezz += g.z * u[2];
+        gxy += g.y * u[0] + g.x * u[1];
+        gyz += g.z * u[1] + g.y * u[2];
+        gzx += g.z * u[0] + g.x * u[2];
+    }
+    let eps = match formulation {
+        SolidFormulation::Axisymmetric2D => {
+            let rq = pts[0].x * l[0] + pts[1].x * l[1] + pts[2].x * l[2] + pts[3].x * l[3];
+            let ett = if rq > 1e-7 {
+                let n10 = p2_tet_values(l);
+                let mut ur = 0.0;
+                for a in 0..10 {
+                    ur += n10[a] * u_p2[t10[a] as usize][0];
+                }
+                ur / rq
+            } else {
+                exx
+            };
+            [exx - eps_th, ett - eps_th, ezz - eps_th, 0.0, 0.0, gzx]
+        }
+        SolidFormulation::PlaneStress => [exx - eps_th, eyy - eps_th, 0.0, gxy, 0.0, 0.0],
+        SolidFormulation::Full3D | SolidFormulation::PlaneStrain => {
+            [exx - eps_th, eyy - eps_th, ezz - eps_th, gxy, gyz, gzx]
+        }
+    };
+    let mut sig = [0.0f64; 6];
+    for r in 0..6 {
+        for c in 0..6 {
+            sig[r] += dmat[r][c] * eps[c];
+        }
+    }
+    sig
+}
+
+
+#[inline]
+fn voigt_normal_traction(s: [f64; 6], outward: DVec3) -> f64 {
+    let (nx, ny, nz) = (outward.x, outward.y, outward.z);
+    let tx = s[0] * nx + s[3] * ny + s[5] * nz;
+    let ty = s[3] * nx + s[1] * ny + s[4] * nz;
+    let tz = s[5] * nx + s[4] * ny + s[2] * nz;
+    tx * nx + ty * ny + tz * nz
+}
+
+/// Evaluate P2 normal traction `(σ · n) · n` at the 3 corner vertices of boundary face `face_tri`
+/// belonging to parent tetrahedron `ti`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn p2_tet_face_normal_traction_corners(
+    formulation: SolidFormulation,
+    mesh: &MeshData,
+    p2: &P2Mesh,
+    u_p2: &[[f64; 3]],
+    ti: usize,
+    face_tri: [u32; 3],
+    dmat: &[[f64; 6]; 6],
+    eps_th: f64,
+    outward: DVec3,
+) -> Option<[f64; 3]> {
+    let vnodes = mesh.tets[ti];
+    let pts = [
+        DVec3::from_array(mesh.nodes[vnodes[0] as usize]),
+        DVec3::from_array(mesh.nodes[vnodes[1] as usize]),
+        DVec3::from_array(mesh.nodes[vnodes[2] as usize]),
+        DVec3::from_array(mesh.nodes[vnodes[3] as usize]),
+    ];
+    let (_, gl) = tet_shape_grads(pts)?;
+    let t10 = p2.tets10[ti];
+    let mut out = [0.0f64; 3];
+    for (k, &fnid) in face_tri.iter().enumerate() {
+        let local_v = vnodes.iter().position(|&v| v == fnid)?;
+        let mut l = [0.0f64; 4];
+        l[local_v] = 1.0;
+        let sig = p2_tet_stress_voigt_at_bary(formulation, pts, gl, t10, u_p2, dmat, eps_th, l);
+        out[k] = voigt_normal_traction(sig, outward);
+    }
+    Some(out)
+}
+
+/// Integrate axisymmetric P2 normal traction `∫ (σ · n)·n * (2πr / t_y) dA` over an unclipped boundary
+/// triangle `face_tri` using 6-point degree-4 positive-weight interior Dunavant quadrature.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn p2_tet_face_axi_normal_traction_integral(
+    mesh: &MeshData,
+    p2: &P2Mesh,
+    u_p2: &[[f64; 3]],
+    ti: usize,
+    face_tri: [u32; 3],
+    raw_area: f64,
+    inv_ty_tau: f64,
+    dmat: &[[f64; 6]; 6],
+    eps_th: f64,
+    outward: DVec3,
+) -> Option<f64> {
+    const A1: f64 = 0.816_847_572_980_458_5;
+    const B1: f64 = 0.091_576_213_509_770_75;
+    const W1: f64 = 0.109_951_743_655_321_87;
+    const A2: f64 = 0.108_103_018_168_070_23;
+    const B2: f64 = 0.445_948_490_915_964_9;
+    const W2: f64 = 0.223_381_589_678_011_46;
+    const TRI_Q6: [([f64; 3], f64); 6] = [
+        ([A1, B1, B1], W1),
+        ([B1, A1, B1], W1),
+        ([B1, B1, A1], W1),
+        ([A2, B2, B2], W2),
+        ([B2, A2, B2], W2),
+        ([B2, B2, A2], W2),
+    ];
+    let vnodes = mesh.tets[ti];
+    let pts = [
+        DVec3::from_array(mesh.nodes[vnodes[0] as usize]),
+        DVec3::from_array(mesh.nodes[vnodes[1] as usize]),
+        DVec3::from_array(mesh.nodes[vnodes[2] as usize]),
+        DVec3::from_array(mesh.nodes[vnodes[3] as usize]),
+    ];
+    let (_, gl) = tet_shape_grads(pts)?;
+    let t10 = p2.tets10[ti];
+    let c0 = vnodes.iter().position(|&v| v == face_tri[0])?;
+    let c1 = vnodes.iter().position(|&v| v == face_tri[1])?;
+    let c2 = vnodes.iter().position(|&v| v == face_tri[2])?;
+    let mut sum = 0.0;
+    for &(q, qw) in &TRI_Q6 {
+        let mut l = [0.0f64; 4];
+        l[c0] = q[0];
+        l[c1] = q[1];
+        l[c2] = q[2];
+        let rq = (pts[c0].x * q[0] + pts[c1].x * q[1] + pts[c2].x * q[2]).max(0.0);
+        let sig = p2_tet_stress_voigt_at_bary(
+            SolidFormulation::Axisymmetric2D,
+            pts,
+            gl,
+            t10,
+            u_p2,
+            dmat,
+            eps_th,
+            l,
+        );
+        let tn = voigt_normal_traction(sig, outward);
+        sum += tn * rq * raw_area * qw * inv_ty_tau;
+    }
+    Some(sum)
+}
+
 pub(super) fn compute_solid_p2_von_mises(
     formulation: SolidFormulation,
     mesh: &MeshData,
@@ -1144,7 +1311,11 @@ pub(super) fn solve_solid_p2_steady(
     };
     let vm = compute_solid_p2_von_mises(formulation, mesh, &p2, &u_p2, &mat_exprs, thermal_vm, features, params)?;
     let mut result = FieldResult::from_values(mag, project.physics.kind)?;
+    let p2_disp: Vec<[f64; 3]> = (0..p2.nodes.len())
+        .map(|i| [u_p2[3 * i], u_p2[3 * i + 1], u_p2[3 * i + 2]])
+        .collect();
     result.displacement = Some(Arc::new(disp));
+    result.p2_displacement = Some(Arc::new(p2_disp));
     result.von_mises = Some(Arc::new(vm));
     result.secondary_values = potential;
     result.is_p2 = true;

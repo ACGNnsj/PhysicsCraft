@@ -2131,7 +2131,21 @@ mod tests {
             case_label: "ps_j2".into(),
         };
         let flux_ps = evaluate_derived_values(&flux_def, &p_ps, &params, &ps_case);
-        assert!(flux_ps[0].value.is_none() && flux_ps[0].message.is_some(), "Yielded 2D J2 surface flux must return unsupported message, got: {:?}", flux_ps[0]);
+        let f_j2 = flux_ps[0].value.expect("Internal J2 elastoplastic surface flux must succeed");
+        let f_j2_exact = 350e6 * (0.02 * 0.02); // σ_xx * A = 140,000 N (not elastic 513,600 N)
+        assert!(
+            (f_j2 - f_j2_exact).abs() / f_j2_exact < 1e-3,
+            "Yielded 2D J2 surface flux must match plastic force {f_j2_exact:.2} N, got {f_j2:.2} N"
+        );
+        // External/unbacked yielded plastic result (missing element_stress_voigt) must still be guarded
+        let mut ext_j2_case = ps_case.clone();
+        ext_j2_case.result.element_stress_voigt = None;
+        let flux_ext_j2 = evaluate_derived_values(&flux_def, &p_ps, &params, &ext_j2_case);
+        assert!(
+            flux_ext_j2[0].value.is_none() && flux_ext_j2[0].message.is_some(),
+            "Unbacked external yielded J2 surface flux must return unsupported message, got: {:?}",
+            flux_ext_j2[0]
+        );
 
         // 2. PlaneStrain uniaxial tension under same sigma_x: verify quantitative yield surface & triaxiality
         let mut p_pe = p_ps.clone();
@@ -2289,7 +2303,7 @@ mod tests {
         let max_uz_beam = res_p2.displacement.as_deref().unwrap().iter().map(|u| u[2].abs()).fold(0.0_f64, f64::max);
         assert!(max_uz_beam < 1e-15, "PlaneStress P2 u_z must be 0");
 
-        // Derived surface flux must reject 2D P2 rather than using P1 corner interpolation
+        // Internal 2D P2 steady surface flux must succeed using exact P2 nodal displacements
         let p2_case = crate::fem::CaseSolution {
             mesh: m_b.clone(),
             features: std::sync::Arc::new(f_b.clone()),
@@ -2309,7 +2323,11 @@ mod tests {
             point: ["0".into(), "0".into(), "0".into()],
         }];
         let flux_p2 = evaluate_derived_values(&flux_p2_def, &p_beam, &pr_b, &p2_case);
-        assert!(flux_p2[0].value.is_none() && flux_p2[0].message.is_some(), "2D P2 surface flux must return unsupported message");
+        let f_p2_tip = flux_p2[0].value.expect("Internal 2D P2 surface flux must succeed");
+        assert!(
+            f_p2_tip.is_finite() && f_p2_tip.abs() < 150.0,
+            "Pure-shear tip face normal force on coarse P2 cantilever should be small relative to root bending couple, got {f_p2_tip:.3} N"
+        );
 
         // Analytical 1st cantilever bending frequency: f1 = (1.875104^2 / (2*pi*L^2)) * sqrt(E*H^2 / (12*rho))
         let f1_ps_exact = (1.875104_f64.powi(2) / (2.0 * std::f64::consts::PI * 0.20_f64.powi(2)))
@@ -2319,6 +2337,12 @@ mod tests {
         assert!(eig_ps[0].stats.converged);
         let f1_ps = eig_ps[0].param_value.unwrap();
         assert!((f1_ps - f1_ps_exact).abs() / f1_ps_exact < 0.04, "PlaneStress P2 f1={f1_ps:.2} vs exact={f1_ps_exact:.2}");
+        let eig_flux = evaluate_derived_values(&flux_p2_def, &p_beam, &pr_b, &eig_ps[0]);
+        assert!(
+            eig_flux[0].value.is_none() && eig_flux[0].message.as_deref().unwrap_or("").contains("P2"),
+            "P2 eigenfrequency without p2_displacement must be guarded: {:?}",
+            eig_flux[0]
+        );
 
         let fr_ps = crate::fem::freq::solve_frequency_domain_cases(&p_beam, &pr_b, &m_b, &f_b, &cancel, |_, _, _| {}).unwrap();
         assert!(fr_ps[0].stats.converged);
@@ -2619,11 +2643,23 @@ mod tests {
             boundary: Some(2),
             point: ["0".into(), "0".into(), "0".into()],
         }];
+        let eval_p2_orig = evaluate_derived_values(&flux_def, &p_loc, &pr_loc, &loc_case);
         let eval_snap = evaluate_derived_values(&flux_def, &p_toggled, &pr_loc, &loc_case);
+        let f_orig = eval_p2_orig[0].value.expect("Internal P2 Gaussian traction surface flux must succeed");
+        let f_snap = eval_snap[0].value.expect("Toggled-UI P2 result must still recover via P2 snapshot");
+        let f_gauss_exact = 1e7 * 0.01 * (0.002 * std::f64::consts::PI.sqrt()); // ~354.49 N
         assert!(
-            eval_snap[0].value.is_none() && eval_snap[0].message.is_some(),
-            "P2 result must remain guarded even if UI element_order is toggled to P1: {:?}",
-            eval_snap[0]
+            (f_orig - f_snap).abs() < 1e-9 && (f_snap - f_gauss_exact).abs() / f_gauss_exact < 0.03,
+            "P2 snapshot recovery mismatch: orig={f_orig:.3} N, toggled={f_snap:.3} N, exact={f_gauss_exact:.3} N"
+        );
+        // Unbacked P2 result (e.g. CalculiX C3D10 or modal P2 without p2_displacement) must still be guarded
+        let mut unbacked_p2 = loc_case.clone();
+        unbacked_p2.result.p2_displacement = None;
+        let eval_unbacked = evaluate_derived_values(&flux_def, &p_toggled, &pr_loc, &unbacked_p2);
+        assert!(
+            eval_unbacked[0].value.is_none() && eval_unbacked[0].message.is_some(),
+            "Unbacked P2 result must remain guarded even if UI element_order is toggled to P1: {:?}",
+            eval_unbacked[0]
         );
 
         // 3. P2 identity pair with normal-only contact_stiffness preserves tangential (Y) sliding freedom
@@ -2794,6 +2830,32 @@ mod tests {
         assert!(
             ((jump_z - exact_jump) / exact_jump).abs() < 0.01,
             "Axisymmetric2D P2 normal contact jump must match tz/kn={exact_jump:.3e} m, got {jump_z:.3e} m"
+        );
+        // Verify Axisymmetric2D P2 surface flux integral on top annulus (r in [0.01, 0.05], tz = -1e6 Pa)
+        let axi_case = crate::fem::CaseSolution {
+            mesh: m_axi.clone(),
+            features: std::sync::Arc::new(f_axi.clone()),
+            result: res_axi,
+            stats: st_axi,
+            convergence: Vec::new(),
+            param_value: None,
+            physics: p_axi.physics.kind,
+            case_label: "axi_p2_flux".into(),
+        };
+        let axi_flux_def = vec![DerivedValueDef {
+            id: "f_axi_p2".into(),
+            name: "AxiTopForce".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            domain: None,
+            boundary: Some(b_top),
+            point: ["0".into(), "0".into(), "0".into()],
+        }];
+        let eval_axi_flux = evaluate_derived_values(&axi_flux_def, &p_axi, &pr_axi, &axi_case);
+        let f_axi_val = eval_axi_flux[0].value.expect("Axisymmetric2D P2 surface flux must succeed");
+        let f_axi_exact = -1e6 * std::f64::consts::PI * (0.05_f64.powi(2) - 0.01_f64.powi(2));
+        assert!(
+            (f_axi_val - f_axi_exact).abs() / f_axi_exact.abs() < 0.02,
+            "Axisymmetric2D P2 axial force must match {f_axi_exact:.2} N, got {f_axi_val:.2} N"
         );
 
         // 5. Nonmatching-mesh P2 continuity pair under transverse bending (quadratic/cubic displacement):

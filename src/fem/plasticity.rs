@@ -533,6 +533,7 @@ pub fn solve_solid_elastoplastic(
         weight: f64,
     }
     struct TetCache {
+        tet_idx: usize,
         tet: [u32; 4],
         vol: f64,
         gp_start: usize,
@@ -643,6 +644,7 @@ pub fn solve_solid_elastoplastic(
             }
         }
         tet_cache.push(TetCache {
+            tet_idx: ti,
             tet,
             vol,
             gp_start,
@@ -725,6 +727,7 @@ pub fn solve_solid_elastoplastic(
     let mut u = vec![0.0f64; dof];
     let mut committed_states = vec![TetPlasticState::default(); gp_list.len()];
     let mut final_vm_elem = vec![0.0f64; tet_cache.len()];
+    let mut final_sig_elem = vec![[0.0f64; 6]; tet_cache.len()];
     let mut convergence = Vec::new();
     let mut total_newton_iters = 0usize;
     let mut last_nnz = 0usize;
@@ -750,6 +753,7 @@ pub fn solve_solid_elastoplastic(
         let mut step_converged = false;
         let mut trial_states = committed_states.clone();
         let mut trial_vm = vec![0.0f64; tet_cache.len()];
+        let mut trial_sig = vec![[0.0f64; 6]; tet_cache.len()];
 
         for _nr_iter in 0..20 {
             if cancel.load(Ordering::Relaxed) {
@@ -770,6 +774,7 @@ pub fn solve_solid_elastoplastic(
                     u_loc[3 * a + 2] = u[b_idx + 2];
                 }
                 let mut vm_w_sum = 0.0;
+                let mut sig_w_sum = [0.0f64; 6];
                 let mut w_sum = 0.0;
                 for gp_idx in tc.gp_start..(tc.gp_start + tc.gp_len) {
                     let gp = &gp_list[gp_idx];
@@ -793,6 +798,9 @@ pub fn solve_solid_elastoplastic(
                     );
                     trial_states[gp_idx] = ret.new_state;
                     vm_w_sum += ret.vm_stress * gp.weight;
+                    for k in 0..6 {
+                        sig_w_sum[k] += ret.stress[k] * gp.weight;
+                    }
                     w_sum += gp.weight;
                     accumulate_gp_internal_and_tangent(
                         &gp.b,
@@ -805,6 +813,11 @@ pub fn solve_solid_elastoplastic(
                     );
                 }
                 trial_vm[ei] = if w_sum > 0.0 { vm_w_sum / w_sum } else { 0.0 };
+                if w_sum > 0.0 {
+                    for k in 0..6 {
+                        trial_sig[ei][k] = sig_w_sum[k] / w_sum;
+                    }
+                }
             }
 
             // Add linear BC penalty / spring forces K_bc u.
@@ -866,6 +879,7 @@ pub fn solve_solid_elastoplastic(
         if step_converged {
             committed_states = trial_states;
             final_vm_elem = trial_vm;
+            final_sig_elem = trial_sig;
             alpha = next_alpha;
             substep_halvings = 0;
         } else if substep_halvings < 4 {
@@ -924,8 +938,13 @@ pub fn solve_solid_elastoplastic(
 
     let mut result = FieldResult::from_values(mag, project.physics.kind)?;
     result.displacement = Some(Arc::new(disp));
+    let mut elem_stress_voigt = vec![[0.0f64; 6]; mesh.tets.len()];
+    for (ei, tc) in tet_cache.iter().enumerate() {
+        elem_stress_voigt[tc.tet_idx] = final_sig_elem[ei];
+    }
     result.von_mises = Some(Arc::new(vm_nodal));
     result.plastic_strain = Some(Arc::new(ep_nodal));
+    result.element_stress_voigt = Some(Arc::new(elem_stress_voigt));
     result.secondary_values = potential;
 
     let stats = SolveStats {
