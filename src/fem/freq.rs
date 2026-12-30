@@ -479,6 +479,7 @@ pub fn solve_frequency_domain_cases(
         result.displacement_imag = Some(Arc::new(disp_im));
         result.von_mises = Some(Arc::new(vm));
         result.frequency_hz = Some(f_hz);
+        result.is_p2 = p2_opt.is_some();
 
         let stats = SolveStats {
             iterations: iters,

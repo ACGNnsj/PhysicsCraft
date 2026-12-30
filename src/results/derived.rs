@@ -732,7 +732,7 @@ pub(super) fn eval_derived_surface_flux(
                 Some("弹塑性结果已发生屈服，暂不支持基于线弹性本构直接重构边界面法向合力（请参考节点 von Mises 应力与等效塑性应变）".to_owned()),
             );
         }
-        if ctx.project.mesh.element_order == crate::model::ElementOrder::QuadraticP2 {
+        if case.result.is_p2 {
             return (
                 None,
                 None,

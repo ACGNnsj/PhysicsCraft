@@ -2562,4 +2562,139 @@ mod tests {
         let f1_rod_thick = eig_rod2[0].param_value.unwrap();
         assert!((f1_rod_thick - f1_rod).abs() / f1_rod < 0.01, "Axi P2 rod mode leaked Y thickness: thin={f1_rod}, thick={f1_rod_thick}");
     }
+
+    #[test]
+    fn p2_positive_quadrature_normal_contact_sliding_and_is_p2_snapshot_guard() {
+        use crate::model::{DerivedValueDef, DerivedValueKind, GeometryFinalization, GeometryKind};
+        use crate::results::evaluate_derived_values;
+
+        let cancel = AtomicBool::new(false);
+
+        // 1. Localized positive Gaussian traction peaked at face center (in X-Y plane) must produce
+        //    positive displacement (regression for negative-weight TRI_Q4 reversing localized positive loads).
+        let mut p_loc = make_slab_project(
+            SolidFormulation::PlaneStress,
+            "0.04",
+            "0.04",
+            "0.01",
+            ["0.02", "0.02", "0.005"],
+            vec![
+                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+                SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["1e7 * exp(-((y - 0.02) / 0.002)^2)".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+            ],
+        );
+        p_loc.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        let pr_loc = p_loc.param_map();
+        let f_loc = resolve_features(&p_loc, &pr_loc).unwrap();
+        let m_loc = generate_mesh(&p_loc, &pr_loc).unwrap();
+        let (res_loc, st_loc, _) = solve_case(&p_loc, &pr_loc, &m_loc, &f_loc, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(st_loc.converged);
+        assert!(res_loc.is_p2, "P2 solve must tag FieldResult.is_p2 = true");
+        let d_loc = res_loc.displacement.as_deref().unwrap();
+        let mean_ux_right: f64 = m_loc.nodes.iter().enumerate()
+            .filter(|(_, pt)| (pt[0] - 0.04).abs() < 1e-6)
+            .map(|(i, _)| d_loc[i][0])
+            .sum::<f64>();
+        assert!(mean_ux_right > 0.0, "Localized positive traction must yield positive displacement, got {mean_ux_right:.3e}");
+
+        // 2. is_p2 snapshot guard: switching project.mesh.element_order to LinearP1 after solving
+        //    must STILL block eval_derived_surface_flux on the P2 result.
+        let mut p_toggled = p_loc.clone();
+        p_toggled.mesh.element_order = crate::model::ElementOrder::LinearP1;
+        let loc_case = crate::fem::CaseSolution {
+            mesh: m_loc.clone(),
+            features: std::sync::Arc::new(f_loc.clone()),
+            result: res_loc,
+            stats: st_loc,
+            convergence: Vec::new(),
+            param_value: None,
+            physics: p_loc.physics.kind,
+            case_label: "p2_snapshot".into(),
+        };
+        let flux_def = vec![DerivedValueDef {
+            id: "f_snap".into(),
+            name: "Flux".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            domain: None,
+            boundary: Some(2),
+            point: ["0".into(), "0".into(), "0".into()],
+        }];
+        let eval_snap = evaluate_derived_values(&flux_def, &p_toggled, &pr_loc, &loc_case);
+        assert!(
+            eval_snap[0].value.is_none() && eval_snap[0].message.is_some(),
+            "P2 result must remain guarded even if UI element_order is toggled to P1: {:?}",
+            eval_snap[0]
+        );
+
+        // 3. P2 identity pair with normal-only contact_stiffness preserves tangential (Y) sliding freedom
+        //    in PlaneStress (in-plane axes X-Y, out-of-plane Z).
+        //    Two touching blocks x in [-0.025, 0.025] and [0.025, 0.075] in FormAssembly with X-normal contact kn:
+        //    Left block fixed on x=-0.025; right block prescribed uy = 1e-4 on x=0.075 (ux free).
+        //    With normal-only contact (n = +/-X), right block slides freely in Y (right interface uy ~ 1e-4)
+        //    while left block interface uy stays near 0 (no tangential locking from P2 edge midpoints).
+        let mut p_asm = Project::demo();
+        p_asm.mesh.preset = MeshPreset::Coarser;
+        p_asm.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        p_asm.physics.kind = PhysicsKind::SolidMechanics;
+        p_asm.physics.solid.formulation = SolidFormulation::PlaneStress;
+        p_asm.geometry_finalization = GeometryFinalization::FormAssembly;
+        p_asm.geometry.truncate(1);
+        p_asm.geometry[0].kind = GeometryKind::Box {
+            width: "0.05".into(),
+            depth: "0.04".into(),
+            height: "0.01".into(),
+        };
+        p_asm.geometry[0].position = ["0".into(), "0".into(), "0".into()];
+        let mut b2 = p_asm.geometry[0].clone();
+        b2.name = "Right".into();
+        b2.position = ["0.05".into(), "0".into(), "0".into()];
+        p_asm.geometry.push(b2);
+        let pr_asm = p_asm.param_map();
+        let f_asm = resolve_features(&p_asm, &pr_asm).unwrap();
+        let m_asm = generate_mesh(&p_asm, &pr_asm).unwrap();
+        assert!(!m_asm.identity_pairs.is_empty(), "FormAssembly must detect interface identity pair");
+        p_asm.sync_identity_pairs(m_asm.identity_pairs.clone());
+        p_asm.identity_pairs_initialized = true;
+        for pair in &mut p_asm.identity_pairs {
+            pair.enabled = true;
+            pair.contact_stiffness = "1e13".into();
+        }
+        let find_bnd = |dom: u32, x_target: f64| -> u32 {
+            m_asm.boundary_faces.iter()
+                .find(|bf| {
+                    bf.domain == dom
+                        && bf.tri.iter().all(|&ni| (m_asm.nodes[ni as usize][0] - x_target).abs() < 1e-6)
+                })
+                .map(|bf| bf.boundary_id)
+                .unwrap()
+        };
+        let b_left_x0 = find_bnd(0, -0.025);
+        let b_right_x1 = find_bnd(1, 0.075);
+        p_asm.physics.solid.boundaries = vec![
+            SolidBc { id: 1, boundary: b_left_x0, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+            SolidBc { id: 2, boundary: b_right_x1, kind: SolidBcKind::PrescribedDisplacement, values: ["0".into(), "1e-4".into(), "0".into()], mask: [false, true, false], selection: None },
+        ];
+        let (res_asm, st_asm, _) = solve_case(&p_asm, &pr_asm, &m_asm, &f_asm, &cancel, &mut |_, _, _| {})
+            .expect("P2 normal-only contact sliding must succeed");
+        assert!(st_asm.converged);
+        let d_asm = res_asm.displacement.as_deref().unwrap();
+        // Check left-block interface nodes (dom 0, x = 0.025): must remain near uy = 0 (no tangential locking!)
+        let mut left_iface_uy = Vec::new();
+        let mut right_iface_uy = Vec::new();
+        for bf in &m_asm.boundary_faces {
+            if bf.tri.iter().all(|&ni| (m_asm.nodes[ni as usize][0] - 0.025).abs() < 1e-6) {
+                for &ni in &bf.tri {
+                    let uy = d_asm[ni as usize][1];
+                    if bf.domain == 0 { left_iface_uy.push(uy.abs()); } else { right_iface_uy.push(uy); }
+                }
+            }
+        }
+        assert!(!left_iface_uy.is_empty() && !right_iface_uy.is_empty());
+        let max_left_uy = left_iface_uy.iter().copied().fold(0.0_f64, f64::max);
+        let mean_right_uy = right_iface_uy.iter().sum::<f64>() / right_iface_uy.len() as f64;
+        assert!(
+            max_left_uy < 1e-7 && (mean_right_uy - 1e-4).abs() < 1e-6,
+            "Normal-only P2 contact must allow tangential Y sliding: left_uy_max={max_left_uy:.3e}, right_uy_mean={mean_right_uy:.3e}"
+        );
+    }
 }

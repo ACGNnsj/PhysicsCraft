@@ -1903,6 +1903,7 @@ pub fn solve_eigenfrequency_cases(
         result.displacement = Some(Arc::new(disp));
         result.von_mises = Some(Arc::new(vm));
         result.eigenfrequency_hz = Some(freq_hz);
+        result.is_p2 = p2_mesh_opt.is_some();
 
         let stats = SolveStats {
             iterations: subspace_iters,

@@ -482,12 +482,21 @@ pub(super) fn assemble_solid_p2_system(
     }
     let face_normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
 
-    // 4-point symmetric triangle quadrature (exact for degree <= 3, covers 2*pi*r * N_6).
-    const TRI_Q4: [([f64; 3], f64); 4] = [
-        ([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], -27.0 / 48.0),
-        ([0.6, 0.2, 0.2], 25.0 / 48.0),
-        ([0.2, 0.6, 0.2], 25.0 / 48.0),
-        ([0.2, 0.2, 0.6], 25.0 / 48.0),
+    // 6-point degree-4 symmetric Dunavant triangle quadrature (all positive weights, exact for degree <= 4).
+    // Integrates axisymmetric 2*pi*r * N_6 exactly while guaranteeing nonnegative tractions never reverse sign.
+    const A1: f64 = 0.816_847_572_980_458_5;
+    const B1: f64 = 0.091_576_213_509_770_75;
+    const W1: f64 = 0.109_951_743_655_321_87;
+    const A2: f64 = 0.108_103_018_168_070_23;
+    const B2: f64 = 0.445_948_490_915_964_9;
+    const W2: f64 = 0.223_381_589_678_011_46;
+    const TRI_Q6: [([f64; 3], f64); 6] = [
+        ([A1, B1, B1], W1),
+        ([B1, A1, B1], W1),
+        ([B1, B1, A1], W1),
+        ([A2, B2, B2], W2),
+        ([B2, A2, B2], W2),
+        ([B2, B2, A2], W2),
     ];
     let is_virtual_axi_face = |fi: usize| -> bool {
         is_axi && face_normals[fi].map(|n| n.y.abs() > 0.5).unwrap_or(false)
@@ -616,7 +625,7 @@ pub(super) fn assemble_solid_p2_system(
                         continue;
                     }
                     let t6 = p2.tri6(f.tri);
-                    for &(l, qw) in &TRI_Q4 {
+                    for &(l, qw) in &TRI_Q6 {
                         let pt = p0 * l[0] + p1 * l[1] + p2v * l[2];
                         let tval = [
                             eval_spatial(&ex[0], params, pt)?,
@@ -670,25 +679,52 @@ pub(super) fn assemble_solid_p2_system(
         let tol2 = (mesh.contact_tol.max(1e-7)).powi(2);
         let pair_pen = 1e6 * max_e * h_ref.max(1e-6);
         for pair in &active_pairs {
-            let src_mids: Vec<u32> = pair
-                .source_boundaries
-                .iter()
-                .filter(|b| !explicit_bcs.contains(b))
-                .filter_map(|b| bnd_faces.get(b))
-                .flat_map(|fs| fs.iter().flat_map(|&fi| p2.tri6(mesh.boundary_faces[fi].tri)[3..6].to_vec()))
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
+            let normal_only_kn = if !pair.contact_stiffness.trim().is_empty() {
+                Some(
+                    expr::eval(&pair.contact_stiffness, params)
+                        .map_err(|e| format!("一致对 '{}' 的法向接触刚度 kn '{}': {e}", pair.name, pair.contact_stiffness))?,
+                )
+            } else {
+                None
+            };
+            // Accumulate area weight (A/3 per P2 edge midpoint) and area-weighted outward normal on source faces.
+            let mut src_info: HashMap<u32, (f64, DVec3)> = HashMap::new();
+            for b in &pair.source_boundaries {
+                if explicit_bcs.contains(b) {
+                    continue;
+                }
+                let Some(fs) = bnd_faces.get(b) else { continue };
+                for &fi in fs {
+                    if is_virtual_axi_face(fi) {
+                        continue;
+                    }
+                    let tri = mesh.boundary_faces[fi].tri;
+                    let p0 = DVec3::from_array(mesh.nodes[tri[0] as usize]);
+                    let p1 = DVec3::from_array(mesh.nodes[tri[1] as usize]);
+                    let p2v = DVec3::from_array(mesh.nodes[tri[2] as usize]);
+                    let area = 0.5 * (p1 - p0).cross(p2v - p0).length();
+                    let nrm = face_normals[fi].unwrap_or(DVec3::ZERO);
+                    for &sm in &p2.tri6(tri)[3..6] {
+                        let entry = src_info.entry(sm).or_insert((0.0, DVec3::ZERO));
+                        entry.0 += area / 3.0;
+                        entry.1 += nrm * area;
+                    }
+                }
+            }
             let dst_mids: Vec<u32> = pair
                 .destination_boundaries
                 .iter()
                 .filter(|b| !explicit_bcs.contains(b))
                 .filter_map(|b| bnd_faces.get(b))
-                .flat_map(|fs| fs.iter().flat_map(|&fi| p2.tri6(mesh.boundary_faces[fi].tri)[3..6].to_vec()))
+                .flat_map(|fs| {
+                    fs.iter()
+                        .filter(|&&fi| !is_virtual_axi_face(fi))
+                        .flat_map(|&fi| p2.tri6(mesh.boundary_faces[fi].tri)[3..6].to_vec())
+                })
                 .collect::<std::collections::HashSet<_>>()
                 .into_iter()
                 .collect();
-            if src_mids.is_empty() || dst_mids.is_empty() {
+            if src_info.is_empty() || dst_mids.is_empty() {
                 continue;
             }
             let tol = tol2.sqrt();
@@ -711,7 +747,7 @@ pub(super) fn assemble_solid_p2_system(
                 .map(|&d| (p2.nodes[d as usize][axis], d))
                 .collect();
             dst_sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for &sm in &src_mids {
+            for (&sm, &(area_w, nrm_acc)) in &src_info {
                 let ps = DVec3::from_array(p2.nodes[sm as usize]);
                 let key = p2.nodes[sm as usize][axis];
                 let lo = dst_sorted.partition_point(|e| e.0 < key - tol);
@@ -722,19 +758,47 @@ pub(super) fn assemble_solid_p2_system(
                 {
                     let bs = 3 * (sm as usize);
                     let bd = 3 * (dm as usize);
-                    let pen = if is_axi {
-                        pair_pen * TAU * ps.x.max(h_ref * 0.1)
-                    } else {
-                        pair_pen
-                    };
-                    for c in 0..3 {
-                        if is_axi && c == 1 {
+                    if let Some(kn) = normal_only_kn {
+                        let n_len = nrm_acc.length();
+                        if n_len <= 1e-30 || area_w <= 0.0 {
                             continue;
                         }
-                        triplets.push(((bs + c) as u32, (bs + c) as u32, pen));
-                        triplets.push(((bd + c) as u32, (bd + c) as u32, pen));
-                        triplets.push(((bs + c) as u32, (bd + c) as u32, -pen));
-                        triplets.push(((bd + c) as u32, (bs + c) as u32, -pen));
+                        let u_n = nrm_acc / n_len;
+                        let n_arr = [u_n.x, u_n.y, u_n.z];
+                        let meas = if is_axi { TAU * ps.x.max(1e-12) * area_w } else { area_w };
+                        let k_eff = kn * meas;
+                        for ci in 0..3 {
+                            if is_axi && ci == 1 {
+                                continue;
+                            }
+                            for cj in 0..3 {
+                                if is_axi && cj == 1 {
+                                    continue;
+                                }
+                                let v = k_eff * n_arr[ci] * n_arr[cj];
+                                if v.abs() > 1e-30 {
+                                    triplets.push(((bs + ci) as u32, (bs + cj) as u32, v));
+                                    triplets.push(((bd + ci) as u32, (bd + cj) as u32, v));
+                                    triplets.push(((bs + ci) as u32, (bd + cj) as u32, -v));
+                                    triplets.push(((bd + ci) as u32, (bs + cj) as u32, -v));
+                                }
+                            }
+                        }
+                    } else {
+                        let pen = if is_axi {
+                            pair_pen * TAU * ps.x.max(h_ref * 0.1)
+                        } else {
+                            pair_pen
+                        };
+                        for c in 0..3 {
+                            if is_axi && c == 1 {
+                                continue;
+                            }
+                            triplets.push(((bs + c) as u32, (bs + c) as u32, pen));
+                            triplets.push(((bd + c) as u32, (bd + c) as u32, pen));
+                            triplets.push(((bs + c) as u32, (bd + c) as u32, -pen));
+                            triplets.push(((bd + c) as u32, (bs + c) as u32, -pen));
+                        }
                     }
                 }
             }
@@ -1020,6 +1084,7 @@ pub(super) fn solve_solid_p2_steady(
     result.displacement = Some(Arc::new(disp));
     result.von_mises = Some(Arc::new(vm));
     result.secondary_values = potential;
+    result.is_p2 = true;
     let dir_count = sys.is_dirichlet.iter().filter(|&&d| d).count();
     let stats = SolveStats {
         iterations: conv.last().map(|c| c.iter).unwrap_or(0),
