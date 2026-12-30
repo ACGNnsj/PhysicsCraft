@@ -1225,12 +1225,6 @@ pub(super) fn solve_thermo_mechanical_steady(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
-    if project.physics.solid.formulation == SolidFormulation::Axisymmetric2D {
-        return Err(
-            "2D 轴对称模式当前暂不支持热应力/焦耳热应力耦合（前置传热与电流求解器仍采用笛卡尔传导），请使用 3D 实体或 2D 平面应力/平面应变模式"
-                .to_owned(),
-        );
-    }
     let start = Instant::now();
     let mut extra_iters = 0usize;
     let mut pre_converged = true;

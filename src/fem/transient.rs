@@ -340,14 +340,6 @@ pub fn solve_transient_cases(
             progress,
         );
     }
-    if cfg.kind.is_structural()
-        && project.physics.solid.formulation == crate::model::SolidFormulation::Axisymmetric2D
-    {
-        return Err(
-            "2D 轴对称模式当前暂不支持瞬态热应力/焦耳热应力耦合（前置传热与电流求解器仍采用笛卡尔传导），请使用 3D 实体或 2D 平面应力/平面应变模式"
-                .to_owned(),
-        );
-    }
     if cfg.kind.is_structural() && plasticity::has_plasticity(project, features, params)? {
         return Err(
             "瞬态热应力/电热力暂不支持 J2 弹塑性历史累积（请将屈服强度 σ_y 留空或设为 0，或改用稳态/参数化扫描进行弹塑性分析）"
@@ -642,6 +634,7 @@ fn assemble_thermal_mass_triplets(
         rho_cp_asts.insert(mi, (rho_ast, cp_ast));
     }
 
+    let axisymmetric = project.physics.is_axisymmetric_active();
     let mut mass_triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(mesh.tets.len() * 16);
     for (ti, tet) in mesh.tets.iter().enumerate() {
         let p = [
@@ -650,6 +643,16 @@ fn assemble_thermal_mass_triplets(
             mesh.node_vec(tet[2]),
             mesh.node_vec(tet[3]),
         ];
+        if axisymmetric {
+            for pt in &p {
+                if pt.x < -1e-7 {
+                    return Err(format!(
+                        "2D 轴对称网格节点径向坐标 r = X 必须 >= 0（检测到 X = {:.4e} m）",
+                        pt.x
+                    ));
+                }
+            }
+        }
         let vol = (p[1] - p[0]).dot((p[2] - p[0]).cross(p[3] - p[0])).abs() / 6.0;
         if vol < 1e-26 || !vol.is_finite() {
             continue;
@@ -673,11 +676,27 @@ fn assemble_thermal_mass_triplets(
                 domain + 1
             ));
         }
-        let m_base = cap * vol / 20.0;
-        for a in 0..4 {
-            for b in 0..4 {
-                let val = if a == b { 2.0 * m_base } else { m_base };
-                mass_triplets.push((tet[a], tet[b], val));
+        if axisymmetric {
+            let r = [p[0].x.max(0.0), p[1].x.max(0.0), p[2].x.max(0.0), p[3].x.max(0.0)];
+            let r_sum = r[0] + r[1] + r[2] + r[3];
+            let base = cap * std::f64::consts::TAU * vol;
+            for a in 0..4 {
+                for b in 0..4 {
+                    let val = if a == b {
+                        base / 60.0 * (2.0 * r[a] + r_sum)
+                    } else {
+                        base / 120.0 * (r[a] + r[b] + r_sum)
+                    };
+                    mass_triplets.push((tet[a], tet[b], val));
+                }
+            }
+        } else {
+            let m_base = cap * vol / 20.0;
+            for a in 0..4 {
+                for b in 0..4 {
+                    let val = if a == b { 2.0 * m_base } else { m_base };
+                    mass_triplets.push((tet[a], tet[b], val));
+                }
             }
         }
     }

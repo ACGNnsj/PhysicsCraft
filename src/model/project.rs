@@ -474,7 +474,7 @@ impl Project {
     }
 
     fn default_heat(domain_sources: Vec<DomainCondition>, boundaries: Vec<HeatBc>) -> HeatPhysics {
-        HeatPhysics { domain_sources, boundaries }
+        HeatPhysics { domain_sources, boundaries, axisymmetric: false }
     }
 
     fn default_electro(

@@ -1414,5 +1414,17 @@ fn elmer_export_rejects_2d_solid_formulations_and_allows_inactive_heat_only() {
         &ElmerExportOptions::default(),
     )
     .expect("HeatTransfer export should ignore inactive 2D solid formulation");
+
+    // Active axisymmetric HeatTransfer must be rejected by Elmer 3D export
+    p_heat.physics.heat.axisymmetric = true;
+    let axi_err = write_elmer_case_with_options(
+        &p_heat,
+        &params,
+        &mesh,
+        &tmp,
+        &ElmerExportOptions::default(),
+    )
+    .expect_err("Elmer 3D export must reject active axisymmetric HeatTransfer");
+    assert!(axi_err.contains("2D"), "unexpected error: {axi_err}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
