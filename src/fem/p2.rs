@@ -659,132 +659,93 @@ pub(super) fn assemble_solid_p2_system(
         }
     }
 
-    // Couple enabled FormAssembly identity pairs (vertices + coincident P2 edge midpoints)
+    // Couple enabled FormAssembly identity pairs:
+    // - Continuity pairs (no contact_stiffness): vertex P1 penalty + coincident P2 edge-midpoint penalty.
+    // - Finite normal-contact pairs (contact_stiffness set): integrated ONCE using P2 6-node face shape
+    //   functions and positive-weight TRI_Q6 over exact overlap sub-triangles, so a uniform normal jump
+    //   produces exactly kn * A * delta (never double-counted) while preserving tangential sliding freedom.
     let mut coupled_edges = Vec::new();
     let active_pairs = project.active_identity_pairs(&mesh.identity_pairs);
     if !active_pairs.is_empty() {
         let explicit_bcs = collect_explicit_bc_boundaries(project, PhysicsKind::SolidMechanics);
-        assemble_identity_pairs_with_measure(
-            mesh,
-            &active_pairs,
-            &explicit_bcs,
-            &dom_e,
-            3,
-            false,
-            is_axi,
-            params,
-            &mut triplets,
-            &mut coupled_edges,
-        )?;
-        let tol2 = (mesh.contact_tol.max(1e-7)).powi(2);
-        let pair_pen = 1e6 * max_e * h_ref.max(1e-6);
-        for pair in &active_pairs {
-            let normal_only_kn = if !pair.contact_stiffness.trim().is_empty() {
-                Some(
-                    expr::eval(&pair.contact_stiffness, params)
-                        .map_err(|e| format!("一致对 '{}' 的法向接触刚度 kn '{}': {e}", pair.name, pair.contact_stiffness))?,
-                )
-            } else {
-                None
-            };
-            // Accumulate area weight (A/3 per P2 edge midpoint) and area-weighted outward normal on source faces.
-            let mut src_info: HashMap<u32, (f64, DVec3)> = HashMap::new();
-            for b in &pair.source_boundaries {
-                if explicit_bcs.contains(b) {
+        let (contact_pairs, continuity_pairs): (Vec<_>, Vec<_>) = active_pairs
+            .into_iter()
+            .partition(|pair| !pair.contact_stiffness.trim().is_empty());
+
+        if !continuity_pairs.is_empty() {
+            assemble_identity_pairs_with_measure(
+                mesh,
+                &continuity_pairs,
+                &explicit_bcs,
+                &dom_e,
+                3,
+                false,
+                is_axi,
+                params,
+                &mut triplets,
+                &mut coupled_edges,
+            )?;
+            let tol2 = (mesh.contact_tol.max(1e-7)).powi(2);
+            let pair_pen = 1e6 * max_e * h_ref.max(1e-6);
+            for pair in &continuity_pairs {
+                let src_mids: Vec<u32> = pair
+                    .source_boundaries
+                    .iter()
+                    .filter(|b| !explicit_bcs.contains(b))
+                    .filter_map(|b| bnd_faces.get(b))
+                    .flat_map(|fs| {
+                        fs.iter()
+                            .filter(|&&fi| !is_virtual_axi_face(fi))
+                            .flat_map(|&fi| p2.tri6(mesh.boundary_faces[fi].tri)[3..6].to_vec())
+                    })
+                    .collect::<std::collections::HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                let dst_mids: Vec<u32> = pair
+                    .destination_boundaries
+                    .iter()
+                    .filter(|b| !explicit_bcs.contains(b))
+                    .filter_map(|b| bnd_faces.get(b))
+                    .flat_map(|fs| {
+                        fs.iter()
+                            .filter(|&&fi| !is_virtual_axi_face(fi))
+                            .flat_map(|&fi| p2.tri6(mesh.boundary_faces[fi].tri)[3..6].to_vec())
+                    })
+                    .collect::<std::collections::HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                if src_mids.is_empty() || dst_mids.is_empty() {
                     continue;
                 }
-                let Some(fs) = bnd_faces.get(b) else { continue };
-                for &fi in fs {
-                    if is_virtual_axi_face(fi) {
-                        continue;
-                    }
-                    let tri = mesh.boundary_faces[fi].tri;
-                    let p0 = DVec3::from_array(mesh.nodes[tri[0] as usize]);
-                    let p1 = DVec3::from_array(mesh.nodes[tri[1] as usize]);
-                    let p2v = DVec3::from_array(mesh.nodes[tri[2] as usize]);
-                    let area = 0.5 * (p1 - p0).cross(p2v - p0).length();
-                    let nrm = face_normals[fi].unwrap_or(DVec3::ZERO);
-                    for &sm in &p2.tri6(tri)[3..6] {
-                        let entry = src_info.entry(sm).or_insert((0.0, DVec3::ZERO));
-                        entry.0 += area / 3.0;
-                        entry.1 += nrm * area;
+                let tol = tol2.sqrt();
+                let mut min_c = [f64::INFINITY; 3];
+                let mut max_c = [f64::NEG_INFINITY; 3];
+                for &d in &dst_mids {
+                    let pt = p2.nodes[d as usize];
+                    for k in 0..3 {
+                        min_c[k] = min_c[k].min(pt[k]);
+                        max_c[k] = max_c[k].max(pt[k]);
                     }
                 }
-            }
-            let dst_mids: Vec<u32> = pair
-                .destination_boundaries
-                .iter()
-                .filter(|b| !explicit_bcs.contains(b))
-                .filter_map(|b| bnd_faces.get(b))
-                .flat_map(|fs| {
-                    fs.iter()
-                        .filter(|&&fi| !is_virtual_axi_face(fi))
-                        .flat_map(|&fi| p2.tri6(mesh.boundary_faces[fi].tri)[3..6].to_vec())
-                })
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
-            if src_info.is_empty() || dst_mids.is_empty() {
-                continue;
-            }
-            let tol = tol2.sqrt();
-            // Pick the coordinate axis with the largest spread on dst_mids so
-            // binary-search windowing stays O(S log D) even on axis-aligned YZ/XZ planes.
-            let mut min_c = [f64::INFINITY; 3];
-            let mut max_c = [f64::NEG_INFINITY; 3];
-            for &d in &dst_mids {
-                let pt = p2.nodes[d as usize];
-                for k in 0..3 {
-                    min_c[k] = min_c[k].min(pt[k]);
-                    max_c[k] = max_c[k].max(pt[k]);
-                }
-            }
-            let axis = (0..3)
-                .max_by(|&a, &b| (max_c[a] - min_c[a]).total_cmp(&(max_c[b] - min_c[b])))
-                .unwrap_or(0);
-            let mut dst_sorted: Vec<(f64, u32)> = dst_mids
-                .iter()
-                .map(|&d| (p2.nodes[d as usize][axis], d))
-                .collect();
-            dst_sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (&sm, &(area_w, nrm_acc)) in &src_info {
-                let ps = DVec3::from_array(p2.nodes[sm as usize]);
-                let key = p2.nodes[sm as usize][axis];
-                let lo = dst_sorted.partition_point(|e| e.0 < key - tol);
-                if let Some(&(_, dm)) = dst_sorted[lo..]
+                let axis = (0..3)
+                    .max_by(|&a, &b| (max_c[a] - min_c[a]).total_cmp(&(max_c[b] - min_c[b])))
+                    .unwrap_or(0);
+                let mut dst_sorted: Vec<(f64, u32)> = dst_mids
                     .iter()
-                    .take_while(|e| e.0 <= key + tol)
-                    .find(|e| ps.distance_squared(DVec3::from_array(p2.nodes[e.1 as usize])) <= tol2)
-                {
-                    let bs = 3 * (sm as usize);
-                    let bd = 3 * (dm as usize);
-                    if let Some(kn) = normal_only_kn {
-                        let n_len = nrm_acc.length();
-                        if n_len <= 1e-30 || area_w <= 0.0 {
-                            continue;
-                        }
-                        let u_n = nrm_acc / n_len;
-                        let n_arr = [u_n.x, u_n.y, u_n.z];
-                        let meas = if is_axi { TAU * ps.x.max(1e-12) * area_w } else { area_w };
-                        let k_eff = kn * meas;
-                        for ci in 0..3 {
-                            if is_axi && ci == 1 {
-                                continue;
-                            }
-                            for cj in 0..3 {
-                                if is_axi && cj == 1 {
-                                    continue;
-                                }
-                                let v = k_eff * n_arr[ci] * n_arr[cj];
-                                if v.abs() > 1e-30 {
-                                    triplets.push(((bs + ci) as u32, (bs + cj) as u32, v));
-                                    triplets.push(((bd + ci) as u32, (bd + cj) as u32, v));
-                                    triplets.push(((bs + ci) as u32, (bd + cj) as u32, -v));
-                                    triplets.push(((bd + ci) as u32, (bs + cj) as u32, -v));
-                                }
-                            }
-                        }
-                    } else {
+                    .map(|&d| (p2.nodes[d as usize][axis], d))
+                    .collect();
+                dst_sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for &sm in &src_mids {
+                    let ps = DVec3::from_array(p2.nodes[sm as usize]);
+                    let key = p2.nodes[sm as usize][axis];
+                    let lo = dst_sorted.partition_point(|e| e.0 < key - tol);
+                    if let Some(&(_, dm)) = dst_sorted[lo..]
+                        .iter()
+                        .take_while(|e| e.0 <= key + tol)
+                        .find(|e| ps.distance_squared(DVec3::from_array(p2.nodes[e.1 as usize])) <= tol2)
+                    {
+                        let bs = 3 * (sm as usize);
+                        let bd = 3 * (dm as usize);
                         let pen = if is_axi {
                             pair_pen * TAU * ps.x.max(h_ref * 0.1)
                         } else {
@@ -803,8 +764,160 @@ pub(super) fn assemble_solid_p2_system(
                 }
             }
         }
-    }
 
+        if !contact_pairs.is_empty() {
+            struct P2TriRec {
+                nodes6: [u32; 6],
+                pts: [DVec3; 3],
+                outward: DVec3,
+                mn: DVec3,
+                mx: DVec3,
+            }
+            let tri6_shape = |l: [f64; 3]| -> [f64; 6] {
+                [
+                    l[0] * (2.0 * l[0] - 1.0),
+                    l[1] * (2.0 * l[1] - 1.0),
+                    l[2] * (2.0 * l[2] - 1.0),
+                    4.0 * l[0] * l[1],
+                    4.0 * l[1] * l[2],
+                    4.0 * l[2] * l[0],
+                ]
+            };
+            let build_p2_tris = |dom: usize, bnds: &[u32]| -> Vec<P2TriRec> {
+                let mut out = Vec::new();
+                for (fi, (f, opt_n)) in mesh.boundary_faces.iter().zip(&face_normals).enumerate() {
+                    if is_virtual_axi_face(fi) {
+                        continue;
+                    }
+                    let Some(outward) = *opt_n else { continue };
+                    if f.domain as usize != dom
+                        || !bnds.contains(&f.boundary_id)
+                        || explicit_bcs.contains(&f.boundary_id)
+                    {
+                        continue;
+                    }
+                    let p0 = DVec3::from_array(mesh.nodes[f.tri[0] as usize]);
+                    let p1 = DVec3::from_array(mesh.nodes[f.tri[1] as usize]);
+                    let p2v = DVec3::from_array(mesh.nodes[f.tri[2] as usize]);
+                    out.push(P2TriRec {
+                        nodes6: p2.tri6(f.tri),
+                        pts: [p0, p1, p2v],
+                        outward,
+                        mn: p0.min(p1).min(p2v),
+                        mx: p0.max(p1).max(p2v),
+                    });
+                }
+                out
+            };
+
+            let tol = mesh.contact_tol;
+            let pad = DVec3::splat(tol);
+            for pair in &contact_pairs {
+                let kn = expr::eval(&pair.contact_stiffness, params)
+                    .map_err(|e| format!("一致对 '{}' 的法向接触刚度 kn '{}': {e}", pair.name, pair.contact_stiffness))?;
+                if !(kn.is_finite() && kn > 0.0) {
+                    return Err(format!("一致对 '{}' 的法向接触刚度 kn 必须为正数（当前 {kn}）", pair.name));
+                }
+                let src_tris = build_p2_tris(pair.domain_a, &pair.source_boundaries);
+                let dst_tris = build_p2_tris(pair.domain_b, &pair.destination_boundaries);
+                if src_tris.is_empty() || dst_tris.is_empty() {
+                    continue;
+                }
+                let mut c_min = DVec3::splat(f64::INFINITY);
+                let mut c_max = DVec3::splat(f64::NEG_INFINITY);
+                for t in src_tris.iter().chain(dst_tris.iter()) {
+                    c_min = c_min.min(t.mn);
+                    c_max = c_max.max(t.mx);
+                }
+                let mut grid = UniformGrid3D::new(c_min - pad, c_max + pad, dst_tris.len(), 24);
+                for (ti, t) in dst_tris.iter().enumerate() {
+                    grid.insert(t.mn - pad, t.mx + pad, ti);
+                }
+                let mut visited = vec![0u32; dst_tris.len()];
+                let mut stamp = 0u32;
+
+                for st in &src_tris {
+                    grid.query_unique(st.mn - pad, st.mx + pad, &mut visited, &mut stamp, |ti| {
+                        let dt = &dst_tris[ti];
+                        if st.outward.dot(dt.outward) > -0.7 {
+                            return false;
+                        }
+                        let Some(poly) = coplanar_triangle_overlap(st.pts, dt.pts, tol) else {
+                            return false;
+                        };
+                        coupled_edges.push((st.nodes6[0], dt.nodes6[0]));
+                        let idx12 = [
+                            st.nodes6[0], st.nodes6[1], st.nodes6[2],
+                            st.nodes6[3], st.nodes6[4], st.nodes6[5],
+                            dt.nodes6[0], dt.nodes6[1], dt.nodes6[2],
+                            dt.nodes6[3], dt.nodes6[4], dt.nodes6[5],
+                        ];
+                        let n_vec = [st.outward.x, st.outward.y, st.outward.z];
+                        for k in 1..(poly.len() - 1) {
+                            let v0 = poly[0];
+                            let v1 = poly[k];
+                            let v2 = poly[k + 1];
+                            let sub_area = (v1 - v0).cross(v2 - v0).length() * 0.5;
+                            if sub_area <= 0.0 {
+                                continue;
+                            }
+                            for &(q, w_q) in &TRI_Q6 {
+                                let qp = v0 * q[0] + v1 * q[1] + v2 * q[2];
+                                let Some(bs) = triangle_barycentric(qp, st.pts[0], st.pts[1], st.pts[2]) else {
+                                    continue;
+                                };
+                                let Some(bd) = triangle_barycentric(qp, dt.pts[0], dt.pts[1], dt.pts[2]) else {
+                                    continue;
+                                };
+                                let ns = tri6_shape(bs);
+                                let nd = tri6_shape(bd);
+                                let q_scale = if is_axi {
+                                    sub_area * w_q * kn * TAU * qp.x.max(0.0)
+                                } else {
+                                    sub_area * w_q * kn
+                                };
+                                let c12 = [
+                                    ns[0], ns[1], ns[2], ns[3], ns[4], ns[5],
+                                    -nd[0], -nd[1], -nd[2], -nd[3], -nd[4], -nd[5],
+                                ];
+                                for a in 0..12 {
+                                    let ca = c12[a];
+                                    if ca == 0.0 {
+                                        continue;
+                                    }
+                                    for b in 0..12 {
+                                        let cb = c12[b];
+                                        if cb == 0.0 {
+                                            continue;
+                                        }
+                                        for d1 in 0..3u32 {
+                                            if is_axi && d1 == 1 {
+                                                continue;
+                                            }
+                                            for d2 in 0..3u32 {
+                                                if is_axi && d2 == 1 {
+                                                    continue;
+                                                }
+                                                let nn = n_vec[d1 as usize] * n_vec[d2 as usize];
+                                                if nn.abs() > 1e-18 {
+                                                    triplets.push((
+                                                        idx12[a] * 3 + d1,
+                                                        idx12[b] * 3 + d2,
+                                                        q_scale * ca * cb * nn,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        false
+                    });
+                }
+            }
+        }
+    }
     solid_2d::apply_2d_out_of_plane_constraints_nodes(
         formulation,
         &p2.nodes,

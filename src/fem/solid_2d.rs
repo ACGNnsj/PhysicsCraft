@@ -2696,5 +2696,104 @@ mod tests {
             max_left_uy < 1e-7 && (mean_right_uy - 1e-4).abs() < 1e-6,
             "Normal-only P2 contact must allow tangential Y sliding: left_uy_max={max_left_uy:.3e}, right_uy_mean={mean_right_uy:.3e}"
         );
+
+        // 3b. Quantitative normal contact stiffness check (PlaneStress):
+        //     Uniform normal compression tx = -1e6 Pa on x = 0.075 with kn = 1e11 N/m^3 must produce
+        //     exact interface normal jump delta_x = tx / kn = -1.0e-5 m (not -0.5e-5 m from double-counting).
+        for pair in &mut p_asm.identity_pairs {
+            pair.contact_stiffness = "1e11".into();
+        }
+        p_asm.physics.solid.boundaries = vec![
+            SolidBc { id: 1, boundary: b_left_x0, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+            SolidBc { id: 2, boundary: b_right_x1, kind: SolidBcKind::PrescribedDisplacement, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
+            SolidBc { id: 3, boundary: b_right_x1, kind: SolidBcKind::BoundaryLoad, values: ["-1e6".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+        ];
+        let (res_norm, st_norm, _) = solve_case(&p_asm, &pr_asm, &m_asm, &f_asm, &cancel, &mut |_, _, _| {})
+            .expect("P2 PlaneStress normal contact compression must succeed");
+        assert!(st_norm.converged);
+        let d_norm = res_norm.displacement.as_deref().unwrap();
+        let (mut l_ux, mut r_ux) = (Vec::new(), Vec::new());
+        for bf in &m_asm.boundary_faces {
+            if bf.tri.iter().all(|&ni| (m_asm.nodes[ni as usize][0] - 0.025).abs() < 1e-6) {
+                for &ni in &bf.tri {
+                    let ux = d_norm[ni as usize][0];
+                    if bf.domain == 0 { l_ux.push(ux); } else { r_ux.push(ux); }
+                }
+            }
+        }
+        let jump_x = (r_ux.iter().sum::<f64>() / r_ux.len() as f64)
+            - (l_ux.iter().sum::<f64>() / l_ux.len() as f64);
+        let exact_jump = -1e6 / 1e11; // -1.0e-5 m
+        assert!(
+            ((jump_x - exact_jump) / exact_jump).abs() < 0.01,
+            "PlaneStress P2 normal contact jump must match tx/kn={exact_jump:.3e} m, got {jump_x:.3e} m"
+        );
+
+        // 4. Quantitative normal contact stiffness check (Axisymmetric2D):
+        //    Two stacked annular cylinders r in [0.01, 0.05], z in [0, 0.05] and [0.05, 0.10]
+        //    with kn = 1e11 N/m^3 and uniform axial compression tz = -1e6 Pa at z = 0.10.
+        //    By 2*pi*r weighted equilibrium, axial jump across z = 0.05 must equal tz / kn = -1.0e-5 m.
+        let mut p_axi = Project::demo();
+        p_axi.mesh.preset = MeshPreset::Coarser;
+        p_axi.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        p_axi.physics.kind = PhysicsKind::SolidMechanics;
+        p_axi.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+        p_axi.geometry_finalization = GeometryFinalization::FormAssembly;
+        p_axi.geometry.truncate(1);
+        p_axi.geometry[0].kind = GeometryKind::Box {
+            width: "0.04".into(),
+            depth: "0.01".into(),
+            height: "0.05".into(),
+        };
+        p_axi.geometry[0].position = ["0.03".into(), "0".into(), "0.025".into()];
+        let mut top = p_axi.geometry[0].clone();
+        top.name = "Top".into();
+        top.position = ["0.03".into(), "0".into(), "0.075".into()];
+        p_axi.geometry.push(top);
+        let pr_axi = p_axi.param_map();
+        let f_axi = resolve_features(&p_axi, &pr_axi).unwrap();
+        let m_axi = generate_mesh(&p_axi, &pr_axi).unwrap();
+        assert!(!m_axi.identity_pairs.is_empty(), "Axi FormAssembly must detect z=0.05 identity pair");
+        p_axi.sync_identity_pairs(m_axi.identity_pairs.clone());
+        p_axi.identity_pairs_initialized = true;
+        for pair in &mut p_axi.identity_pairs {
+            pair.enabled = true;
+            pair.contact_stiffness = "1e11".into();
+        }
+        let find_z_bnd = |dom: u32, z_target: f64| -> u32 {
+            m_axi.boundary_faces.iter()
+                .find(|bf| {
+                    bf.domain == dom
+                        && bf.tri.iter().all(|&ni| (m_axi.nodes[ni as usize][2] - z_target).abs() < 1e-6)
+                })
+                .map(|bf| bf.boundary_id)
+                .unwrap()
+        };
+        let b_bot = find_z_bnd(0, 0.0);
+        let b_top = find_z_bnd(1, 0.10);
+        p_axi.physics.solid.boundaries = vec![
+            SolidBc { id: 1, boundary: b_bot, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+            SolidBc { id: 2, boundary: b_top, kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "0".into(), "-1e6".into()], mask: [false, false, true], selection: None },
+        ];
+        let (res_axi, st_axi, _) = solve_case(&p_axi, &pr_axi, &m_axi, &f_axi, &cancel, &mut |_, _, _| {})
+            .expect("P2 Axisymmetric2D normal contact compression must succeed");
+        assert!(st_axi.converged);
+        let d_axi = res_axi.displacement.as_deref().unwrap();
+        let (mut lo_uz, mut hi_uz) = (Vec::new(), Vec::new());
+        for bf in &m_axi.boundary_faces {
+            if bf.tri.iter().all(|&ni| (m_axi.nodes[ni as usize][2] - 0.05).abs() < 1e-6) {
+                for &ni in &bf.tri {
+                    let uz = d_axi[ni as usize][2];
+                    if bf.domain == 0 { lo_uz.push(uz); } else { hi_uz.push(uz); }
+                }
+            }
+        }
+        assert!(!lo_uz.is_empty() && !hi_uz.is_empty());
+        let jump_z = (hi_uz.iter().sum::<f64>() / hi_uz.len() as f64)
+            - (lo_uz.iter().sum::<f64>() / lo_uz.len() as f64);
+        assert!(
+            ((jump_z - exact_jump) / exact_jump).abs() < 0.01,
+            "Axisymmetric2D P2 normal contact jump must match tz/kn={exact_jump:.3e} m, got {jump_z:.3e} m"
+        );
     }
 }
