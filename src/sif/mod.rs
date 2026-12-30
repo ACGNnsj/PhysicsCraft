@@ -392,6 +392,62 @@ impl ElmerExportOptions {
     }
 }
 
+/// Sanitize a body or boundary name for Elmer `mesh.names` (`$ <name> = <id>`),
+/// restricting to valid ASCII MATC identifiers (`[A-Za-z_][A-Za-z0-9_]*`) so untrusted
+/// project names cannot inject newlines, MATC operators, or invalid numeric-leading tokens.
+pub(super) fn sanitize_elmer_mesh_name(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(80));
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if out.len() >= 80 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+            prev_sep = ch == '_';
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    if trimmed.as_bytes()[0].is_ascii_digit() {
+        let mut prefixed = String::with_capacity((trimmed.len() + 2).min(80));
+        prefixed.push_str("n_");
+        prefixed.push_str(&trimmed[..trimmed.len().min(78)]);
+        prefixed
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Allocate a unique MATC-safe identifier across all `mesh.names` entries.
+fn alloc_unique_elmer_mesh_name(
+    used: &mut std::collections::HashSet<String>,
+    raw: &str,
+    fallback: &str,
+) -> String {
+    let base = sanitize_elmer_mesh_name(raw, fallback);
+    if used.insert(base.clone()) {
+        return base;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let tag = format!("_{suffix}");
+        let max_base = 80usize.saturating_sub(tag.len());
+        let mut cand = String::with_capacity(base.len().min(max_base) + tag.len());
+        cand.push_str(&base[..base.len().min(max_base)]);
+        cand.push_str(&tag);
+        if used.insert(cand.clone()) {
+            return cand;
+        }
+        suffix += 1;
+    }
+}
+
 /// Format a mesh coordinate: enough precision to round-trip without exponent noise.
 fn fmt(v: f64) -> String {
     format!("{v:.9}")
@@ -569,13 +625,20 @@ fn write_elmer_mesh(mesh: &MeshData, mortar_plan: &ElmerMortarPlan, dir: &Path) 
             fmt(p[2])
         ));
     }
+    let mut used_mesh_names: std::collections::HashSet<String> = mortar_plan
+        .extra_names
+        .iter()
+        .map(|(_, name)| name.clone())
+        .collect();
     let mut named = String::from("! ----- names for bodies -----\n");
     for (i, d) in mesh.domains.iter().enumerate() {
-        named.push_str(&format!("$ {} = {}\n", d.name, i + 1));
+        let safe = alloc_unique_elmer_mesh_name(&mut used_mesh_names, &d.name, &format!("body_{}", i + 1));
+        named.push_str(&format!("$ {safe} = {}\n", i + 1));
     }
     named.push_str("! ----- names for boundaries -----\n");
     for b in &mesh.boundaries {
-        named.push_str(&format!("$ {} = {}\n", b.name, b.id));
+        let safe = alloc_unique_elmer_mesh_name(&mut used_mesh_names, &b.name, &format!("boundary_{}", b.id));
+        named.push_str(&format!("$ {safe} = {}\n", b.id));
     }
     for (bid, name) in &mortar_plan.extra_names {
         named.push_str(&format!("$ {name} = {bid}\n"));

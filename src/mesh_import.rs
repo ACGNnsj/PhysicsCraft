@@ -168,7 +168,12 @@ pub fn group_boundary_faces_by_feature_angle(
     if faces.is_empty() {
         return Vec::new();
     }
-    let cos_thresh = feature_angle_deg.clamp(1.0, 89.0).to_radians().cos();
+    let safe_angle = if feature_angle_deg.is_finite() {
+        feature_angle_deg.clamp(1.0, 89.0)
+    } else {
+        30.0
+    };
+    let cos_thresh = safe_angle.to_radians().cos();
     let normals: Vec<DVec3> = faces.iter().map(|f| face_unit_normal(nodes, f.tri)).collect();
 
     // Build edge-to-face adjacency within each domain.

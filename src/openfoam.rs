@@ -1048,11 +1048,20 @@ fn build_control_dict(
         if dt <= 0.0 {
             return Err(format!("瞬态时间步长必须为正数 (Δt={dt})"));
         }
+        if project.study.time_steps > 100_000 {
+            return Err(format!(
+                "瞬态总步数过多（当前 {}，上限 100000），请增大时间步长 Δt 或减少总步数",
+                project.study.time_steps
+            ));
+        }
         let n_steps = project.study.time_steps.max(1);
         let t_end = dt * n_steps as f64;
+        if !t_end.is_finite() {
+            return Err(format!("瞬态总时长溢出 (Δt={dt}, steps={n_steps})"));
+        }
         // Bounded output cadence (~20 snapshots max); OpenFOAM `stopAt endTime` writes the final step.
-        let wi = ((n_steps as u32) / 20).max(1);
-        (t_end, dt, wi, n_steps as u32)
+        let wi = (n_steps / 20).max(1);
+        (t_end, dt, wi, n_steps)
     } else {
         let iters = max_iter.clamp(10, 50_000);
         let wi = (iters / 4).max(1);
@@ -2004,5 +2013,22 @@ mod tests {
         assert!(err2.contains("空间分布"), "unexpected err2: {err2}");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn openfoam_control_dict_rejects_transient_t_end_overflow() {
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::LaminarFlow;
+        p.study.kind = StudyKind::Transient;
+        p.study.time_step = "0.01".into();
+        p.study.time_steps = 200_000;
+        let params = p.param_map();
+        let err_steps = build_control_dict(&p, &params, "pimpleFoam", true, 400).unwrap_err();
+        assert!(err_steps.contains("步数"), "expected excessive time_steps error, got: {err_steps}");
+
+        p.study.time_step = "1e305".into();
+        p.study.time_steps = 10_000;
+        let err = build_control_dict(&p, &params, "pimpleFoam", true, 400).unwrap_err();
+        assert!(err.contains("溢出"), "expected transient t_end overflow error, got: {err}");
     }
 }

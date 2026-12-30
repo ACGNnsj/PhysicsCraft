@@ -435,9 +435,20 @@ pub fn build_calculix_inp(
                 let (t_lo, t_hi) = if t1 < t2 { (t1, t2) } else { (t2, t1) };
                 let k_lo = MaterialDef::eval_k(k_val, alpha_k, t_lo, t_ref_k);
                 let k_hi = MaterialDef::eval_k(k_val, alpha_k, t_hi, t_ref_k);
-                let _ = writeln!(inp, "{k_lo:.8e}, {t_lo:.6}");
-                let _ = writeln!(inp, "{k_val:.8e}, {t_ref_k:.6}");
-                let _ = writeln!(inp, "{k_hi:.8e}, {t_hi:.6}");
+                let separated = (t_ref_k - t_lo) >= 1e-6 && (t_hi - t_ref_k) >= 1e-6;
+                if separated
+                    && t_lo.is_finite()
+                    && t_ref_k.is_finite()
+                    && t_hi.is_finite()
+                    && k_lo.is_finite()
+                    && k_hi.is_finite()
+                {
+                    let _ = writeln!(inp, "{k_lo:.8e}, {t_lo:.6}");
+                    let _ = writeln!(inp, "{k_val:.8e}, {t_ref_k:.6}");
+                    let _ = writeln!(inp, "{k_hi:.8e}, {t_hi:.6}");
+                } else {
+                    let _ = writeln!(inp, "{k_val:.8e}");
+                }
             }
             let cp = eval_f64(&mat.cp, params, &format!("{} 比热容 Cp", mat.name))?;
             if cp > 0.0 {
@@ -885,11 +896,20 @@ pub fn build_calculix_inp(
             let is_transient = project.study.kind == StudyKind::Transient;
             let (step_header, time_line) = if is_transient {
                 let dt = eval_f64(&project.study.time_step, params, "时间步长 Δt")?;
+                if project.study.time_steps > 100_000 {
+                    return Err(format!(
+                        "瞬态总步数过多（当前 {}，上限 100000），请增大时间步长 Δt 或减少总步数",
+                        project.study.time_steps
+                    ));
+                }
                 let n_steps = project.study.time_steps.max(1);
                 if dt <= 0.0 {
                     return Err(format!("瞬态时间步长必须为正数 (Δt={dt})"));
                 }
                 let t_end = dt * n_steps as f64;
+                if !t_end.is_finite() {
+                    return Err(format!("瞬态总时长溢出 (Δt={dt}, steps={n_steps})"));
+                }
                 (
                     format!("*STEP{nlgeom_tag}, INC={}", n_steps.saturating_mul(10).max(100)),
                     Some(format!("{dt:.8e}, {t_end:.8e}")),
@@ -2042,5 +2062,47 @@ mod tests {
         p_heat.physics.solid.ref_temperature = "300".into();
         let err_t0 = build_calculix_inp(&p_heat, &params, &mesh_h, &CalculixOptions::default()).unwrap_err();
         assert!(err_t0.contains("初始温度"), "unexpected err: {err_t0}");
+    }
+
+    #[test]
+    fn calculix_export_guards_extreme_ktemp_and_transient_overflow() {
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::HeatTransfer;
+        let mat_idx = p.geometry[0].material;
+        p.materials[mat_idx].k_temp_coeff = "1e-14".into();
+        p.materials[mat_idx].ref_temp = "1e308".into();
+        let params = p.param_map();
+        let mesh = crate::mesh::generate_mesh(&p, &params).unwrap();
+        let inp = build_calculix_inp(&p, &params, &mesh, &CalculixOptions::default()).unwrap();
+        assert!(!inp.contains("inf"), "extreme T_ref k(T) must fall back to constant k without inf:\n{inp}");
+        let cond_rows: Vec<&str> = inp
+            .lines()
+            .skip_while(|l| l.trim() != "*CONDUCTIVITY")
+            .skip(1)
+            .take_while(|l| !l.trim().starts_with('*'))
+            .collect();
+        assert_eq!(
+            cond_rows.len(),
+            1,
+            "collapsed extreme-T_ref *CONDUCTIVITY table must fall back to a single constant row: {cond_rows:?}"
+        );
+        assert!(
+            !cond_rows[0].contains(','),
+            "constant-k fallback row must not carry a temperature column: {:?}",
+            cond_rows[0]
+        );
+
+        p.materials[mat_idx].k_temp_coeff = "0".into();
+        p.materials[mat_idx].ref_temp = "293.15".into();
+        p.study.kind = StudyKind::Transient;
+        p.study.time_step = "0.01".into();
+        p.study.time_steps = 200_000;
+        let err_steps = build_calculix_inp(&p, &params, &mesh, &CalculixOptions::default()).unwrap_err();
+        assert!(err_steps.contains("步数"), "excessive time_steps must be rejected, got: {err_steps}");
+
+        p.study.time_step = "1e305".into();
+        p.study.time_steps = 10_000;
+        let err = build_calculix_inp(&p, &params, &mesh, &CalculixOptions::default()).unwrap_err();
+        assert!(err.contains("溢出"), "transient t_end overflow must be rejected, got: {err}");
     }
 }

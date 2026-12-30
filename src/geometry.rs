@@ -774,12 +774,19 @@ fn resolve_single_feature(
             for tri in triangles {
                 let mut t = [[0.0f32; 3]; 3];
                 for k in 0..3 {
+                    if !tri[k][0].is_finite() || !tri[k][1].is_finite() || !tri[k][2].is_finite() {
+                        return Err(format!("[{label}] 导入的网格包含非有限顶点坐标"));
+                    }
                     let p = DVec3::new(
                         tri[k][0] as f64 * s_val,
                         tri[k][1] as f64 * s_val,
                         tri[k][2] as f64 * s_val,
                     ) + center;
-                    t[k] = [p.x as f32, p.y as f32, p.z as f32];
+                    let pf = [p.x as f32, p.y as f32, p.z as f32];
+                    if !p.is_finite() || !pf[0].is_finite() || !pf[1].is_finite() || !pf[2].is_finite() {
+                        return Err(format!("[{label}] 导入网格缩放/平移后的顶点坐标溢出为非有限值"));
+                    }
+                    t[k] = pf;
                     bbox.union_point(p);
                 }
                 world.push(t);

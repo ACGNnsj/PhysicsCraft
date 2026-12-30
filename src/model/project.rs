@@ -291,8 +291,64 @@ impl Project {
             }
         }
         p.results.ensure_defaults();
+        p.sanitize_loaded();
         p.schema_version = PROJECT_SCHEMA_VERSION;
         Ok(p)
+    }
+
+    /// Normalize untrusted numeric and count fields loaded from a `.pcraft` / JSON file
+    /// so extreme values (e.g. `1e39` deserialized into `f32::INFINITY` or huge step counts)
+    /// cannot poison rendering, bounding boxes, or resource allocation.
+    pub fn sanitize_loaded(&mut self) {
+        self.mesh.feature_angle_deg = if self.mesh.feature_angle_deg.is_finite() {
+            self.mesh.feature_angle_deg.clamp(1.0, 89.0)
+        } else {
+            default_feature_angle_deg()
+        };
+        self.mesh.amr_max_passes = self.mesh.amr_max_passes.clamp(1, 3);
+        self.mesh.amr_refine_fraction = if self.mesh.amr_refine_fraction.is_finite() {
+            self.mesh.amr_refine_fraction.clamp(0.05, 0.6)
+        } else {
+            default_amr_refine_fraction()
+        };
+        for (_, factor) in &mut self.mesh.domain_size_factors {
+            *factor = if factor.is_finite() { factor.clamp(0.25, 2.0) } else { 1.0 };
+        }
+        self.results.clip_offset = if self.results.clip_offset.is_finite() {
+            self.results.clip_offset.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self.results.arrow_scale = if self.results.arrow_scale.is_finite() {
+            self.results.arrow_scale.clamp(0.1, 10.0)
+        } else {
+            1.0
+        };
+        self.results.arrow_max_count = self.results.arrow_max_count.clamp(16, 4000);
+        if !self.results.deform_scale.is_finite() || self.results.deform_scale < 0.0 {
+            self.results.deform_scale = 0.0;
+        }
+        self.results.isosurface_levels = self.results.isosurface_levels.clamp(1, 24);
+        self.results.streamline_count = self.results.streamline_count.clamp(4, 150);
+        self.results.streamline_max_steps = self.results.streamline_max_steps.clamp(20, 400);
+        self.results.axisym_revolve_angle_deg = if self.results.axisym_revolve_angle_deg.is_finite() {
+            self.results.axisym_revolve_angle_deg.clamp(15.0, 360.0)
+        } else {
+            270.0
+        };
+        self.results.axisym_revolve_segments = self.results.axisym_revolve_segments.clamp(8, 128);
+        self.results.cut_line.samples = self.results.cut_line.samples.clamp(2, 1000);
+        for ds in &mut self.results.datasets {
+            match &mut ds.kind {
+                DatasetKind::CutPlane { offset, .. } => {
+                    *offset = if offset.is_finite() { offset.clamp(-1.0, 1.0) } else { 0.0 };
+                }
+                DatasetKind::CutLine3D { cut_line, .. } => {
+                    cut_line.samples = cut_line.samples.clamp(2, 1000);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Resolve parameter values into a map.
@@ -1038,5 +1094,73 @@ mod schema_tests {
         );
         let err = Project::from_json(&future).expect_err("future schema_version must be rejected");
         assert!(err.contains("schema_version"), "expected upgrade guidance, got: {err}");
+    }
+
+    #[test]
+    fn from_json_sanitizes_untrusted_extreme_floats_and_counts() {
+        let mut p = Project::demo();
+        p.results.datasets.push(DatasetDef {
+            id: "ds_cut".into(),
+            name: "Cut".into(),
+            kind: DatasetKind::CutPlane {
+                source: "ds1".into(),
+                axis: ClipAxis::X,
+                offset: 0.0,
+            },
+        });
+        let mut v: serde_json::Value = serde_json::to_value(&p).unwrap();
+        v["mesh"]["amr_max_passes"] = serde_json::json!(999);
+        v["mesh"]["amr_refine_fraction"] = serde_json::json!(1e300);
+        v["mesh"]["feature_angle_deg"] = serde_json::json!(9999.0);
+        v["results"]["clip_offset"] = serde_json::json!(1e39);
+        v["results"]["arrow_scale"] = serde_json::json!(1e39);
+        v["results"]["arrow_max_count"] = serde_json::json!(9_999_999);
+        v["results"]["deform_scale"] = serde_json::json!(1e39);
+        v["results"]["isosurface_levels"] = serde_json::json!(999_999);
+        v["results"]["streamline_count"] = serde_json::json!(999_999);
+        v["results"]["streamline_max_steps"] = serde_json::json!(999_999);
+        v["results"]["axisym_revolve_angle_deg"] = serde_json::json!(1e39);
+        v["results"]["axisym_revolve_segments"] = serde_json::json!(999_999);
+        v["results"]["cut_line"]["samples"] = serde_json::json!(999_999);
+        if let Some(arr) = v["results"]["datasets"].as_array_mut() {
+            if let Some(last) = arr.last_mut() {
+                last["kind"]["CutPlane"]["offset"] = serde_json::json!(1e39);
+            }
+        }
+        let loaded = Project::from_json(&v.to_string()).unwrap();
+        assert_eq!(loaded.mesh.amr_max_passes, 3);
+        assert!((loaded.mesh.amr_refine_fraction - 0.6).abs() < 1e-12);
+        assert!((loaded.mesh.feature_angle_deg - 89.0).abs() < 1e-12);
+        assert_eq!(loaded.results.clip_offset, 0.0);
+        assert_eq!(loaded.results.arrow_scale, 1.0);
+        assert_eq!(loaded.results.arrow_max_count, 4000);
+        assert_eq!(loaded.results.deform_scale, 0.0);
+        assert_eq!(loaded.results.isosurface_levels, 24);
+        assert_eq!(loaded.results.streamline_count, 150);
+        assert_eq!(loaded.results.streamline_max_steps, 400);
+        assert_eq!(loaded.results.axisym_revolve_angle_deg, 270.0);
+        assert_eq!(loaded.results.axisym_revolve_segments, 128);
+        assert_eq!(loaded.results.cut_line.samples, 1000);
+        let cut_ds = loaded.results.datasets.iter().find(|d| d.id == "ds_cut").unwrap();
+        match cut_ds.kind {
+            DatasetKind::CutPlane { offset, .. } => assert_eq!(offset, 0.0),
+            _ => panic!("expected CutPlane"),
+        }
+
+        // Imported mesh containing non-finite vertices (e.g. 1e39 -> f32::INFINITY) must be rejected
+        let mut p_imp = Project::demo();
+        p_imp.geometry = vec![GeometryFeature {
+            name: "bad_imp".into(),
+            kind: GeometryKind::Imported {
+                source: "bad.stl".into(),
+                triangles: vec![[[f32::INFINITY, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]],
+                scale: "1".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        let params = p_imp.param_map();
+        let err = crate::geometry::resolve_features(&p_imp, &params).unwrap_err();
+        assert!(err.contains("非有限"), "expected non-finite imported vertex error, got: {err}");
     }
 }
