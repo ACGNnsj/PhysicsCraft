@@ -326,6 +326,11 @@ pub fn solve_frequency_domain_cases(
     if p2_mode && project.physics.solid.formulation.is_2d() {
         return Err("2D 平面应力/平面应变/轴对称频域谐响应分析当前支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
     }
+    let red_2d = if !p2_mode {
+        super::solid_2d::ExtrusionReduction::build(project.physics.solid.formulation, mesh)?
+    } else {
+        None
+    };
     let (p2_opt, k_triplets, m_triplets, rhs_base, is_dir, dir_val, n_nodes_sys) = if p2_mode {
         let (p2, sys) = assemble_solid_p2_system(project, params, mesh, features, &mat_exprs, None, None, cancel)?;
         let m_trips = assemble_solid_p2_mass_triplets(project, params, mesh, features, &p2, cancel)?;
@@ -334,8 +339,21 @@ pub fn solve_frequency_domain_cases(
     } else {
         let sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, None, cancel)?;
         let m_trips = assemble_solid_mass_triplets(project, params, mesh, features)?;
-        let nn = mesh.nodes.len();
-        (None, sys.triplets, m_trips, sys.rhs, sys.is_dirichlet, sys.dir_value, nn)
+        if let Some(ref red) = red_2d {
+            let (rd, rv) = red.remap_dirichlet_values(&sys.is_dirichlet, &sys.dir_value)?;
+            (
+                None,
+                red.remap_triplets(&sys.triplets),
+                red.remap_triplets(&m_trips),
+                red.remap_rhs(&sys.rhs),
+                rd,
+                rv,
+                red.n_cols,
+            )
+        } else {
+            let nn = mesh.nodes.len();
+            (None, sys.triplets, m_trips, sys.rhs, sys.is_dirichlet, sys.dir_value, nn)
+        }
     };
 
     let dof = 3 * n_nodes_sys;
@@ -419,8 +437,9 @@ pub fn solve_frequency_domain_cases(
         let mut disp_im = Vec::with_capacity(n);
         let mut mag = Vec::with_capacity(n);
         for i in 0..n {
-            let ur = [u_c[3 * i].re, u_c[3 * i + 1].re, u_c[3 * i + 2].re];
-            let ui = [u_c[3 * i].im, u_c[3 * i + 1].im, u_c[3 * i + 2].im];
+            let ci = red_2d.as_ref().map(|r| r.col_of_node[i]).unwrap_or(i);
+            let ur = [u_c[3 * ci].re, u_c[3 * ci + 1].re, u_c[3 * ci + 2].re];
+            let ui = [u_c[3 * ci].im, u_c[3 * ci + 1].im, u_c[3 * ci + 2].im];
             let m2 = ur[0] * ur[0] + ur[1] * ur[1] + ur[2] * ur[2]
                 + ui[0] * ui[0] + ui[1] * ui[1] + ui[2] * ui[2];
             mag.push(m2.sqrt());

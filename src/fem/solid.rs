@@ -1669,7 +1669,7 @@ pub fn solve_eigenfrequency_cases(
     };
 
     let red_2d = if !use_p2 {
-        solid_2d::ExtrusionReduction::build(formulation, mesh)
+        solid_2d::ExtrusionReduction::build(formulation, mesh)?
     } else {
         None
     };

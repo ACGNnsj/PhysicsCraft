@@ -258,8 +258,9 @@ pub fn solve_topology_optimization(
         };
         let p0_f = proj(pts[0]);
         for &pk in &pts[1..] {
+            let raw_len = (pk - pts[0]).length();
             let len = (proj(pk) - p0_f).length();
-            if len > 1e-12 {
+            if raw_len > 0.0 && len > 1e-6 * raw_len {
                 edge_sum += len;
                 edge_cnt += 1;
             }
@@ -279,7 +280,7 @@ pub fn solve_topology_optimization(
         return Err("有效四面体单元数为 0，无法执行拓扑优化".to_owned());
     }
 
-    let avg_edge = (edge_sum / edge_cnt.max(1) as f64).max(1e-6);
+    let avg_edge = (edge_sum / edge_cnt.max(1) as f64).max(1e-12);
     let r_min = if project.study.topo_filter_radius.trim().is_empty() {
         1.8 * avg_edge
     } else {
@@ -351,7 +352,7 @@ pub fn solve_topology_optimization(
 
     // Precompute spatial hash for O(N_tet) cone sensitivity filter neighbors.
     // Subtract a local origin and use i64 checked keys so far-from-origin models never overflow.
-    let cell_size = r_min.max(1e-6);
+    let cell_size = r_min;
     let origin = tets_data[0].centroid;
     let quantize = |p: DVec3| -> (i64, i64, i64) {
         let rel = p - origin;

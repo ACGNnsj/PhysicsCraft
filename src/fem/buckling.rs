@@ -306,38 +306,55 @@ pub fn solve_linear_buckling_cases(
         disp0.push([u0_flat[3 * i], u0_flat[3 * i + 1], u0_flat[3 * i + 2]]);
     }
 
-    // Step 2: Assemble geometric stiffness K_G(σ₀) and zero Dirichlet rows/cols.
+    // Step 2: Assemble geometric stiffness K_G(σ₀), apply 2D extrusion reduction if applicable,
+    // and zero Dirichlet rows/cols.
     let (kg_triplets, kg_max) =
         assemble_geometric_stiffness_triplets(formulation, mesh, &disp0, &mat_exprs, thermal_ref, features, params)?;
     if kg_max <= 1e-24 {
         return Err("预应力场为零，无法计算屈曲载荷因子（请施加压缩外载或热载荷）".to_owned());
     }
-    let mut kg_free: Vec<(u32, u32, f64)> = kg_triplets
+    let red_2d = super::solid_2d::ExtrusionReduction::build(formulation, mesh)?;
+    let (eig_dof, eig_is_dir, k0_triplets, kg_triplets_eig) = if let Some(ref red) = red_2d {
+        (
+            3 * red.n_cols,
+            red.remap_dirichlet(&sys.is_dirichlet),
+            red.remap_triplets(&sys.triplets),
+            red.remap_triplets(&kg_triplets),
+        )
+    } else {
+        (dof, sys.is_dirichlet, sys.triplets, kg_triplets)
+    };
+    let eig_free_dofs = eig_is_dir.iter().filter(|&&d| !d).count();
+    if eig_free_dofs == 0 {
+        return Err("所有位移自由度均已被约束，无法求解线性屈曲".to_owned());
+    }
+
+    let mut kg_free: Vec<(u32, u32, f64)> = kg_triplets_eig
         .into_iter()
-        .filter(|&(r, c, _)| !sys.is_dirichlet[r as usize] && !sys.is_dirichlet[c as usize])
+        .filter(|&(r, c, _)| !eig_is_dir[r as usize] && !eig_is_dir[c as usize])
         .map(|(r, c, v)| (r, c, -v)) // Store -K_G so (-K_G) φ = μ K₀ φ, μ = 1/λ
         .collect();
-    for i in 0..dof {
+    for i in 0..eig_dof {
         kg_free.push((i as u32, i as u32, 0.0));
     }
-    let neg_kg = Csr::from_triplets(dof, kg_free)?;
+    let neg_kg = Csr::from_triplets(eig_dof, kg_free)?;
 
     // Build homogeneous-Dirichlet K₀ for eigen-subspace solves.
-    let dir_zero = vec![0.0f64; dof];
-    let mut k0_hom = Csr::from_triplets(dof, sys.triplets)?;
-    let mut dummy_rhs = vec![0.0f64; dof];
-    k0_hom.apply_dirichlet(&sys.is_dirichlet, &dir_zero, &mut dummy_rhs);
+    let dir_zero = vec![0.0f64; eig_dof];
+    let mut k0_hom = Csr::from_triplets(eig_dof, k0_triplets)?;
+    let mut dummy_rhs = vec![0.0f64; eig_dof];
+    k0_hom.apply_dirichlet(&eig_is_dir, &dir_zero, &mut dummy_rhs);
 
     // Step 3: K₀-orthonormal subspace iteration on K₀⁻¹ (-K_G) φ = μ φ.
-    let n_modes = (project.study.buckling_modes.clamp(1, 16) as usize).min(free_dofs);
-    let sub_dim = (n_modes + 6).max(n_modes * 2).min(free_dofs).min(n_modes + 12);
+    let n_modes = (project.study.buckling_modes.clamp(1, 16) as usize).min(eig_free_dofs);
+    let sub_dim = (n_modes + 6).max(n_modes * 2).min(eig_free_dofs).min(n_modes + 12);
 
     let mut seed: u64 = 0x243F_6A88_85A3_08D3;
     let mut basis: Vec<Vec<f64>> = (0..sub_dim)
         .map(|_| {
-            (0..dof)
+            (0..eig_dof)
                 .map(|i| {
-                    if sys.is_dirichlet[i] {
+                    if eig_is_dir[i] {
                         0.0
                     } else {
                         seed ^= seed << 13;
@@ -349,7 +366,7 @@ pub fn solve_linear_buckling_cases(
                 .collect()
         })
         .collect();
-    k0_orthonormalize(&mut basis, &k0_hom, &sys.is_dirichlet)?;
+    k0_orthonormalize(&mut basis, &k0_hom, &eig_is_dir)?;
 
     let inner_tol = (tol * 0.1).clamp(1e-11, 1e-7);
     let eig_tol = tol.clamp(1e-6, 1e-3);
@@ -357,7 +374,7 @@ pub fn solve_linear_buckling_cases(
     let mut cur_mu = vec![0.0f64; sub_dim];
     let mut convergence = Vec::new();
     let mut converged = false;
-    let mut w_buf = vec![0.0f64; dof];
+    let mut w_buf = vec![0.0f64; eig_dof];
     let max_sub_iters = 45usize;
 
     for iter in 1..=max_sub_iters {
@@ -368,7 +385,7 @@ pub fn solve_linear_buckling_cases(
         let mut z_basis = Vec::with_capacity(sub_dim);
         for v in &basis {
             neg_kg.matvec(v, &mut w_buf);
-            for (i, &d) in sys.is_dirichlet.iter().enumerate() {
+            for (i, &d) in eig_is_dir.iter().enumerate() {
                 if d {
                     w_buf[i] = 0.0;
                 }
@@ -376,7 +393,7 @@ pub fn solve_linear_buckling_cases(
             let (z, _, _) = solve_cg_block3(
                 &k0_hom,
                 &w_buf,
-                &sys.is_dirichlet,
+                &eig_is_dir,
                 &dir_zero,
                 inner_tol,
                 max_iter,
@@ -385,7 +402,7 @@ pub fn solve_linear_buckling_cases(
             )?;
             z_basis.push(z);
         }
-        k0_orthonormalize(&mut z_basis, &k0_hom, &sys.is_dirichlet)?;
+        k0_orthonormalize(&mut z_basis, &k0_hom, &eig_is_dir)?;
 
         // Rayleigh-Ritz projection: H_ij = Z_i^T (-K_G) Z_j
         let mut h = vec![vec![0.0f64; sub_dim]; sub_dim];
@@ -407,13 +424,13 @@ pub fn solve_linear_buckling_cases(
             pb.cmp(&pa).then_with(|| evals[b].abs().total_cmp(&evals[a].abs()))
         });
 
-        let mut next_basis = vec![vec![0.0f64; dof]; sub_dim];
+        let mut next_basis = vec![vec![0.0f64; eig_dof]; sub_dim];
         for (dst, &src_col) in order.iter().enumerate() {
             cur_mu[dst] = evals[src_col];
             for row in 0..sub_dim {
                 let coeff = evecs[src_col][row];
                 if coeff.abs() > 1e-18 {
-                    for k in 0..dof {
+                    for k in 0..eig_dof {
                         next_basis[dst][k] += coeff * z_basis[row][k];
                     }
                 }
@@ -423,14 +440,14 @@ pub fn solve_linear_buckling_cases(
 
         let mut max_rel = 0.0f64;
         let mut max_eig_res = 0.0f64;
-        let mut k0_buf = vec![0.0f64; dof];
+        let mut k0_buf = vec![0.0f64; eig_dof];
         for m in 0..n_modes {
             let denom = cur_mu[m].abs().max(1e-15);
             let rel = (cur_mu[m] - prev_mu[m]).abs() / denom;
             max_rel = max_rel.max(rel);
             if cur_mu[m] > 1e-14 {
                 let eig_res = buckling_eigenpair_residual(
-                    &k0_hom, &neg_kg, &basis[m], cur_mu[m], &sys.is_dirichlet, &mut k0_buf, &mut w_buf,
+                    &k0_hom, &neg_kg, &basis[m], cur_mu[m], &eig_is_dir, &mut k0_buf, &mut w_buf,
                 );
                 max_eig_res = max_eig_res.max(eig_res);
             }
@@ -474,7 +491,14 @@ pub fn solve_linear_buckling_cases(
     let mut out = Vec::with_capacity(total_modes);
 
     for (mi, &(lambda, b_idx)) in modes.iter().enumerate() {
-        let raw = &basis[b_idx];
+        let raw_red = &basis[b_idx];
+        let raw_full;
+        let raw: &[f64] = if let Some(ref red) = red_2d {
+            raw_full = red.prolong(raw_red);
+            &raw_full
+        } else {
+            raw_red
+        };
         let mut max_u = 0.0f64;
         for i in 0..n {
             let ux = raw[3 * i];
@@ -500,10 +524,10 @@ pub fn solve_linear_buckling_cases(
         result.field_name = "屈曲模态位移 |φ|".to_owned();
         result.unit = "1".to_owned();
 
-        let mut k0_mode = vec![0.0f64; dof];
-        let mut nkg_mode = vec![0.0f64; dof];
+        let mut k0_mode = vec![0.0f64; eig_dof];
+        let mut nkg_mode = vec![0.0f64; eig_dof];
         let mode_eig_res = buckling_eigenpair_residual(
-            &k0_hom, &neg_kg, raw, 1.0 / lambda, &sys.is_dirichlet, &mut k0_mode, &mut nkg_mode,
+            &k0_hom, &neg_kg, raw_red, 1.0 / lambda, &eig_is_dir, &mut k0_mode, &mut nkg_mode,
         );
         let stats = SolveStats {
             iterations: convergence.last().map(|c| c.iter).unwrap_or(0),

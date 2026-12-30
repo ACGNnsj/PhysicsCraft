@@ -262,15 +262,16 @@ pub(crate) fn append_axisymmetric_geometric_stiffness(
 /// Mapping from 3D mesh nodes to 2D extrusion-invariant column nodes (`col_of_node[i]`).
 /// Ties nodes sharing the same in-plane coordinates (and domain membership) across virtual
 /// extrusion layers so 2D eigenproblems contain strictly 2D (thickness-invariant) modes.
+#[derive(Debug)]
 pub(crate) struct ExtrusionReduction {
     pub col_of_node: Vec<usize>,
     pub n_cols: usize,
 }
 
 impl ExtrusionReduction {
-    pub(crate) fn build(formulation: SolidFormulation, mesh: &MeshData) -> Option<Self> {
+    pub(crate) fn build(formulation: SolidFormulation, mesh: &MeshData) -> Result<Option<Self>, String> {
         if !formulation.is_2d() || mesh.nodes.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut min_p = [f64::INFINITY; 3];
         let mut max_p = [f64::NEG_INFINITY; 3];
@@ -303,6 +304,7 @@ impl ExtrusionReduction {
         }
 
         let mut cols: Vec<(f64, f64, Vec<u32>)> = Vec::with_capacity(n / 2 + 1);
+        let mut col_counts: Vec<usize> = Vec::with_capacity(n / 2 + 1);
         let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> =
             std::collections::HashMap::new();
         let mut col_of_node = vec![0usize; n];
@@ -333,23 +335,28 @@ impl ExtrusionReduction {
                 }
             }
             let ci = if let Some(ci) = found {
+                col_counts[ci] += 1;
                 ci
             } else {
                 let ci = cols.len();
                 cols.push((u, v, std::mem::take(&mut node_doms[i])));
+                col_counts.push(1);
                 grid.entry((qu, qv)).or_default().push(ci);
                 ci
             };
             col_of_node[i] = ci;
         }
 
-        if cols.len() >= n {
-            return None;
+        let unmatched = col_counts.iter().filter(|&&c| c < 2).count();
+        if cols.len() >= n || unmatched > 0 {
+            return Err(format!(
+                "2D 模态/频域/屈曲求解要求网格沿虚拟拉伸方向逐层节点成对对齐（检测到 {unmatched} 个未配对节点，请使用结构化拉伸 2D 网格或切换为 3D 实体模式）"
+            ));
         }
-        Some(Self {
+        Ok(Some(Self {
             col_of_node,
             n_cols: cols.len(),
-        })
+        }))
     }
 
     pub(crate) fn remap_triplets(&self, triplets: &[(u32, u32, f64)]) -> Vec<(u32, u32, f64)> {
@@ -363,6 +370,14 @@ impl ExtrusionReduction {
             .collect()
     }
 
+    pub(crate) fn remap_rhs(&self, rhs: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0f64; 3 * self.n_cols];
+        for (d, &val) in rhs.iter().enumerate() {
+            out[3 * self.col_of_node[d / 3] + (d % 3)] += val;
+        }
+        out
+    }
+
     pub(crate) fn remap_dirichlet(&self, is_dirichlet: &[bool]) -> Vec<bool> {
         let mut out = vec![false; 3 * self.n_cols];
         for (d, &is_d) in is_dirichlet.iter().enumerate() {
@@ -371,6 +386,30 @@ impl ExtrusionReduction {
             }
         }
         out
+    }
+
+    pub(crate) fn remap_dirichlet_values(
+        &self,
+        is_dirichlet: &[bool],
+        dir_value: &[f64],
+    ) -> Result<(Vec<bool>, Vec<f64>), String> {
+        let mut out_d = vec![false; 3 * self.n_cols];
+        let mut out_v = vec![0.0f64; 3 * self.n_cols];
+        for (d, &is_d) in is_dirichlet.iter().enumerate() {
+            if !is_d {
+                continue;
+            }
+            let rd = 3 * self.col_of_node[d / 3] + (d % 3);
+            let v = dir_value[d];
+            if out_d[rd] && (out_v[rd] - v).abs() > 1e-12 * (1.0 + v.abs().max(out_v[rd].abs())) {
+                return Err(
+                    "2D 模式下沿虚拟拉伸厚度方向存在不一致的指定位移约束，请确保面内边界位移沿厚度均匀".to_owned(),
+                );
+            }
+            out_d[rd] = true;
+            out_v[rd] = v;
+        }
+        Ok((out_d, out_v))
     }
 
     pub(crate) fn prolong(&self, red: &[f64]) -> Vec<f64> {
@@ -1623,7 +1662,7 @@ mod tests {
             p.study.freq_end_hz = "0.1".into();
             p.study.freq_steps = 1;
             p.study.topo_vol_frac = "0.5".into();
-            p.study.topo_max_iter = 18;
+            p.study.topo_max_iter = 80;
             p
         };
 
@@ -1709,15 +1748,22 @@ mod tests {
         let params_th = p_pe_th.param_map();
         let feats_th = resolve_features(&p_pe_th, &params_th).unwrap();
         let mesh_th = std::sync::Arc::new(generate_mesh(&p_pe_th, &params_th).unwrap());
-        let pe_th_res = crate::fem::buckling::solve_linear_buckling_cases(
+        match crate::fem::buckling::solve_linear_buckling_cases(
             &p_pe_th, &params_th, &mesh_th, &feats_th, &cancel, |_, _, _| {},
-        );
-        if let Ok(modes) = pe_th_res {
-            let lam = modes[0].param_value.unwrap_or(0.0);
-            assert!(
-                lam > 1e7,
-                "PlaneStrain free thermal expansion must not buckle physically from σ_zz (got λ={lam})"
-            );
+        ) {
+            Ok(modes) => {
+                let lam = modes[0].param_value.unwrap_or(0.0);
+                assert!(
+                    lam > 1e7,
+                    "PlaneStrain free thermal expansion must not buckle physically from σ_zz (got λ={lam})"
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("预应力场为零") || err.contains("未检测到正向压缩屈曲模态"),
+                    "Unexpected error from PlaneStrain thermal buckling guard: {err}"
+                );
+            }
         }
 
         // 1e. PlaneStress & PlaneStrain SIMP Topology Optimization (compliance reduction + non-uniform density)
@@ -1726,13 +1772,16 @@ mod tests {
             // Bending tip load drives distinct topology evolution
             p_t.physics.solid.boundaries[1].values = ["0".into(), "-1.0e7".into(), "0".into()];
             p_t.physics.solid.boundaries[1].mask = [false, true, false];
+            let mut last_vf = 0.0;
             let topo = crate::fem::topology::solve_topology_optimization(
-                &p_t, &params_ps, &mesh_ps, &feats_ps, &cancel, |_, _, _, _, _| {},
+                &p_t, &params_ps, &mesh_ps, &feats_ps, &cancel, |_, _, _, vf, _| { last_vf = vf; },
             ).expect("Planar topology optimization must succeed");
             assert_eq!(topo.len(), 1);
+            assert!(topo[0].stats.converged, "{lbl} SIMP did not converge");
             let c_first = topo[0].convergence.first().unwrap().residual;
-            let c_last = topo[0].convergence.last().unwrap().residual;
-            assert!(c_last < c_first, "{lbl} SIMP compliance must decrease: first={c_first}, last={c_last}");
+            let c_final = topo[0].param_value.expect("SIMP must report final compliance");
+            assert!(c_final < c_first, "{lbl} SIMP final compliance must decrease: first={c_first}, final={c_final}");
+            assert!((last_vf - 0.5).abs() < 0.02, "{lbl} SIMP final_vf={last_vf} deviates from 0.5");
             let rho = topo[0].result.topology_density.as_deref().expect("must emit topology density");
             let r_min = rho.iter().copied().fold(f64::INFINITY, f64::min);
             let r_max = rho.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -1776,7 +1825,7 @@ mod tests {
             p.study.freq_end_hz = "0.1".into();
             p.study.freq_steps = 1;
             p.study.topo_vol_frac = "0.5".into();
-            p.study.topo_max_iter = 18;
+            p.study.topo_max_iter = 80;
             p
         };
 
@@ -1847,13 +1896,16 @@ mod tests {
         let mut p_axi_t = p_axi.clone();
         p_axi_t.physics.solid.boundaries[1].values = ["1.0e7".into(), "0".into(), "0".into()];
         p_axi_t.physics.solid.boundaries[1].mask = [true, false, false];
+        let mut axi_last_vf = 0.0;
         let topo_axi = crate::fem::topology::solve_topology_optimization(
-            &p_axi_t, &params_axi, &mesh_axi, &feats_axi, &cancel, |_, _, _, _, _| {},
+            &p_axi_t, &params_axi, &mesh_axi, &feats_axi, &cancel, |_, _, _, vf, _| { axi_last_vf = vf; },
         ).expect("Axisymmetric2D topology optimization must succeed");
         assert_eq!(topo_axi.len(), 1);
+        assert!(topo_axi[0].stats.converged, "Axisymmetric2D SIMP did not converge");
         let c_first = topo_axi[0].convergence.first().unwrap().residual;
-        let c_last = topo_axi[0].convergence.last().unwrap().residual;
-        assert!(c_last < c_first, "Axisymmetric2D SIMP compliance must decrease: first={c_first}, last={c_last}");
+        let c_final = topo_axi[0].param_value.expect("Axisymmetric2D SIMP must report final compliance");
+        assert!(c_final < c_first, "Axisymmetric2D SIMP final compliance must decrease: first={c_first}, final={c_final}");
+        assert!((axi_last_vf - 0.5).abs() < 0.02, "Axisymmetric2D SIMP final_vf={axi_last_vf} deviates from 0.5");
         let rho_axi = topo_axi[0].result.topology_density.as_deref().expect("must emit topology density");
         let r_min = rho_axi.iter().copied().fold(f64::INFINITY, f64::min);
         let r_max = rho_axi.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -1861,5 +1913,112 @@ mod tests {
         let max_uy_topo = topo_axi[0].result.displacement.as_deref().unwrap()
             .iter().map(|u| u[1].abs()).fold(0.0_f64, f64::max);
         assert!(max_uy_topo < 1e-15, "Axisymmetric2D topology u_y must be zero, got {max_uy_topo}");
+    }
+
+    #[test]
+    fn axisymmetric_kg_unit_tet_and_thick_slab_extrusion_invariance() {
+        use super::{append_axisymmetric_geometric_stiffness, ExtrusionReduction};
+        use glam::DVec3;
+        use std::f64::consts::TAU;
+
+        // 1. Direct unit test of append_axisymmetric_geometric_stiffness (2πr weight + hoop σ_θθ term)
+        let pts = [
+            DVec3::new(0.02, 0.0, 0.0),
+            DVec3::new(0.04, 0.0, 0.0),
+            DVec3::new(0.02, 0.01, 0.0),
+            DVec3::new(0.02, 0.0, 0.03),
+        ];
+        let (vol, grads) = crate::fem::tet_shape_grads(pts).unwrap();
+        let tet = [0u32, 1, 2, 3];
+        let s = [1.0e6, 2.5e6, -3.0e6, 0.0, 0.0, 0.5e6]; // [srr, stt, szz, 0, 0, srz]
+        let mut trips = Vec::new();
+        let mut max_abs = 0.0;
+        append_axisymmetric_geometric_stiffness(pts, &grads, vol, tet, s, &mut trips, &mut max_abs);
+        assert!(max_abs > 0.0);
+
+        let r_c = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25;
+        let axi_vol = TAU * r_c * vol;
+        let lookup = |r: u32, c: u32| -> f64 {
+            trips.iter().filter(|&&(rr, cc, _)| rr == r && cc == c).map(|&(_, _, v)| v).sum()
+        };
+        // Check (a=0, b=0): u_z entry must equal exact 2π r_c V * (g_r * sr + g_z * sz),
+        // and u_r entry must exceed u_z entry by exact positive hoop integral ∫ (2π/r) σ_θθ N_0^2 dV.
+        let g0 = grads[0];
+        let expected_gz = axi_vol * (g0.x * (s[0] * g0.x + s[5] * g0.z) + g0.z * (s[5] * g0.x + s[2] * g0.z));
+        let got_gz = lookup(2, 2);
+        let got_gr = lookup(0, 0);
+        assert!((got_gz - expected_gz).abs() / expected_gz.abs().max(1.0) < 1e-12, "got_gz={got_gz}, expected={expected_gz}");
+        let mut expected_hoop = 0.0;
+        for n_vals in &super::TET_GAUSS4_N {
+            let r_q = n_vals[0] * pts[0].x + n_vals[1] * pts[1].x + n_vals[2] * pts[2].x + n_vals[3] * pts[3].x;
+            expected_hoop += (TAU * (vol * 0.25) / r_q) * s[1] * n_vals[0] * n_vals[0];
+        }
+        assert!(expected_hoop > 0.0);
+        assert!(
+            ((got_gr - got_gz) - expected_hoop).abs() / expected_hoop < 1e-12,
+            "hoop diff={}, expected={expected_hoop}",
+            got_gr - got_gz
+        );
+        // Out-of-plane u_y DOF (index 1) must have zero geometric stiffness
+        assert_eq!(lookup(1, 1), 0.0);
+
+        // 2. Thick-slab PlaneStrain buckling & frequency-domain invariance (t_z = 0.005 vs 0.40 m)
+        let cancel = AtomicBool::new(false);
+        let make_thick = |tz: &str, z_mid: &str| {
+            let mut p = make_slab_project(
+                SolidFormulation::PlaneStrain,
+                "0.10",
+                "0.02",
+                tz,
+                ["0.05", "0.01", z_mid],
+                vec![
+                    SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+                    SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["-1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                ],
+            );
+            p.materials[0].rho = "7850".into();
+            p.study.buckling_modes = 2;
+            p.study.freq_start_hz = "100".into();
+            p.study.freq_end_hz = "100".into();
+            p.study.freq_steps = 1;
+            p
+        };
+        let p_thin = make_thick("0.005", "0.0025");
+        let pr1 = p_thin.param_map();
+        let f1 = resolve_features(&p_thin, &pr1).unwrap();
+        let m1 = generate_mesh(&p_thin, &pr1).unwrap();
+        // Scale virtual Z by 80x (t_z = 0.005 -> 0.40 m) with identical XY discretization
+        // to isolate pure virtual-thickness invariance from mesh-density changes.
+        let mut m2_data = (*m1).clone();
+        for node in &mut m2_data.nodes {
+            node[2] *= 80.0;
+        }
+        let m2 = std::sync::Arc::new(m2_data);
+
+        let b_thin = crate::fem::buckling::solve_linear_buckling_cases(&p_thin, &pr1, &m1, &f1, &cancel, |_, _, _| {}).unwrap();
+        let b_thick = crate::fem::buckling::solve_linear_buckling_cases(&p_thin, &pr1, &m2, &f1, &cancel, |_, _, _| {}).unwrap();
+        assert_eq!(b_thin.len(), 2);
+        assert_eq!(b_thick.len(), 2);
+        for k in 0..2 {
+            let l1 = b_thin[k].param_value.unwrap();
+            let l2 = b_thick[k].param_value.unwrap();
+            assert!((l2 - l1).abs() / l1.max(1.0) < 0.02, "Mode {} buckling factor leaked thickness: thin={l1}, thick={l2}", k + 1);
+        }
+
+        let fr_thin = crate::fem::freq::solve_frequency_domain_cases(&p_thin, &pr1, &m1, &f1, &cancel, |_, _, _| {}).unwrap();
+        let fr_thick = crate::fem::freq::solve_frequency_domain_cases(&p_thin, &pr1, &m2, &f1, &cancel, |_, _, _| {}).unwrap();
+        let u1 = fr_thin[0].result.values.iter().copied().fold(0.0_f64, f64::max);
+        let u2 = fr_thick[0].result.values.iter().copied().fold(0.0_f64, f64::max);
+        assert!((u2 - u1).abs() / u1.max(1e-30) < 0.02, "Frequency domain response leaked thickness: thin={u1}, thick={u2}");
+
+        // 3. Unstructured mesh with an unmatched interior node must be rejected by ExtrusionReduction::build
+        assert!(ExtrusionReduction::build(SolidFormulation::PlaneStrain, &m1).unwrap().is_some());
+        let mut bad_mesh = (*m1).clone();
+        let new_idx = bad_mesh.nodes.len() as u32;
+        bad_mesh.nodes.push([0.0371, 0.0073, 0.0025]); // unmatched interior node
+        bad_mesh.tets.push([0, 1, 2, new_idx]);
+        bad_mesh.tet_domain.push(0);
+        let err = ExtrusionReduction::build(SolidFormulation::PlaneStrain, &bad_mesh).unwrap_err();
+        assert!(err.contains("未配对节点"), "Expected unmatched-node error, got: {err}");
     }
 }
