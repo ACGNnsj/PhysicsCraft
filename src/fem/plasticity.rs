@@ -517,10 +517,6 @@ pub fn solve_solid_elastoplastic(
     )
 }
 
-/// Solve a nonlinear J2 elastoplastic structural step, optionally continuing from and updating
-/// a committed `PlasticHistory` (used for path-dependent transient thermo-elastoplasticity).
-#[allow(clippy::too_many_arguments)]
-
 fn init_plastic_continuation(
     prev_hist: Option<&PlasticHistory>,
     dof: usize,
@@ -549,6 +545,9 @@ fn init_plastic_continuation(
     }
 }
 
+/// Solve a nonlinear J2 elastoplastic structural step, optionally continuing from and updating
+/// a committed `PlasticHistory` (used for path-dependent transient thermo-elastoplasticity).
+#[allow(clippy::too_many_arguments)]
 pub fn solve_solid_elastoplastic_with_history(
     project: &Project,
     params: &HashMap<String, f64>,
