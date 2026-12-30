@@ -970,3 +970,207 @@ pub fn build_streamline_segments(
     Ok(segs)
 }
 
+
+/// Revolve a 2D axisymmetric `(r = X >= 0, z = Z)` result mesh around the Z axis
+/// into a 3D surface mesh (with optional cutaway cross-section caps for `angle_deg < 360°`)
+/// and return `(triangles, world_bounds)`.
+pub fn build_axisymmetric_revolved_tris(
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    scalars: &[f64],
+    displacement: Option<(&[[f64; 3]], f32)>,
+    angle_deg: f32,
+    segments: usize,
+) -> (Vec<SurfaceTri>, Bounds) {
+    if scalars.len() != mesh.nodes.len() || mesh.boundary_faces.is_empty() {
+        return (mesh.surface_tris(features, Some(scalars)), mesh.bbox);
+    }
+    let angle_clamped = angle_deg.clamp(15.0, 360.0) as f64;
+    let angle_rad = angle_clamped.to_radians();
+    let segs = segments.clamp(8, 128);
+    let closed_full = angle_clamped >= 359.5;
+
+    let disp_valid = displacement.and_then(|(d, s)| {
+        if d.len() == mesh.nodes.len() {
+            Some((d, s as f64))
+        } else {
+            None
+        }
+    });
+
+    // Helper: deformed (or undeformed) (r, z) coordinate of node `idx`.
+    let node_rz = |idx: u32| -> (f64, f64) {
+        let p = mesh.nodes[idx as usize];
+        if let Some((d, s)) = disp_valid {
+            let u = d[idx as usize];
+            ((p[0] + s * u[0]).max(0.0), p[2] + s * u[2])
+        } else {
+            (p[0].max(0.0), p[2])
+        }
+    };
+
+    // Select the +Y side faces of the thin 2D r-z slab using undeformed geometry.
+    let collect_side = |sign_y: f64| -> Vec<(u32, u32, u32, u32, u32, [f32; 3])> {
+        let mut tris = Vec::new();
+        for face in &mesh.boundary_faces {
+            let [ia, ib, ic] = face.tri;
+            let pa = mesh.node_vec(ia);
+            let pb = mesh.node_vec(ib);
+            let pc = mesh.node_vec(ic);
+            let cross = (pb - pa).cross(pc - pa);
+            let len = cross.length();
+            if len <= 1e-24 {
+                continue;
+            }
+            if (cross.y / len) * sign_y > 0.9 {
+                let (ra, za) = node_rz(ia);
+                let (rb, zb) = node_rz(ib);
+                let (rc, zc) = node_rz(ic);
+                let area2 = (rb - ra) * (zc - za) - (zb - za) * (rc - ra);
+                let (t0, t1, t2) = if area2 < 0.0 { (ia, ic, ib) } else { (ia, ib, ic) };
+                let color = features
+                    .get(face.domain as usize)
+                    .map(|f| f.color)
+                    .unwrap_or([0.55, 0.65, 0.78]);
+                tris.push((t0, t1, t2, face.domain, face.boundary_id, color));
+            }
+        }
+        tris
+    };
+
+    let mut sec_tris = collect_side(1.0);
+    if sec_tris.is_empty() {
+        sec_tris = collect_side(-1.0);
+    }
+    if sec_tris.is_empty() {
+        return (mesh.surface_tris(features, Some(scalars)), mesh.bbox);
+    }
+
+    // Collect directed edges of the 2D r-z cross-section to find exterior perimeter edges.
+    let mut directed_edges: HashSet<(u32, u32)> = HashSet::with_capacity(sec_tris.len() * 3);
+    for &(a, b, c, _, _, _) in &sec_tris {
+        directed_edges.insert((a, b));
+        directed_edges.insert((b, c));
+        directed_edges.insert((c, a));
+    }
+
+    let mut out = Vec::with_capacity(sec_tris.len() * 2 + segs * 64);
+    let mut bounds = Bounds::empty();
+    let mut extend_tri = |tri: SurfaceTri| {
+        for pt in &tri.p {
+            let v = DVec3::new(pt[0] as f64, pt[1] as f64, pt[2] as f64);
+            bounds.min = bounds.min.min(v);
+            bounds.max = bounds.max.max(v);
+        }
+        out.push(tri);
+    };
+
+    // 1. Cutaway cross-section caps at theta = 0 and theta = angle_rad (when < 360 deg).
+    if !closed_full {
+        let cos_e = angle_rad.cos();
+        let sin_e = angle_rad.sin();
+        let n_start = [0.0f32, -1.0, 0.0];
+        let n_end = [(-sin_e) as f32, cos_e as f32, 0.0];
+        for &(a, b, c, domain, boundary_id, color) in &sec_tris {
+            let (ra, za) = node_rz(a);
+            let (rb, zb) = node_rz(b);
+            let (rc, zc) = node_rz(c);
+            let sa = scalars[a as usize] as f32;
+            let sb = scalars[b as usize] as f32;
+            let sc = scalars[c as usize] as f32;
+
+            // Start cap (theta = 0, outward normal -Y)
+            extend_tri(SurfaceTri {
+                p: [
+                    [ra as f32, 0.0, za as f32],
+                    [rb as f32, 0.0, zb as f32],
+                    [rc as f32, 0.0, zc as f32],
+                ],
+                n: [n_start; 3],
+                boundary_id,
+                domain,
+                color,
+                scalar: [sa, sb, sc],
+            });
+            // End cap (theta = angle_rad, reversed winding -> outward normal (-sin, cos, 0))
+            extend_tri(SurfaceTri {
+                p: [
+                    [(ra * cos_e) as f32, (ra * sin_e) as f32, za as f32],
+                    [(rc * cos_e) as f32, (rc * sin_e) as f32, zc as f32],
+                    [(rb * cos_e) as f32, (rb * sin_e) as f32, zb as f32],
+                ],
+                n: [n_end; 3],
+                boundary_id,
+                domain,
+                color,
+                scalar: [sa, sc, sb],
+            });
+        }
+    }
+
+    // 2. Revolved outer perimeter surface.
+    for &(a, b, c, domain, boundary_id, color) in &sec_tris {
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if directed_edges.contains(&(v, u)) {
+                continue;
+            }
+            let (ru, zu) = node_rz(u);
+            let (rv, zv) = node_rz(v);
+            if ru <= 1e-12 && rv <= 1e-12 {
+                continue;
+            }
+            let dr = rv - ru;
+            let dz = zv - zu;
+            let elen = dr.hypot(dz);
+            if elen <= 1e-15 {
+                continue;
+            }
+            // CCW triangle has interior on the left of u->v, so outward 2D normal is (dz, -dr)/len.
+            let nr = dz / elen;
+            let nz = -dr / elen;
+            let su = scalars[u as usize] as f32;
+            let sv = scalars[v as usize] as f32;
+
+            for k in 0..segs {
+                let t0 = angle_rad * (k as f64) / (segs as f64);
+                let t1 = angle_rad * ((k + 1) as f64) / (segs as f64);
+                let (c0, s0) = (t0.cos(), t0.sin());
+                let (c1, s1) = (t1.cos(), t1.sin());
+
+                let pu0 = [(ru * c0) as f32, (ru * s0) as f32, zu as f32];
+                let pv0 = [(rv * c0) as f32, (rv * s0) as f32, zv as f32];
+                let pu1 = [(ru * c1) as f32, (ru * s1) as f32, zu as f32];
+                let pv1 = [(rv * c1) as f32, (rv * s1) as f32, zv as f32];
+
+                let n0 = [(nr * c0) as f32, (nr * s0) as f32, nz as f32];
+                let n1 = [(nr * c1) as f32, (nr * s1) as f32, nz as f32];
+
+                if rv > 1e-12 {
+                    extend_tri(SurfaceTri {
+                        p: [pu0, pv1, pv0],
+                        n: [n0, n1, n0],
+                        boundary_id,
+                        domain,
+                        color,
+                        scalar: [su, sv, sv],
+                    });
+                }
+                if ru > 1e-12 {
+                    extend_tri(SurfaceTri {
+                        p: [pu0, pu1, pv1],
+                        n: [n0, n1, n1],
+                        boundary_id,
+                        domain,
+                        color,
+                        scalar: [su, su, sv],
+                    });
+                }
+            }
+        }
+    }
+
+    if bounds.is_empty() {
+        bounds = mesh.bbox;
+    }
+    (out, bounds)
+}

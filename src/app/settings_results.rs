@@ -712,6 +712,55 @@ impl WorkbenchApp {
                         .changed();
                 });
             }
+            if self.project.physics.is_axisymmetric_active() {
+                ui.add_space(3.0);
+                vec_changed |= ui
+                    .checkbox(&mut self.project.results.axisym_revolve_3d, "2D 轴对称 3D 旋转视图 (Revolve 3D)")
+                    .changed();
+                if self.project.results.axisym_revolve_3d {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("旋转角度 (°)").size(11.5).color(pal.text_muted));
+                        if pill_button(
+                            ui,
+                            pal,
+                            "270° 剖切",
+                            (self.project.results.axisym_revolve_angle_deg - 270.0).abs() < 1.0,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.project.results.axisym_revolve_angle_deg = 270.0;
+                            vec_changed = true;
+                        }
+                        if pill_button(
+                            ui,
+                            pal,
+                            "360° 整周",
+                            (self.project.results.axisym_revolve_angle_deg - 360.0).abs() < 1.0,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.project.results.axisym_revolve_angle_deg = 360.0;
+                            vec_changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        vec_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut self.project.results.axisym_revolve_angle_deg, 15.0..=360.0)
+                                    .suffix("°"),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("周向分段").size(11.5).color(pal.text_muted));
+                        vec_changed |= ui
+                            .add(egui::Slider::new(&mut self.project.results.axisym_revolve_segments, 16..=96))
+                            .changed();
+                    });
+                }
+            }
             ui.add_space(3.0);
             vec_changed |= ui
                 .checkbox(&mut self.project.results.isosurface_enabled, "3D 等值面 (Isosurface)")

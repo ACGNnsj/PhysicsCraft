@@ -33,7 +33,8 @@ use crate::model::{
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
-    build_deformed_slice_tris, build_deformed_surface_tris, build_deformed_wire_segments, deformed_bbox, build_isosurface_tris,
+    build_axisymmetric_revolved_tris, build_deformed_slice_tris, build_deformed_surface_tris,
+    build_deformed_wire_segments, deformed_bbox, build_isosurface_tris,
     build_slice_tris, build_streamline_segments, build_vector_arrows, compute_auto_iso_levels,
     compute_cut_line, compute_plot_nodal_values, evaluate_plot_group, evaluate_probes,
     resolve_deform_scale, slice_plane_coord, CutLineResult, DatasetSource, DerivedSweepRow,
@@ -1584,6 +1585,25 @@ impl WorkbenchApp {
                     clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
                     if clip_active {
                         clip_plane = Some((results.clip_axis, results.clip_offset, active_bbox));
+                    }
+                } else if self.project.physics.is_axisymmetric_active() && results.axisym_revolve_3d {
+                    let disp_pair = if deform_active {
+                        disp_ref.map(|d| (d, eff_deform_scale))
+                    } else {
+                        None
+                    };
+                    let (rev_tris, rev_bbox) = build_axisymmetric_revolved_tris(
+                        mesh,
+                        features,
+                        &active_values,
+                        disp_pair,
+                        results.axisym_revolve_angle_deg,
+                        results.axisym_revolve_segments,
+                    );
+                    tris = rev_tris;
+                    clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
+                    if clip_active {
+                        clip_plane = Some((results.clip_axis, results.clip_offset, rev_bbox));
                     }
                 } else {
                     if deform_active {

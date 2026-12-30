@@ -766,3 +766,54 @@ fn exposed_triangle_axisymmetric_partial_contact_integrates_exact_radial_moments
     assert!((r_int - 13.0 / 8.0).abs() < 1e-10, "r_int={r_int}, exact={}", 13.0 / 8.0);
     assert!((mn - 1.0).abs() < 1e-10 && (mx - 2.0).abs() < 1e-10);
 }
+
+#[test]
+fn axisymmetric_revolved_3d_view_generates_cutaway_and_full_revolution_meshes() {
+    use crate::mesh::generate_mesh;
+    use crate::model::{GeometryFeature, GeometryKind, MeshPreset, PhysicsKind, Project, SolidFormulation};
+
+    // Annular cylinder cross-section: r in [0.02, 0.05], z in [0.0, 0.08], thin slab in Y.
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::HeatTransfer;
+    p.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry = vec![GeometryFeature {
+        name: "annulus".into(),
+        kind: GeometryKind::Box {
+            width: "0.03".into(),
+            depth: "0.005".into(),
+            height: "0.08".into(),
+        },
+        position: ["0.035".into(), "0".into(), "0.04".into()],
+        material: 0,
+    }];
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let feats = crate::geometry::resolve_features(&p, &params).unwrap();
+    // Linear radial temperature field T(r) = 300 + 1000 * r
+    let scalars: Vec<f64> = mesh.nodes.iter().map(|n| 300.0 + 1000.0 * n[0]).collect();
+
+    // 1. 270° cutaway revolution (includes 2 cross-section caps + revolved perimeter)
+    let (tris_270, bbox_270) = build_axisymmetric_revolved_tris(&mesh, &feats, &scalars, None, 270.0, 36);
+    assert!(!tris_270.is_empty());
+    assert!((bbox_270.max.x - 0.05).abs() < 1e-3, "max x={}", bbox_270.max.x);
+    assert!((bbox_270.min.x - (-0.05)).abs() < 1e-3, "min x={}", bbox_270.min.x);
+    assert!((bbox_270.max.y - 0.05).abs() < 1e-3, "max y={}", bbox_270.max.y);
+    assert!((bbox_270.min.y - (-0.05)).abs() < 1e-3, "min y={}", bbox_270.min.y);
+    assert!((bbox_270.min.z - 0.0).abs() < 1e-3);
+    assert!((bbox_270.max.z - 0.08).abs() < 1e-3);
+    // All scalars preserved in [320, 350]
+    assert!(tris_270.iter().all(|t| t.scalar.iter().all(|&s| (319.0..=351.0).contains(&s))));
+
+    // 2. 360° full revolution (no cutaway caps -> fewer triangles than 270° + caps when same segs,
+    //    specifically no triangles with normal [0, -1, 0] on y=0 interior cap)
+    let (tris_360, bbox_360) = build_axisymmetric_revolved_tris(&mesh, &feats, &scalars, None, 360.0, 36);
+    assert!(!tris_360.is_empty());
+    assert!((bbox_360.max.x - 0.05).abs() < 1e-3);
+    assert!(tris_360.len() < tris_270.len(), "360° omits the 2 cutaway caps");
+
+    // 3. Deformed radial expansion (+0.01 m radial shift) enlarges outer radius to 0.06 m
+    let disp = vec![[0.01, 0.0, 0.0]; mesh.nodes.len()];
+    let (_tris_def, bbox_def) = build_axisymmetric_revolved_tris(&mesh, &feats, &scalars, Some((&disp, 1.0)), 360.0, 36);
+    assert!((bbox_def.max.x - 0.06).abs() < 1e-3, "deformed outer radius expected 0.06, got {}", bbox_def.max.x);
+}

@@ -291,7 +291,7 @@ fn normal_to_bin(n: DVec3) -> usize {
 }
 
 /// Split a `"x,y"` coordinate pair at its single top-level comma, ignoring commas inside `(...)`.
-fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_top_level_comma(s: &str) -> Option<(&str, &str)> {
     let mut depth = 0i32;
     let mut split_idx = None;
     for (i, ch) in s.char_indices() {

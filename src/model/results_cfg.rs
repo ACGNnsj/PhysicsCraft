@@ -376,6 +376,14 @@ pub(super) fn default_streamline_steps() -> usize {
     120
 }
 
+pub(super) fn default_axisym_revolve_angle() -> f32 {
+    270.0
+}
+
+pub(super) fn default_axisym_revolve_segments() -> usize {
+    48
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ResultsConfig {
@@ -437,6 +445,15 @@ pub struct ResultsConfig {
     /// Maximum RK4 integration steps per direction.
     #[serde(default = "default_streamline_steps")]
     pub streamline_max_steps: usize,
+    /// Enable 3D revolved post-processing view for 2D Axisymmetric (r-z) results.
+    #[serde(default)]
+    pub axisym_revolve_3d: bool,
+    /// Revolution sweep angle in degrees (15..=360, default 270° cutaway).
+    #[serde(default = "default_axisym_revolve_angle")]
+    pub axisym_revolve_angle_deg: f32,
+    /// Circumferential segments for 2D Axisymmetric 3D revolution view (8..=128).
+    #[serde(default = "default_axisym_revolve_segments")]
+    pub axisym_revolve_segments: usize,
 }
 
 impl Default for ResultsConfig {
@@ -471,6 +488,9 @@ impl Default for ResultsConfig {
             streamline_enabled: false,
             streamline_count: default_streamline_count(),
             streamline_max_steps: default_streamline_steps(),
+            axisym_revolve_3d: false,
+            axisym_revolve_angle_deg: default_axisym_revolve_angle(),
+            axisym_revolve_segments: default_axisym_revolve_segments(),
         }
     }
 }
