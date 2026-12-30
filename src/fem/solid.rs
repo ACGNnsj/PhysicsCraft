@@ -476,7 +476,16 @@ pub(super) fn assemble_solid_bcs(
         let p0 = mesh.node_vec(face.tri[0]);
         let p1 = mesh.node_vec(face.tri[1]);
         let p2 = mesh.node_vec(face.tri[2]);
-        let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+        let cross = (p1 - p0).cross(p2 - p0);
+        let n_len = cross.length();
+        let area = 0.5 * n_len;
+        // In 2D axisymmetric (r-z) slabs, ±Y faces are virtual extrusion planes, not physical boundaries.
+        if project.physics.solid.formulation == SolidFormulation::Axisymmetric2D
+            && n_len > 1e-26
+            && (cross.y.abs() / n_len) > 0.5
+        {
+            continue;
+        }
         let fc = (p0 + p1 + p2) / 3.0;
 
         for bc in bcs {

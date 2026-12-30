@@ -1250,5 +1250,38 @@ mod tests {
         );
         assert!(eval_m[0].value.is_none());
         assert!(eval_m[0].message.as_deref().unwrap_or("").contains("拉伸区间不一致"));
+
+        // 5. Virtual ±Y structural load/constraint (boundary 3) must be ignored in Axisymmetric2D
+        let mut p_s_clean = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.03",
+            "0.004",
+            "0.04",
+            ["0.035", "0.002", "0.02"],
+            vec![
+                SolidBc {
+                    id: 1, boundary: 5, kind: SolidBcKind::PrescribedDisplacement,
+                    values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None,
+                },
+                SolidBc {
+                    id: 2, boundary: 1, kind: SolidBcKind::BoundaryLoad,
+                    values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None,
+                },
+            ],
+        );
+        let params_s = p_s_clean.param_map();
+        let feats_s = resolve_features(&p_s_clean, &params_s).unwrap();
+        let mesh_s = std::sync::Arc::new(generate_mesh(&p_s_clean, &params_s).unwrap());
+        let (fs_clean, ss_clean, _) = solve_case(&p_s_clean, &params_s, &mesh_s, &feats_s, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(ss_clean.converged);
+
+        p_s_clean.physics.solid.boundaries.push(SolidBc {
+            id: 3, boundary: 3, kind: SolidBcKind::BoundaryLoad,
+            values: ["5.0e8".into(), "0".into(), "5.0e8".into()], mask: [true, false, true], selection: None,
+        });
+        let (fs_y, ss_y, _) = solve_case(&p_s_clean, &params_s, &mesh_s, &feats_s, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(ss_y.converged);
+        let max_u_diff = fs_clean.values.iter().zip(&fs_y.values).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+        assert!(max_u_diff < 1e-12, "Virtual ±Y structural load leaked into Axisymmetric2D solve: max_u_diff={max_u_diff}");
     }
 }
