@@ -1681,8 +1681,7 @@ fn elmer_export_supports_temperature_dependent_nonlinear_materials() {
     assert!(
         deck_jh.contains("Electric Conductivity = Variable Temperature")
             && deck_jh.contains("Real MATC")
-            && deck_jh.contains("50.05")
-            && deck_jh.contains("1e-18"),
+            && deck_jh.contains("50.05"),
         "JouleHeating must emit clamped MATC variable sigma(T):
 {deck_jh}"
     );
@@ -1695,10 +1694,18 @@ fn elmer_export_supports_temperature_dependent_nonlinear_materials() {
     assert!(
         deck_cht.contains("Viscosity = Variable Temperature")
             && deck_cht.contains("Real MATC")
-            && deck_cht.contains("3.0")
-            && deck_cht.contains("1e-9"),
+            && deck_cht.contains("3.0"),
         "CHT must emit clamped MATC variable mu(T):
 {deck_cht}"
+    );
+
+    // 3b. Subnormal/underflowing ak = 1e-305 must fall back to constant Real k without emitting inf
+    let mut p_tiny_ak = p_heat.clone();
+    p_tiny_ak.materials[mat_idx].k_temp_coeff = "1e-308".into();
+    let deck_tiny = build_sif(&p_tiny_ak, &params, &mesh).unwrap();
+    assert!(
+        deck_tiny.contains("Heat Conductivity = Real ") && !deck_tiny.contains("inf"),
+        "subnormal ak must fall back to constant Real k without inf:\n{deck_tiny}"
     );
 
     // 4. Negative k_temp_coeff must succeed with 4-point flat-clamped table

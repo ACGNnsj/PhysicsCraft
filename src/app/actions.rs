@@ -1215,6 +1215,16 @@ pub(crate) fn split_geometry_feature(
     ny: usize,
     nz: usize,
 ) -> Result<Vec<GeometryFeature>, String> {
+    if nx == 0 || ny == 0 || nz == 0 {
+        return Err("分割: 各方向分段数必须 >= 1。".to_owned());
+    }
+    let total = nx
+        .checked_mul(ny)
+        .and_then(|p| p.checked_mul(nz))
+        .ok_or_else(|| "分割: 分段总数溢出，请控制在 27 个子块以内。".to_owned())?;
+    if total > 27 {
+        return Err(format!("分割: 子块总数 ({total}) 超过上限 27。"));
+    }
     let name = base.name.as_str();
     let pos = &base.position;
     let mat = base.material;
