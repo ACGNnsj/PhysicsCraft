@@ -5,15 +5,19 @@
 //! fraction constraint `∑ ρ_e V_e / ∑ V_e <= V_f`, using a mesh-independent
 //! cone sensitivity filter and Optimality Criteria (OC) updates.
 
+use super::solid_2d::{
+    apply_2d_out_of_plane_constraints, axisymmetric_b_matrix, tet_axisymmetric_ke_and_loads,
+};
 use super::{
-    assemble_solid_bcs, eval_solid_body_loads, eval_spatial, eval_tet_elasticity,
-    parse_solid_materials, tet_b_matrix, tet_shape_grads, CaseSolution,
-    ConvergencePoint, Csr, FieldResult, SolveStats, CANCELLED_MSG,
+    assemble_solid_bcs, eval_solid_body_loads, eval_spatial, eval_tet_elasticity_with_formulation,
+    parse_solid_materials, tet_b_matrix, tet_shape_grads,
+    validate_solid_rigid_body_constraints_for_formulation, CaseSolution, ConvergencePoint, Csr,
+    FieldResult, SolveStats, CANCELLED_MSG,
 };
 use crate::expr;
 use crate::geometry::ResolvedFeature;
 use crate::mesh::MeshData;
-use crate::model::{PhysicsKind, Project};
+use crate::model::{PhysicsKind, Project, SolidFormulation};
 use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -126,9 +130,7 @@ pub fn solve_topology_optimization(
     if project.physics.kind != PhysicsKind::SolidMechanics {
         return Err("拓扑优化目前仅支持「固体力学」物理场".to_owned());
     }
-    if project.physics.solid.formulation.is_2d() {
-        return Err("拓扑优化目前仅支持 3D 实体模式，请将力学假定切换为「3D 实体」".to_owned());
-    }
+    let formulation = project.physics.solid.formulation;
     if super::p2::uses_p2(project) {
         return Err("拓扑优化目前仅支持一阶 P1 四面体网格（请将单元阶次切换为「一阶 P1」）".to_owned());
     }
@@ -182,58 +184,92 @@ pub fn solve_topology_optimization(
         };
         let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
         let dom = mesh.tet_domain[ti] as usize;
-        let (e_val, d_el) = eval_tet_elasticity(mesh, features, &mat_exprs, params, ti, centroid)?;
+        let (e_val, d_el) = eval_tet_elasticity_with_formulation(
+            formulation, mesh, features, &mat_exprs, params, ti, centroid,
+        )?;
         if dom < dom_e.len() {
             dom_e[dom] = e_val;
         }
-        if let Some(load_exprs) = dom_loads.get(dom) {
+        let body_load = if let Some(load_exprs) = dom_loads.get(dom) {
             let fx = eval_spatial(&load_exprs[0], params, centroid)
                 .map_err(|e| format!("域 #{} 体积力 X 分量求值失败: {e}", dom + 1))?;
             let fy = eval_spatial(&load_exprs[1], params, centroid)
                 .map_err(|e| format!("域 #{} 体积力 Y 分量求值失败: {e}", dom + 1))?;
             let fz = eval_spatial(&load_exprs[2], params, centroid)
                 .map_err(|e| format!("域 #{} 体积力 Z 分量求值失败: {e}", dom + 1))?;
-            let w = vol * 0.25;
-            for &ni in &tet {
-                let base = 3 * ni as usize;
-                f_total[base] += fx * w;
-                f_total[base + 1] += fy * w;
-                f_total[base + 2] += fz * w;
-            }
-        }
+            [fx, fy, fz]
+        } else {
+            [0.0; 3]
+        };
 
-        let b = tet_b_matrix(&grads);
-        // ke0 = V * B^T D B (full-density element stiffness)
-        let mut db = [[0.0f64; 12]; 6];
-        for i in 0..6 {
-            for j in 0..12 {
-                let mut acc = 0.0;
-                for k in 0..6 {
-                    acc += d_el[i][k] * b[k][j];
+        let (ke0, b, elem_vol) = if formulation == SolidFormulation::Axisymmetric2D {
+            let (ke_axi, fe_axi) =
+                tet_axisymmetric_ke_and_loads(pts, &grads, &d_el, vol, body_load, 0.0)?;
+            for a in 0..4 {
+                let base = 3 * tet[a] as usize;
+                f_total[base] += fe_axi[3 * a];
+                f_total[base + 1] += fe_axi[3 * a + 1];
+                f_total[base + 2] += fe_axi[3 * a + 2];
+            }
+            let r_c = centroid.x.max(1e-12);
+            let b_axi = axisymmetric_b_matrix(&grads, &[0.25; 4], r_c);
+            (ke_axi, b_axi, std::f64::consts::TAU * r_c * vol)
+        } else {
+            if body_load != [0.0; 3] {
+                let w = vol * 0.25;
+                for &ni in &tet {
+                    let base = 3 * ni as usize;
+                    f_total[base] += body_load[0] * w;
+                    f_total[base + 1] += body_load[1] * w;
+                    f_total[base + 2] += body_load[2] * w;
                 }
-                db[i][j] = acc;
+            }
+            let b = tet_b_matrix(&grads);
+            // ke0 = V * B^T D B (full-density element stiffness)
+            let mut db = [[0.0f64; 12]; 6];
+            for i in 0..6 {
+                for j in 0..12 {
+                    let mut acc = 0.0;
+                    for k in 0..6 {
+                        acc += d_el[i][k] * b[k][j];
+                    }
+                    db[i][j] = acc;
+                }
+            }
+            let mut ke0 = [[0.0f64; 12]; 12];
+            for i in 0..12 {
+                for j in i..12 {
+                    let mut acc = 0.0;
+                    for k in 0..6 {
+                        acc += b[k][i] * db[k][j];
+                    }
+                    let val = vol * acc;
+                    ke0[i][j] = val;
+                    ke0[j][i] = val;
+                }
+            }
+            (ke0, b, vol)
+        };
+        // Estimate average in-plane edge length and project centroid onto the physical plane for 2D filtering.
+        let proj = |p: DVec3| match formulation {
+            SolidFormulation::Full3D => p,
+            SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain => DVec3::new(p.x, p.y, 0.0),
+            SolidFormulation::Axisymmetric2D => DVec3::new(p.x, 0.0, p.z),
+        };
+        let p0_f = proj(pts[0]);
+        for &pk in &pts[1..] {
+            let raw_len = (pk - pts[0]).length();
+            let len = (proj(pk) - p0_f).length();
+            if raw_len > 0.0 && len > 1e-6 * raw_len {
+                edge_sum += len;
+                edge_cnt += 1;
             }
         }
-        let mut ke0 = [[0.0f64; 12]; 12];
-        for i in 0..12 {
-            for j in i..12 {
-                let mut acc = 0.0;
-                for k in 0..6 {
-                    acc += b[k][i] * db[k][j];
-                }
-                let val = vol * acc;
-                ke0[i][j] = val;
-                ke0[j][i] = val;
-            }
-        }
-        // Estimate average edge length for automatic filter radius.
-        edge_sum += (pts[1] - pts[0]).length() + (pts[2] - pts[0]).length() + (pts[3] - pts[0]).length();
-        edge_cnt += 3;
-        total_vol += vol;
+        total_vol += elem_vol;
         tets_data.push(TetData {
             tet,
-            vol,
-            centroid,
+            vol: elem_vol,
+            centroid: proj(centroid),
             ke0,
             b,
             d_el,
@@ -244,7 +280,7 @@ pub fn solve_topology_optimization(
         return Err("有效四面体单元数为 0，无法执行拓扑优化".to_owned());
     }
 
-    let avg_edge = (edge_sum / edge_cnt.max(1) as f64).max(1e-6);
+    let avg_edge = (edge_sum / edge_cnt.max(1) as f64).max(1e-12);
     let r_min = if project.study.topo_filter_radius.trim().is_empty() {
         1.8 * avg_edge
     } else {
@@ -286,23 +322,37 @@ pub fn solve_topology_optimization(
     let active_pairs = project.active_identity_pairs(&mesh.identity_pairs);
     if !active_pairs.is_empty() {
         let explicit_bcs = super::collect_explicit_bc_boundaries(project, PhysicsKind::SolidMechanics);
-        super::assemble_identity_pairs(
+        super::assemble_identity_pairs_with_measure(
             mesh,
             &active_pairs,
             &explicit_bcs,
             &dom_e,
             3,
             false,
+            formulation == SolidFormulation::Axisymmetric2D,
             params,
             &mut bc_triplets,
             &mut coupled_edges,
         )?;
     }
-    super::validate_solid_rigid_body_constraints(mesh, &coupled_edges, &is_dirichlet, &oblique_rollers)?;
+    apply_2d_out_of_plane_constraints(
+        formulation,
+        mesh,
+        &mut bc_triplets,
+        &mut is_dirichlet,
+        &mut dir_value,
+    )?;
+    validate_solid_rigid_body_constraints_for_formulation(
+        formulation,
+        mesh,
+        &coupled_edges,
+        &is_dirichlet,
+        &oblique_rollers,
+    )?;
 
     // Precompute spatial hash for O(N_tet) cone sensitivity filter neighbors.
     // Subtract a local origin and use i64 checked keys so far-from-origin models never overflow.
-    let cell_size = r_min.max(1e-6);
+    let cell_size = r_min;
     let origin = tets_data[0].centroid;
     let quantize = |p: DVec3| -> (i64, i64, i64) {
         let rel = p - origin;
@@ -534,6 +584,18 @@ pub fn solve_topology_optimization(
                 acc += td.d_el[i][j] * eps[j];
             }
             sig[i] = scale * acc;
+        }
+        match formulation {
+            SolidFormulation::PlaneStress => {
+                sig[2] = 0.0;
+                sig[4] = 0.0;
+                sig[5] = 0.0;
+            }
+            SolidFormulation::Axisymmetric2D => {
+                sig[3] = 0.0;
+                sig[4] = 0.0;
+            }
+            SolidFormulation::Full3D | SolidFormulation::PlaneStrain => {}
         }
         let sxx = sig[0];
         let syy = sig[1];

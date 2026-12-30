@@ -1325,12 +1325,27 @@ pub(super) fn assemble_solid_mass_triplets(
     if rho_exprs.is_empty() {
         return Err("至少需要定义一个材料以求解特征频率".to_owned());
     }
-    let mut triplets = Vec::with_capacity(mesh.tets.len() * 48);
+    let formulation = project.physics.solid.formulation;
+    let dof = 3 * mesh.nodes.len();
+    let mut triplets = Vec::with_capacity(mesh.tets.len() * 48 + dof);
+    for d in 0..dof {
+        triplets.push((d as u32, d as u32, 0.0));
+    }
     for (ti, &tet) in mesh.tets.iter().enumerate() {
         let p0 = mesh.node_vec(tet[0]);
         let p1 = mesh.node_vec(tet[1]);
         let p2 = mesh.node_vec(tet[2]);
         let p3 = mesh.node_vec(tet[3]);
+        if formulation == SolidFormulation::Axisymmetric2D {
+            for pt in [p0, p1, p2, p3] {
+                if pt.x < -1e-7 {
+                    return Err(format!(
+                        "2D 轴对称网格节点径向坐标 r = X 必须 >= 0（检测到 X = {:.4e} m）",
+                        pt.x
+                    ));
+                }
+            }
+        }
         let vol = glam::DMat3::from_cols(p1 - p0, p2 - p0, p3 - p0).determinant().abs() / 6.0;
         if vol < 1e-24 || !vol.is_finite() {
             continue;
@@ -1347,12 +1362,33 @@ pub(super) fn assemble_solid_mass_triplets(
         if !(rho > 0.0 && rho.is_finite()) {
             return Err(format!("特征频率分析要求密度 ρ > 0（当前 {rho}）"));
         }
-        let factor = rho * vol / 20.0;
-        for a in 0..4 {
-            for b in 0..4 {
-                let m_ab = if a == b { 2.0 * factor } else { factor };
-                for c in 0..3u32 {
-                    triplets.push((tet[a] * 3 + c, tet[b] * 3 + c, m_ab));
+        if formulation == SolidFormulation::Axisymmetric2D {
+            let r = [p0.x.max(0.0), p1.x.max(0.0), p2.x.max(0.0), p3.x.max(0.0)];
+            let r_sum = r[0] + r[1] + r[2] + r[3];
+            let base = rho * std::f64::consts::TAU * vol;
+            for a in 0..4 {
+                for b in 0..4 {
+                    let m_ab = if a == b {
+                        base / 60.0 * (2.0 * r[a] + r_sum)
+                    } else {
+                        base / 120.0 * (r[a] + r[b] + r_sum)
+                    };
+                    triplets.push((tet[a] * 3, tet[b] * 3, m_ab));
+                    triplets.push((tet[a] * 3 + 2, tet[b] * 3 + 2, m_ab));
+                }
+            }
+        } else {
+            let factor = rho * vol / 20.0;
+            let comps: &[u32] = match formulation {
+                SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain => &[0, 1],
+                SolidFormulation::Full3D | SolidFormulation::Axisymmetric2D => &[0, 1, 2],
+            };
+            for a in 0..4 {
+                for b in 0..4 {
+                    let m_ab = if a == b { 2.0 * factor } else { factor };
+                    for &c in comps {
+                        triplets.push((tet[a] * 3 + c, tet[b] * 3 + c, m_ab));
+                    }
                 }
             }
         }
@@ -1576,11 +1612,12 @@ pub fn solve_eigenfrequency_cases(
     cancel: &AtomicBool,
     mut on_mode: impl FnMut(usize, usize, Arc<CaseSolution>),
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
-    if project.physics.solid.formulation.is_2d() {
-        return Err("2D 平面应力/平面应变/轴对称模式当前支持稳态、热应力与参数扫描求解；特征频率分析请使用 3D 实体模式".to_owned());
-    }
+    let formulation = project.physics.solid.formulation;
     if !project.physics.kind.is_structural() {
         return Err("特征频率分析仅支持结构力学类物理场（固体力学、热应力、焦耳热应力）。".to_owned());
+    }
+    if super::plasticity::has_plasticity(project, features, params)? {
+        return Err("特征频率分析当前仅支持线弹性材料，请先关闭弹塑性本构".to_owned());
     }
     let start = Instant::now();
     let n = mesh.nodes.len();
@@ -1602,6 +1639,9 @@ pub fn solve_eigenfrequency_cases(
     let mat_exprs = parse_solid_materials(project)?;
 
     let use_p2 = p2::uses_p2(project);
+    if use_p2 && formulation.is_2d() {
+        return Err("2D 平面应力/平面应变/轴对称特征频率分析当前支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
+    }
     let (p2_mesh_opt, sys, mass_triplets) = if use_p2 {
         let (p2_mesh, p2_sys) = p2::assemble_solid_p2_system(
             project, params, mesh, features, &mat_exprs, None, None, cancel,
@@ -1615,7 +1655,8 @@ pub fn solve_eigenfrequency_cases(
     } else {
         let p1_sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, None, cancel)?;
         if sigma == 0.0 {
-            validate_solid_rigid_body_constraints(
+            validate_solid_rigid_body_constraints_for_formulation(
+                formulation,
                 mesh,
                 &p1_sys.coupled_edges,
                 &p1_sys.is_dirichlet,
@@ -1627,9 +1668,28 @@ pub fn solve_eigenfrequency_cases(
         (None, p1_sys, p1_mass)
     };
 
-    let n_total_nodes = p2_mesh_opt.as_ref().map(|m| m.nodes.len()).unwrap_or(n);
+    let red_2d = if !use_p2 {
+        solid_2d::ExtrusionReduction::build(formulation, mesh)?
+    } else {
+        None
+    };
+    let (n_total_nodes, k_triplets, m_triplets, is_dirichlet) = if let Some(ref red) = red_2d {
+        (
+            red.n_cols,
+            red.remap_triplets(&sys.triplets),
+            red.remap_triplets(&mass_triplets),
+            red.remap_dirichlet(&sys.is_dirichlet),
+        )
+    } else {
+        (
+            p2_mesh_opt.as_ref().map(|m| m.nodes.len()).unwrap_or(n),
+            sys.triplets,
+            mass_triplets,
+            sys.is_dirichlet,
+        )
+    };
     let dof = 3 * n_total_nodes;
-    let free_dofs = sys.is_dirichlet.iter().filter(|&&d| !d).count();
+    let free_dofs = is_dirichlet.iter().filter(|&&d| !d).count();
     if free_dofs == 0 {
         return Err("所有位移自由度均已被约束，无法求解特征频率".to_owned());
     }
@@ -1641,12 +1701,12 @@ pub fn solve_eigenfrequency_cases(
     };
     let dir_zero = vec![0.0f64; dof];
 
-    let m_mat = Csr::from_triplets(dof, mass_triplets.clone())?;
+    let m_mat = Csr::from_triplets(dof, m_triplets.clone())?;
 
-    let mut k_mat = Csr::from_triplets(dof, sys.triplets.clone())?;
+    let mut k_mat = Csr::from_triplets(dof, k_triplets.clone())?;
     let nnz = k_mat.values.len();
     let mut dummy_rhs = vec![0.0f64; dof];
-    k_mat.apply_dirichlet(&sys.is_dirichlet, &dir_zero, &mut dummy_rhs);
+    k_mat.apply_dirichlet(&is_dirichlet, &dir_zero, &mut dummy_rhs);
 
     let inv_blocks = if sigma == 0.0 {
         Some(extract_block3_inv(&k_mat, n_total_nodes))
@@ -1654,13 +1714,13 @@ pub fn solve_eigenfrequency_cases(
         None
     };
     let a_shifted = if sigma > 0.0 {
-        let mut sh_triplets = sys.triplets;
-        sh_triplets.reserve(mass_triplets.len());
-        for (r, c, v) in mass_triplets {
+        let mut sh_triplets = k_triplets;
+        sh_triplets.reserve(m_triplets.len());
+        for (r, c, v) in m_triplets {
             sh_triplets.push((r, c, -sigma * v));
         }
         let mut sh = Csr::from_triplets(dof, sh_triplets)?;
-        sh.apply_dirichlet(&sys.is_dirichlet, &dir_zero, &mut dummy_rhs);
+        sh.apply_dirichlet(&is_dirichlet, &dir_zero, &mut dummy_rhs);
         Some(sh)
     } else {
         None
@@ -1671,7 +1731,7 @@ pub fn solve_eigenfrequency_cases(
         .map(|_| {
             (0..dof)
                 .map(|i| {
-                    if sys.is_dirichlet[i] {
+                    if is_dirichlet[i] {
                         0.0
                     } else {
                         seed ^= seed << 13;
@@ -1683,7 +1743,7 @@ pub fn solve_eigenfrequency_cases(
                 .collect()
         })
         .collect();
-    m_orthonormalize(&mut basis, &m_mat, &sys.is_dirichlet)?;
+    m_orthonormalize(&mut basis, &m_mat, &is_dirichlet)?;
 
     let inner_tol = (tol * 0.1).clamp(1e-11, 1e-7);
     let eig_tol = tol.clamp(1e-6, 1e-3);
@@ -1702,7 +1762,7 @@ pub fn solve_eigenfrequency_cases(
         for v in &basis {
             m_mat.matvec(v, &mut mv);
             for i in 0..dof {
-                if sys.is_dirichlet[i] {
+                if is_dirichlet[i] {
                     mv[i] = 0.0;
                 }
             }
@@ -1710,7 +1770,7 @@ pub fn solve_eigenfrequency_cases(
                 let (sol, _, _) = solve_cg_with_precond(
                     &k_mat,
                     &mv,
-                    &sys.is_dirichlet,
+                    &is_dirichlet,
                     &dir_zero,
                     inner_tol,
                     max_iter,
@@ -1724,26 +1784,26 @@ pub fn solve_eigenfrequency_cases(
                 solve_minres_free(
                     a_shifted.as_ref().unwrap(),
                     &mv,
-                    &sys.is_dirichlet,
+                    &is_dirichlet,
                     inner_tol,
                     max_iter,
                     cancel,
                 )?
             };
             for i in 0..dof {
-                if sys.is_dirichlet[i] {
+                if is_dirichlet[i] {
                     y[i] = 0.0;
                 }
             }
             y_basis.push(y);
         }
-        m_orthonormalize(&mut y_basis, &m_mat, &sys.is_dirichlet)?;
+        m_orthonormalize(&mut y_basis, &m_mat, &is_dirichlet)?;
 
         let mut h_mat = vec![vec![0.0f64; sub_dim]; sub_dim];
         for j in 0..sub_dim {
             k_mat.matvec(&y_basis[j], &mut kv);
             for i in 0..=j {
-                let val = dot_free(&y_basis[i], &kv, &sys.is_dirichlet);
+                let val = dot_free(&y_basis[i], &kv, &is_dirichlet);
                 h_mat[i][j] = val;
                 h_mat[j][i] = val;
             }
@@ -1784,7 +1844,7 @@ pub fn solve_eigenfrequency_cases(
             let mut kv2 = 0.0;
             let mut mv2 = 0.0;
             for i in 0..dof {
-                if !sys.is_dirichlet[i] {
+                if !is_dirichlet[i] {
                     let r = kv[i] - lam * mv[i];
                     res2 += r * r;
                     kv2 += kv[i] * kv[i];
@@ -1810,7 +1870,13 @@ pub fn solve_eigenfrequency_cases(
     for m_idx in 0..n_modes {
         let lam = lambdas[m_idx].max(0.0);
         let freq_hz = lam.sqrt() / (2.0 * std::f64::consts::PI);
-        let vec_m = &basis[m_idx];
+        let full_vec;
+        let vec_m: &[f64] = if let Some(ref red) = red_2d {
+            full_vec = red.prolong(&basis[m_idx]);
+            &full_vec
+        } else {
+            &basis[m_idx]
+        };
         let mut max_disp = 0.0f64;
         for i in 0..n {
             let u = [vec_m[3 * i], vec_m[3 * i + 1], vec_m[3 * i + 2]];

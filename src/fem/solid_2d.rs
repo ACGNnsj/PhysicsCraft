@@ -163,7 +163,7 @@ pub(crate) fn tet_axisymmetric_ke_and_loads(
     Ok((ke, fe))
 }
 
-fn axisymmetric_b_matrix(grads: &[DVec3; 4], n_vals: &[f64; 4], r_q: f64) -> [[f64; 12]; 6] {
+pub(crate) fn axisymmetric_b_matrix(grads: &[DVec3; 4], n_vals: &[f64; 4], r_q: f64) -> [[f64; 12]; 6] {
     let mut b = [[0.0f64; 12]; 6];
     for a in 0..4 {
         let g = grads[a];
@@ -207,6 +207,219 @@ fn accumulate_bt_d_b(
                 ke[j][i] += val;
             }
         }
+    }
+}
+
+/// Assemble 2D axisymmetric geometric (initial stress) stiffness contributions for a single P1 tet.
+/// Stress `s` uses axisymmetric Voigt order `[σ_rr, σ_θθ, σ_zz, 0, 0, τ_rz]`.
+pub(crate) fn append_axisymmetric_geometric_stiffness(
+    pts: [DVec3; 4],
+    grads: &[DVec3; 4],
+    vol: f64,
+    tet: [u32; 4],
+    s: [f64; 6],
+    triplets: &mut Vec<(u32, u32, f64)>,
+    max_abs: &mut f64,
+) {
+    let r_c = ((pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25).max(1e-12);
+    let axi_vol = TAU * r_c * vol;
+    let (srr, stt, szz, srz) = (s[0], s[1], s[2], s[5]);
+    let w_tet = vol * 0.25;
+
+    for a in 0..4 {
+        let ga = grads[a];
+        let sr = srr * ga.x + srz * ga.z;
+        let sz = srz * ga.x + szz * ga.z;
+        for b in 0..4 {
+            let gb = grads[b];
+            let g_rz = axi_vol * (gb.x * sr + gb.z * sz);
+            let mut g_hoop = 0.0;
+            if stt != 0.0 {
+                for n_vals in &TET_GAUSS4_N {
+                    let r_q = (n_vals[0] * pts[0].x
+                        + n_vals[1] * pts[1].x
+                        + n_vals[2] * pts[2].x
+                        + n_vals[3] * pts[3].x)
+                        .max(1e-12);
+                    g_hoop += (TAU * w_tet / r_q) * stt * n_vals[a] * n_vals[b];
+                }
+            }
+            let ra = 3 * tet[a];
+            let cb = 3 * tet[b];
+            let g_r = g_rz + g_hoop;
+            if g_r.abs() > 1e-30 {
+                *max_abs = (*max_abs).max(g_r.abs());
+                triplets.push((ra, cb, g_r));
+            }
+            if g_rz.abs() > 1e-30 {
+                *max_abs = (*max_abs).max(g_rz.abs());
+                triplets.push((ra + 2, cb + 2, g_rz));
+            }
+        }
+    }
+}
+
+/// Mapping from 3D mesh nodes to 2D extrusion-invariant column nodes (`col_of_node[i]`).
+/// Ties nodes sharing the same in-plane coordinates (and domain membership) across virtual
+/// extrusion layers so 2D eigenproblems contain strictly 2D (thickness-invariant) modes.
+#[derive(Debug)]
+pub(crate) struct ExtrusionReduction {
+    pub col_of_node: Vec<usize>,
+    pub n_cols: usize,
+}
+
+impl ExtrusionReduction {
+    pub(crate) fn build(formulation: SolidFormulation, mesh: &MeshData) -> Result<Option<Self>, String> {
+        if !formulation.is_2d() || mesh.nodes.is_empty() {
+            return Ok(None);
+        }
+        let mut min_p = [f64::INFINITY; 3];
+        let mut max_p = [f64::NEG_INFINITY; 3];
+        for p in &mesh.nodes {
+            for k in 0..3 {
+                let v = p[k] as f64;
+                min_p[k] = min_p[k].min(v);
+                max_p[k] = max_p[k].max(v);
+            }
+        }
+        let diag = ((max_p[0] - min_p[0]).powi(2)
+            + (max_p[1] - min_p[1]).powi(2)
+            + (max_p[2] - min_p[2]).powi(2))
+        .sqrt();
+        let eps = (diag * 1e-6).max(1e-11);
+
+        let n = mesh.nodes.len();
+        let mut node_doms: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for (ti, &tet) in mesh.tets.iter().enumerate() {
+            let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0);
+            for &ni in &tet {
+                let list = &mut node_doms[ni as usize];
+                if !list.contains(&dom) {
+                    list.push(dom);
+                }
+            }
+        }
+        for list in &mut node_doms {
+            list.sort_unstable();
+        }
+
+        let mut cols: Vec<(f64, f64, Vec<u32>)> = Vec::with_capacity(n / 2 + 1);
+        let mut col_counts: Vec<usize> = Vec::with_capacity(n / 2 + 1);
+        let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut col_of_node = vec![0usize; n];
+
+        for (i, pos) in mesh.nodes.iter().enumerate() {
+            let (u, v) = match formulation {
+                SolidFormulation::Axisymmetric2D => (pos[0] as f64, pos[2] as f64),
+                SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain => {
+                    (pos[0] as f64, pos[1] as f64)
+                }
+                SolidFormulation::Full3D => unreachable!(),
+            };
+            let qu = (u / eps).floor() as i64;
+            let qv = (v / eps).floor() as i64;
+            let mut found = None;
+            'search: for du in -1i64..=1 {
+                for dv in -1i64..=1 {
+                    if let Some(bucket) = grid.get(&(qu + du, qv + dv)) {
+                        for &ci in bucket {
+                            if cols[ci].2 == node_doms[i]
+                                && (u - cols[ci].0).hypot(v - cols[ci].1) <= eps
+                            {
+                                found = Some(ci);
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+            let ci = if let Some(ci) = found {
+                col_counts[ci] += 1;
+                ci
+            } else {
+                let ci = cols.len();
+                cols.push((u, v, std::mem::take(&mut node_doms[i])));
+                col_counts.push(1);
+                grid.entry((qu, qv)).or_default().push(ci);
+                ci
+            };
+            col_of_node[i] = ci;
+        }
+
+        let unmatched = col_counts.iter().filter(|&&c| c < 2).count();
+        if cols.len() >= n || unmatched > 0 {
+            return Err(format!(
+                "2D 模态/频域/屈曲求解要求网格沿虚拟拉伸方向逐层节点成对对齐（检测到 {unmatched} 个未配对节点，请使用结构化拉伸 2D 网格或切换为 3D 实体模式）"
+            ));
+        }
+        Ok(Some(Self {
+            col_of_node,
+            n_cols: cols.len(),
+        }))
+    }
+
+    pub(crate) fn remap_triplets(&self, triplets: &[(u32, u32, f64)]) -> Vec<(u32, u32, f64)> {
+        triplets
+            .iter()
+            .map(|&(r, c, v)| {
+                let rr = 3 * self.col_of_node[r as usize / 3] + (r as usize % 3);
+                let cc = 3 * self.col_of_node[c as usize / 3] + (c as usize % 3);
+                (rr as u32, cc as u32, v)
+            })
+            .collect()
+    }
+
+    pub(crate) fn remap_rhs(&self, rhs: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0f64; 3 * self.n_cols];
+        for (d, &val) in rhs.iter().enumerate() {
+            out[3 * self.col_of_node[d / 3] + (d % 3)] += val;
+        }
+        out
+    }
+
+    pub(crate) fn remap_dirichlet(&self, is_dirichlet: &[bool]) -> Vec<bool> {
+        let mut out = vec![false; 3 * self.n_cols];
+        for (d, &is_d) in is_dirichlet.iter().enumerate() {
+            if is_d {
+                out[3 * self.col_of_node[d / 3] + (d % 3)] = true;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn remap_dirichlet_values(
+        &self,
+        is_dirichlet: &[bool],
+        dir_value: &[f64],
+    ) -> Result<(Vec<bool>, Vec<f64>), String> {
+        let mut out_d = vec![false; 3 * self.n_cols];
+        let mut out_v = vec![0.0f64; 3 * self.n_cols];
+        for (d, &is_d) in is_dirichlet.iter().enumerate() {
+            if !is_d {
+                continue;
+            }
+            let rd = 3 * self.col_of_node[d / 3] + (d % 3);
+            let v = dir_value[d];
+            if out_d[rd] && (out_v[rd] - v).abs() > 1e-12 * (1.0 + v.abs().max(out_v[rd].abs())) {
+                return Err(
+                    "2D 模式下沿虚拟拉伸厚度方向存在不一致的指定位移约束，请确保面内边界位移沿厚度均匀".to_owned(),
+                );
+            }
+            out_d[rd] = true;
+            out_v[rd] = v;
+        }
+        Ok((out_d, out_v))
+    }
+
+    pub(crate) fn prolong(&self, red: &[f64]) -> Vec<f64> {
+        let mut out = vec![0.0f64; 3 * self.col_of_node.len()];
+        for (i, &ci) in self.col_of_node.iter().enumerate() {
+            out[3 * i] = red[3 * ci];
+            out[3 * i + 1] = red[3 * ci + 1];
+            out[3 * i + 2] = red[3 * ci + 2];
+        }
+        out
     }
 }
 
@@ -624,10 +837,37 @@ mod tests {
         let mesh = std::sync::Arc::new(generate_mesh(&p, &params).unwrap());
         let cancel = AtomicBool::new(false);
 
-        // Linear buckling, frequency domain, and topology optimization must reject 2D formulations
-        assert!(crate::fem::buckling::solve_linear_buckling_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).is_err());
-        assert!(crate::fem::freq::solve_frequency_domain_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).is_err());
-        assert!(crate::fem::topology::solve_topology_optimization(&p, &params, &mesh, &feats, &cancel, |_, _, _, _, _| {}).is_err());
+        // Eigenfrequency, frequency domain, linear buckling, and topology optimization must reject 2D P2
+        // across all 2D formulations with explicit P1/一阶 error messages.
+        for form in [
+            SolidFormulation::Axisymmetric2D,
+            SolidFormulation::PlaneStress,
+            SolidFormulation::PlaneStrain,
+        ] {
+            p.physics.solid.formulation = form;
+            p.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+            for err in [
+                crate::fem::solid::solve_eigenfrequency_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).unwrap_err(),
+                crate::fem::freq::solve_frequency_domain_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).unwrap_err(),
+                crate::fem::buckling::solve_linear_buckling_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).unwrap_err(),
+                crate::fem::topology::solve_topology_optimization(&p, &params, &mesh, &feats, &cancel, |_, _, _, _, _| {}).unwrap_err(),
+            ] {
+                assert!(err.contains("P1") || err.contains("一阶"), "Expected P1 message for {form:?}, got: {err}");
+            }
+        }
+        p.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+        p.mesh.element_order = crate::model::ElementOrder::LinearP1;
+
+        // J2 plasticity must be rejected by linear studies (eigenfrequency, frequency domain, buckling)
+        p.materials[0].yield_stress = "2.5e8".into();
+        for err in [
+            crate::fem::solid::solve_eigenfrequency_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).unwrap_err(),
+            crate::fem::freq::solve_frequency_domain_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).unwrap_err(),
+            crate::fem::buckling::solve_linear_buckling_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).unwrap_err(),
+        ] {
+            assert!(err.contains("弹塑性") || err.contains("线弹性"), "Expected plasticity guard, got: {err}");
+        }
+        p.materials[0].yield_stress = "0".into();
 
         // CalculiX must reject active axisymmetric HeatTransfer
         let mut p_axi_heat = Project::demo();
@@ -1283,5 +1523,502 @@ mod tests {
         assert!(ss_y.converged);
         let max_u_diff = fs_clean.values.iter().zip(&fs_y.values).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
         assert!(max_u_diff < 1e-12, "Virtual ±Y structural load leaked into Axisymmetric2D solve: max_u_diff={max_u_diff}");
+    }
+
+    #[test]
+    fn axisymmetric_electro_thermal_stress_three_way_coupling_converges() {
+        use crate::model::{CurrentBc, CurrentBcKind, HeatBc, HeatBcKind};
+
+        // Hollow cylinder: r in [0.02, 0.06], y in [0, 0.005], z in [0, 0.04].
+        // V(r_in)=10 V, V(r_out)=0 V -> Joule heating Q_J = sigma |grad V|^2 raises T > 300 K
+        // -> radial thermal expansion u_r > 0 with u_y = 0 and nonzero von Mises stress.
+        let mut p = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.04",
+            "0.005",
+            "0.04",
+            ["0.04", "0.0025", "0.02"],
+            vec![SolidBc {
+                id: 1,
+                boundary: 5,
+                kind: SolidBcKind::Roller,
+                values: ["0".into(), "0".into(), "0".into()],
+                mask: [false, false, true],
+                selection: None,
+            }],
+        );
+        p.physics.kind = PhysicsKind::ElectroThermalStress;
+        p.physics.solid.ref_temperature = "300".into();
+        p.materials[0].sigma = "1e4".into();
+        p.materials[0].k = "50".into();
+        p.materials[0].rho = "7850".into();
+        p.materials[0].cp = "500".into();
+        p.materials[0].thermal_expansion = "1.2e-5".into();
+        p.physics.current.domain_sources.clear();
+        p.physics.current.boundaries = vec![
+            CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+            CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+        ];
+        p.physics.heat.domain_sources.clear();
+        p.physics.heat.boundaries = vec![
+            HeatBc {
+                id: 1,
+                boundary: 2,
+                selection: None,
+                kind: HeatBcKind::Temperature,
+                value: "300".into(),
+                h: "10".into(),
+                t_inf: "300".into(),
+            },
+        ];
+
+        let params = p.param_map();
+        let feats = resolve_features(&p, &params).unwrap();
+        let mesh = std::sync::Arc::new(generate_mesh(&p, &params).unwrap());
+        let cancel = AtomicBool::new(false);
+
+        // 1. Steady-state 3-way axisymmetric coupling
+        let (field, stats, _) = solve_case(&p, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(stats.converged);
+        let pot = field.secondary_values.as_deref().expect("must produce electric potential");
+        let temp = field.temperature.as_deref().expect("must produce temperature");
+        let disp = field.displacement.as_deref().expect("must produce displacement");
+        let vm = field.von_mises.as_deref().expect("must produce von Mises stress");
+
+        let ln_ratio = (0.06_f64 / 0.02_f64).ln();
+        let max_v_err = mesh.nodes.iter().enumerate().map(|(i, pos)| {
+            let v_exact = 10.0 * (0.06 / pos[0]).ln() / ln_ratio;
+            (pot[i] - v_exact).abs()
+        }).fold(0.0_f64, f64::max);
+        assert!(max_v_err < 0.15, "Axisymmetric ETS potential max error = {max_v_err}");
+
+        let t_max = temp.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(t_max > 300.5, "Joule heating must elevate temperature above 300 K, got t_max={t_max}");
+        let max_ur = disp.iter().map(|u| u[0]).fold(0.0_f64, f64::max);
+        let max_uy = disp.iter().map(|u| u[1].abs()).fold(0.0_f64, f64::max);
+        let max_vm = vm.iter().copied().fold(0.0_f64, f64::max);
+        assert!(max_ur > 1e-8, "Thermal expansion must produce positive radial displacement, got {max_ur}");
+        assert!(max_uy < 1e-15, "Axisymmetric u_y must be zero, got {max_uy}");
+        assert!(max_vm > 1e3 && vm.iter().all(|v| v.is_finite()), "Steady ETS von_mises must be positive, got {max_vm}");
+
+        // 2. Transient 3-way axisymmetric coupling
+        p.study.kind = crate::model::StudyKind::Transient;
+        p.study.time_step = "5".into();
+        p.study.time_steps = 2;
+        let cases = crate::fem::transient::solve_transient_cases(
+            &p, &params, &mesh, &feats, &cancel, |_, _, _| {}, |_, _, _, _, _, _| {},
+        ).expect("Axisymmetric transient ElectroThermalStress must succeed");
+        assert_eq!(cases.len(), 3);
+        for c in &cases {
+            assert!(c.stats.converged, "Transient ETS step '{}' did not converge", c.case_label);
+        }
+        let t_first = cases.first().unwrap().result.temperature.as_deref().unwrap()
+            .iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let last = cases.last().unwrap();
+        let t_last = last.result.temperature.as_deref().unwrap()
+            .iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(t_last > t_first, "Transient Joule heating temperature must rise: first={t_first}, last={t_last}");
+        let last_ur = last.result.displacement.as_deref().unwrap().iter().map(|u| u[0]).fold(0.0_f64, f64::max);
+        let last_vm = last.result.von_mises.as_deref().unwrap().iter().copied().fold(0.0_f64, f64::max);
+        assert!(last_ur > 1e-9, "Transient ETS must produce nonzero radial displacement, got {last_ur}");
+        assert!(last_vm > 1e2 && last.result.values.iter().all(|v| v.is_finite()), "Transient ETS stress invalid: {last_vm}");
+    }
+
+    #[test]
+    fn two_d_eigenfrequency_frequency_domain_buckling_and_topology_work() {
+        let cancel = AtomicBool::new(false);
+
+        // 1. PlaneStress & PlaneStrain: Eigenfrequency, Frequency Domain, Buckling, SIMP
+        let make_cantilever = |form: SolidFormulation| {
+            let mut p = make_slab_project(
+                form,
+                "0.10",
+                "0.02",
+                "0.005",
+                ["0.05", "0.01", "0.0025"],
+                vec![
+                    SolidBc {
+                        id: 1,
+                        boundary: 1,
+                        kind: SolidBcKind::FixedConstraint,
+                        values: ["0".into(), "0".into(), "0".into()],
+                        mask: [true, true, true],
+                        selection: None,
+                    },
+                    SolidBc {
+                        id: 2,
+                        boundary: 2,
+                        kind: SolidBcKind::BoundaryLoad,
+                        values: ["-1.0e7".into(), "0".into(), "0".into()],
+                        mask: [true, false, false],
+                        selection: None,
+                    },
+                ],
+            );
+            p.materials[0].rho = "7850".into();
+            p.study.eigen_modes = 2;
+            p.study.buckling_modes = 2;
+            p.study.freq_start_hz = "0.1".into();
+            p.study.freq_end_hz = "0.1".into();
+            p.study.freq_steps = 1;
+            p.study.topo_vol_frac = "0.5".into();
+            p.study.topo_max_iter = 80;
+            p
+        };
+
+        let p_ps = make_cantilever(SolidFormulation::PlaneStress);
+        let p_pe = make_cantilever(SolidFormulation::PlaneStrain);
+        let params_ps = p_ps.param_map();
+        let feats_ps = resolve_features(&p_ps, &params_ps).unwrap();
+        let mesh_ps = std::sync::Arc::new(generate_mesh(&p_ps, &params_ps).unwrap());
+
+        // 1a. PlaneStress vs PlaneStrain Eigenfrequency
+        let eig_ps = crate::fem::solid::solve_eigenfrequency_cases(
+            &p_ps, &params_ps, &mesh_ps, &feats_ps, &cancel, |_, _, _| {},
+        ).expect("PlaneStress eigenfrequency must succeed");
+        let eig_pe = crate::fem::solid::solve_eigenfrequency_cases(
+            &p_pe, &params_ps, &mesh_ps, &feats_ps, &cancel, |_, _, _| {},
+        ).expect("PlaneStrain eigenfrequency must succeed");
+        assert_eq!(eig_ps.len(), 2);
+        assert_eq!(eig_pe.len(), 2);
+        assert!(eig_ps[0].stats.converged && eig_pe[0].stats.converged);
+        let f1_ps = eig_ps[0].param_value.unwrap_or(0.0);
+        let f2_ps = eig_ps[1].param_value.unwrap_or(0.0);
+        let f1_pe = eig_pe[0].param_value.unwrap_or(0.0);
+        assert!(f1_ps > 10.0 && f2_ps >= f1_ps, "PlaneStress f1={f1_ps}, f2={f2_ps}");
+        assert!(f1_pe > f1_ps, "PlaneStrain must be stiffer than PlaneStress: f1_pe={f1_pe}, f1_ps={f1_ps}");
+        let max_uz_eig = eig_ps[0].result.displacement.as_deref().unwrap()
+            .iter().map(|u| u[2].abs()).fold(0.0_f64, f64::max);
+        assert!(max_uz_eig < 1e-12, "PlaneStress eigenmode u_z must be zero, got {max_uz_eig}");
+
+        // 1b. PlaneStress & PlaneStrain Frequency Domain static limit vs Static solve
+        for (lbl, proj) in [("PlaneStress", &p_ps), ("PlaneStrain", &p_pe)] {
+            let (stat, st_s, _) = solve_case(proj, &params_ps, &mesh_ps, &feats_ps, &cancel, &mut |_, _, _| {}).unwrap();
+            assert!(st_s.converged);
+            let freq = crate::fem::freq::solve_frequency_domain_cases(
+                proj, &params_ps, &mesh_ps, &feats_ps, &cancel, |_, _, _| {},
+            ).expect("Planar frequency domain must succeed");
+            assert_eq!(freq.len(), 1);
+            assert!(freq[0].stats.converged, "{lbl} frequency domain did not converge");
+            let stat_max = stat.values.iter().copied().fold(0.0_f64, f64::max);
+            let freq_max = freq[0].result.values.iter().copied().fold(0.0_f64, f64::max);
+            assert!(
+                (freq_max - stat_max).abs() / stat_max.max(1e-30) < 0.02,
+                "{lbl} freq static limit mismatch: stat={stat_max}, freq={freq_max}"
+            );
+        }
+
+        // 1c. PlaneStress & PlaneStrain Linear Buckling (eigenpair residual proves non-transposed mode shape)
+        for (lbl, proj) in [("PlaneStress", &p_ps), ("PlaneStrain", &p_pe)] {
+            let buck = crate::fem::buckling::solve_linear_buckling_cases(
+                proj, &params_ps, &mesh_ps, &feats_ps, &cancel, |_, _, _| {},
+            ).expect("Planar linear buckling must succeed");
+            assert!(!buck.is_empty());
+            assert!(buck[0].stats.converged, "{lbl} buckling did not converge");
+            let lam = buck[0].param_value.unwrap_or(0.0);
+            assert!(lam.is_finite() && lam > 0.0, "{lbl} buckling factor invalid: {lam}");
+            assert!(
+                buck[0].stats.final_rel_residual < 2e-2,
+                "{lbl} buckling eigenpair residual too large (possible eigenvector mismatch): {}",
+                buck[0].stats.final_rel_residual
+            );
+        }
+
+        // 1d. PlaneStrain thermal free-expansion guard: nonzero compressive σ_zz with zero in-plane stress
+        //     must NOT trigger spurious in-plane buckling.
+        let mut p_pe_th = make_slab_project(
+            SolidFormulation::PlaneStrain,
+            "0.10",
+            "0.04",
+            "0.01",
+            ["0.05", "0.02", "0.005"],
+            vec![
+                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                SolidBc { id: 2, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
+            ],
+        );
+        p_pe_th.physics.kind = PhysicsKind::ThermalStress;
+        p_pe_th.physics.solid.ref_temperature = "300".into();
+        p_pe_th.materials[0].thermal_expansion = "1.2e-5".into();
+        p_pe_th.physics.heat.domain_sources.clear();
+        p_pe_th.physics.heat.boundaries = vec![crate::model::HeatBc {
+            id: 1, boundary: 1, selection: None, kind: crate::model::HeatBcKind::Temperature,
+            value: "400".into(), h: "0".into(), t_inf: "300".into(),
+        }];
+        let params_th = p_pe_th.param_map();
+        let feats_th = resolve_features(&p_pe_th, &params_th).unwrap();
+        let mesh_th = std::sync::Arc::new(generate_mesh(&p_pe_th, &params_th).unwrap());
+        match crate::fem::buckling::solve_linear_buckling_cases(
+            &p_pe_th, &params_th, &mesh_th, &feats_th, &cancel, |_, _, _| {},
+        ) {
+            Ok(modes) => {
+                let lam = modes[0].param_value.unwrap_or(0.0);
+                assert!(
+                    lam > 1e7,
+                    "PlaneStrain free thermal expansion must not buckle physically from σ_zz (got λ={lam})"
+                );
+            }
+            Err(err) => {
+                assert!(
+                    err.contains("预应力场为零") || err.contains("未检测到正向压缩屈曲模态"),
+                    "Unexpected error from PlaneStrain thermal buckling guard: {err}"
+                );
+            }
+        }
+
+        // 1e. PlaneStress & PlaneStrain SIMP Topology Optimization (compliance reduction + non-uniform density)
+        for (lbl, proj) in [("PlaneStress", &p_ps), ("PlaneStrain", &p_pe)] {
+            let mut p_t = proj.clone();
+            // Bending tip load drives distinct topology evolution
+            p_t.physics.solid.boundaries[1].values = ["0".into(), "-1.0e7".into(), "0".into()];
+            p_t.physics.solid.boundaries[1].mask = [false, true, false];
+            let mut last_vf = 0.0;
+            let topo = crate::fem::topology::solve_topology_optimization(
+                &p_t, &params_ps, &mesh_ps, &feats_ps, &cancel, |_, _, _, vf, _| { last_vf = vf; },
+            ).expect("Planar topology optimization must succeed");
+            assert_eq!(topo.len(), 1);
+            assert!(topo[0].stats.converged, "{lbl} SIMP did not converge");
+            let c_first = topo[0].convergence.first().unwrap().residual;
+            let c_final = topo[0].param_value.expect("SIMP must report final compliance");
+            assert!(c_final < c_first, "{lbl} SIMP final compliance must decrease: first={c_first}, final={c_final}");
+            assert!((last_vf - 0.5).abs() < 0.02, "{lbl} SIMP final_vf={last_vf} deviates from 0.5");
+            let rho = topo[0].result.topology_density.as_deref().expect("must emit topology density");
+            let r_min = rho.iter().copied().fold(f64::INFINITY, f64::min);
+            let r_max = rho.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            assert!(r_max - r_min > 0.05, "{lbl} SIMP density must evolve non-uniformly: [{r_min}, {r_max}]");
+            let max_uz = topo[0].result.displacement.as_deref().unwrap()
+                .iter().map(|u| u[2].abs()).fold(0.0_f64, f64::max);
+            assert!(max_uz < 1e-15, "{lbl} topology u_z must be zero, got {max_uz}");
+        }
+
+        // 2. Axisymmetric2D: Eigenfrequency (thickness invariance!), Frequency Domain, Buckling, SIMP
+        let make_axi = |ty: &str, y_mid: &str| {
+            let mut p = make_slab_project(
+                SolidFormulation::Axisymmetric2D,
+                "0.015",
+                ty,
+                "0.06",
+                ["0.0375", y_mid, "0.03"],
+                vec![
+                    SolidBc {
+                        id: 1,
+                        boundary: 5,
+                        kind: SolidBcKind::FixedConstraint,
+                        values: ["0".into(), "0".into(), "0".into()],
+                        mask: [true, true, true],
+                        selection: None,
+                    },
+                    SolidBc {
+                        id: 2,
+                        boundary: 6,
+                        kind: SolidBcKind::BoundaryLoad,
+                        values: ["0".into(), "0".into(), "-1.0e7".into()],
+                        mask: [false, false, true],
+                        selection: None,
+                    },
+                ],
+            );
+            p.materials[0].rho = "7850".into();
+            p.study.eigen_modes = 4;
+            p.study.buckling_modes = 1;
+            p.study.freq_start_hz = "0.1".into();
+            p.study.freq_end_hz = "0.1".into();
+            p.study.freq_steps = 1;
+            p.study.topo_vol_frac = "0.5".into();
+            p.study.topo_max_iter = 80;
+            p
+        };
+
+        let p_axi = make_axi("0.004", "0.002");
+        let params_axi = p_axi.param_map();
+        let feats_axi = resolve_features(&p_axi, &params_axi).unwrap();
+        let mesh_axi = std::sync::Arc::new(generate_mesh(&p_axi, &params_axi).unwrap());
+
+        // 2a. Axisymmetric2D Eigenfrequency: compare thin (t_y=0.004) vs thick (t_y=0.04) slab
+        //     to verify virtual-extrusion modes are completely eliminated.
+        let eig_thin = crate::fem::solid::solve_eigenfrequency_cases(
+            &p_axi, &params_axi, &mesh_axi, &feats_axi, &cancel, |_, _, _| {},
+        ).expect("Axisymmetric2D thin eigenfrequency must succeed");
+        let p_axi_thick = make_axi("0.04", "0.02");
+        let params_thick = p_axi_thick.param_map();
+        let feats_thick = resolve_features(&p_axi_thick, &params_thick).unwrap();
+        let mesh_thick = std::sync::Arc::new(generate_mesh(&p_axi_thick, &params_thick).unwrap());
+        let eig_thick = crate::fem::solid::solve_eigenfrequency_cases(
+            &p_axi_thick, &params_thick, &mesh_thick, &feats_thick, &cancel, |_, _, _| {},
+        ).expect("Axisymmetric2D thick eigenfrequency must succeed");
+
+        assert_eq!(eig_thin.len(), 4);
+        assert_eq!(eig_thick.len(), 4);
+        for m in 0..4 {
+            assert!(eig_thin[m].stats.converged && eig_thick[m].stats.converged);
+            let f_thin = eig_thin[m].param_value.unwrap_or(0.0);
+            let f_thick = eig_thick[m].param_value.unwrap_or(0.0);
+            assert!(
+                (f_thick - f_thin).abs() / f_thin.max(1.0) < 0.02,
+                "Mode {} frequency must not depend on virtual Y thickness: thin={f_thin}, thick={f_thick}",
+                m + 1
+            );
+            let max_uy = eig_thick[m].result.displacement.as_deref().unwrap()
+                .iter().map(|u| u[1].abs()).fold(0.0_f64, f64::max);
+            assert!(max_uy < 1e-12, "Axisymmetric2D eigenmode u_y must be zero, got {max_uy}");
+        }
+
+        // 2b. Axisymmetric2D Frequency Domain static limit
+        let (stat_axi, st_axi, _) = solve_case(&p_axi, &params_axi, &mesh_axi, &feats_axi, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(st_axi.converged);
+        let freq_axi = crate::fem::freq::solve_frequency_domain_cases(
+            &p_axi, &params_axi, &mesh_axi, &feats_axi, &cancel, |_, _, _| {},
+        ).expect("Axisymmetric2D frequency domain must succeed");
+        assert_eq!(freq_axi.len(), 1);
+        assert!(freq_axi[0].stats.converged);
+        let sa_max = stat_axi.values.iter().copied().fold(0.0_f64, f64::max);
+        let fa_max = freq_axi[0].result.values.iter().copied().fold(0.0_f64, f64::max);
+        assert!(
+            (fa_max - sa_max).abs() / sa_max.max(1e-30) < 0.02,
+            "Axisymmetric2D freq static limit mismatch: stat={sa_max}, freq={fa_max}"
+        );
+
+        // 2c. Axisymmetric2D Linear Buckling
+        let buck_axi = crate::fem::buckling::solve_linear_buckling_cases(
+            &p_axi, &params_axi, &mesh_axi, &feats_axi, &cancel, |_, _, _| {},
+        ).expect("Axisymmetric2D linear buckling must succeed");
+        assert!(!buck_axi.is_empty());
+        assert!(buck_axi[0].stats.converged);
+        let lam_axi = buck_axi[0].param_value.unwrap_or(0.0);
+        assert!(lam_axi.is_finite() && lam_axi > 0.0, "Axisymmetric2D buckling factor invalid: {lam_axi}");
+        assert!(
+            buck_axi[0].stats.final_rel_residual < 2e-2,
+            "Axisymmetric2D buckling eigenpair residual too large: {}",
+            buck_axi[0].stats.final_rel_residual
+        );
+
+        // 2d. Axisymmetric2D SIMP Topology Optimization (radial load drives compliance reduction)
+        let mut p_axi_t = p_axi.clone();
+        p_axi_t.physics.solid.boundaries[1].values = ["1.0e7".into(), "0".into(), "0".into()];
+        p_axi_t.physics.solid.boundaries[1].mask = [true, false, false];
+        let mut axi_last_vf = 0.0;
+        let topo_axi = crate::fem::topology::solve_topology_optimization(
+            &p_axi_t, &params_axi, &mesh_axi, &feats_axi, &cancel, |_, _, _, vf, _| { axi_last_vf = vf; },
+        ).expect("Axisymmetric2D topology optimization must succeed");
+        assert_eq!(topo_axi.len(), 1);
+        assert!(topo_axi[0].stats.converged, "Axisymmetric2D SIMP did not converge");
+        let c_first = topo_axi[0].convergence.first().unwrap().residual;
+        let c_final = topo_axi[0].param_value.expect("Axisymmetric2D SIMP must report final compliance");
+        assert!(c_final < c_first, "Axisymmetric2D SIMP final compliance must decrease: first={c_first}, final={c_final}");
+        assert!((axi_last_vf - 0.5).abs() < 0.02, "Axisymmetric2D SIMP final_vf={axi_last_vf} deviates from 0.5");
+        let rho_axi = topo_axi[0].result.topology_density.as_deref().expect("must emit topology density");
+        let r_min = rho_axi.iter().copied().fold(f64::INFINITY, f64::min);
+        let r_max = rho_axi.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        assert!(r_max - r_min > 0.05, "Axisymmetric2D SIMP density must evolve non-uniformly: [{r_min}, {r_max}]");
+        let max_uy_topo = topo_axi[0].result.displacement.as_deref().unwrap()
+            .iter().map(|u| u[1].abs()).fold(0.0_f64, f64::max);
+        assert!(max_uy_topo < 1e-15, "Axisymmetric2D topology u_y must be zero, got {max_uy_topo}");
+    }
+
+    #[test]
+    fn axisymmetric_kg_unit_tet_and_thick_slab_extrusion_invariance() {
+        use super::{append_axisymmetric_geometric_stiffness, ExtrusionReduction};
+        use glam::DVec3;
+        use std::f64::consts::TAU;
+
+        // 1. Direct unit test of append_axisymmetric_geometric_stiffness (2πr weight + hoop σ_θθ term)
+        let pts = [
+            DVec3::new(0.02, 0.0, 0.0),
+            DVec3::new(0.04, 0.0, 0.0),
+            DVec3::new(0.02, 0.01, 0.0),
+            DVec3::new(0.02, 0.0, 0.03),
+        ];
+        let (vol, grads) = crate::fem::tet_shape_grads(pts).unwrap();
+        let tet = [0u32, 1, 2, 3];
+        let s = [1.0e6, 2.5e6, -3.0e6, 0.0, 0.0, 0.5e6]; // [srr, stt, szz, 0, 0, srz]
+        let mut trips = Vec::new();
+        let mut max_abs = 0.0;
+        append_axisymmetric_geometric_stiffness(pts, &grads, vol, tet, s, &mut trips, &mut max_abs);
+        assert!(max_abs > 0.0);
+
+        let r_c = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25;
+        let axi_vol = TAU * r_c * vol;
+        let lookup = |r: u32, c: u32| -> f64 {
+            trips.iter().filter(|&&(rr, cc, _)| rr == r && cc == c).map(|&(_, _, v)| v).sum()
+        };
+        // Check (a=0, b=0): u_z entry must equal exact 2π r_c V * (g_r * sr + g_z * sz),
+        // and u_r entry must exceed u_z entry by exact positive hoop integral ∫ (2π/r) σ_θθ N_0^2 dV.
+        let g0 = grads[0];
+        let expected_gz = axi_vol * (g0.x * (s[0] * g0.x + s[5] * g0.z) + g0.z * (s[5] * g0.x + s[2] * g0.z));
+        let got_gz = lookup(2, 2);
+        let got_gr = lookup(0, 0);
+        assert!((got_gz - expected_gz).abs() / expected_gz.abs().max(1.0) < 1e-12, "got_gz={got_gz}, expected={expected_gz}");
+        let mut expected_hoop = 0.0;
+        for n_vals in &super::TET_GAUSS4_N {
+            let r_q = n_vals[0] * pts[0].x + n_vals[1] * pts[1].x + n_vals[2] * pts[2].x + n_vals[3] * pts[3].x;
+            expected_hoop += (TAU * (vol * 0.25) / r_q) * s[1] * n_vals[0] * n_vals[0];
+        }
+        assert!(expected_hoop > 0.0);
+        assert!(
+            ((got_gr - got_gz) - expected_hoop).abs() / expected_hoop < 1e-12,
+            "hoop diff={}, expected={expected_hoop}",
+            got_gr - got_gz
+        );
+        // Out-of-plane u_y DOF (index 1) must have zero geometric stiffness
+        assert_eq!(lookup(1, 1), 0.0);
+
+        // 2. Thick-slab PlaneStrain buckling & frequency-domain invariance (t_z = 0.005 vs 0.40 m)
+        let cancel = AtomicBool::new(false);
+        let make_thick = |tz: &str, z_mid: &str| {
+            let mut p = make_slab_project(
+                SolidFormulation::PlaneStrain,
+                "0.10",
+                "0.02",
+                tz,
+                ["0.05", "0.01", z_mid],
+                vec![
+                    SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+                    SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["-1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                ],
+            );
+            p.materials[0].rho = "7850".into();
+            p.study.buckling_modes = 2;
+            p.study.freq_start_hz = "100".into();
+            p.study.freq_end_hz = "100".into();
+            p.study.freq_steps = 1;
+            p
+        };
+        let p_thin = make_thick("0.005", "0.0025");
+        let pr1 = p_thin.param_map();
+        let f1 = resolve_features(&p_thin, &pr1).unwrap();
+        let m1 = generate_mesh(&p_thin, &pr1).unwrap();
+        // Scale virtual Z by 80x (t_z = 0.005 -> 0.40 m) with identical XY discretization
+        // to isolate pure virtual-thickness invariance from mesh-density changes.
+        let mut m2_data = (*m1).clone();
+        for node in &mut m2_data.nodes {
+            node[2] *= 80.0;
+        }
+        let m2 = std::sync::Arc::new(m2_data);
+
+        let b_thin = crate::fem::buckling::solve_linear_buckling_cases(&p_thin, &pr1, &m1, &f1, &cancel, |_, _, _| {}).unwrap();
+        let b_thick = crate::fem::buckling::solve_linear_buckling_cases(&p_thin, &pr1, &m2, &f1, &cancel, |_, _, _| {}).unwrap();
+        assert_eq!(b_thin.len(), 2);
+        assert_eq!(b_thick.len(), 2);
+        for k in 0..2 {
+            let l1 = b_thin[k].param_value.unwrap();
+            let l2 = b_thick[k].param_value.unwrap();
+            assert!((l2 - l1).abs() / l1.max(1.0) < 0.02, "Mode {} buckling factor leaked thickness: thin={l1}, thick={l2}", k + 1);
+        }
+
+        let fr_thin = crate::fem::freq::solve_frequency_domain_cases(&p_thin, &pr1, &m1, &f1, &cancel, |_, _, _| {}).unwrap();
+        let fr_thick = crate::fem::freq::solve_frequency_domain_cases(&p_thin, &pr1, &m2, &f1, &cancel, |_, _, _| {}).unwrap();
+        let u1 = fr_thin[0].result.values.iter().copied().fold(0.0_f64, f64::max);
+        let u2 = fr_thick[0].result.values.iter().copied().fold(0.0_f64, f64::max);
+        assert!((u2 - u1).abs() / u1.max(1e-30) < 0.02, "Frequency domain response leaked thickness: thin={u1}, thick={u2}");
+
+        // 3. Unstructured mesh with an unmatched interior node must be rejected by ExtrusionReduction::build
+        assert!(ExtrusionReduction::build(SolidFormulation::PlaneStrain, &m1).unwrap().is_some());
+        let mut bad_mesh = (*m1).clone();
+        let new_idx = bad_mesh.nodes.len() as u32;
+        bad_mesh.nodes.push([0.0371, 0.0073, 0.0025]); // unmatched interior node
+        bad_mesh.tets.push([0, 1, 2, new_idx]);
+        bad_mesh.tet_domain.push(0);
+        let err = ExtrusionReduction::build(SolidFormulation::PlaneStrain, &bad_mesh).unwrap_err();
+        assert!(err.contains("未配对节点"), "Expected unmatched-node error, got: {err}");
     }
 }

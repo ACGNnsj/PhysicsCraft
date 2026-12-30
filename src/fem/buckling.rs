@@ -2,18 +2,22 @@
 //! assembles the 3D geometric stiffness matrix K_G(σ₀), and computes the lowest critical
 //! buckling load factors λ_cr and buckling mode shapes satisfying (K₀ + λ K_G) φ = 0.
 
+use super::solid_2d::{
+    append_axisymmetric_geometric_stiffness, tet_stress_voigt_for_formulation,
+};
 use super::{
-    assemble_solid_system, compute_solid_von_mises, eval_tet_elasticity, eval_tet_thermal_strain,
+    assemble_solid_system, compute_solid_von_mises, eval_tet_elasticity_with_formulation,
+    eval_tet_thermal_strain,
     has_nonlinear_coeffs, jacobi_symmetric_eigen, parse_solid_cte, parse_solid_materials,
     parse_temp_coeffs_for_kind, solve_cg_block3, solve_heat_nonlinear_picard,
-    solve_joule_nonlinear_picard, solve_single_steady,
-    tet_shape_grads, tet_stress_voigt, validate_solid_rigid_body_constraints, CaseSolution,
-    ConvergencePoint, Csr, FieldResult, SolveStats, CANCELLED_MSG,
+    solve_joule_nonlinear_picard, solve_single_steady, tet_shape_grads,
+    validate_solid_rigid_body_constraints_for_formulation, CaseSolution, ConvergencePoint, Csr,
+    FieldResult, SolveStats, CANCELLED_MSG,
 };
 use crate::expr;
 use crate::geometry::ResolvedFeature;
 use crate::mesh::MeshData;
-use crate::model::{PhysicsKind, Project};
+use crate::model::{PhysicsKind, Project, SolidFormulation};
 use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +26,9 @@ use std::time::Instant;
 
 /// Assemble the 3D geometric (initial stress) stiffness matrix K_G(σ₀) on P1 tetrahedra.
 /// Returns `(triplets, max_abs_entry)`.
+#[allow(clippy::too_many_arguments)]
 fn assemble_geometric_stiffness_triplets(
+    formulation: SolidFormulation,
     mesh: &MeshData,
     disp0: &[[f64; 3]],
     mat_exprs: &[(expr::Expr, expr::Expr)],
@@ -44,39 +50,56 @@ fn assemble_geometric_stiffness_triplets(
             continue;
         };
         let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
-        let (_, d_mat) = eval_tet_elasticity(mesh, features, mat_exprs, params, ti, centroid)?;
+        let (_, d_mat) = eval_tet_elasticity_with_formulation(
+            formulation, mesh, features, mat_exprs, params, ti, centroid,
+        )?;
         let eps_th = if let Some((temp, t_ref, alpha_exprs)) = thermal {
             eval_tet_thermal_strain(mesh, features, alpha_exprs, params, ti, tet, centroid, temp, t_ref)?
         } else {
             0.0
         };
-        let Some((_, s)) = tet_stress_voigt(mesh, disp0, tet, &d_mat, eps_th) else {
+        let Some((_, s)) = tet_stress_voigt_for_formulation(
+            formulation, mesh, disp0, tet, &d_mat, eps_th,
+        ) else {
             continue;
         };
+        if formulation == SolidFormulation::Axisymmetric2D {
+            append_axisymmetric_geometric_stiffness(
+                pts, &grads, vol, tet, s, &mut triplets, &mut max_abs,
+            );
+            continue;
+        }
         // Voigt stress order: [s_xx, s_yy, s_zz, tau_xy, tau_yz, tau_xz]
-        let sxx = s[0];
-        let syy = s[1];
-        let szz = s[2];
-        let sxy = s[3];
-        let syz = s[4];
-        let sxz = s[5];
-
+        let (sxx, syy, szz, sxy, syz, sxz) = (s[0], s[1], s[2], s[3], s[4], s[5]);
+        let is_planar = matches!(
+            formulation,
+            SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain
+        );
+        let comps: &[u32] = if is_planar { &[0, 1] } else { &[0, 1, 2] };
         for a in 0..4 {
             let ga = grads[a];
-            let s_ga = DVec3::new(
-                sxx * ga.x + sxy * ga.y + sxz * ga.z,
-                sxy * ga.x + syy * ga.y + syz * ga.z,
-                sxz * ga.x + syz * ga.y + szz * ga.z,
-            );
+            let s_ga = if is_planar {
+                DVec3::new(sxx * ga.x + sxy * ga.y, sxy * ga.x + syy * ga.y, 0.0)
+            } else {
+                DVec3::new(
+                    sxx * ga.x + sxy * ga.y + sxz * ga.z,
+                    sxy * ga.x + syy * ga.y + syz * ga.z,
+                    sxz * ga.x + syz * ga.y + szz * ga.z,
+                )
+            };
             for b in 0..4 {
-                let g_ab = vol * grads[b].dot(s_ga);
+                let g_ab = if is_planar {
+                    vol * (grads[b].x * s_ga.x + grads[b].y * s_ga.y)
+                } else {
+                    vol * grads[b].dot(s_ga)
+                };
                 if g_ab.abs() > 1e-30 {
                     max_abs = max_abs.max(g_ab.abs());
                     let ra = 3 * tet[a];
                     let cb = 3 * tet[b];
-                    triplets.push((ra, cb, g_ab));
-                    triplets.push((ra + 1, cb + 1, g_ab));
-                    triplets.push((ra + 2, cb + 2, g_ab));
+                    for &c in comps {
+                        triplets.push((ra + c, cb + c, g_ab));
+                    }
                 }
             }
         }
@@ -148,6 +171,29 @@ fn k0_orthonormalize(
     Ok(())
 }
 
+fn buckling_eigenpair_residual(
+    k0_hom: &Csr,
+    neg_kg: &Csr,
+    phi: &[f64],
+    mu: f64,
+    is_dirichlet: &[bool],
+    k0_buf: &mut [f64],
+    nkg_buf: &mut [f64],
+) -> f64 {
+    k0_hom.matvec(phi, k0_buf);
+    neg_kg.matvec(phi, nkg_buf);
+    let mut res2 = 0.0;
+    let mut ref2 = 0.0;
+    for (i, &is_d) in is_dirichlet.iter().enumerate() {
+        if !is_d {
+            let r = mu * k0_buf[i] - nkg_buf[i];
+            res2 += r * r;
+            ref2 += nkg_buf[i] * nkg_buf[i];
+        }
+    }
+    res2.sqrt() / ref2.sqrt().max(1e-30)
+}
+
 /// Solve a Linear Buckling eigenvalue study and emit critical buckling modes.
 pub fn solve_linear_buckling_cases(
     project: &Project,
@@ -160,9 +206,10 @@ pub fn solve_linear_buckling_cases(
     if !project.physics.kind.is_structural() {
         return Err("线性屈曲分析仅支持结构力学类物理场（固体力学、热应力、焦耳热应力）。".to_owned());
     }
-    if project.physics.solid.formulation.is_2d() {
-        return Err("2D 平面应力/平面应变/轴对称模式当前支持稳态、平面热应力与参数扫描求解；线性屈曲分析请使用 3D 实体模式".to_owned());
+    if super::plasticity::has_plasticity(project, features, params)? {
+        return Err("线性屈曲分析当前仅支持线弹性材料，请先关闭弹塑性本构".to_owned());
     }
+    let formulation = project.physics.solid.formulation;
     if super::p2::uses_p2(project) {
         return Err("线性屈曲分析当前仅支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
     }
@@ -221,7 +268,8 @@ pub fn solve_linear_buckling_cases(
 
     // Step 1: Linear static pre-stress solve K₀ u₀ = f.
     let sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, thermal_ref, cancel)?;
-    validate_solid_rigid_body_constraints(
+    validate_solid_rigid_body_constraints_for_formulation(
+        formulation,
         mesh,
         &sys.coupled_edges,
         &sys.is_dirichlet,
@@ -258,38 +306,55 @@ pub fn solve_linear_buckling_cases(
         disp0.push([u0_flat[3 * i], u0_flat[3 * i + 1], u0_flat[3 * i + 2]]);
     }
 
-    // Step 2: Assemble geometric stiffness K_G(σ₀) and zero Dirichlet rows/cols.
+    // Step 2: Assemble geometric stiffness K_G(σ₀), apply 2D extrusion reduction if applicable,
+    // and zero Dirichlet rows/cols.
     let (kg_triplets, kg_max) =
-        assemble_geometric_stiffness_triplets(mesh, &disp0, &mat_exprs, thermal_ref, features, params)?;
+        assemble_geometric_stiffness_triplets(formulation, mesh, &disp0, &mat_exprs, thermal_ref, features, params)?;
     if kg_max <= 1e-24 {
         return Err("预应力场为零，无法计算屈曲载荷因子（请施加压缩外载或热载荷）".to_owned());
     }
-    let mut kg_free: Vec<(u32, u32, f64)> = kg_triplets
+    let red_2d = super::solid_2d::ExtrusionReduction::build(formulation, mesh)?;
+    let (eig_dof, eig_is_dir, k0_triplets, kg_triplets_eig) = if let Some(ref red) = red_2d {
+        (
+            3 * red.n_cols,
+            red.remap_dirichlet(&sys.is_dirichlet),
+            red.remap_triplets(&sys.triplets),
+            red.remap_triplets(&kg_triplets),
+        )
+    } else {
+        (dof, sys.is_dirichlet, sys.triplets, kg_triplets)
+    };
+    let eig_free_dofs = eig_is_dir.iter().filter(|&&d| !d).count();
+    if eig_free_dofs == 0 {
+        return Err("所有位移自由度均已被约束，无法求解线性屈曲".to_owned());
+    }
+
+    let mut kg_free: Vec<(u32, u32, f64)> = kg_triplets_eig
         .into_iter()
-        .filter(|&(r, c, _)| !sys.is_dirichlet[r as usize] && !sys.is_dirichlet[c as usize])
+        .filter(|&(r, c, _)| !eig_is_dir[r as usize] && !eig_is_dir[c as usize])
         .map(|(r, c, v)| (r, c, -v)) // Store -K_G so (-K_G) φ = μ K₀ φ, μ = 1/λ
         .collect();
-    for i in 0..dof {
+    for i in 0..eig_dof {
         kg_free.push((i as u32, i as u32, 0.0));
     }
-    let neg_kg = Csr::from_triplets(dof, kg_free)?;
+    let neg_kg = Csr::from_triplets(eig_dof, kg_free)?;
 
     // Build homogeneous-Dirichlet K₀ for eigen-subspace solves.
-    let dir_zero = vec![0.0f64; dof];
-    let mut k0_hom = Csr::from_triplets(dof, sys.triplets)?;
-    let mut dummy_rhs = vec![0.0f64; dof];
-    k0_hom.apply_dirichlet(&sys.is_dirichlet, &dir_zero, &mut dummy_rhs);
+    let dir_zero = vec![0.0f64; eig_dof];
+    let mut k0_hom = Csr::from_triplets(eig_dof, k0_triplets)?;
+    let mut dummy_rhs = vec![0.0f64; eig_dof];
+    k0_hom.apply_dirichlet(&eig_is_dir, &dir_zero, &mut dummy_rhs);
 
     // Step 3: K₀-orthonormal subspace iteration on K₀⁻¹ (-K_G) φ = μ φ.
-    let n_modes = (project.study.buckling_modes.clamp(1, 16) as usize).min(free_dofs);
-    let sub_dim = (n_modes + 6).max(n_modes * 2).min(free_dofs).min(n_modes + 12);
+    let n_modes = (project.study.buckling_modes.clamp(1, 16) as usize).min(eig_free_dofs);
+    let sub_dim = (n_modes + 6).max(n_modes * 2).min(eig_free_dofs).min(n_modes + 12);
 
     let mut seed: u64 = 0x243F_6A88_85A3_08D3;
     let mut basis: Vec<Vec<f64>> = (0..sub_dim)
         .map(|_| {
-            (0..dof)
+            (0..eig_dof)
                 .map(|i| {
-                    if sys.is_dirichlet[i] {
+                    if eig_is_dir[i] {
                         0.0
                     } else {
                         seed ^= seed << 13;
@@ -301,7 +366,7 @@ pub fn solve_linear_buckling_cases(
                 .collect()
         })
         .collect();
-    k0_orthonormalize(&mut basis, &k0_hom, &sys.is_dirichlet)?;
+    k0_orthonormalize(&mut basis, &k0_hom, &eig_is_dir)?;
 
     let inner_tol = (tol * 0.1).clamp(1e-11, 1e-7);
     let eig_tol = tol.clamp(1e-6, 1e-3);
@@ -309,7 +374,7 @@ pub fn solve_linear_buckling_cases(
     let mut cur_mu = vec![0.0f64; sub_dim];
     let mut convergence = Vec::new();
     let mut converged = false;
-    let mut w_buf = vec![0.0f64; dof];
+    let mut w_buf = vec![0.0f64; eig_dof];
     let max_sub_iters = 45usize;
 
     for iter in 1..=max_sub_iters {
@@ -320,7 +385,7 @@ pub fn solve_linear_buckling_cases(
         let mut z_basis = Vec::with_capacity(sub_dim);
         for v in &basis {
             neg_kg.matvec(v, &mut w_buf);
-            for (i, &d) in sys.is_dirichlet.iter().enumerate() {
+            for (i, &d) in eig_is_dir.iter().enumerate() {
                 if d {
                     w_buf[i] = 0.0;
                 }
@@ -328,7 +393,7 @@ pub fn solve_linear_buckling_cases(
             let (z, _, _) = solve_cg_block3(
                 &k0_hom,
                 &w_buf,
-                &sys.is_dirichlet,
+                &eig_is_dir,
                 &dir_zero,
                 inner_tol,
                 max_iter,
@@ -337,7 +402,7 @@ pub fn solve_linear_buckling_cases(
             )?;
             z_basis.push(z);
         }
-        k0_orthonormalize(&mut z_basis, &k0_hom, &sys.is_dirichlet)?;
+        k0_orthonormalize(&mut z_basis, &k0_hom, &eig_is_dir)?;
 
         // Rayleigh-Ritz projection: H_ij = Z_i^T (-K_G) Z_j
         let mut h = vec![vec![0.0f64; sub_dim]; sub_dim];
@@ -359,13 +424,13 @@ pub fn solve_linear_buckling_cases(
             pb.cmp(&pa).then_with(|| evals[b].abs().total_cmp(&evals[a].abs()))
         });
 
-        let mut next_basis = vec![vec![0.0f64; dof]; sub_dim];
+        let mut next_basis = vec![vec![0.0f64; eig_dof]; sub_dim];
         for (dst, &src_col) in order.iter().enumerate() {
             cur_mu[dst] = evals[src_col];
             for row in 0..sub_dim {
-                let coeff = evecs[row][src_col];
+                let coeff = evecs[src_col][row];
                 if coeff.abs() > 1e-18 {
-                    for k in 0..dof {
+                    for k in 0..eig_dof {
                         next_basis[dst][k] += coeff * z_basis[row][k];
                     }
                 }
@@ -374,18 +439,27 @@ pub fn solve_linear_buckling_cases(
         basis = next_basis;
 
         let mut max_rel = 0.0f64;
+        let mut max_eig_res = 0.0f64;
+        let mut k0_buf = vec![0.0f64; eig_dof];
         for m in 0..n_modes {
             let denom = cur_mu[m].abs().max(1e-15);
             let rel = (cur_mu[m] - prev_mu[m]).abs() / denom;
             max_rel = max_rel.max(rel);
+            if cur_mu[m] > 1e-14 {
+                let eig_res = buckling_eigenpair_residual(
+                    &k0_hom, &neg_kg, &basis[m], cur_mu[m], &eig_is_dir, &mut k0_buf, &mut w_buf,
+                );
+                max_eig_res = max_eig_res.max(eig_res);
+            }
         }
         convergence.push(ConvergencePoint {
             iter,
-            residual: max_rel,
+            residual: max_eig_res,
             rel_residual: max_rel,
         });
         prev_mu.copy_from_slice(&cur_mu);
-        if iter >= 3 && max_rel <= eig_tol {
+        let res_tol = eig_tol.sqrt().clamp(1e-3, 2e-2);
+        if iter >= 3 && max_rel <= eig_tol && max_eig_res <= res_tol {
             converged = true;
             break;
         }
@@ -417,7 +491,14 @@ pub fn solve_linear_buckling_cases(
     let mut out = Vec::with_capacity(total_modes);
 
     for (mi, &(lambda, b_idx)) in modes.iter().enumerate() {
-        let raw = &basis[b_idx];
+        let raw_red = &basis[b_idx];
+        let raw_full;
+        let raw: &[f64] = if let Some(ref red) = red_2d {
+            raw_full = red.prolong(raw_red);
+            &raw_full
+        } else {
+            raw_red
+        };
         let mut max_u = 0.0f64;
         for i in 0..n {
             let ux = raw[3 * i];
@@ -443,9 +524,14 @@ pub fn solve_linear_buckling_cases(
         result.field_name = "屈曲模态位移 |φ|".to_owned();
         result.unit = "1".to_owned();
 
+        let mut k0_mode = vec![0.0f64; eig_dof];
+        let mut nkg_mode = vec![0.0f64; eig_dof];
+        let mode_eig_res = buckling_eigenpair_residual(
+            &k0_hom, &neg_kg, raw_red, 1.0 / lambda, &eig_is_dir, &mut k0_mode, &mut nkg_mode,
+        );
         let stats = SolveStats {
             iterations: convergence.last().map(|c| c.iter).unwrap_or(0),
-            final_rel_residual: convergence.last().map(|c| c.rel_residual).unwrap_or(0.0),
+            final_rel_residual: mode_eig_res,
             initial_residual: convergence.first().map(|c| c.residual).unwrap_or(0.0),
             time_ms: elapsed_ms,
             dof,
