@@ -49,6 +49,39 @@ pub(super) fn expr_field(
     display_scale: f64,
     display_unit: &str,
 ) -> bool {
+    expr_field_inner(ui, pal, label, id, text, params, sample, unit, display_scale, display_unit, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn expr_field_optional(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    label: &str,
+    id: impl std::hash::Hash + std::fmt::Debug + Clone,
+    text: &mut String,
+    params: &HashMap<String, f64>,
+    sample: Option<[f64; 3]>,
+    unit: &str,
+    display_scale: f64,
+    display_unit: &str,
+) -> bool {
+    expr_field_inner(ui, pal, label, id, text, params, sample, unit, display_scale, display_unit, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expr_field_inner(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    label: &str,
+    id: impl std::hash::Hash + std::fmt::Debug + Clone,
+    text: &mut String,
+    params: &HashMap<String, f64>,
+    sample: Option<[f64; 3]>,
+    unit: &str,
+    display_scale: f64,
+    display_unit: &str,
+    allow_empty_zero: bool,
+) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
@@ -63,7 +96,11 @@ pub(super) fn expr_field(
         let resp = expr_edit(ui, pal, id, text, width);
         changed = resp.changed();
     });
-    let res = eval_spatial(text, params, sample);
+    let res = if allow_empty_zero && text.trim().is_empty() {
+        Ok(0.0)
+    } else {
+        eval_spatial(text, params, sample)
+    };
     ui.horizontal_wrapped(|ui| {
         ui.add_space(92.0);
         match res {
@@ -1504,6 +1541,8 @@ impl WorkbenchApp {
                 GeometryKind::Cone { .. } => Icon::Cylinder,
                 GeometryKind::Torus { .. } => Icon::Sphere,
                 GeometryKind::Extrude2D { .. } => Icon::Cube,
+                GeometryKind::Revolve2D { .. } => Icon::Cylinder,
+                GeometryKind::Fillet { .. } => Icon::Cube,
                 GeometryKind::Mirror { .. } => Icon::Layout,
                 GeometryKind::Imported { .. } => Icon::Import,
                 GeometryKind::Boolean { .. } => Icon::Layout,
@@ -1542,8 +1581,20 @@ impl WorkbenchApp {
                     GeometryKind::Torus { major_radius, minor_radius } => {
                         rows.push(("主/管半径".into(), format!("{} / {}", show_eval(major_radius, &params), show_eval(minor_radius, &params))));
                     }
-                    GeometryKind::Extrude2D { height, .. } => {
-                        rows.push(("2D 拉伸高度".into(), show_eval(height, &params)));
+                    GeometryKind::Extrude2D { height, plane, fillet_radius, .. } => {
+                        rows.push(("工作平面 / 拉伸高".into(), format!("{} / {}", plane.label(), show_eval(height, &params))));
+                        if !fillet_radius.trim().is_empty() && fillet_radius.trim() != "0" {
+                            rows.push(("2D 圆角半径".into(), show_eval(fillet_radius, &params)));
+                        }
+                    }
+                    GeometryKind::Revolve2D { angle_deg, plane, fillet_radius, .. } => {
+                        rows.push(("工作平面 / 旋转角".into(), format!("{} / {}°", plane.label(), show_eval_unitless(angle_deg, &params))));
+                        if !fillet_radius.trim().is_empty() && fillet_radius.trim() != "0" {
+                            rows.push(("2D 圆角半径".into(), show_eval(fillet_radius, &params)));
+                        }
+                    }
+                    GeometryKind::Fillet { source, radius } => {
+                        rows.push(("源对象 / 倒角半径".into(), format!("{} / {}", source.name, show_eval(radius, &params))));
                     }
                     GeometryKind::Mirror { axis, offset, source } => {
                         rows.push(("镜像平面".into(), format!("{} @ {}", axis.label(), show_eval(offset, &params))));
@@ -1684,6 +1735,8 @@ impl WorkbenchApp {
                 kind @ (GeometryKind::Cone { .. }
                 | GeometryKind::Torus { .. }
                 | GeometryKind::Extrude2D { .. }
+                | GeometryKind::Revolve2D { .. }
+                | GeometryKind::Fillet { .. }
                 | GeometryKind::Mirror { .. }) => {
                     changed |= Self::ui_advanced_geometry_fields(ui, pal, kind, &params);
                 }
@@ -2337,6 +2390,13 @@ pub(super) fn example_solver_path() -> Option<std::path::PathBuf> {
 pub(super) fn show_eval(text: &str, params: &HashMap<String, f64>) -> String {
     match eval_spatial(text, params, None) {
         Ok(v) => format!("{} m", fmt_smart(v)),
+        Err(_) => "错误".to_owned(),
+    }
+}
+
+pub(super) fn show_eval_unitless(text: &str, params: &HashMap<String, f64>) -> String {
+    match eval_spatial(text, params, None) {
+        Ok(v) => fmt_smart(v),
         Err(_) => "错误".to_owned(),
     }
 }

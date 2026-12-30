@@ -260,6 +260,8 @@ impl WorkbenchApp {
             kind: GeometryKind::Extrude2D {
                 polygon: "0,0; 0.06,0; 0.06,0.02; 0.02,0.02; 0.02,0.06; 0,0.06".into(),
                 height: "0.03".into(),
+                plane: crate::model::WorkPlane::XY,
+                fillet_radius: "0".into(),
             },
             position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
             material: 0,
@@ -269,7 +271,106 @@ impl WorkbenchApp {
         self.active_ribbon = RibbonTab::Geometry;
         self.recompute_model(true);
         self.fit_view();
-        self.push_log(LogLevel::Success, format!("已添加 L 形 2D 拉伸图元（域 {}）", idx + 1));
+        self.push_log(LogLevel::Success, format!("已添加工作平面 L 形 2D 拉伸图元（域 {}）", idx + 1));
+    }
+
+    pub fn action_add_revolve2d(&mut self) {
+        let idx = self.project.geometry.len();
+        let x = self.next_free_x(0.05);
+        let y = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).center().y };
+        let z = if self.features.is_empty() { 0.0 } else { features_bbox(&self.features).min.z };
+        self.project.geometry.push(GeometryFeature {
+            name: self.next_feature_name("2D 旋转"),
+            kind: GeometryKind::Revolve2D {
+                polygon: "0.015,0; 0.045,0; 0.045,0.012; 0.028,0.012; 0.028,0.05; 0.015,0.05".into(),
+                angle_deg: "360".into(),
+                plane: crate::model::WorkPlane::XZ,
+                fillet_radius: "0.002".into(),
+                segments: 32,
+            },
+            position: [fmt_expr_num(x), fmt_expr_num(y), fmt_expr_num(z)],
+            material: 0,
+        });
+        self.project.add_domain_defaults(idx);
+        self.selection = Selection::GeometryFeature(idx);
+        self.active_ribbon = RibbonTab::Geometry;
+        self.recompute_model(true);
+        self.fit_view();
+        self.push_log(LogLevel::Success, format!("已添加工作平面 2D 旋转图元（域 {}）", idx + 1));
+    }
+
+    pub fn action_add_fillet(&mut self) {
+        let target_idx = match self.selection {
+            Selection::GeometryFeature(i) if i < self.project.geometry.len() => Some(i),
+            _ => None,
+        };
+        if let Some(i) = target_idx {
+            let orig = self.project.geometry[i].clone();
+            if !crate::geometry::is_fillet_source_supported(&orig.kind) {
+                self.push_log(
+                    LogLevel::Warn,
+                    format!(
+                        "「{}」({}) 暂不支持 3D 倒角；请选用长方体、圆柱、2D 拉伸或其镜像（2D 旋转体请直接设置草图 2D 圆角半径）",
+                        orig.name,
+                        orig.kind.kind_label()
+                    ),
+                );
+                return;
+            }
+            let orig_name = orig.name.clone();
+            let mat = orig.material;
+            let default_r = crate::geometry::validate_feature(
+                &orig,
+                &self.params,
+                self.project.materials.len(),
+            )
+            .ok()
+            .and_then(|res| crate::geometry::max_fillet_radius(&res.shape))
+            .filter(|lim| lim.is_finite() && *lim > 1e-6)
+            .map(|lim| 0.003_f64.min(lim * 0.25))
+            .unwrap_or(0.003);
+            let candidate = GeometryFeature {
+                name: format!("{orig_name} (圆角)"),
+                kind: GeometryKind::Fillet {
+                    source: Box::new(orig),
+                    radius: fmt_expr_num(default_r),
+                },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: mat,
+            };
+            if let Err(err) = crate::geometry::validate_feature(
+                &candidate,
+                &self.params,
+                self.project.materials.len(),
+            ) {
+                self.push_log(LogLevel::Warn, format!("无法对「{orig_name}」施加 3D 倒角：{err}"));
+                return;
+            }
+            self.project.geometry[i] = candidate;
+            self.selection = Selection::GeometryFeature(i);
+            self.active_ribbon = RibbonTab::Geometry;
+            self.recompute_model(true);
+            self.push_log(LogLevel::Success, format!("已对「{orig_name}」施加 3D 倒角/圆角"));
+        } else {
+            let idx = self.project.geometry.len();
+            let x = self.next_free_x(0.03);
+            let base = GeometryFeature::box_feature("圆角源块", "0.06", "0.04", "0.03", 0);
+            self.project.geometry.push(GeometryFeature {
+                name: self.next_feature_name("圆角块"),
+                kind: GeometryKind::Fillet {
+                    source: Box::new(base),
+                    radius: "0.004".into(),
+                },
+                position: [fmt_expr_num(x), "0".into(), "0".into()],
+                material: 0,
+            });
+            self.project.add_domain_defaults(idx);
+            self.selection = Selection::GeometryFeature(idx);
+            self.active_ribbon = RibbonTab::Geometry;
+            self.recompute_model(true);
+            self.fit_view();
+            self.push_log(LogLevel::Success, format!("已添加 3D 圆角长方体（域 {}）", idx + 1));
+        }
     }
 
     pub fn action_export_vtu_pvd(&mut self) {
@@ -868,7 +969,11 @@ impl WorkbenchApp {
                     *offset = format!("({offset})*({f})");
                     scale_feature_rec(source, f)
                 }
-                GeometryKind::Extrude2D { .. } | GeometryKind::Imported { .. } | GeometryKind::Boolean { .. } => false,
+                GeometryKind::Fillet { source, radius } => {
+                    *radius = format!("({radius})*({f})");
+                    scale_feature_rec(source, f)
+                }
+                GeometryKind::Extrude2D { .. } | GeometryKind::Revolve2D { .. } | GeometryKind::Imported { .. } | GeometryKind::Boolean { .. } => false,
             };
             if ok {
                 for p in &mut feat.position {

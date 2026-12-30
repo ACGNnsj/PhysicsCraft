@@ -8,6 +8,7 @@ mod history;
 mod ribbon;
 mod settings;
 mod settings_advanced;
+mod sketch_ui;
 mod settings_physics;
 mod settings_results;
 mod solve;

@@ -391,9 +391,35 @@ pub enum GeometryKind {
         minor_radius: String,
     },
     Extrude2D {
-        /// Semicolon-separated 2D vertices `x0,y0; x1,y1; ...` (each coordinate may be a parameter expression).
+        /// Semicolon-separated 2D vertices `u0,v0; u1,v1; ...` on `plane` (each coordinate may be a parameter expression).
         polygon: String,
         height: String,
+        #[serde(default)]
+        plane: WorkPlane,
+        /// Optional 2D corner fillet radius [m] (empty or "0" = sharp corners).
+        #[serde(default)]
+        fillet_radius: String,
+    },
+    Revolve2D {
+        /// Semicolon-separated 2D profile vertices `u0,v0; u1,v1; ...` on `plane` with u >= 0.
+        polygon: String,
+        /// Revolution angle in degrees in `(0, 360]` (default `"360"`).
+        #[serde(default = "default_revolve_angle")]
+        angle_deg: String,
+        /// Work plane carrying the 2D profile; revolves around the plane's V axis (default XZ -> Z axis).
+        #[serde(default = "default_revolve_plane")]
+        plane: WorkPlane,
+        /// Optional 2D corner fillet radius [m] applied to the profile before revolving.
+        #[serde(default)]
+        fillet_radius: String,
+        /// Angular segments for preview (clamped 8..=128, default 32).
+        #[serde(default = "default_revolve_segments")]
+        segments: usize,
+    },
+    Fillet {
+        source: Box<GeometryFeature>,
+        /// 3D edge fillet radius [m] (> 0).
+        radius: String,
     },
     Mirror {
         source: Box<GeometryFeature>,
@@ -406,6 +432,57 @@ pub enum GeometryKind {
         a: Box<GeometryFeature>,
         b: Box<GeometryFeature>,
     },
+}
+
+fn default_revolve_angle() -> String {
+    "360".to_owned()
+}
+
+fn default_revolve_plane() -> WorkPlane {
+    WorkPlane::XZ
+}
+
+fn default_revolve_segments() -> usize {
+    32
+}
+
+/// 2D sketch work plane with a right-handed local frame `(U, V, W)` where `U x V = W`.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum WorkPlane {
+    /// U = +X, V = +Y, W = +Z
+    #[default]
+    XY,
+    /// U = +X (radial r for Revolve2D), V = +Z, W = -Y
+    XZ,
+    /// U = +Y, V = +Z, W = +X
+    YZ,
+}
+
+impl WorkPlane {
+    pub fn label(self) -> &'static str {
+        match self {
+            WorkPlane::XY => "XY 平面 (法向 Z)",
+            WorkPlane::XZ => "XZ 平面 (法向 Y)",
+            WorkPlane::YZ => "YZ 平面 (法向 X)",
+        }
+    }
+
+    pub fn axis_labels(self) -> (&'static str, &'static str) {
+        match self {
+            WorkPlane::XY => ("X", "Y"),
+            WorkPlane::XZ => ("X (r)", "Z"),
+            WorkPlane::YZ => ("Y", "Z"),
+        }
+    }
+
+    /// Right-handed orthonormal basis `(U, V, W)` with `U × V = W`.
+    pub fn basis_arrays(self) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        match self {
+            WorkPlane::XY => ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+            WorkPlane::XZ => ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]),
+            WorkPlane::YZ => ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -435,6 +512,8 @@ impl GeometryKind {
             GeometryKind::Cone { .. } => "圆台/圆锥",
             GeometryKind::Torus { .. } => "圆环",
             GeometryKind::Extrude2D { .. } => "2D 拉伸",
+            GeometryKind::Revolve2D { .. } => "2D 旋转",
+            GeometryKind::Fillet { .. } => "3D 倒角/圆角",
             GeometryKind::Mirror { .. } => "镜像体",
             GeometryKind::Imported { .. } => "导入网格",
             GeometryKind::Boolean { op, .. } => op.label(),

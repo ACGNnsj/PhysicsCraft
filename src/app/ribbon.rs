@@ -55,6 +55,8 @@ pub(super) enum RibbonAction {
     AddCone,
     AddTorus,
     AddExtrude2D,
+    AddRevolve2D,
+    AddFillet,
     ImportGeometry,
     Boolean(BooleanOp),
     Combine,
@@ -462,7 +464,9 @@ impl WorkbenchApp {
                     btn(ui, Icon::Sphere, "球体", true, false, false, "添加参数化球体图元", RibbonAction::AddSphere);
                     btn(ui, Icon::Cylinder, "圆锥/圆台", true, false, false, "添加参数化圆锥/圆台图元", RibbonAction::AddCone);
                     btn(ui, Icon::Sphere, "圆环", true, false, false, "添加参数化圆环图元", RibbonAction::AddTorus);
-                    btn(ui, Icon::Cube, "2D 拉伸", true, false, false, "添加 2D 多边形拉伸体", RibbonAction::AddExtrude2D);
+                    btn(ui, Icon::Cube, "2D 拉伸", true, false, false, "添加工作平面 2D 草图拉伸体（支持 2D 圆角）", RibbonAction::AddExtrude2D);
+                    btn(ui, Icon::Cylinder, "2D 旋转", true, false, false, "添加工作平面 2D 草图旋转体（支持任意角度与 2D 圆角）", RibbonAction::AddRevolve2D);
+                    btn(ui, Icon::Cube, "3D 倒角", true, false, false, "对当前选中几何体施加 3D 棱边圆角/倒角", RibbonAction::AddFillet);
                 });
                 group(ui, pal, "导入", |ui| {
                     btn(ui, Icon::Import, "STL/OBJ", true, false, false, "导入 STL 或 OBJ 三角网格作为几何域", RibbonAction::ImportGeometry);
@@ -711,6 +715,8 @@ impl WorkbenchApp {
             RibbonAction::AddCone => self.action_add_cone(),
             RibbonAction::AddTorus => self.action_add_torus(),
             RibbonAction::AddExtrude2D => self.action_add_extrude2d(),
+            RibbonAction::AddRevolve2D => self.action_add_revolve2d(),
+            RibbonAction::AddFillet => self.action_add_fillet(),
             RibbonAction::ImportGeometry => self.action_import_geometry(),
             RibbonAction::Boolean(op) => {
                 self.active_ribbon = RibbonTab::Geometry;

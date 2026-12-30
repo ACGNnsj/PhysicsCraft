@@ -2,7 +2,7 @@
 //! Extrude2D, Mirror), two-point geometric measurement, sparse direct solver
 //! selection, and 3D SIMP topology optimization.
 
-use super::settings::expr_field;
+use super::settings::{expr_field, expr_field_optional};
 use super::LogLevel;
 
 fn shell_quote_path(s: &str) -> String {
@@ -46,20 +46,56 @@ impl WorkbenchApp {
                 changed |= expr_field(ui, pal, "主半径 R", "torus_rmaj", major_radius, params_snap, None, "m", 1.0, "");
                 changed |= expr_field(ui, pal, "管半径 r", "torus_rmin", minor_radius, params_snap, None, "m", 1.0, "");
             }
-            GeometryKind::Extrude2D { polygon, height } => {
-                changed |= expr_field(ui, pal, "拉伸高度 H", "ext2d_h", height, params_snap, None, "m", 1.0, "");
+            GeometryKind::Extrude2D { polygon, height, plane, fillet_radius } => {
+                changed |= expr_field(ui, pal, "拉伸高度 H", "ext2d_h", height, params_snap, None, "m", 1000.0, "mm");
+                changed |= expr_field_optional(ui, pal, "2D 圆角 R", "ext2d_r", fillet_radius, params_snap, None, "m", 1000.0, "mm");
+                let r_val = if fillet_radius.trim().is_empty() {
+                    0.0
+                } else {
+                    crate::expr::eval(fillet_radius, params_snap).unwrap_or(0.0).max(0.0)
+                };
+                changed |= super::sketch_ui::ui_workplane_sketch_editor(
+                    ui,
+                    pal,
+                    "ext2d_sketch",
+                    plane,
+                    polygon,
+                    r_val,
+                    params_snap,
+                    false,
+                );
+            }
+            GeometryKind::Revolve2D { polygon, angle_deg, plane, fillet_radius, segments } => {
+                changed |= expr_field(ui, pal, "旋转角度", "rev2d_ang", angle_deg, params_snap, None, "°", 1.0, "360");
+                changed |= expr_field_optional(ui, pal, "2D 圆角 R", "rev2d_r", fillet_radius, params_snap, None, "m", 1000.0, "mm");
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("周向分段").size(12.0).color(pal.text_muted));
+                    changed |= ui.add(egui::Slider::new(segments, 8..=96)).changed();
+                });
+                let r_val = if fillet_radius.trim().is_empty() {
+                    0.0
+                } else {
+                    crate::expr::eval(fillet_radius, params_snap).unwrap_or(0.0).max(0.0)
+                };
+                changed |= super::sketch_ui::ui_workplane_sketch_editor(
+                    ui,
+                    pal,
+                    "rev2d_sketch",
+                    plane,
+                    polygon,
+                    r_val,
+                    params_snap,
+                    true,
+                );
+            }
+            GeometryKind::Fillet { source, radius } => {
+                ui.label(RichText::new(format!("源几何体: {} ({})", source.name, source.kind.kind_label())).size(12.0).color(pal.text));
+                changed |= expr_field(ui, pal, "3D 倒角半径", "fillet_r", radius, params_snap, None, "m", 1000.0, "mm");
                 ui.label(
-                    RichText::new("2D 闭合多边形顶点（x,y; 分号分隔，支持参数表达式）：")
-                        .size(11.5)
-                        .color(pal.text_muted),
+                    RichText::new("支持对长方体、圆柱体、2D 拉伸体及镜像体施加精确棱边圆角，并原生导出 Gmsh OpenCASCADE Fillet。")
+                        .size(11.0)
+                        .color(pal.text_faint),
                 );
-                let resp = ui.add(
-                    egui::TextEdit::multiline(polygon)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY)
-                        .font(egui::TextStyle::Monospace),
-                );
-                changed |= resp.changed();
             }
             GeometryKind::Mirror { axis, offset, .. } => {
                 ui.horizontal(|ui| {

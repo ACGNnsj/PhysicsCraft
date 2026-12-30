@@ -173,6 +173,86 @@ impl<'a> GeoBuilder<'a> {
         id
     }
 
+    fn emit_sketch_surface(
+        &mut self,
+        feat_name: &str,
+        polygon: &str,
+        fillet_radius: &str,
+        plane: crate::model::WorkPlane,
+        origin: [f64; 3],
+        normal_offset: f64,
+        require_nonneg_u: bool,
+    ) -> Result<(usize, f64, f64, f64, f64), String> {
+        let raw = crate::geometry::parse_polygon_2d(polygon, self.params, feat_name)?;
+        let r_fil = if fillet_radius.trim().is_empty() {
+            0.0
+        } else {
+            eval_f64(fillet_radius, self.params, &format!("{feat_name} fillet_radius"))?
+        };
+        if r_fil < 0.0 {
+            return Err(format!("草图「{feat_name}」圆角半径不能为负数"));
+        }
+        let validated_verts =
+            crate::geometry::apply_optional_polygon_fillet(&raw, r_fil, require_nonneg_u, feat_name)?;
+        let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &[u, v] in &validated_verts {
+            if require_nonneg_u && u < -1e-9 {
+                return Err(format!("2D 旋转「{feat_name}」截面径向坐标 U 必须 >= 0"));
+            }
+            let u_c = if require_nonneg_u { u.max(0.0) } else { u };
+            min_u = min_u.min(u_c);
+            max_u = max_u.max(u_c);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        let edges = crate::geometry::build_filleted_sketch_2d(&raw, r_fil, require_nonneg_u);
+        if edges.is_empty() {
+            return Err(format!("草图「{feat_name}」轮廓退化，无法生成平面"));
+        }
+        let c_vec = glam::DVec3::from_array(origin);
+        let emit_pt = |buf: &mut String, next_id: &mut usize, uv: [f64; 2]| -> usize {
+            let u_c = if require_nonneg_u { uv[0].max(0.0) } else { uv[0] };
+            let pt = c_vec + crate::geometry::workplane_to_world(plane, glam::DVec3::new(u_c, uv[1], normal_offset));
+            let pid = *next_id;
+            *next_id += 1;
+            let _ = writeln!(buf, "p_{pid} = newp; Point(p_{pid}) = {{{:.10e}, {:.10e}, {:.10e}}};", pt.x, pt.y, pt.z);
+            pid
+        };
+        let mut start_pids = Vec::with_capacity(edges.len());
+        for edge in &edges {
+            let uv = match *edge {
+                crate::geometry::SketchEdge2D::Line { start, .. }
+                | crate::geometry::SketchEdge2D::Arc { start, .. } => start,
+            };
+            start_pids.push(emit_pt(&mut self.buf, &mut self.next_id, uv));
+        }
+        let mut lids = Vec::with_capacity(edges.len());
+        for (i, edge) in edges.iter().enumerate() {
+            let p0 = start_pids[i];
+            let p1 = start_pids[(i + 1) % start_pids.len()];
+            match *edge {
+                crate::geometry::SketchEdge2D::Line { .. } => {
+                    let lid = self.alloc();
+                    let _ = writeln!(self.buf, "l_{lid} = newl; Line(l_{lid}) = {{p_{p0}, p_{p1}}};");
+                    lids.push(lid);
+                }
+                crate::geometry::SketchEdge2D::Arc { center, .. } => {
+                    let pc = emit_pt(&mut self.buf, &mut self.next_id, center);
+                    let lid = self.alloc();
+                    let _ = writeln!(self.buf, "l_{lid} = newl; Circle(l_{lid}) = {{p_{p0}, p_{pc}, p_{p1}}};");
+                    lids.push(lid);
+                }
+            }
+        }
+        let clid = self.alloc();
+        let line_list = lids.iter().map(|i| format!("l_{i}")).collect::<Vec<_>>().join(", ");
+        let _ = writeln!(self.buf, "cl_{clid} = newcl; Curve Loop(cl_{clid}) = {{{line_list}}};");
+        let sid = self.alloc();
+        let _ = writeln!(self.buf, "s_{sid} = news; Plane Surface(s_{sid}) = {{cl_{clid}}};");
+        Ok((sid, min_u, max_u, min_v, max_v))
+    }
+
     fn emit_feature(
         &mut self,
         feat: &GeometryFeature,
@@ -286,62 +366,67 @@ impl<'a> GeoBuilder<'a> {
                 );
                 Ok(format!("v_{vid}"))
             }
-            GeometryKind::Extrude2D { polygon, height } => {
+            GeometryKind::Extrude2D { polygon, height, plane, fillet_radius } => {
                 let h = eval_f64(height, self.params, &format!("{} height", feat.name))?;
                 if h <= 0.0 {
                     return Err(format!("2D 拉伸「{}」高度必须为正数", feat.name));
                 }
-                let mut pts = Vec::new();
-                for pair in polygon.split(';') {
-                    let t = pair.trim();
-                    if t.is_empty() {
-                        continue;
-                    }
-                    let (xs, ys) = split_top_level_comma(t)
-                        .ok_or_else(|| format!("2D 拉伸「{}」顶点格式无效: '{t}'", feat.name))?;
-                    let x = eval_f64(xs, self.params, &format!("{} poly x", feat.name))?;
-                    let y = eval_f64(ys, self.params, &format!("{} poly y", feat.name))?;
-                    pts.push((cx + x, cy + y));
+                let (sid, min_u, max_u, min_v, max_v) = self.emit_sketch_surface(
+                    &feat.name,
+                    polygon,
+                    fillet_radius,
+                    *plane,
+                    [cx, cy, cz],
+                    -0.5 * h,
+                    false,
+                )?;
+                let (_, _, w_ax) = crate::geometry::workplane_basis(*plane);
+                let vid = self.alloc();
+                let dir = w_ax * h;
+                let _ = writeln!(
+                    self.buf,
+                    "ext_{vid}[] = Extrude {{{:.10e}, {:.10e}, {:.10e}}} {{ Surface{{s_{sid}}}; }};",
+                    dir.x, dir.y, dir.z
+                );
+                let _ = writeln!(self.buf, "vol_{vid} = ext_{vid}[1];");
+                self.extent_hint = self.extent_hint.max(max_u - min_u).max(max_v - min_v).max(h);
+                Ok(format!("vol_{vid}"))
+            }
+            GeometryKind::Revolve2D { polygon, angle_deg, plane, fillet_radius, .. } => {
+                let deg = eval_f64(angle_deg, self.params, &format!("{} angle_deg", feat.name))?;
+                if deg <= 0.0 || deg > 360.0 + 1e-9 {
+                    return Err(format!("2D 旋转「{}」角度必须在 (0°, 360°] 范围内", feat.name));
                 }
-                if pts.len() < 3 {
-                    return Err(format!("2D 拉伸「{}」至少需要 3 个顶点", feat.name));
-                }
-                let z0 = cz - 0.5 * h;
-                let mut pids = Vec::with_capacity(pts.len());
-                for (x, y) in &pts {
-                    let pid = self.alloc();
-                    let _ = writeln!(self.buf, "p_{pid} = newp; Point(p_{pid}) = {{{x:.10e}, {y:.10e}, {z0:.10e}}};");
-                    pids.push(pid);
-                }
-                let mut lids = Vec::with_capacity(pids.len());
-                for i in 0..pids.len() {
-                    let lid = self.alloc();
-                    let p0 = pids[i];
-                    let p1 = pids[(i + 1) % pids.len()];
-                    let _ = writeln!(self.buf, "l_{lid} = newl; Line(l_{lid}) = {{p_{p0}, p_{p1}}};");
-                    lids.push(lid);
-                }
-                let clid = self.alloc();
-                let line_list = lids.iter().map(|i| format!("l_{i}")).collect::<Vec<_>>().join(", ");
-                let _ = writeln!(self.buf, "cl_{clid} = newcl; Curve Loop(cl_{clid}) = {{{line_list}}};");
-                let sid = self.alloc();
-                let _ = writeln!(self.buf, "s_{sid} = news; Plane Surface(s_{sid}) = {{cl_{clid}}};");
+                let angle_rad = deg.min(360.0).to_radians();
+                let (sid, _, max_r, min_v, max_v) = self.emit_sketch_surface(
+                    &feat.name,
+                    polygon,
+                    fillet_radius,
+                    *plane,
+                    [cx, cy, cz],
+                    0.0,
+                    true,
+                )?;
+                let (_, v_ax, _) = crate::geometry::workplane_basis(*plane);
                 let vid = self.alloc();
                 let _ = writeln!(
                     self.buf,
-                    "ext_{vid}[] = Extrude {{0, 0, {h:.10e}}} {{ Surface{{s_{sid}}}; }};"
+                    "rev_{vid}[] = Extrude {{{{{:.10e}, {:.10e}, {:.10e}}}, {{{cx:.10e}, {cy:.10e}, {cz:.10e}}}, {angle_rad:.10e}}} {{ Surface{{s_{sid}}}; }};",
+                    v_ax.x, v_ax.y, v_ax.z
                 );
-                let _ = writeln!(self.buf, "vol_{vid} = ext_{vid}[1];");
-                let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-                let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-                for &(x, y) in &pts {
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
-                }
-                self.extent_hint = self.extent_hint.max(max_x - min_x).max(max_y - min_y).max(h);
+                let _ = writeln!(self.buf, "vol_{vid} = rev_{vid}[1];");
+                self.extent_hint = self.extent_hint.max(2.0 * max_r).max(max_v - min_v);
                 Ok(format!("vol_{vid}"))
+            }
+            GeometryKind::Fillet { source, radius } => {
+                crate::geometry::validate_feature(feat, self.params, usize::MAX)?;
+                let r = eval_f64(radius, self.params, &format!("{} fillet radius", feat.name))?;
+                let src_vid = self.emit_feature(source, [cx, cy, cz])?;
+                let vid = self.alloc();
+                let _ = writeln!(self.buf, "fs_{vid}[] = Boundary{{ Volume{{{src_vid}}}; }};");
+                let _ = writeln!(self.buf, "fe_{vid}[] = Unique(Abs(Boundary{{ Surface{{fs_{vid}[]}}; }}));");
+                let _ = writeln!(self.buf, "vol_{vid}[] = Fillet{{{src_vid}}}{{fe_{vid}[]}}{{{r:.10e}}};");
+                Ok(format!("vol_{vid}[0]"))
             }
             GeometryKind::Mirror { source, axis, offset } => {
                 // Match `src/geometry.rs`: resolve source without parent offset, reflect, then translate by total_center.
@@ -777,6 +862,8 @@ mod tests {
             kind: GeometryKind::Extrude2D {
                 polygon: "0,0; max(0.01,0.02),0; 0,min(0.02,0.03)".into(),
                 height: "0.05".into(),
+                plane: crate::model::WorkPlane::XY,
+                fillet_radius: String::new(),
             },
             position: ["0".into(), "0".into(), "0".into()],
             material: 0,
@@ -841,5 +928,73 @@ mod tests {
         // Mirror translates after reflection by its own position (0.2, 0.05, 0)
         assert!(geo.contains("Translate {2.0000000000e-1, 5.0000000000e-2, 0.0000000000e0} { Volume{mir_4[]}; }"));
         assert!(geo.contains("Physical Volume(1) = {mir_4[]};"));
+    }
+    #[test]
+    fn gmsh_geo_exports_workplane_revolve2d_and_fillet() {
+        let mut p = Project::demo();
+        p.geometry = vec![
+            GeometryFeature {
+                name: "旋转法兰".into(),
+                kind: GeometryKind::Revolve2D {
+                    polygon: "0.02,0; 0.04,0; 0.04,0.03; 0.02,0.03".into(),
+                    angle_deg: "180".into(),
+                    plane: crate::model::WorkPlane::XZ,
+                    fillet_radius: "0.002".into(),
+                    segments: 24,
+                },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+            GeometryFeature {
+                name: "圆角块".into(),
+                kind: GeometryKind::Fillet {
+                    source: Box::new(GeometryFeature::box_feature("源块", "0.04", "0.04", "0.04", 0)),
+                    radius: "0.004".into(),
+                },
+                position: ["0.10".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+        ];
+        let params = p.param_map();
+        let geo = build_gmsh_geo(&p, &params, &GmshOptions::default()).unwrap();
+        assert!(geo.contains("Extrude {{0.0000000000e0, 0.0000000000e0, 1.0000000000e0}"));
+        assert!(geo.contains("Circle("), "2D filleted sketch must emit native Gmsh Circle arcs");
+        assert!(geo.contains("Unique(Abs(Boundary{ Surface{"));
+        assert!(geo.contains("Fillet{"));
+
+        // Unsupported Fillet source (Revolve2D) must be rejected by Gmsh export
+        p.geometry = vec![GeometryFeature {
+            name: "非法旋转倒角".into(),
+            kind: GeometryKind::Fillet {
+                source: Box::new(GeometryFeature {
+                    name: "旋转源".into(),
+                    kind: GeometryKind::Revolve2D {
+                        polygon: "0.02,0; 0.04,0; 0.04,0.03; 0.02,0.03".into(),
+                        angle_deg: "360".into(),
+                        plane: crate::model::WorkPlane::XZ,
+                        fillet_radius: String::new(),
+                        segments: 16,
+                    },
+                    position: ["0".into(), "0".into(), "0".into()],
+                    material: 0,
+                }),
+                radius: "0.002".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        assert!(build_gmsh_geo(&p, &params, &GmshOptions::default()).is_err());
+
+        // Over-limit fillet radius on a supported Box (0.04m cube with r=0.03m > 0.02m half-size) must be rejected
+        p.geometry = vec![GeometryFeature {
+            name: "超限圆角块".into(),
+            kind: GeometryKind::Fillet {
+                source: Box::new(GeometryFeature::box_feature("源块", "0.04", "0.04", "0.04", 0)),
+                radius: "0.03".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        assert!(build_gmsh_geo(&p, &params, &GmshOptions::default()).is_err());
     }
 }
