@@ -112,39 +112,40 @@ fn write_latex(ast: &Expr, out: &mut String) {
         }
         Expr::Var(name) => {
             // T_inf -> T_{\mathrm{inf}}; single letters stay as-is.
-            match name.split_once('_') {
-                Some((head, tail)) => {
-                    out.push_str(head);
-                    out.push('_');
-                    out.push_str(&format!("{{\\mathrm{{{}}}}}", escape_cmd(tail)));
-                }
-                None => match name.as_str() {
-                    "pi" | "PI" => out.push_str(r"\pi"),
-                    "e" => out.push('e'),
-                    "tau" => out.push_str(r"\tau"),
-                    _ => out.push_str(&escape_cmd(name)),
-                },
-            }
+            out.push_str(&format_ident_latex(name));
         }
         Expr::Neg(inner) => {
-            out.push_str("-");
-            write_latex(inner, out);
+            out.push('-');
+            let need_parens = matches!(
+                inner.as_ref(),
+                Expr::Bin(BinOp::Add | BinOp::Sub, _, _) | Expr::Neg(_)
+            );
+            write_wrapped(inner, need_parens, out);
         }
         Expr::Bin(op, a, b) => match op {
             BinOp::Add => {
                 write_latex(a, out);
                 out.push_str(" + ");
-                write_latex(b, out);
+                write_wrapped(b, matches!(b.as_ref(), Expr::Neg(_)), out);
             }
             BinOp::Sub => {
                 write_latex(a, out);
                 out.push_str(" - ");
-                write_latex(b, out);
+                let rhs_parens = matches!(
+                    b.as_ref(),
+                    Expr::Bin(BinOp::Add | BinOp::Sub, _, _) | Expr::Neg(_)
+                );
+                write_wrapped(b, rhs_parens, out);
             }
             BinOp::Mul => {
-                write_latex(a, out);
+                let lhs_parens = matches!(a.as_ref(), Expr::Bin(BinOp::Add | BinOp::Sub, _, _));
+                let rhs_parens = matches!(
+                    b.as_ref(),
+                    Expr::Bin(BinOp::Add | BinOp::Sub, _, _) | Expr::Neg(_)
+                );
+                write_wrapped(a, lhs_parens, out);
                 out.push_str(" \\cdot ");
-                write_latex(b, out);
+                write_wrapped(b, rhs_parens, out);
             }
             BinOp::Div => {
                 out.push_str("\\frac{");
@@ -154,74 +155,70 @@ fn write_latex(ast: &Expr, out: &mut String) {
                 out.push('}');
             }
             BinOp::Rem => {
-                out.push_str(r"\bmod ");
-                write_latex(a, out);
-                out.push_str(r"\bmod ");
-                write_latex(b, out);
+                let lhs_parens = matches!(a.as_ref(), Expr::Bin(BinOp::Add | BinOp::Sub, _, _));
+                let rhs_parens = matches!(
+                    b.as_ref(),
+                    Expr::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Rem, _, _)
+                        | Expr::Neg(_)
+                );
+                write_wrapped(a, lhs_parens, out);
+                out.push_str(r"\,\mathrm{mod}\,");
+                write_wrapped(b, rhs_parens, out);
             }
             BinOp::Pow => {
+                let base_parens = matches!(a.as_ref(), Expr::Bin(_, _, _) | Expr::Neg(_));
                 out.push('{');
-                write_latex(a, out);
+                write_wrapped(a, base_parens, out);
                 out.push_str("}^{");
                 write_latex(b, out);
                 out.push('}');
             }
         },
         Expr::Call(name, args) => {
-            let cmd = match name.as_str() {
-                "sqrt" => Some(r"\sqrt"),
-                "sin" | "cos" | "tan" | "ln" | "exp" | "abs" => {
-                    let mapped: &str = match name.as_str() {
-                        "ln" => r"\ln",
-                        "exp" => r"\exp",
+            match name.as_str() {
+                "sqrt" => {
+                    out.push_str(r"\sqrt{");
+                    write_arg_list(args, out);
+                    out.push('}');
+                }
+                "abs" if args.len() == 1 => {
+                    out.push_str(r"\left|");
+                    write_latex(&args[0], out);
+                    out.push_str(r"\right|");
+                }
+                "log10" => {
+                    out.push_str(r"\log_{10}(");
+                    write_arg_list(args, out);
+                    out.push(')');
+                }
+                "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh"
+                | "ln" | "log" | "exp" | "min" | "max" => {
+                    let cmd = match name.as_str() {
                         "sin" => r"\sin",
                         "cos" => r"\cos",
                         "tan" => r"\tan",
-                        _ => name,
+                        "asin" => r"\arcsin",
+                        "acos" => r"\arccos",
+                        "atan" => r"\arctan",
+                        "sinh" => r"\sinh",
+                        "cosh" => r"\cosh",
+                        "tanh" => r"\tanh",
+                        "ln" => r"\ln",
+                        "log" => r"\log",
+                        "exp" => r"\exp",
+                        "min" => r"\min",
+                        "max" => r"\max",
+                        _ => unreachable!(),
                     };
-                    Some(mapped)
-                }
-                "min" | "max" => Some(name.as_str()),
-                _ => None,
-            };
-            match cmd {
-                Some(r"\sqrt") => {
-                    out.push_str(r"\sqrt{");
-                    for (i, a) in args.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        write_latex(a, out);
-                    }
-                    out.push('}');
-                }
-                Some(other) => {
-                    out.push_str(other);
-                    if args.len() == 1 && matches!(name.as_str(), "min" | "max") {
-                        out.push('(');
-                        write_latex(&args[0], out);
-                        out.push(')');
-                    } else {
-                        out.push('{');
-                        for (i, a) in args.iter().enumerate() {
-                            if i > 0 {
-                                out.push_str(", ");
-                            }
-                            write_latex(a, out);
-                        }
-                        out.push('}');
-                    }
-                }
-                None => {
-                    // User-defined function: f_{1}(x, y) style with escaped name.
-                    out.push_str(&escape_cmd(name));
+                    out.push_str(cmd);
                     out.push('(');
-                    for (i, a) in args.iter().enumerate() {
-                        if i > 0 {
-                            out.push_str(", ");
-                        }
-                        write_latex(a, out);
-                    }
+                    write_arg_list(args, out);
+                    out.push(')');
+                }
+                _ => {
+                    out.push_str(&format_ident_latex(name));
+                    out.push('(');
+                    write_arg_list(args, out);
                     out.push(')');
                 }
             }
@@ -229,10 +226,62 @@ fn write_latex(ast: &Expr, out: &mut String) {
     }
 }
 
-fn escape_cmd(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-        .collect()
+fn write_wrapped(expr: &Expr, parens: bool, out: &mut String) {
+    if parens {
+        out.push('(');
+        write_latex(expr, out);
+        out.push(')');
+    } else {
+        write_latex(expr, out);
+    }
+}
+
+fn write_arg_list(args: &[Expr], out: &mut String) {
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_latex(a, out);
+    }
+}
+
+fn escape_latex_ident(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else {
+            out.push_str(r"\_");
+        }
+    }
+    out
+}
+
+/// Format an identifier safely for LaTeX math mode (handling multi-underscore names
+/// such as `q_heat_1` without triggering `Double subscript` errors).
+pub fn format_ident_latex(name: &str) -> String {
+    let trimmed = name.trim();
+    match trimmed {
+        "pi" | "PI" => return r"\pi".to_owned(),
+        "e" => return "e".to_owned(),
+        "tau" => return r"\tau".to_owned(),
+        _ => {}
+    }
+    if let Some((head, tail)) = trimmed.split_once('_') {
+        if !head.is_empty() && !tail.is_empty() {
+            let head_tex = if head.len() == 1 && head.chars().all(|c| c.is_ascii_alphabetic()) {
+                head.to_owned()
+            } else {
+                format!(r"\mathrm{{{}}}", escape_latex_ident(head))
+            };
+            return format!(r"{head_tex}_{{\mathrm{{{}}}}}", escape_latex_ident(tail));
+        }
+    }
+    if trimmed.len() == 1 && trimmed.chars().all(|c| c.is_ascii_alphabetic()) {
+        trimmed.to_owned()
+    } else {
+        format!(r"\mathrm{{{}}}", escape_latex_ident(trimmed))
+    }
 }
 
 /// LaTeX for a whole expression string, or None when it does not parse.
@@ -700,14 +749,45 @@ mod tests {
     #[test]
     fn latex_conversion() {
         assert_eq!(to_latex_opt("L/2").unwrap(), r"\frac{L}{2}");
-        assert_eq!(to_latex_opt("x^2*exp(-x^2)").unwrap(), r"{x}^{2} \cdot \exp{-{x}^{2}}");
+        assert_eq!(to_latex_opt("x^2*exp(-x^2)").unwrap(), r"{x}^{2} \cdot \exp(-{x}^{2})");
         assert_eq!(to_latex_opt("sqrt(2)").unwrap(), r"\sqrt{2}");
         assert_eq!(to_latex_opt("T_amb + 50").unwrap(), r"T_{\mathrm{amb}} + 50");
         assert_eq!(to_latex_opt("pi").unwrap(), r"\pi");
+        // Precedence & associativity parentheses
+        assert_eq!(to_latex_opt("(a + b) * c").unwrap(), r"(a + b) \cdot c");
+        assert_eq!(to_latex_opt("(a + b)^2").unwrap(), r"{(a + b)}^{2}");
+        assert_eq!(to_latex_opt("-(a + b)").unwrap(), r"-(a + b)");
+        assert_eq!(to_latex_opt("a - (b - c)").unwrap(), r"a - (b - c)");
+        assert_eq!(to_latex_opt("(-x)^2").unwrap(), r"{(-x)}^{2}");
+        assert_eq!(to_latex_opt("(a^b)^c").unwrap(), r"{({a}^{b})}^{c}");
+        // Modulo, functions, abs, min/max, multi-underscore identifiers
+        assert_eq!(to_latex_opt("a % b").unwrap(), r"a\,\mathrm{mod}\,b");
+        assert_eq!(to_latex_opt("sin(x + y)").unwrap(), r"\sin(x + y)");
+        assert_eq!(to_latex_opt("abs(x - y)").unwrap(), r"\left|x - y\right|");
+        assert_eq!(to_latex_opt("min(a, b)").unwrap(), r"\min(a, b)");
+        assert_eq!(to_latex_opt("max(a, b)").unwrap(), r"\max(a, b)");
+        assert_eq!(to_latex_opt("q_heat_1 + 1").unwrap(), r"q_{\mathrm{heat\_1}} + 1");
         assert_eq!(to_latex_opt("1 +"), None);
         assert_eq!(to_latex_opt(""), None);
-        // Every rendered constant must stay valid for the LaTeX engine.
-        for src in ["L/2", "x^2*exp(-x^2)", "sqrt(2)", "T_amb + 50", "pi", "min(1, 2)"] {
+        // Every rendered expression must stay valid for the LaTeX engine.
+        for src in [
+            "L/2",
+            "x^2*exp(-x^2)",
+            "sqrt(2)",
+            "T_amb + 50",
+            "pi",
+            "min(1, 2)",
+            "max(a, b)",
+            "(a + b) * c",
+            "(a + b)^2",
+            "-(a + b)",
+            "a - (b - c)",
+            "a % b",
+            "sin(x + y)",
+            "abs(x - y)",
+            "q_heat_1 + 1",
+            "_lead + trail_",
+        ] {
             let latex = to_latex_opt(src).unwrap();
             let font = crate::math_render::test_font();
             let (shapes, _) = latex_rust::latex_to_shapes(

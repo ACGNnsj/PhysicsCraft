@@ -11,8 +11,8 @@ use latex_rust::{latex_to_shapes, Color, Dim, EguiOptions, MathFont};
 /// Minimum readable point size when shrinking a wide equation to fit a narrow panel.
 const MIN_EQUATION_PT: f32 = 9.0;
 
-/// Quantize adaptive font sizes to 0.25 pt steps so window resizing stays cache-friendly.
-const SCALE_QUANT_STEP: f32 = 0.25;
+/// Quantize adaptive font sizes to 0.5 pt steps so window resizing stays cache-friendly.
+const SCALE_QUANT_STEP: f32 = 0.5;
 
 /// The embedded STIX Two Math font is parsed once per process.
 static MATH_FONT: OnceLock<Result<MathFont, String>> = OnceLock::new();
@@ -154,23 +154,25 @@ pub fn equation_box(
         _ => scale,
     };
     // Fraction layouts include fixed horizontal padding that does not scale
-    // strictly linearly with font size; re-measure and step down if still wide.
+    // strictly linearly with font size; apply at most one proportional correction
+    // to keep resize frames fast and avoid thrashing the 192-entry shape cache.
     if let Some(max_w) = bounded_inner {
         let min_pt = MIN_EQUATION_PT.min(scale);
-        for _ in 0..4 {
-            if effective_scale <= min_pt {
-                break;
+        if effective_scale > min_pt {
+            if let Ok((_, bounds)) = cache.get_or_render(latex, effective_scale, color) {
+                if bounds.width() > max_w {
+                    let corrected = fit_scale_to_width(effective_scale, bounds.width(), max_w);
+                    effective_scale = if corrected < effective_scale {
+                        corrected
+                    } else {
+                        (effective_scale - SCALE_QUANT_STEP).max(min_pt)
+                    };
+                }
             }
-            let Ok((_, bounds)) = cache.get_or_render(latex, effective_scale, color) else {
-                break;
-            };
-            if bounds.width() <= max_w {
-                break;
-            }
-            effective_scale = (effective_scale - SCALE_QUANT_STEP).max(min_pt);
         }
     }
 
+    let scroll_id = ("math_scroll", ui.next_auto_id());
     egui::Frame::new()
         .fill(bg)
         .stroke(egui::Stroke::new(1.0, stroke))
@@ -181,11 +183,123 @@ pub fn equation_box(
                 ui.set_min_width(min_w);
             }
             egui::ScrollArea::horizontal()
-                .id_salt(format!("math_scroll_{latex}"))
+                .id_salt(scroll_id)
                 .show(ui, |ui| {
                     cache.render_equation(ui, latex, effective_scale, color);
                 });
         });
+}
+
+
+/// Return `(title, pde_latex, weak_latex)` for the active physics interface,
+/// using multi-line `aligned` environments for coupled PDE systems and
+/// distinguishing 2D axisymmetric cylindrical formulations.
+pub(crate) fn physics_equations(
+    kind: crate::model::PhysicsKind,
+    is_transient: bool,
+    heat_axi: bool,
+    solid_form: crate::model::SolidFormulation,
+) -> (&'static str, &'static str, &'static str) {
+    use crate::model::{PhysicsKind, SolidFormulation};
+    match (kind, is_transient) {
+        (PhysicsKind::HeatTransfer, false) if heat_axi => (
+            "固体传热 (ht · 2D 轴对称稳态)",
+            r"-\frac{1}{r}\frac{\partial}{\partial r}\left(r k \frac{\partial T}{\partial r}\right) - \frac{\partial}{\partial z}\left(k \frac{\partial T}{\partial z}\right) = Q(r, z)",
+            r"\int_{\Omega} k \nabla T \cdot \nabla v \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z = \int_{\Omega} Q v \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\partial\Omega} q_n v \, 2\pi r\,\mathrm{d}s",
+        ),
+        (PhysicsKind::HeatTransfer, true) if heat_axi => (
+            "固体传热 (ht · 2D 轴对称瞬态)",
+            r"\rho C_p \frac{\partial T}{\partial t} - \frac{1}{r}\frac{\partial}{\partial r}\left(r k \frac{\partial T}{\partial r}\right) - \frac{\partial}{\partial z}\left(k \frac{\partial T}{\partial z}\right) = Q(r, z)",
+            r"\begin{aligned}\int_{\Omega} \rho C_p \frac{\partial T}{\partial t} v \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\Omega} k \nabla T \cdot \nabla v \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z \\ = \int_{\Omega} Q v \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\partial\Omega} q_n v \, 2\pi r\,\mathrm{d}s\end{aligned}",
+        ),
+        (PhysicsKind::HeatTransfer, false) => (
+            "固体传热 (ht · 稳态)",
+            r"-\nabla \cdot (k \nabla T) = Q(x, y, z) \quad (\Omega)",
+            r"\int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} Q v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
+        ),
+        (PhysicsKind::HeatTransfer, true) => (
+            "固体传热 (ht · 瞬态)",
+            r"\rho C_p \frac{\partial T}{\partial t} - \nabla \cdot (k \nabla T) = Q(x, y, z) \quad (\Omega)",
+            r"\begin{aligned}\int_{\Omega} \rho C_p \frac{\partial T}{\partial t} v \,\mathrm{d}\Omega + \int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega \\ = \int_{\Omega} Q v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S\end{aligned}",
+        ),
+        (PhysicsKind::Electrostatics, _) => (
+            "静电场 (es · 稳态)",
+            r"-\nabla \cdot (\varepsilon_0 \varepsilon_r \nabla V) = \rho(x, y, z) \quad (\Omega)",
+            r"\int_{\Omega} \varepsilon_0 \varepsilon_r \nabla V \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} \rho v \,\mathrm{d}\Omega + \int_{\partial\Omega} D_n v \,\mathrm{d}S",
+        ),
+        (PhysicsKind::ElectricCurrents, _) => (
+            "静电流场 (ec · 稳态)",
+            r"-\nabla \cdot (\sigma \nabla V) = Q_j(x, y, z) \quad (\Omega)",
+            r"\int_{\Omega} \sigma \nabla V \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} Q_j v \,\mathrm{d}\Omega + \int_{\partial\Omega} J_n v \,\mathrm{d}S",
+        ),
+        (PhysicsKind::JouleHeating, false) if heat_axi => (
+            "焦耳热耦合 (jh · 2D 轴对称稳态 ec + ht)",
+            r"\begin{aligned}-\frac{1}{r}\frac{\partial}{\partial r}\left(r\sigma\frac{\partial V}{\partial r}\right) - \frac{\partial}{\partial z}\left(\sigma\frac{\partial V}{\partial z}\right) &= Q_j \\ -\frac{1}{r}\frac{\partial}{\partial r}\left(r k\frac{\partial T}{\partial r}\right) - \frac{\partial}{\partial z}\left(k\frac{\partial T}{\partial z}\right) &= Q + \sigma |\nabla V|^2\end{aligned}",
+            r"\int_{\Omega} k \nabla T \cdot \nabla v \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z = \int_{\Omega} (Q + \sigma |\nabla V|^2) v \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\partial\Omega} q_n v \, 2\pi r\,\mathrm{d}s",
+        ),
+        (PhysicsKind::JouleHeating, true) if heat_axi => (
+            "焦耳热耦合 (jh · 2D 轴对称瞬态 ec + ht)",
+            r"\begin{aligned}-\frac{1}{r}\frac{\partial}{\partial r}\left(r\sigma\frac{\partial V}{\partial r}\right) - \frac{\partial}{\partial z}\left(\sigma\frac{\partial V}{\partial z}\right) &= Q_j \\ \rho C_p \frac{\partial T}{\partial t} - \frac{1}{r}\frac{\partial}{\partial r}\left(r k\frac{\partial T}{\partial r}\right) - \frac{\partial}{\partial z}\left(k\frac{\partial T}{\partial z}\right) &= Q + \sigma |\nabla V|^2\end{aligned}",
+            r"\begin{aligned}\int_{\Omega} \rho C_p \frac{\partial T}{\partial t} v \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\Omega} k \nabla T \cdot \nabla v \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z \\ = \int_{\Omega} (Q + \sigma |\nabla V|^2) v \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\partial\Omega} q_n v \, 2\pi r\,\mathrm{d}s\end{aligned}",
+        ),
+        (PhysicsKind::JouleHeating, false) => (
+            "焦耳热耦合 (jh · 稳态 ec + ht)",
+            r"\begin{aligned}-\nabla \cdot (\sigma \nabla V) &= Q_j \\ -\nabla \cdot (k \nabla T) &= Q + \sigma |\nabla V|^2\end{aligned}",
+            r"\int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} (Q + \sigma |\nabla V|^2) v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
+        ),
+        (PhysicsKind::JouleHeating, true) => (
+            "焦耳热耦合 (jh · 瞬态 ec + ht)",
+            r"\begin{aligned}-\nabla \cdot (\sigma \nabla V) &= Q_j \\ \rho C_p \frac{\partial T}{\partial t} - \nabla \cdot (k \nabla T) &= Q + \sigma |\nabla V|^2\end{aligned}",
+            r"\begin{aligned}\int_{\Omega} \rho C_p \frac{\partial T}{\partial t} v \,\mathrm{d}\Omega + \int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega \\ = \int_{\Omega} (Q + \sigma |\nabla V|^2) v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S\end{aligned}",
+        ),
+        (PhysicsKind::SolidMechanics, _) if solid_form == SolidFormulation::Axisymmetric2D => (
+            "固体力学（2D 轴对称）",
+            r"\begin{aligned}-\frac{1}{r}\frac{\partial (r\sigma_{rr})}{\partial r} - \frac{\partial \sigma_{rz}}{\partial z} + \frac{\sigma_{\theta\theta}}{r} &= f_r, \quad -\frac{1}{r}\frac{\partial (r\sigma_{rz})}{\partial r} - \frac{\partial \sigma_{zz}}{\partial z} = f_z \\ \boldsymbol{\sigma} &= \mathbf{D}(E,\nu):\boldsymbol{\varepsilon}(u_r, u_z), \quad \varepsilon_{\theta\theta} = \frac{u_r}{r}\end{aligned}",
+            r"\int_{\Omega} \boldsymbol{\sigma}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z = \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}s",
+        ),
+        (PhysicsKind::SolidMechanics, _) => {
+            let title = match solid_form {
+                SolidFormulation::PlaneStress => "固体力学（2D 平面应力）",
+                SolidFormulation::PlaneStrain => "固体力学（2D 平面应变）",
+                _ => "固体力学（线弹性）",
+            };
+            (
+                title,
+                r"\begin{aligned}-\nabla \cdot \boldsymbol{\sigma}(\mathbf{u}) &= \mathbf{f} \\ \boldsymbol{\sigma} &= \mathbf{D}(E,\nu):\boldsymbol{\varepsilon}(\mathbf{u})\end{aligned}",
+                r"\int_{\Omega} \boldsymbol{\sigma}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \,\mathrm{d}S",
+            )
+        }
+        (PhysicsKind::ThermalStress, _) if solid_form == SolidFormulation::Axisymmetric2D => (
+            "热应力耦合 (ts · 2D 轴对称 ht + solid)",
+            r"\begin{aligned}-\frac{1}{r}\frac{\partial}{\partial r}\left(r k\frac{\partial T}{\partial r}\right) - \frac{\partial}{\partial z}\left(k\frac{\partial T}{\partial z}\right) &= Q \\ -\nabla_{\mathrm{axi}} \cdot \boldsymbol{\sigma} &= \mathbf{f} \\ \boldsymbol{\sigma} &= \mathbf{D}:\left(\boldsymbol{\varepsilon}(\mathbf{u}) - \alpha(T - T_{\mathrm{ref}})\mathbf{I}\right)\end{aligned}",
+            r"\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}} : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z",
+        ),
+        (PhysicsKind::ThermalStress, _) => (
+            "热应力耦合 (ts · ht + solid)",
+            r"\begin{aligned}-\nabla \cdot (k\nabla T) &= Q \\ -\nabla \cdot \boldsymbol{\sigma} &= \mathbf{f} \\ \boldsymbol{\sigma} &= \mathbf{D}:\left(\boldsymbol{\varepsilon}(\mathbf{u}) - \alpha(T - T_{\mathrm{ref}})\mathbf{I}\right)\end{aligned}",
+            r"\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}} : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega",
+        ),
+        (PhysicsKind::ElectroThermalStress, _) if solid_form == SolidFormulation::Axisymmetric2D => (
+            "焦耳热应力耦合 (ets · 2D 轴对称 ec + ht + solid)",
+            r"\begin{aligned}-\nabla_{\mathrm{axi}} \cdot (\sigma \nabla V) &= Q_j \\ -\nabla_{\mathrm{axi}} \cdot (k\nabla T) &= Q + \sigma|\nabla V|^2 \\ -\nabla_{\mathrm{axi}} \cdot \boldsymbol{\sigma}(\mathbf{u}, T) &= \mathbf{f}\end{aligned}",
+            r"\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}}(T) : \boldsymbol{\varepsilon}(\mathbf{v}) \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \, 2\pi r\,\mathrm{d}r\,\mathrm{d}z",
+        ),
+        (PhysicsKind::ElectroThermalStress, _) => (
+            "焦耳热应力耦合 (ets · ec + ht + solid)",
+            r"\begin{aligned}-\nabla \cdot (\sigma \nabla V) &= Q_j \\ -\nabla \cdot (k\nabla T) &= Q + \sigma|\nabla V|^2 \\ -\nabla \cdot \boldsymbol{\sigma}(\mathbf{u}, T) &= \mathbf{f}\end{aligned}",
+            r"\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}}(T) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega",
+        ),
+        (PhysicsKind::LaminarFlow, _) => (
+            "层流 (spf · 不可压缩 Navier-Stokes)",
+            r"\begin{aligned}\rho(\mathbf{u}\cdot\nabla)\mathbf{u} - \nabla\cdot\left(\mu(\nabla\mathbf{u}+\nabla\mathbf{u}^T)\right) + \nabla p &= \mathbf{f} \\ \nabla\cdot\mathbf{u} &= 0\end{aligned}",
+            r"\begin{aligned}\int_{\Omega}\left[\rho(\mathbf{u}\cdot\nabla)\mathbf{u}\cdot\mathbf{v} + 2\mu\,\boldsymbol{\varepsilon}(\mathbf{u}):\boldsymbol{\varepsilon}(\mathbf{v}) - p\nabla\cdot\mathbf{v} + q\nabla\cdot\mathbf{u}\right]\mathrm{d}\Omega \\ = \int_{\Omega}\mathbf{f}\cdot\mathbf{v}\,\mathrm{d}\Omega\end{aligned}",
+        ),
+        (PhysicsKind::ConjugateHeatTransfer, _) => (
+            "共轭传热 (cht · 层流 + 对流扩散传热)",
+            r"\begin{aligned}\rho(\mathbf{u}\cdot\nabla)\mathbf{u} - \nabla\cdot(2\mu\boldsymbol{\varepsilon}) + \nabla p &= \mathbf{f}, \quad \nabla\cdot\mathbf{u} = 0 \\ \rho C_p\,\mathbf{u}\cdot\nabla T - \nabla\cdot(k\nabla T) &= Q\end{aligned}",
+            r"\begin{aligned}\int_{\Omega} \rho C_p (\mathbf{u}\cdot\nabla T) w \,\mathrm{d}\Omega + \int_{\Omega} k\nabla T\cdot\nabla w \,\mathrm{d}\Omega \\ = \int_{\Omega} Q w \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n w \,\mathrm{d}S\end{aligned}",
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -287,5 +401,45 @@ mod tests {
         );
         // Very narrow panel clamps at MIN_EQUATION_PT (scroll area handles remainder).
         assert_eq!(fit_scale_to_width(14.0, nat.x, 80.0), MIN_EQUATION_PT);
+    }
+
+    #[test]
+    fn all_physics_equations_render_cleanly() {
+        use crate::model::{PhysicsKind, SolidFormulation};
+        let kinds = [
+            PhysicsKind::HeatTransfer,
+            PhysicsKind::Electrostatics,
+            PhysicsKind::ElectricCurrents,
+            PhysicsKind::JouleHeating,
+            PhysicsKind::SolidMechanics,
+            PhysicsKind::ThermalStress,
+            PhysicsKind::ElectroThermalStress,
+            PhysicsKind::LaminarFlow,
+            PhysicsKind::ConjugateHeatTransfer,
+        ];
+        let forms = [
+            SolidFormulation::Full3D,
+            SolidFormulation::PlaneStress,
+            SolidFormulation::PlaneStrain,
+            SolidFormulation::Axisymmetric2D,
+        ];
+        for kind in kinds {
+            for is_transient in [false, true] {
+                for heat_axi in [false, true] {
+                    for form in forms {
+                        let (title, pde_latex, weak_latex) =
+                            physics_equations(kind, is_transient, heat_axi, form);
+                        assert!(!title.is_empty());
+                        for eq in [pde_latex, weak_latex] {
+                            let size = render_size(eq, 14.0);
+                            assert!(
+                                size.x > 5.0 && size.y > 5.0,
+                                "Physics equation `{title}` failed sanity bounds: {size:?} for `{eq}`"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -470,15 +470,17 @@ impl WorkbenchApp {
                                 PhysicsKind::ConjugateHeatTransfer => "Q",
                             };
                             let latex = format!("{lhs} = {body}");
-                            crate::math_render::equation_box(
-                                ui,
-                                &mut self.math_cache,
-                                &latex,
-                                12.5,
-                                pal.text,
-                                pal.input_bg,
-                                pal.stroke,
-                            );
+                            ui.push_id(("dom_eq", d), |ui| {
+                                crate::math_render::equation_box(
+                                    ui,
+                                    &mut self.math_cache,
+                                    &latex,
+                                    12.5,
+                                    pal.text,
+                                    pal.input_bg,
+                                    pal.stroke,
+                                );
+                            });
                         }
                     }
                 });
