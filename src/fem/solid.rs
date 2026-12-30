@@ -1325,12 +1325,27 @@ pub(super) fn assemble_solid_mass_triplets(
     if rho_exprs.is_empty() {
         return Err("至少需要定义一个材料以求解特征频率".to_owned());
     }
-    let mut triplets = Vec::with_capacity(mesh.tets.len() * 48);
+    let formulation = project.physics.solid.formulation;
+    let dof = 3 * mesh.nodes.len();
+    let mut triplets = Vec::with_capacity(mesh.tets.len() * 48 + dof);
+    for d in 0..dof {
+        triplets.push((d as u32, d as u32, 0.0));
+    }
     for (ti, &tet) in mesh.tets.iter().enumerate() {
         let p0 = mesh.node_vec(tet[0]);
         let p1 = mesh.node_vec(tet[1]);
         let p2 = mesh.node_vec(tet[2]);
         let p3 = mesh.node_vec(tet[3]);
+        if formulation == SolidFormulation::Axisymmetric2D {
+            for pt in [p0, p1, p2, p3] {
+                if pt.x < -1e-7 {
+                    return Err(format!(
+                        "2D 轴对称网格节点径向坐标 r = X 必须 >= 0（检测到 X = {:.4e} m）",
+                        pt.x
+                    ));
+                }
+            }
+        }
         let vol = glam::DMat3::from_cols(p1 - p0, p2 - p0, p3 - p0).determinant().abs() / 6.0;
         if vol < 1e-24 || !vol.is_finite() {
             continue;
@@ -1347,12 +1362,33 @@ pub(super) fn assemble_solid_mass_triplets(
         if !(rho > 0.0 && rho.is_finite()) {
             return Err(format!("特征频率分析要求密度 ρ > 0（当前 {rho}）"));
         }
-        let factor = rho * vol / 20.0;
-        for a in 0..4 {
-            for b in 0..4 {
-                let m_ab = if a == b { 2.0 * factor } else { factor };
-                for c in 0..3u32 {
-                    triplets.push((tet[a] * 3 + c, tet[b] * 3 + c, m_ab));
+        if formulation == SolidFormulation::Axisymmetric2D {
+            let r = [p0.x.max(0.0), p1.x.max(0.0), p2.x.max(0.0), p3.x.max(0.0)];
+            let r_sum = r[0] + r[1] + r[2] + r[3];
+            let base = rho * std::f64::consts::TAU * vol;
+            for a in 0..4 {
+                for b in 0..4 {
+                    let m_ab = if a == b {
+                        base / 60.0 * (2.0 * r[a] + r_sum)
+                    } else {
+                        base / 120.0 * (r[a] + r[b] + r_sum)
+                    };
+                    triplets.push((tet[a] * 3, tet[b] * 3, m_ab));
+                    triplets.push((tet[a] * 3 + 2, tet[b] * 3 + 2, m_ab));
+                }
+            }
+        } else {
+            let factor = rho * vol / 20.0;
+            let comps: &[u32] = match formulation {
+                SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain => &[0, 1],
+                SolidFormulation::Full3D | SolidFormulation::Axisymmetric2D => &[0, 1, 2],
+            };
+            for a in 0..4 {
+                for b in 0..4 {
+                    let m_ab = if a == b { 2.0 * factor } else { factor };
+                    for &c in comps {
+                        triplets.push((tet[a] * 3 + c, tet[b] * 3 + c, m_ab));
+                    }
                 }
             }
         }
@@ -1576,9 +1612,7 @@ pub fn solve_eigenfrequency_cases(
     cancel: &AtomicBool,
     mut on_mode: impl FnMut(usize, usize, Arc<CaseSolution>),
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
-    if project.physics.solid.formulation.is_2d() {
-        return Err("2D 平面应力/平面应变/轴对称模式当前支持稳态、热应力与参数扫描求解；特征频率分析请使用 3D 实体模式".to_owned());
-    }
+    let formulation = project.physics.solid.formulation;
     if !project.physics.kind.is_structural() {
         return Err("特征频率分析仅支持结构力学类物理场（固体力学、热应力、焦耳热应力）。".to_owned());
     }
@@ -1602,6 +1636,9 @@ pub fn solve_eigenfrequency_cases(
     let mat_exprs = parse_solid_materials(project)?;
 
     let use_p2 = p2::uses_p2(project);
+    if use_p2 && formulation.is_2d() {
+        return Err("2D 平面应力/平面应变/轴对称特征频率分析当前支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
+    }
     let (p2_mesh_opt, sys, mass_triplets) = if use_p2 {
         let (p2_mesh, p2_sys) = p2::assemble_solid_p2_system(
             project, params, mesh, features, &mat_exprs, None, None, cancel,
@@ -1615,7 +1652,8 @@ pub fn solve_eigenfrequency_cases(
     } else {
         let p1_sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, None, cancel)?;
         if sigma == 0.0 {
-            validate_solid_rigid_body_constraints(
+            validate_solid_rigid_body_constraints_for_formulation(
+                formulation,
                 mesh,
                 &p1_sys.coupled_edges,
                 &p1_sys.is_dirichlet,

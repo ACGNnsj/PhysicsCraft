@@ -316,13 +316,13 @@ pub fn solve_frequency_domain_cases(
     if project.physics.kind != PhysicsKind::SolidMechanics {
         return Err("频域谐响应分析目前仅支持固体力学（SolidMechanics）；热应力/电热力谐波耦合尚未支持".to_owned());
     }
-    if project.physics.solid.formulation.is_2d() {
-        return Err("2D 平面应力/平面应变/轴对称模式当前支持稳态、平面热应力与参数扫描求解；频域谐响应分析请使用 3D 实体模式".to_owned());
-    }
     let (freqs, alpha_d, beta_d) = parse_frequency_sweep(project, params)?;
     let mat_exprs = parse_solid_materials(project)?;
 
     let p2_mode = uses_p2(project);
+    if p2_mode && project.physics.solid.formulation.is_2d() {
+        return Err("2D 平面应力/平面应变/轴对称频域谐响应分析当前支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
+    }
     let (p2_opt, k_triplets, m_triplets, rhs_base, is_dir, dir_val, n_nodes_sys) = if p2_mode {
         let (p2, sys) = assemble_solid_p2_system(project, params, mesh, features, &mat_exprs, None, None, cancel)?;
         let m_trips = assemble_solid_p2_mass_triplets(project, params, mesh, features, &p2, cancel)?;

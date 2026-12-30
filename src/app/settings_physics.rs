@@ -272,7 +272,7 @@ impl WorkbenchApp {
                 });
                 if self.project.physics.heat.axisymmetric {
                     ui.label(
-                        RichText::new("启用柱坐标 2πr 加权传导、热容与对流/热通量积分，派生值自动按旋转测度计算。")
+                        RichText::new("启用柱坐标 2πr 加权传导、热容与对流/热通量积分，派生值自动按旋转测度计算。要求 X ≥ 0、多域 Y 厚度一致；虚拟 ±Y 面自动忽略。")
                             .size(11.0)
                             .color(pal.text_faint),
                     );
@@ -340,7 +340,7 @@ impl WorkbenchApp {
                     }
                     crate::model::SolidFormulation::Axisymmetric2D => {
                         ui.label(
-                            RichText::new("2D 轴对称 (r = X ≥ 0, z = Z, u_y = 0)：自动计入环向应变 ε_θ = u_r/r 与 2πr 柱坐标积分。")
+                            RichText::new("2D 轴对称 (r = X ≥ 0, z = Z, u_y = 0)：自动计入环向应变 ε_θ = u_r/r 与 2πr 柱坐标积分。要求 X ≥ 0、多域 Y 厚度一致；虚拟 ±Y 面自动忽略。")
                                 .size(11.0)
                                 .color(pal.text_faint),
                         );

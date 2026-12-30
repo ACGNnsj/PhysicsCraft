@@ -2,18 +2,22 @@
 //! assembles the 3D geometric stiffness matrix K_G(σ₀), and computes the lowest critical
 //! buckling load factors λ_cr and buckling mode shapes satisfying (K₀ + λ K_G) φ = 0.
 
+use super::solid_2d::{
+    append_axisymmetric_geometric_stiffness, tet_stress_voigt_for_formulation,
+};
 use super::{
-    assemble_solid_system, compute_solid_von_mises, eval_tet_elasticity, eval_tet_thermal_strain,
+    assemble_solid_system, compute_solid_von_mises, eval_tet_elasticity_with_formulation,
+    eval_tet_thermal_strain,
     has_nonlinear_coeffs, jacobi_symmetric_eigen, parse_solid_cte, parse_solid_materials,
     parse_temp_coeffs_for_kind, solve_cg_block3, solve_heat_nonlinear_picard,
-    solve_joule_nonlinear_picard, solve_single_steady,
-    tet_shape_grads, tet_stress_voigt, validate_solid_rigid_body_constraints, CaseSolution,
-    ConvergencePoint, Csr, FieldResult, SolveStats, CANCELLED_MSG,
+    solve_joule_nonlinear_picard, solve_single_steady, tet_shape_grads,
+    validate_solid_rigid_body_constraints_for_formulation, CaseSolution, ConvergencePoint, Csr,
+    FieldResult, SolveStats, CANCELLED_MSG,
 };
 use crate::expr;
 use crate::geometry::ResolvedFeature;
 use crate::mesh::MeshData;
-use crate::model::{PhysicsKind, Project};
+use crate::model::{PhysicsKind, Project, SolidFormulation};
 use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +26,9 @@ use std::time::Instant;
 
 /// Assemble the 3D geometric (initial stress) stiffness matrix K_G(σ₀) on P1 tetrahedra.
 /// Returns `(triplets, max_abs_entry)`.
+#[allow(clippy::too_many_arguments)]
 fn assemble_geometric_stiffness_triplets(
+    formulation: SolidFormulation,
     mesh: &MeshData,
     disp0: &[[f64; 3]],
     mat_exprs: &[(expr::Expr, expr::Expr)],
@@ -44,23 +50,31 @@ fn assemble_geometric_stiffness_triplets(
             continue;
         };
         let centroid = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25;
-        let (_, d_mat) = eval_tet_elasticity(mesh, features, mat_exprs, params, ti, centroid)?;
+        let (_, d_mat) = eval_tet_elasticity_with_formulation(
+            formulation, mesh, features, mat_exprs, params, ti, centroid,
+        )?;
         let eps_th = if let Some((temp, t_ref, alpha_exprs)) = thermal {
             eval_tet_thermal_strain(mesh, features, alpha_exprs, params, ti, tet, centroid, temp, t_ref)?
         } else {
             0.0
         };
-        let Some((_, s)) = tet_stress_voigt(mesh, disp0, tet, &d_mat, eps_th) else {
+        let Some((_, s)) = tet_stress_voigt_for_formulation(
+            formulation, mesh, disp0, tet, &d_mat, eps_th,
+        ) else {
             continue;
         };
+        if formulation == SolidFormulation::Axisymmetric2D {
+            append_axisymmetric_geometric_stiffness(
+                pts, &grads, vol, tet, s, &mut triplets, &mut max_abs,
+            );
+            continue;
+        }
         // Voigt stress order: [s_xx, s_yy, s_zz, tau_xy, tau_yz, tau_xz]
-        let sxx = s[0];
-        let syy = s[1];
-        let szz = s[2];
-        let sxy = s[3];
-        let syz = s[4];
-        let sxz = s[5];
-
+        let (sxx, syy, szz, sxy, syz, sxz) = (s[0], s[1], s[2], s[3], s[4], s[5]);
+        let comps: &[u32] = match formulation {
+            SolidFormulation::PlaneStress | SolidFormulation::PlaneStrain => &[0, 1],
+            SolidFormulation::Full3D | SolidFormulation::Axisymmetric2D => &[0, 1, 2],
+        };
         for a in 0..4 {
             let ga = grads[a];
             let s_ga = DVec3::new(
@@ -74,9 +88,9 @@ fn assemble_geometric_stiffness_triplets(
                     max_abs = max_abs.max(g_ab.abs());
                     let ra = 3 * tet[a];
                     let cb = 3 * tet[b];
-                    triplets.push((ra, cb, g_ab));
-                    triplets.push((ra + 1, cb + 1, g_ab));
-                    triplets.push((ra + 2, cb + 2, g_ab));
+                    for &c in comps {
+                        triplets.push((ra + c, cb + c, g_ab));
+                    }
                 }
             }
         }
@@ -160,9 +174,7 @@ pub fn solve_linear_buckling_cases(
     if !project.physics.kind.is_structural() {
         return Err("线性屈曲分析仅支持结构力学类物理场（固体力学、热应力、焦耳热应力）。".to_owned());
     }
-    if project.physics.solid.formulation.is_2d() {
-        return Err("2D 平面应力/平面应变/轴对称模式当前支持稳态、平面热应力与参数扫描求解；线性屈曲分析请使用 3D 实体模式".to_owned());
-    }
+    let formulation = project.physics.solid.formulation;
     if super::p2::uses_p2(project) {
         return Err("线性屈曲分析当前仅支持一阶 P1 单元，请在网格设置中切换为一阶线性单元".to_owned());
     }
@@ -221,7 +233,8 @@ pub fn solve_linear_buckling_cases(
 
     // Step 1: Linear static pre-stress solve K₀ u₀ = f.
     let sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, thermal_ref, cancel)?;
-    validate_solid_rigid_body_constraints(
+    validate_solid_rigid_body_constraints_for_formulation(
+        formulation,
         mesh,
         &sys.coupled_edges,
         &sys.is_dirichlet,
@@ -260,7 +273,7 @@ pub fn solve_linear_buckling_cases(
 
     // Step 2: Assemble geometric stiffness K_G(σ₀) and zero Dirichlet rows/cols.
     let (kg_triplets, kg_max) =
-        assemble_geometric_stiffness_triplets(mesh, &disp0, &mat_exprs, thermal_ref, features, params)?;
+        assemble_geometric_stiffness_triplets(formulation, mesh, &disp0, &mat_exprs, thermal_ref, features, params)?;
     if kg_max <= 1e-24 {
         return Err("预应力场为零，无法计算屈曲载荷因子（请施加压缩外载或热载荷）".to_owned());
     }
