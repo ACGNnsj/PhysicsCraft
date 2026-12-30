@@ -539,9 +539,8 @@ pub fn build_gmsh_geo(
             }
 
             if fused_union {
-                gb.buf.push_str("\n// Form Union: conformal shared interfaces\n");
+                gb.buf.push_str("\n// Form Union: conformal shared interfaces (omit Physical Volume so each OCC fragment keeps its elementary entityTag)\n");
                 gb.buf.push_str("frag[] = BooleanFragments{ Volume{:}; Delete; }{};\n");
-                gb.buf.push_str("Physical Volume(1) = {Volume{:}};\n");
             } else {
                 gb.buf.push_str("\n// Physical volume groups\n");
                 for (di, vol_expr) in &dom_vols {
@@ -576,6 +575,29 @@ pub fn build_gmsh_geo(
                         min_local_h = min_local_h.min(lh);
                         max_local_h = max_local_h.max(lh);
                         dom_h.push(lh);
+                    }
+                    // BoxField + Min cannot coarsen an inner feature enclosed by a finer outer feature's AABB.
+                    for (outer_i, outer_f) in resolved_feats.iter().enumerate() {
+                        for (inner_i, inner_f) in resolved_feats.iter().enumerate() {
+                            if outer_i == inner_i {
+                                continue;
+                            }
+                            let ob = outer_f.bbox;
+                            let ib = inner_f.bbox;
+                            let eps = 1e-9 * ob.extents().max_element().max(1.0);
+                            let encloses = ob.min.x <= ib.min.x + eps
+                                && ob.max.x >= ib.max.x - eps
+                                && ob.min.y <= ib.min.y + eps
+                                && ob.max.y >= ib.max.y - eps
+                                && ob.min.z <= ib.min.z + eps
+                                && ob.max.z >= ib.max.z - eps;
+                            if encloses && dom_h[inner_i] > dom_h[outer_i] * (1.0 + 1e-6) {
+                                return Err(format!(
+                                    "FormUnion 模式下域「{}」的局部网格尺寸 ({:.3e}) 粗于包围它的域「{}」({:.3e})，Gmsh Box+Min 背景场无法在嵌套内部放大尺寸；请改用 FormAssembly 模式或调小内部域尺寸系数。",
+                                    inner_f.name, dom_h[inner_i], outer_f.name, dom_h[outer_i]
+                                ));
+                            }
+                        }
                     }
                     let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMin = {:.8e};", min_local_h * 0.35);
                     let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMax = {:.8e};", max_local_h);
@@ -792,8 +814,13 @@ pub fn run_gmsh_mesher_cancellable(
 }
 
 /// Remap tetrahedra from a Gmsh `FormUnion` (`BooleanFragments`) mesh back to exact
-/// `project.geometry` domain indices and materials using resolved feature containment
-/// (last-feature-wins on overlaps, nearest-AABB fallback for curved boundary tessellation).
+/// `project.geometry` domain indices and materials.
+///
+/// When Gmsh exports per-fragment elementary volume tags (`>= 2` distinct incoming groups),
+/// each OCC fragment is classified atomically as a whole via volume-weighted majority vote
+/// (preferring strictly-interior tets whose vertices and centroid all lie inside the same
+/// feature), preventing coarse sliver tets on curved interfaces from leaking into an adjacent
+/// domain. Every project geometry domain must receive at least one tetrahedron.
 pub(crate) fn remap_fused_union_mesh_domains(
     mesh: MeshData,
     project: &Project,
@@ -805,30 +832,111 @@ pub(crate) fn remap_fused_union_mesh_domains(
         return Ok(mesh);
     }
     let bounds_list: Vec<crate::geometry::Bounds> = features.iter().map(|f| f.bbox).collect();
-    let mut new_tet_doms = Vec::with_capacity(mesh.tets.len());
-    for tet in &mesh.tets {
-        let p0 = glam::DVec3::from_array(mesh.nodes[tet[0] as usize]);
-        let p1 = glam::DVec3::from_array(mesh.nodes[tet[1] as usize]);
-        let p2 = glam::DVec3::from_array(mesh.nodes[tet[2] as usize]);
-        let p3 = glam::DVec3::from_array(mesh.nodes[tet[3] as usize]);
-        let c = (p0 + p1 + p2 + p3) * 0.25;
-        let dom = if let Some((di, _)) = features.iter().enumerate().rev().find(|(_, f)| crate::geometry::shape_contains_point(f, c)) {
-            di as u32
-        } else {
-            let mut best_di = 0usize;
-            let mut best_d2 = f64::INFINITY;
-            for (di, b) in bounds_list.iter().enumerate() {
-                let clamped = c.clamp(b.min, b.max);
-                let d2 = (c - clamped).length_squared();
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_di = di;
+    let classify_point = |pt: glam::DVec3| -> Option<usize> {
+        features
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, f)| crate::geometry::shape_contains_point(f, pt))
+            .map(|(di, _)| di)
+    };
+    let nearest_aabb = |pt: glam::DVec3| -> usize {
+        let mut best_di = 0usize;
+        let mut best_d2 = f64::INFINITY;
+        for (di, b) in bounds_list.iter().enumerate() {
+            let clamped = pt.clamp(b.min, b.max);
+            let d2 = (pt - clamped).length_squared();
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_di = di;
+            }
+        }
+        best_di
+    };
+
+    let mut groups: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (ti, &g) in mesh.tet_domain.iter().enumerate() {
+        groups.entry(g).or_default().push(ti);
+    }
+
+    let mut new_tet_doms = vec![0u32; mesh.tets.len()];
+    if groups.len() >= 2 {
+        for tet_indices in groups.values() {
+            let mut strict_votes = vec![0.0_f64; features.len()];
+            let mut centroid_votes = vec![0.0_f64; features.len()];
+            let mut vol_sum = 0.0_f64;
+            let mut weighted_centroid = glam::DVec3::ZERO;
+
+            for &ti in tet_indices {
+                let tet = mesh.tets[ti];
+                let p0 = glam::DVec3::from_array(mesh.nodes[tet[0] as usize]);
+                let p1 = glam::DVec3::from_array(mesh.nodes[tet[1] as usize]);
+                let p2 = glam::DVec3::from_array(mesh.nodes[tet[2] as usize]);
+                let p3 = glam::DVec3::from_array(mesh.nodes[tet[3] as usize]);
+                let vol = ((p1 - p0).cross(p2 - p0).dot(p3 - p0)).abs() / 6.0;
+                let w = vol.max(1e-30);
+                let c = (p0 + p1 + p2 + p3) * 0.25;
+                vol_sum += w;
+                weighted_centroid += c * w;
+
+                if let Some(dc) = classify_point(c) {
+                    centroid_votes[dc] += w;
+                    if classify_point(p0) == Some(dc)
+                        && classify_point(p1) == Some(dc)
+                        && classify_point(p2) == Some(dc)
+                        && classify_point(p3) == Some(dc)
+                    {
+                        strict_votes[dc] += w;
+                    }
                 }
             }
-            best_di as u32
-        };
-        new_tet_doms.push(dom);
+
+            let pick_winner = |votes: &[f64]| -> Option<usize> {
+                let mut best_di = None;
+                let mut best_v = 0.0_f64;
+                for (di, &v) in votes.iter().enumerate() {
+                    if v > best_v {
+                        best_v = v;
+                        best_di = Some(di);
+                    }
+                }
+                best_di
+            };
+
+            let group_dom = pick_winner(&strict_votes)
+                .or_else(|| pick_winner(&centroid_votes))
+                .unwrap_or_else(|| nearest_aabb(weighted_centroid / vol_sum.max(1e-30))) as u32;
+
+            for &ti in tet_indices {
+                new_tet_doms[ti] = group_dom;
+            }
+        }
+    } else {
+        for (ti, tet) in mesh.tets.iter().enumerate() {
+            let p0 = glam::DVec3::from_array(mesh.nodes[tet[0] as usize]);
+            let p1 = glam::DVec3::from_array(mesh.nodes[tet[1] as usize]);
+            let p2 = glam::DVec3::from_array(mesh.nodes[tet[2] as usize]);
+            let p3 = glam::DVec3::from_array(mesh.nodes[tet[3] as usize]);
+            let c = (p0 + p1 + p2 + p3) * 0.25;
+            let dom = classify_point(c).unwrap_or_else(|| nearest_aabb(c)) as u32;
+            new_tet_doms[ti] = dom;
+        }
     }
+
+    let mut dom_counts = vec![0usize; features.len()];
+    for &d in &new_tet_doms {
+        if let Some(slot) = dom_counts.get_mut(d as usize) {
+            *slot += 1;
+        }
+    }
+    if let Some((missing_i, _)) = dom_counts.iter().enumerate().find(|(_, &c)| c == 0) {
+        return Err(format!(
+            "Gmsh FormUnion 域重映射后，几何域 #{}「{}」未分配到任何四面体单元（可能已被其他图元完全覆盖或网格过粗）",
+            missing_i + 1,
+            features[missing_i].name
+        ));
+    }
+
     let mut rebuilt = crate::mesh_import::rebuild_mesh_with_domains(mesh, new_tet_doms, feature_angle_deg)?;
     for dom in &mut rebuilt.domains {
         if let Some(feat) = project.geometry.get(dom.index) {
@@ -874,7 +982,7 @@ mod tests {
         assert!(geo.contains("v_1 = newv; Box(v_1)"));
         assert!(geo.contains("v_2 = newv; Cylinder(v_2)"));
         assert!(geo.contains("frag[] = BooleanFragments{ Volume{:}; Delete; }{};"));
-        assert!(geo.contains("Physical Volume(1) = {Volume{:}};"));
+        assert!(!geo.contains("Physical Volume(1) = {Volume{:}};"), "FormUnion must omit merged Physical Volume to preserve per-fragment OCC entityTags");
         assert!(geo.contains("Mesh.MshFileVersion = 4.1;"));
 
         // FormUnion emits Box background size fields for non-unit domain_size_factors
@@ -958,6 +1066,76 @@ mod tests {
             })
             .count();
         assert_eq!(iface_faces, 0, "FormUnion shared internal interface must not appear as exterior boundary");
+    }
+
+    #[test]
+    fn gmsh_form_union_fragment_atomic_curved_remap_and_nested_size_guard() {
+        let mut p = Project::demo();
+        p.geometry_finalization = GeometryFinalization::FormUnion;
+        // Outer Box [0, 0.1]^3 (domain 0) enclosing inner Sphere centered at (0.05,0.05,0.05) r=0.02 (domain 1)
+        p.geometry = vec![
+            GeometryFeature {
+                name: "OuterBox".into(),
+                kind: GeometryKind::Box {
+                    width: "0.10".into(),
+                    depth: "0.10".into(),
+                    height: "0.10".into(),
+                },
+                position: ["0.05".into(), "0.05".into(), "0.05".into()],
+                material: 0,
+            },
+            GeometryFeature {
+                name: "InnerSphere".into(),
+                kind: GeometryKind::Sphere {
+                    radius: "0.02".into(),
+                },
+                position: ["0.05".into(), "0.05".into(), "0.05".into()],
+                material: 1,
+            },
+        ];
+        let params = p.param_map();
+
+        // Coarser inner sphere inside finer outer box must be rejected in FormUnion (Box+Min would override it)
+        p.mesh.domain_size_factors = vec![(0, 0.5), (1, 2.0)];
+        let err = build_gmsh_geo(&p, &params, &GmshOptions::default())
+            .expect_err("Nested coarser inner feature must fail in FormUnion Box+Min");
+        assert!(err.contains("FormAssembly"), "unexpected error: {err}");
+
+        // Finer inner sphere inside coarser outer box is valid
+        p.mesh.domain_size_factors = vec![(0, 1.0), (1, 0.3)];
+        assert!(build_gmsh_geo(&p, &params, &GmshOptions::default()).is_ok());
+
+        // Synthetic 2-fragment mesh:
+        // Fragment 0 (outer shell): 1 large interior tet in OuterBox + 1 curved-boundary sliver tet
+        // whose centroid slightly dips inside InnerSphere (distance 0.019 < 0.02 from center).
+        // Fragment 1 (inner sphere): 1 tet strictly inside InnerSphere.
+        let nodes = vec![
+            // Tet 0 (OuterBox interior, large volume)
+            [0.005, 0.005, 0.005],
+            [0.025, 0.005, 0.005],
+            [0.005, 0.025, 0.005],
+            [0.005, 0.005, 0.025],
+            // Tet 1 (curved-boundary sliver belonging to Fragment 0, centroid at (0.068, 0.05, 0.05) -> inside sphere!)
+            [0.070, 0.050, 0.050],
+            [0.069, 0.051, 0.050],
+            [0.069, 0.050, 0.051],
+            [0.064, 0.049, 0.049],
+            // Tet 2 (InnerSphere interior, Fragment 1)
+            [0.045, 0.045, 0.045],
+            [0.055, 0.045, 0.045],
+            [0.045, 0.055, 0.045],
+            [0.045, 0.045, 0.055],
+        ];
+        let tets = vec![[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11]];
+        let tet_domain = vec![0, 0, 1];
+        let base_mesh = crate::mesh_import::build_mesh_from_tets_and_domains_for_test(nodes, tets, tet_domain);
+        let remapped = remap_fused_union_mesh_domains(base_mesh, &p, &params, 35.0).unwrap();
+        assert_eq!(remapped.tet_domain[0], 0);
+        assert_eq!(
+            remapped.tet_domain[1], 0,
+            "Curved-boundary sliver tet in Fragment 0 must stay in OuterBox (domain 0) via fragment-atomic voting"
+        );
+        assert_eq!(remapped.tet_domain[2], 1);
     }
 
     #[test]

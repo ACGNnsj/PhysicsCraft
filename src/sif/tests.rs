@@ -1504,15 +1504,16 @@ fn elmer_eigen_and_harmonic_vtu_readback() {
     assert_eq!(modes[1].0, 2);
     assert!((modes[1].1.values[1] - 12.0).abs() < 1e-12);
 
-    // 3. Single-file multi-mode VTU (`displacement eigenmode 1`, `displacement eigenmode 2`)
+    // 3. Single-file multi-mode VTU using Elmer's actual `displacement EigenMode1`/`EigenMode2` naming
     let vtu_single = dir.join("single_t0001.vtu");
     std::fs::write(
         &vtu_single,
         r#"<VTKFile><UnstructuredGrid><Piece><PointData>
-        <DataArray type="Float64" Name="displacement eigenmode 1" NumberOfComponents="3" format="ascii">
+        <DataArray type="Float64" Name="displacement EigenMode1" NumberOfComponents="3" format="ascii">
         1 0 0  0 2 0
         </DataArray>
-        <DataArray type="Float64" Name="displacement eigenmode 2" NumberOfComponents="3" format="ascii">
+        <DataArray type="Float64" Name="vonmises EigenMode1" format="ascii">11.0 22.0</DataArray>
+        <DataArray type="Float64" Name="displacement EigenMode2" NumberOfComponents="3" format="ascii">
         0 0 3  4 0 0
         </DataArray>
         </PointData></Piece></UnstructuredGrid></VTKFile>"#,
@@ -1521,9 +1522,26 @@ fn elmer_eigen_and_harmonic_vtu_readback() {
     let single_modes = load_elmer_eigen_vtu_results(&[(1, vtu_single)], 2, PhysicsKind::SolidMechanics).unwrap();
     assert_eq!(single_modes.len(), 2);
     assert!((single_modes[0].1.values[1] - 2.0).abs() < 1e-12);
+    assert!(single_modes[0].1.von_mises.is_some());
     assert!((single_modes[1].1.values[0] - 3.0).abs() < 1e-12);
 
-    // 4. Harmonic complex VTU (`displacement re` + `displacement im`)
+    // 3b. Multi-file numeric ordering (t0002 before t0010) and file-index mode numbering (gap preserves index 10)
+    let vtu10 = dir.join("case_t0010.vtu");
+    std::fs::write(
+        &vtu10,
+        r#"<VTKFile><UnstructuredGrid><Piece><PointData>
+        <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="ascii">
+        0 0 0  0 6 0
+        </DataArray>
+        </PointData></Piece></UnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+    let vtus_gap = find_all_vtus(&dir, "case");
+    assert_eq!(vtus_gap.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1, 2, 10]);
+    let modes_gap = load_elmer_eigen_vtu_results(&vtus_gap, 2, PhysicsKind::SolidMechanics).unwrap();
+    assert_eq!(modes_gap[2].0, 10, "Mode index must follow actual VTU file index 10, not sequential 3");
+
+    // 4. Harmonic complex VTU (`displacement re` + `displacement im`) must preserve displacement_imag
     let vtu_harm = dir.join("harm_t0001.vtu");
     std::fs::write(
         &vtu_harm,
@@ -1542,9 +1560,56 @@ fn elmer_eigen_and_harmonic_vtu_readback() {
     let harm = load_elmer_harmonic_vtu_result(&vtu_harm, 2, PhysicsKind::SolidMechanics).unwrap();
     assert!((harm.values[0] - 5.0).abs() < 1e-12, "Complex RSS amplitude must be 5.0");
     assert!((harm.values[1] - 5.0).abs() < 1e-12);
+    let disp_im = harm.displacement_imag.as_deref().expect("displacement_imag must be populated");
+    assert!((disp_im[0][1] - 4.0).abs() < 1e-12);
+    assert!((disp_im[1][2] - 5.0).abs() < 1e-12);
     let vm = harm.von_mises.as_deref().unwrap();
     assert!((vm[0] - 50.0).abs() < 1e-12);
     assert!((vm[1] - 10.0).abs() < 1e-12);
+
+    // 5. VTU <CellData> isolation, binary format rejection, and malformed optional array error propagation
+    let vtu_celldata = dir.join("celldata_only.vtu");
+    std::fs::write(
+        &vtu_celldata,
+        r#"<VTKFile><UnstructuredGrid><Piece><PointData></PointData><CellData>
+        <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="ascii">
+        1 2 3  4 5 6
+        </DataArray>
+        </CellData></Piece></UnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+    assert!(read_vtu_vector3(&vtu_celldata, "displacement", 2).is_err(), "Must not read <CellData> as nodal <PointData>");
+
+    let vtu_binary_fmt = dir.join("binary_fmt.vtu");
+    std::fs::write(
+        &vtu_binary_fmt,
+        r#"<VTKFile><UnstructuredGrid><Piece><PointData>
+        <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="binary">
+        AAAAAA==
+        </DataArray>
+        </PointData></Piece></UnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+    let bin_err = read_vtu_vector3(&vtu_binary_fmt, "displacement", 2).unwrap_err();
+    assert!(bin_err.contains("ASCII"), "unexpected error: {bin_err}");
+
+    let vtu_bad_im = dir.join("harm_bad_im.vtu");
+    std::fs::write(
+        &vtu_bad_im,
+        r#"<VTKFile><UnstructuredGrid><Piece><PointData>
+        <DataArray type="Float64" Name="displacement re" NumberOfComponents="3" format="ascii">
+        3 0 0  0 0 0
+        </DataArray>
+        <DataArray type="Float64" Name="displacement im" NumberOfComponents="3" format="ascii">
+        0 4 0
+        </DataArray>
+        </PointData></Piece></UnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+    assert!(
+        load_elmer_harmonic_vtu_result(&vtu_bad_im, 2, PhysicsKind::SolidMechanics).is_err(),
+        "Truncated displacement im must fail instead of silently falling back to zeros"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
