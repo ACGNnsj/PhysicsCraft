@@ -855,101 +855,54 @@ pub(super) fn eval_derived_surface_flux(
             continue;
         }
         let th_ref = thermal_ctx.as_ref().map(|(t, tr, a)| (t.as_slice(), *tr, a.as_slice()));
-        // Path 2: Quadratic P2 (tet10) exact traction recovery over exposed face
-        if let (Some((ref p2_mesh, p2_disp)), Some(mat_exprs)) = (&p2_ctx, solid_mats.as_deref()) {
-            let (d_mat, eps_th) = match eval_tet_elastic_and_thermal(
-                formulation,
-                mesh,
-                case,
-                mat_exprs,
-                th_ref,
-                params,
-                ti,
-            ) {
-                Ok(v) => v,
-                Err(e) => return (None, None, Some(e)),
-            };
-            if let Some(scale) = inv_ty {
-                let Some(sub_tris) = exposed_subtriangles([p0, p1, p2], raw_area, polys) else {
-                    continue;
+        // Path 2: Exact face traction integration for quadratic P2 (tet10) and Axisymmetric2D P1 / below-yield J2
+        if let Some(mat_exprs) = solid_mats.as_deref() {
+            if p2_ctx.is_some() || inv_ty.is_some() {
+                let (d_mat, eps_th) = match eval_tet_elastic_and_thermal(
+                    formulation, mesh, case, mat_exprs, th_ref, params, ti,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => return (None, None, Some(e)),
                 };
-                let Some((eff_area, face_int)) = crate::fem::p2::p2_tet_face_axi_normal_traction_integral(
-                    mesh,
-                    p2_mesh,
-                    p2_disp,
-                    ti,
-                    face.tri,
-                    &sub_tris,
-                    scale,
-                    &d_mat,
-                    eps_th,
-                    outward,
-                ) else {
+                if let Some(scale) = inv_ty {
+                    let Some(sub_tris) = exposed_subtriangles([p0, p1, p2], raw_area, polys) else {
+                        continue;
+                    };
+                    let axi_res = if let Some((ref p2_mesh, p2_disp)) = p2_ctx {
+                        crate::fem::p2::p2_tet_face_axi_normal_traction_integral(
+                            mesh, p2_mesh, p2_disp, ti, face.tri, &sub_tris, scale, &d_mat, eps_th, outward,
+                        )
+                    } else {
+                        let disp = case.result.displacement.as_deref().unwrap();
+                        crate::fem::p2::p1_tet_face_axi_normal_traction_integral(
+                            mesh, disp, ti, face.tri, &sub_tris, scale, &d_mat, eps_th, outward,
+                        )
+                    };
+                    let Some((eff_area, face_int)) = axi_res else {
+                        continue;
+                    };
+                    flux_sum += face_int;
+                    area_sum += eff_area;
+                    count += 1;
                     continue;
-                };
-                flux_sum += face_int;
-                area_sum += eff_area;
-                count += 1;
-                continue;
+                }
+                if let Some((ref p2_mesh, p2_disp)) = p2_ctx {
+                    let Some(tn_corners) = crate::fem::p2::p2_tet_face_normal_traction_corners(
+                        formulation, mesh, p2_mesh, p2_disp, ti, face.tri, &d_mat, eps_th, outward,
+                    ) else {
+                        continue;
+                    };
+                    let Some((eff_area, eff_int, _, _)) = exposed_triangle_contribution(
+                        [p0, p1, p2], tn_corners, raw_area, polys, mesh.contact_tol, None,
+                    ) else {
+                        continue;
+                    };
+                    flux_sum += eff_int;
+                    area_sum += eff_area;
+                    count += 1;
+                    continue;
+                }
             }
-            let Some(tn_corners) = crate::fem::p2::p2_tet_face_normal_traction_corners(
-                formulation,
-                mesh,
-                p2_mesh,
-                p2_disp,
-                ti,
-                face.tri,
-                &d_mat,
-                eps_th,
-                outward,
-            ) else {
-                continue;
-            };
-            let Some((eff_area, eff_int, _, _)) =
-                exposed_triangle_contribution([p0, p1, p2], tn_corners, raw_area, polys, mesh.contact_tol, None)
-            else {
-                continue;
-            };
-            flux_sum += eff_int;
-            area_sum += eff_area;
-            count += 1;
-            continue;
-        }
-        // Path 2b: Axisymmetric2D P1 elastic (including below-yield J2) exact boundary hoop quadrature
-        if let (Some(scale), Some(mat_exprs)) = (inv_ty, solid_mats.as_deref()) {
-            let (d_mat, eps_th) = match eval_tet_elastic_and_thermal(
-                formulation,
-                mesh,
-                case,
-                mat_exprs,
-                th_ref,
-                params,
-                ti,
-            ) {
-                Ok(v) => v,
-                Err(e) => return (None, None, Some(e)),
-            };
-            let Some(sub_tris) = exposed_subtriangles([p0, p1, p2], raw_area, polys) else {
-                continue;
-            };
-            let disp = case.result.displacement.as_deref().unwrap();
-            let Some((eff_area, face_int)) = crate::fem::p2::p1_tet_face_axi_normal_traction_integral(
-                mesh,
-                disp,
-                ti,
-                face.tri,
-                &sub_tris,
-                scale,
-                &d_mat,
-                eps_th,
-                outward,
-            ) else {
-                continue;
-            };
-            flux_sum += face_int;
-            area_sum += eff_area;
-            count += 1;
-            continue;
         }
         let Some((eff_area, _, _, _)) =
             exposed_triangle_contribution([p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol, inv_ty)
