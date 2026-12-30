@@ -2293,6 +2293,30 @@ pub fn is_fillet_source_supported(kind: &GeometryKind) -> bool {
     }
 }
 
+/// Return the strict upper bound on valid 3D fillet radius for `shape`, or `None` if unsupported.
+pub fn max_fillet_radius(shape: &Shape) -> Option<f64> {
+    match shape {
+        Shape::Box { half } => Some(half.min_element()),
+        Shape::Cylinder { radius, half_height } => Some(radius.min(*half_height)),
+        Shape::Extrude2D { raw_vertices, half_height, .. } => {
+            let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &[u, v] in raw_vertices {
+                min_u = min_u.min(u);
+                max_u = max_u.max(u);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            let half_span = 0.5 * (max_u - min_u).min(max_v - min_v);
+            let local_half_thick = polygon_min_local_half_thickness_2d(raw_vertices);
+            let max_corner_r = polygon_max_corner_fillet_radius_2d(raw_vertices);
+            Some(half_height.min(half_span).min(local_half_thick).min(max_corner_r))
+        }
+        Shape::Mirror { source, .. } => max_fillet_radius(&source.shape),
+        _ => None,
+    }
+}
+
 fn validate_fillet_radius(shape: &Shape, r: f64, label: &str) -> Result<(), String> {
     match shape {
         Shape::Box { half } => {
@@ -2379,7 +2403,7 @@ fn polygon_min_local_half_thickness_2d(verts: &[[f64; 2]]) -> f64 {
             let oy = a[1] + frac * ey;
             let mut best_t = f64::INFINITY;
             for j in 0..n {
-                if j == i {
+                if j == i || j == (i + 1) % n || j == (i + n - 1) % n {
                     continue;
                 }
                 let c = verts[j];
@@ -2406,7 +2430,7 @@ fn polygon_min_local_half_thickness_2d(verts: &[[f64; 2]]) -> f64 {
     if min_thick.is_finite() {
         0.5 * min_thick
     } else {
-        0.0
+        f64::INFINITY
     }
 }
 
@@ -2444,12 +2468,19 @@ fn polygon_max_corner_fillet_radius_2d(verts: &[[f64; 2]]) -> f64 {
     }
     let mut max_r = f64::INFINITY;
     for i in 0..n {
-        let a = verts[i];
-        let b = verts[(i + 1) % n];
-        let edge_len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let prev = verts[(i + n - 1) % n];
+        let curr = verts[i];
+        let next = verts[(i + 1) % n];
+        let len_in = (prev[0] - curr[0]).hypot(prev[1] - curr[1]);
+        let len_out = (next[0] - curr[0]).hypot(next[1] - curr[1]);
+        if k_trim[i] > 1e-12 {
+            // Match `build_filleted_sketch_2d`'s `0.45 * min(len_in, len_out)` setback limit so
+            // accepted 3D radii are never silently clamped on longitudinal corners.
+            max_r = max_r.min(0.45 * len_in.min(len_out) / k_trim[i]);
+        }
         let sum_k = k_trim[i] + k_trim[(i + 1) % n];
         if sum_k > 1e-12 {
-            max_r = max_r.min(edge_len / sum_k);
+            max_r = max_r.min(len_out / sum_k);
         }
     }
     if max_r.is_finite() { max_r } else { f64::INFINITY }
@@ -3162,5 +3193,109 @@ mod sketch_and_cad_tests {
         .unwrap();
         assert!(shape_contains_point(&mir_fillet, DVec3::new(-0.03, 0.0, 0.0)));
         assert!(!shape_contains_point(&mir_fillet, DVec3::new(-0.0495, 0.0195, 0.0)));
+
+        // 7. 90° partial-sweep Revolve2D end cap must classify to normal_to_bin(-u_ax) (distinct from w_ax)
+        let rev90 = GeometryFeature {
+            name: "rev_90".into(),
+            kind: GeometryKind::Revolve2D {
+                polygon: "0.02,0; 0.04,0; 0.04,0.05; 0.02,0.05".into(),
+                angle_deg: "90".into(),
+                plane: WorkPlane::XZ,
+                fillet_radius: String::new(),
+                segments: 16,
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let rev90_res = resolve_single_feature(&rev90, 0, DVec3::ZERO, &params, 1).unwrap();
+        let (u_ax, _, w_ax) = workplane_basis(WorkPlane::XZ);
+        let end90_pt = workplane_to_world(WorkPlane::XZ, DVec3::new(0.0, 0.025, -0.03));
+        assert_eq!(
+            classify_shape_boundary_bin(&rev90_res, end90_pt, -u_ax),
+            normal_to_bin(-u_ax)
+        );
+        assert_ne!(normal_to_bin(-u_ax), normal_to_bin(w_ax));
+
+        // 8. Equilateral triangle (12 mm sides, H=20 mm): adjacent edges must not trigger false
+        // thickness rejection; 3 mm fillet is accepted, 3.5 mm is rejected.
+        let tri_h = 0.012 * 0.8660254037844386;
+        let tri_ext = GeometryFeature {
+            name: "等边三角拉伸".into(),
+            kind: GeometryKind::Extrude2D {
+                polygon: format!("0,0; 0.012,0; 0.006,{tri_h:.9}"),
+                height: "0.02".into(),
+                plane: WorkPlane::XY,
+                fillet_radius: String::new(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let tri_ok = GeometryFeature {
+            name: "三角3mm圆角".into(),
+            kind: GeometryKind::Fillet { source: Box::new(tri_ext.clone()), radius: "0.003".into() },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        assert!(validate_feature(&tri_ok, &params, 1).is_ok());
+        let tri_bad = GeometryFeature {
+            name: "三角3.5mm圆角".into(),
+            kind: GeometryKind::Fillet { source: Box::new(tri_ext), radius: "0.0035".into() },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        assert!(validate_feature(&tri_bad, &params, 1).is_err());
+
+        // 9. 40x40 mm square (H=60 mm): 19 mm exceeds 0.45 setback clamp (18 mm) and must be
+        // rejected so longitudinal & cap/Gmsh radii never diverge; 17 mm passes cleanly.
+        let sq40 = GeometryFeature {
+            name: "40mm方柱".into(),
+            kind: GeometryKind::Extrude2D {
+                polygon: "-0.02,-0.02; 0.02,-0.02; 0.02,0.02; -0.02,0.02".into(),
+                height: "0.06".into(),
+                plane: WorkPlane::XY,
+                fillet_radius: String::new(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        assert!(validate_feature(
+            &GeometryFeature {
+                name: "超夹紧圆角".into(),
+                kind: GeometryKind::Fillet { source: Box::new(sq40.clone()), radius: "0.019".into() },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+            &params,
+            1,
+        ).is_err());
+        assert!(validate_feature(
+            &GeometryFeature {
+                name: "17mm圆角".into(),
+                kind: GeometryKind::Fillet { source: Box::new(sq40), radius: "0.017".into() },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+            &params,
+            1,
+        ).is_ok());
+
+        // 10. Thin 40x40x4 mm box reports max_fillet_radius = 0.002 m so scaled default (0.5 mm) validates.
+        let thin_box = GeometryFeature::box_feature("薄板", "0.04", "0.04", "0.004", 0);
+        let thin_res = validate_feature(&thin_box, &params, 1).unwrap();
+        let lim = max_fillet_radius(&thin_res.shape).unwrap();
+        assert!((lim - 0.002).abs() < 1e-9);
+        assert!(validate_feature(
+            &GeometryFeature {
+                name: "薄板默认圆角".into(),
+                kind: GeometryKind::Fillet {
+                    source: Box::new(thin_box),
+                    radius: format!("{}", (0.003_f64).min(lim * 0.25)),
+                },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+            &params,
+            1,
+        ).is_ok());
     }
 }

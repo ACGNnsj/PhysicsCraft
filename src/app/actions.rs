@@ -319,11 +319,21 @@ impl WorkbenchApp {
             }
             let orig_name = orig.name.clone();
             let mat = orig.material;
+            let default_r = crate::geometry::validate_feature(
+                &orig,
+                &self.params,
+                self.project.materials.len(),
+            )
+            .ok()
+            .and_then(|res| crate::geometry::max_fillet_radius(&res.shape))
+            .filter(|lim| lim.is_finite() && *lim > 1e-6)
+            .map(|lim| 0.003_f64.min(lim * 0.25))
+            .unwrap_or(0.003);
             let candidate = GeometryFeature {
                 name: format!("{orig_name} (圆角)"),
                 kind: GeometryKind::Fillet {
                     source: Box::new(orig),
-                    radius: "0.003".into(),
+                    radius: fmt_expr_num(default_r),
                 },
                 position: ["0".into(), "0".into(), "0".into()],
                 material: mat,
