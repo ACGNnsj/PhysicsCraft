@@ -32,6 +32,7 @@ mod solver;
 pub use solid::solve_eigenfrequency_cases;
 #[allow(unused_imports)]
 pub(crate) use solid::*;
+pub(crate) use solid_2d::tet_stress_voigt_for_formulation;
 
 
 pub const CANCELLED_MSG: &str = "已取消求解";
@@ -1753,9 +1754,21 @@ pub(super) fn assemble_identity_pairs_with_measure(
                         continue;
                     }
                     let eff_gamma = normal_only_kn.unwrap_or(gamma);
-                    let scale = (sub_area / 3.0) * eff_gamma;
                     let n_vec = [st.outward.x, st.outward.y, st.outward.z];
-                    for &q in &TRI_Q {
+                    // Degree-3 4-point Dunavant rule for axisymmetric r(ξ) N_a N_b; degree-2 3-point for Cartesian.
+                    const TRI_Q4_AXI: [([f64; 3], f64); 4] = [
+                        ([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], -27.0 / 48.0),
+                        ([0.6, 0.2, 0.2], 25.0 / 48.0),
+                        ([0.2, 0.6, 0.2], 25.0 / 48.0),
+                        ([0.2, 0.2, 0.6], 25.0 / 48.0),
+                    ];
+                    const TRI_Q3_CART: [([f64; 3], f64); 3] = [
+                        (TRI_Q[0], 1.0 / 3.0),
+                        (TRI_Q[1], 1.0 / 3.0),
+                        (TRI_Q[2], 1.0 / 3.0),
+                    ];
+                    let q_rule: &[([f64; 3], f64)] = if axisymmetric { &TRI_Q4_AXI } else { &TRI_Q3_CART };
+                    for &(q, w_q) in q_rule {
                         let qp = v0 * q[0] + v1 * q[1] + v2 * q[2];
                         let Some(bs) = triangle_barycentric(qp, st.pts[0], st.pts[1], st.pts[2]) else {
                             continue;
@@ -1764,9 +1777,9 @@ pub(super) fn assemble_identity_pairs_with_measure(
                             continue;
                         };
                         let q_scale = if axisymmetric {
-                            scale * std::f64::consts::TAU * qp.x.max(0.0)
+                            sub_area * w_q * eff_gamma * std::f64::consts::TAU * qp.x.max(0.0)
                         } else {
-                            scale
+                            sub_area * w_q * eff_gamma
                         };
                         let c6 = [bs[0], bs[1], bs[2], -bd[0], -bd[1], -bd[2]];
                         for a in 0..6 {

@@ -66,14 +66,13 @@ pub(crate) fn apply_2d_out_of_plane_constraints(
     };
     for (i, pos) in mesh.nodes.iter().enumerate() {
         let dof = 3 * i + fixed_comp;
-        let was_dirichlet = is_dirichlet[dof];
         assign_solid_dirichlet(is_dirichlet, dir_value, i as u32, fixed_comp, 0.0, label)?;
-        if !was_dirichlet {
-            triplets.push((dof as u32, dof as u32, 1.0));
-        }
+        // Always ensure a diagonal slot exists in the CSR matrix even if a boundary
+        // condition (e.g. FixedSupport) already marked this DOF Dirichlet without
+        // emitting a stiffness entry.
+        triplets.push((dof as u32, dof as u32, 1.0));
         if formulation == SolidFormulation::Axisymmetric2D && (pos[0] as f64).abs() <= 1e-7 {
             let r_dof = 3 * i;
-            let r_was_dir = is_dirichlet[r_dof];
             assign_solid_dirichlet(
                 is_dirichlet,
                 dir_value,
@@ -82,9 +81,7 @@ pub(crate) fn apply_2d_out_of_plane_constraints(
                 0.0,
                 "2D 轴对称对称轴径向约束 (r = 0, u_r = 0)",
             )?;
-            if !r_was_dir {
-                triplets.push((r_dof as u32, r_dof as u32, 1.0));
-            }
+            triplets.push((r_dof as u32, r_dof as u32, 1.0));
         }
     }
     Ok(())
@@ -640,5 +637,177 @@ mod tests {
         p_heat.physics.kind = PhysicsKind::HeatTransfer;
         p_heat.physics.solid.formulation = SolidFormulation::PlaneStress;
         assert!(crate::calculix::validate_calculix_project(&p_heat).is_ok());
+    }
+
+    #[test]
+    fn axisymmetric_fixed_support_and_transient_coupling_guard() {
+        let mut p = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.02",
+            "0.004",
+            "0.04",
+            ["0.03", "0", "0.02"],
+            vec![
+                // FixedSupport sets all 3 components (including u_y=0) Dirichlet before apply_2d_out_of_plane_constraints
+                SolidBc {
+                    id: 1,
+                    boundary: 5,
+                    kind: SolidBcKind::FixedConstraint,
+                    values: ["0".into(), "0".into(), "0".into()],
+                    mask: [true, true, true],
+                    selection: None,
+                },
+                SolidBc {
+                    id: 2,
+                    boundary: 1,
+                    kind: SolidBcKind::BoundaryLoad,
+                    values: ["1.0e6".into(), "0".into(), "0".into()],
+                    mask: [true, false, false],
+                    selection: None,
+                },
+            ],
+        );
+        let params = p.param_map();
+        let feats = resolve_features(&p, &params).unwrap();
+        let mesh = std::sync::Arc::new(generate_mesh(&p, &params).unwrap());
+        let cancel = AtomicBool::new(false);
+
+        let (field, stats, _) = solve_case(&p, &params, &mesh, &feats, &cancel, &mut |_, _, _| {})
+            .expect("Axisymmetric2D with FixedSupport must not fail with missing Y diagonal");
+        assert!(stats.converged);
+        assert!(field.values.iter().all(|v| v.is_finite()));
+
+        // Transient ThermalStress in Axisymmetric2D must be rejected
+        p.physics.kind = PhysicsKind::ThermalStress;
+        p.study.kind = crate::model::StudyKind::Transient;
+        p.study.time_step = "0.5".into();
+        p.study.time_steps = 2;
+        let tr_err = crate::fem::transient::solve_transient_cases(
+            &p,
+            &params,
+            &mesh,
+            &feats,
+            &cancel,
+            |_, _, _| {},
+            |_, _, _, _, _, _| {},
+        );
+        assert!(tr_err.is_err(), "Transient Axisymmetric2D ThermalStress must be rejected");
+    }
+
+    #[test]
+    fn plane_stress_thermal_expansion_and_derived_force_match_analytical() {
+        use crate::model::{DerivedValueDef, DerivedValueKind, HeatBc, HeatBcKind};
+        use crate::results::evaluate_derived_values;
+
+        // 1. PlaneStress uniaxial tension derived surface force must equal σ_0 * W * t (not 1.173x)
+        let sigma0 = 1.0e7_f64;
+        let w = 0.04_f64;
+        let t = 0.005_f64;
+        let p = make_slab_project(
+            SolidFormulation::PlaneStress,
+            "0.10",
+            "0.04",
+            "0.005",
+            ["0.05", "0.02", "0.0025"],
+            vec![
+                SolidBc {
+                    id: 1,
+                    boundary: 1,
+                    kind: SolidBcKind::Roller,
+                    values: ["0".into(), "0".into(), "0".into()],
+                    mask: [true, false, false],
+                    selection: None,
+                },
+                SolidBc {
+                    id: 2,
+                    boundary: 3,
+                    kind: SolidBcKind::Roller,
+                    values: ["0".into(), "0".into(), "0".into()],
+                    mask: [false, true, false],
+                    selection: None,
+                },
+                SolidBc {
+                    id: 3,
+                    boundary: 2,
+                    kind: SolidBcKind::BoundaryLoad,
+                    values: ["1.0e7".into(), "0".into(), "0".into()],
+                    mask: [true, false, false],
+                    selection: None,
+                },
+            ],
+        );
+        let params = p.param_map();
+        let feats = resolve_features(&p, &params).unwrap();
+        let mesh = std::sync::Arc::new(generate_mesh(&p, &params).unwrap());
+        let cancel = AtomicBool::new(false);
+        let (field, stats, conv) = solve_case(&p, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(stats.converged);
+        let case = crate::fem::CaseSolution {
+            case_label: "plane_stress".into(),
+            param_value: None,
+            physics: PhysicsKind::SolidMechanics,
+            mesh: std::sync::Arc::clone(&mesh),
+            features: std::sync::Arc::new(feats.clone()),
+            result: field,
+            stats,
+            convergence: conv,
+        };
+        let defs = vec![DerivedValueDef {
+            id: "f_load".into(),
+            name: "加载端合力".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            domain: None,
+            boundary: Some(2),
+            point: ["0".into(), "0".into(), "0".into()],
+        }];
+        let evals = evaluate_derived_values(&defs, &p, &params, &case);
+        let force = evals[0].value.expect("PlaneStress surface force should evaluate");
+        let exact_force = sigma0 * w * t;
+        assert!(
+            (force - exact_force).abs() / exact_force < 0.005,
+            "PlaneStress derived force={force:.3}, exact={exact_force:.3}"
+        );
+
+        // 2. PlaneStress uniform thermal expansion ΔT = 100 K -> free expansion u_x = α ΔT L, σ_vm ≈ 0
+        let mut p_th = p.clone();
+        p_th.physics.kind = PhysicsKind::ThermalStress;
+        p_th.physics.solid.ref_temperature = "300".into();
+        p_th.materials[0].thermal_expansion = "1.2e-5".into();
+        p_th.physics.heat.domain_sources.clear();
+        p_th.physics.heat.boundaries = vec![
+            HeatBc {
+                id: 1,
+                boundary: 1,
+                kind: HeatBcKind::Temperature,
+                value: "400".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+                selection: None,
+            },
+            HeatBc {
+                id: 2,
+                boundary: 2,
+                kind: HeatBcKind::Temperature,
+                value: "400".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+                selection: None,
+            },
+        ];
+        // Free expansion (remove boundary load on +X)
+        p_th.physics.solid.boundaries.retain(|b| b.kind != SolidBcKind::BoundaryLoad);
+        let (th_field, th_stats, _) =
+            solve_case(&p_th, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(th_stats.converged);
+        let disp = th_field.displacement.as_ref().unwrap();
+        let vm = th_field.von_mises.as_ref().unwrap();
+        let expected_ux = 1.2e-5 * 100.0 * 0.10;
+        let max_ux = disp.iter().map(|d| d[0]).fold(0.0_f64, f64::max);
+        let max_vm = vm.iter().copied().fold(0.0_f64, f64::max);
+        assert!(
+            (max_ux - expected_ux).abs() / expected_ux < 0.005,
+            "PlaneStress thermal u_x={max_ux:.4e}, exact={expected_ux:.4e}"
+        );
+        assert!(max_vm < 1e2, "Free PlaneStress thermal expansion should be stress-free, got {max_vm:.2e} Pa");
     }
 }

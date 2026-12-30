@@ -1368,3 +1368,51 @@ fn elmer_export_rejects_buckling_and_validates_j2_yield_stress() {
     write_elmer_case_with_options(&p, &params, &mesh, &tmp, &ElmerExportOptions::default()).unwrap();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn elmer_export_rejects_2d_solid_formulations_and_allows_inactive_heat_only() {
+    use crate::mesh::generate_mesh;
+    use crate::model::{PhysicsKind, SolidFormulation};
+
+    let tmp = std::env::temp_dir().join("physiccraft_test_elmer_2d_guard");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mut p = Project::demo();
+    p.mesh.preset = MeshPreset::Coarser;
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+
+    for formulation in [
+        SolidFormulation::PlaneStress,
+        SolidFormulation::PlaneStrain,
+        SolidFormulation::Axisymmetric2D,
+    ] {
+        for kind in [PhysicsKind::SolidMechanics, PhysicsKind::ThermalStress] {
+            let mut p2 = p.clone();
+            p2.physics.kind = kind;
+            p2.physics.solid.formulation = formulation;
+            let err = write_elmer_case_with_options(
+                &p2,
+                &params,
+                &mesh,
+                &tmp,
+                &ElmerExportOptions::default(),
+            )
+            .expect_err("Elmer 3D export must reject 2D structural formulations");
+            assert!(err.contains("2D"), "unexpected error: {err}");
+        }
+    }
+
+    // Heat-only export must succeed even when inactive solid.formulation is 2D
+    let mut p_heat = p.clone();
+    p_heat.physics.kind = PhysicsKind::HeatTransfer;
+    p_heat.physics.solid.formulation = SolidFormulation::PlaneStress;
+    write_elmer_case_with_options(
+        &p_heat,
+        &params,
+        &mesh,
+        &tmp,
+        &ElmerExportOptions::default(),
+    )
+    .expect("HeatTransfer export should ignore inactive 2D solid formulation");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

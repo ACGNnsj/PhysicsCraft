@@ -198,7 +198,7 @@ pub(crate) fn eval_tet_elasticity(
     )
 }
 
-pub(super) fn eval_tet_elasticity_with_formulation(
+pub(crate) fn eval_tet_elasticity_with_formulation(
     formulation: SolidFormulation,
     mesh: &MeshData,
     features: &[ResolvedFeature],

@@ -579,6 +579,14 @@ pub(super) fn eval_derived_surface_flux(
             continue;
         };
         if let Some(mat_exprs) = solid_mats.as_deref() {
+            let formulation = ctx.project.physics.solid.formulation;
+            if formulation == crate::model::SolidFormulation::Axisymmetric2D {
+                return (
+                    None,
+                    None,
+                    Some("2D 轴对称模式的边界面法向合力需按 2πr 旋转测度积分，当前暂不支持（请使用点探针或剖线查看局部应力/位移）".to_owned()),
+                );
+            }
             if case.result.topology_density.is_some() {
                 return (
                     None,
@@ -595,7 +603,8 @@ pub(super) fn eval_derived_surface_flux(
                 + mesh.node_vec(tet[2])
                 + mesh.node_vec(tet[3]))
                 * 0.25;
-            let d_mat = match crate::fem::eval_tet_elasticity(
+            let d_mat = match crate::fem::eval_tet_elasticity_with_formulation(
+                formulation,
                 mesh,
                 &case.features,
                 mat_exprs,
@@ -624,7 +633,14 @@ pub(super) fn eval_derived_surface_flux(
             } else {
                 0.0
             };
-            let Some((_, s)) = crate::fem::tet_stress_voigt(mesh, disp, tet, &d_mat, eps_th) else {
+            let Some((_, s)) = crate::fem::tet_stress_voigt_for_formulation(
+                formulation,
+                mesh,
+                disp,
+                tet,
+                &d_mat,
+                eps_th,
+            ) else {
                 continue;
             };
             let (nx, ny, nz) = (outward.x, outward.y, outward.z);
@@ -752,8 +768,23 @@ pub fn evaluate_derived_values(
         } else {
             def.name.trim().to_owned()
         };
+        let is_axi_integral = physics.is_structural()
+            && project.physics.solid.formulation == crate::model::SolidFormulation::Axisymmetric2D
+            && matches!(
+                def.kind,
+                DerivedValueKind::VolumeAverage
+                    | DerivedValueKind::VolumeIntegral
+                    | DerivedValueKind::SurfaceAverage
+                    | DerivedValueKind::SurfaceIntegral
+            );
         let eval = if values.len() != mesh.nodes.len() {
             (None, None, Some("结果数组长度与网格节点数不匹配".to_owned()))
+        } else if is_axi_integral {
+            (
+                None,
+                None,
+                Some("2D 轴对称模式的体/面积分与均值需按 2πr 旋转测度计算，当前暂不支持（可使用最大值、最小值或点探针）".to_owned()),
+            )
         } else {
             match def.kind {
                 DerivedValueKind::VolumeAverage
