@@ -139,42 +139,8 @@ pub(crate) fn tet_axisymmetric_ke_and_loads(
             .max(1e-12);
         let weight = TAU * r_q * w_tet;
 
-        let mut b = [[0.0f64; 12]; 6];
-        for a in 0..4 {
-            let g = grads[a];
-            let c = 3 * a;
-            b[0][c] = g.x; // ε_rr
-            b[1][c] = n_vals[a] / r_q; // ε_θθ = u_r / r
-            b[2][c + 2] = g.z; // ε_zz
-            b[3][c] = g.y; // y-stabilization on u_r
-            b[4][c + 2] = g.y; // y-stabilization on u_z
-            b[5][c] = g.z; // γ_rz
-            b[5][c + 2] = g.x; // γ_rz
-        }
-
-        let mut db = [[0.0f64; 12]; 6];
-        for i in 0..6 {
-            for j in 0..12 {
-                let mut s = 0.0;
-                for k in 0..6 {
-                    s += d_mat[i][k] * b[k][j];
-                }
-                db[i][j] = s;
-            }
-        }
-        for i in 0..12 {
-            for j in i..12 {
-                let mut s = 0.0;
-                for k in 0..6 {
-                    s += b[k][i] * db[k][j];
-                }
-                let val = s * weight;
-                ke[i][j] += val;
-                if i != j {
-                    ke[j][i] += val;
-                }
-            }
-        }
+        let b = axisymmetric_b_matrix(grads, n_vals, r_q);
+        accumulate_bt_d_b(&b, d_mat, weight, &mut ke);
 
         // Body load (f_r, 0, f_z) weighted by 2πr
         for a in 0..4 {
@@ -195,6 +161,53 @@ pub(crate) fn tet_axisymmetric_ke_and_loads(
     }
 
     Ok((ke, fe))
+}
+
+fn axisymmetric_b_matrix(grads: &[DVec3; 4], n_vals: &[f64; 4], r_q: f64) -> [[f64; 12]; 6] {
+    let mut b = [[0.0f64; 12]; 6];
+    for a in 0..4 {
+        let g = grads[a];
+        let c = 3 * a;
+        b[0][c] = g.x; // ε_rr
+        b[1][c] = n_vals[a] / r_q; // ε_θθ = u_r / r
+        b[2][c + 2] = g.z; // ε_zz
+        b[3][c] = g.y; // y-stabilization on u_r
+        b[4][c + 2] = g.y; // y-stabilization on u_z
+        b[5][c] = g.z; // γ_rz
+        b[5][c + 2] = g.x; // γ_rz
+    }
+    b
+}
+
+fn accumulate_bt_d_b(
+    b: &[[f64; 12]; 6],
+    d_mat: &[[f64; 6]; 6],
+    weight: f64,
+    ke: &mut [[f64; 12]; 12],
+) {
+    let mut db = [[0.0f64; 12]; 6];
+    for i in 0..6 {
+        for j in 0..12 {
+            let mut s = 0.0;
+            for k in 0..6 {
+                s += d_mat[i][k] * b[k][j];
+            }
+            db[i][j] = s;
+        }
+    }
+    for i in 0..12 {
+        for j in i..12 {
+            let mut s = 0.0;
+            for k in 0..6 {
+                s += b[k][i] * db[k][j];
+            }
+            let val = s * weight;
+            ke[i][j] += val;
+            if i != j {
+                ke[j][i] += val;
+            }
+        }
+    }
 }
 
 /// Compute element Voigt stress `[σ_0, σ_1, σ_2, τ_01, τ_12, τ_02]` respecting `formulation`.
@@ -262,7 +275,7 @@ pub(crate) fn tet_stress_voigt_for_formulation(
         }
         stress[i] = s;
     }
-    Some((vol * TAU * r_c, stress))
+    Some((vol * std::f64::consts::TAU * r_c, stress))
 }
 
 #[cfg(test)]
@@ -616,10 +629,11 @@ mod tests {
         assert!(crate::fem::freq::solve_frequency_domain_cases(&p, &params, &mesh, &feats, &cancel, |_, _, _| {}).is_err());
         assert!(crate::fem::topology::solve_topology_optimization(&p, &params, &mesh, &feats, &cancel, |_, _, _, _, _| {}).is_err());
 
-        // Axisymmetric thermal stress must reject until cylindrical heat solver is implemented
-        let mut p_th = p.clone();
-        p_th.physics.kind = PhysicsKind::ThermalStress;
-        assert!(solve_case(&p_th, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).is_err());
+        // CalculiX must reject active axisymmetric HeatTransfer
+        let mut p_axi_heat = Project::demo();
+        p_axi_heat.physics.kind = PhysicsKind::HeatTransfer;
+        p_axi_heat.physics.heat.axisymmetric = true;
+        assert!(crate::calculix::validate_calculix_project(&p_axi_heat).is_err());
 
         // Nonzero prescribed out-of-plane displacement (u_y != 0 in Axisymmetric2D) must error
         p.physics.solid.boundaries.push(SolidBc {
@@ -677,12 +691,21 @@ mod tests {
         assert!(stats.converged);
         assert!(field.values.iter().all(|v| v.is_finite()));
 
-        // Transient ThermalStress in Axisymmetric2D must be rejected
+        // Transient ThermalStress in Axisymmetric2D now uses cylindrical 2πr heat & mass assembly
         p.physics.kind = PhysicsKind::ThermalStress;
         p.study.kind = crate::model::StudyKind::Transient;
         p.study.time_step = "0.5".into();
         p.study.time_steps = 2;
-        let tr_err = crate::fem::transient::solve_transient_cases(
+        p.physics.heat.boundaries = vec![crate::model::HeatBc {
+            id: 1,
+            boundary: 1,
+            selection: None,
+            kind: crate::model::HeatBcKind::Temperature,
+            value: "350".into(),
+            h: "0".into(),
+            t_inf: "293.15".into(),
+        }];
+        let tr_cases = crate::fem::transient::solve_transient_cases(
             &p,
             &params,
             &mesh,
@@ -690,8 +713,22 @@ mod tests {
             &cancel,
             |_, _, _| {},
             |_, _, _, _, _, _| {},
-        );
-        assert!(tr_err.is_err(), "Transient Axisymmetric2D ThermalStress must be rejected");
+        )
+        .expect("Transient Axisymmetric2D ThermalStress should converge");
+        assert_eq!(tr_cases.len(), 3);
+        for c in &tr_cases {
+            assert!(c.stats.converged, "transient axisymmetric step {} did not converge", c.case_label);
+            assert!(c.result.values.iter().all(|v| v.is_finite()));
+        }
+        let t0_avg: f64 = {
+            let t = tr_cases[0].result.temperature.as_deref().unwrap();
+            t.iter().sum::<f64>() / t.len() as f64
+        };
+        let t2_avg: f64 = {
+            let t = tr_cases[2].result.temperature.as_deref().unwrap();
+            t.iter().sum::<f64>() / t.len() as f64
+        };
+        assert!(t2_avg > t0_avg + 1.0, "expected temperature rise toward 350 K: t0={t0_avg}, t2={t2_avg}");
     }
 
     #[test]
@@ -809,5 +846,442 @@ mod tests {
             "PlaneStress thermal u_x={max_ux:.4e}, exact={expected_ux:.4e}"
         );
         assert!(max_vm < 1e2, "Free PlaneStress thermal expansion should be stress-free, got {max_vm:.2e} Pa");
+    }
+
+    #[test]
+    fn axisymmetric_radial_heat_conduction_and_derived_measures_match_analytical() {
+        use crate::model::{DerivedValueDef, DerivedValueKind, HeatBc, HeatBcKind};
+        use crate::results::evaluate_derived_values;
+
+        let r_i = 0.02_f64;
+        let r_o = 0.06_f64;
+        let h = 0.04_f64;
+        let t_y = 0.005_f64;
+        let k = 50.0_f64;
+        let t_i = 400.0_f64;
+        let t_o = 300.0_f64;
+
+        let mut p = make_slab_project(
+            SolidFormulation::default(),
+            &format!("{}", r_o - r_i),
+            &format!("{t_y}"),
+            &format!("{h}"),
+            [&format!("{}", 0.5 * (r_i + r_o)), &format!("{}", 0.5 * t_y), &format!("{}", 0.5 * h)],
+            vec![],
+        );
+        p.physics.kind = PhysicsKind::HeatTransfer;
+        p.physics.heat.axisymmetric = true;
+        p.physics.heat.domain_sources.clear();
+        p.materials[0].k = format!("{k}");
+        p.physics.heat.boundaries = vec![
+            HeatBc {
+                id: 1,
+                boundary: 1, // x = r_i
+                selection: None,
+                kind: HeatBcKind::Temperature,
+                value: format!("{t_i}"),
+                h: "0".into(),
+                t_inf: "300".into(),
+            },
+            HeatBc {
+                id: 2,
+                boundary: 2, // x = r_o
+                selection: None,
+                kind: HeatBcKind::Temperature,
+                value: format!("{t_o}"),
+                h: "0".into(),
+                t_inf: "300".into(),
+            },
+        ];
+        p.mesh.preset = MeshPreset::Finer;
+        let params = p.param_map();
+        let feats = resolve_features(&p, &params).unwrap();
+        let mesh = std::sync::Arc::new(generate_mesh(&p, &params).unwrap());
+        let cancel = AtomicBool::new(false);
+        let (field, stats, _) = solve_case(&p, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(stats.converged);
+
+        // Analytical radial profile T(r) = T_i + (T_o - T_i) * ln(r / R_i) / ln(R_o / R_i)
+        let ln_ratio = (r_o / r_i).ln();
+        let mut max_err = 0.0_f64;
+        for (i, pos) in mesh.nodes.iter().enumerate() {
+            let r = pos[0];
+            let t_exact = t_i + (t_o - t_i) * (r / r_i).ln() / ln_ratio;
+            max_err = max_err.max((field.values[i] - t_exact).abs());
+        }
+        assert!(max_err < 0.8, "Axisymmetric T(r) max error = {max_err} K");
+
+        let case = crate::fem::CaseSolution {
+            case_label: "axi_heat".into(),
+            param_value: None,
+            physics: p.physics.kind,
+            mesh: std::sync::Arc::clone(&mesh),
+            features: std::sync::Arc::new(feats),
+            result: field,
+            stats,
+            convergence: vec![],
+        };
+        let defs = vec![
+            DerivedValueDef { id: "v".into(), name: "V".into(), kind: DerivedValueKind::VolumeAverage, domain: None, boundary: None, point: ["0".into(), "0".into(), "0".into()] },
+            DerivedValueDef { id: "si".into(), name: "Si".into(), kind: DerivedValueKind::SurfaceIntegral, domain: None, boundary: Some(1), point: ["0".into(), "0".into(), "0".into()] },
+            DerivedValueDef { id: "sa".into(), name: "Sa".into(), kind: DerivedValueKind::SurfaceAverage, domain: None, boundary: None, point: ["0".into(), "0".into(), "0".into()] },
+            DerivedValueDef { id: "sy".into(), name: "Sy".into(), kind: DerivedValueKind::SurfaceAverage, domain: None, boundary: Some(3), point: ["0".into(), "0".into(), "0".into()] },
+            DerivedValueDef { id: "q".into(), name: "Q".into(), kind: DerivedValueKind::SurfaceFluxIntegral, domain: None, boundary: Some(2), point: ["0".into(), "0".into(), "0".into()] },
+        ];
+        let evals = evaluate_derived_values(&defs, &p, &params, &case);
+
+        let vol_exact = std::f64::consts::PI * (r_o * r_o - r_i * r_i) * h;
+        let vol_meas = evals[0].measure.unwrap();
+        assert!((vol_meas - vol_exact).abs() / vol_exact < 1e-4, "vol={vol_meas}, exact={vol_exact}");
+
+        let area_i_exact = std::f64::consts::TAU * r_i * h;
+        let area_i_meas = evals[1].measure.unwrap();
+        assert!((area_i_meas - area_i_exact).abs() / area_i_exact < 1e-4, "Ai={area_i_meas}, exact={area_i_exact}");
+        assert!((evals[1].value.unwrap() - t_i * area_i_exact).abs() / (t_i * area_i_exact) < 1e-4);
+
+        // All-boundary surface area skips dummy ±Y faces: 2π(R_i + R_o)H + 2π(R_o^2 - R_i^2)
+        let area_all_exact = std::f64::consts::TAU * (r_i + r_o) * h + 2.0 * std::f64::consts::PI * (r_o * r_o - r_i * r_i);
+        let area_all_meas = evals[2].measure.unwrap();
+        assert!((area_all_meas - area_all_exact).abs() / area_all_exact < 1e-4, "Aall={area_all_meas}, exact={area_all_exact}");
+
+        // Explicit dummy ±Y boundary returns clear message
+        assert!(evals[3].value.is_none());
+        assert!(evals[3].message.as_deref().unwrap_or("").contains("±Y"));
+
+        // Analytical radial heat flow Q = 2π k H (T_i - T_o) / ln(R_o / R_i)
+        let q_exact = std::f64::consts::TAU * k * h * (t_i - t_o) / ln_ratio;
+        let q_fem = evals[4].value.unwrap();
+        let rel_q = (q_fem - q_exact).abs() / q_exact;
+        assert!(rel_q < 0.03, "Axisymmetric heat flow Q={q_fem}, exact={q_exact}, rel={rel_q}");
+    }
+
+    #[test]
+    fn axisymmetric_free_thermal_expansion_and_lame_reaction_force_match_analytical() {
+        use crate::model::{DerivedValueDef, DerivedValueKind, HeatBc, HeatBcKind};
+        use crate::results::evaluate_derived_values;
+
+        // 1. Free uniform thermal expansion in Axisymmetric2D: u_r = αΔT r, u_z = αΔT z, σ_vm ≈ 0
+        let r_i = 0.02_f64;
+        let r_o = 0.05_f64;
+        let h = 0.04_f64;
+        let alpha = 1.2e-5_f64;
+        let dt = 100.0_f64;
+        let t_ref = 293.15_f64;
+        let mut p = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            &format!("{}", r_o - r_i),
+            "0.004",
+            &format!("{h}"),
+            [&format!("{}", 0.5 * (r_i + r_o)), "0.002", &format!("{}", 0.5 * h)],
+            vec![SolidBc {
+                id: 1,
+                boundary: 5, // z = 0: u_z = 0
+                kind: SolidBcKind::PrescribedDisplacement,
+                values: ["0".into(), "0".into(), "0".into()],
+                mask: [false, false, true],
+                selection: None,
+            }],
+        );
+        p.physics.kind = PhysicsKind::ThermalStress;
+        p.physics.solid.ref_temperature = format!("{t_ref}");
+        p.physics.heat.domain_sources.clear();
+        p.materials[0].thermal_expansion = format!("{alpha}");
+        p.physics.heat.boundaries = vec![HeatBc {
+            id: 1,
+            boundary: 1,
+            selection: None,
+            kind: HeatBcKind::Temperature,
+            value: format!("{}", t_ref + dt),
+            h: "0".into(),
+            t_inf: format!("{t_ref}"),
+        }];
+        let params = p.param_map();
+        let feats = resolve_features(&p, &params).unwrap();
+        let mesh = std::sync::Arc::new(generate_mesh(&p, &params).unwrap());
+        let cancel = AtomicBool::new(false);
+        let (field, stats, _) = solve_case(&p, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(stats.converged);
+        let disp = field.displacement.as_ref().unwrap();
+        let vm = field.von_mises.as_ref().unwrap();
+        let eps = alpha * dt;
+        let mut max_ur_err = 0.0_f64;
+        let mut max_uz_err = 0.0_f64;
+        for (i, pos) in mesh.nodes.iter().enumerate() {
+            max_ur_err = max_ur_err.max((disp[i][0] - eps * pos[0]).abs());
+            max_uz_err = max_uz_err.max((disp[i][2] - eps * pos[2]).abs());
+        }
+        let max_vm = vm.iter().copied().fold(0.0_f64, f64::max);
+        assert!(max_ur_err / (eps * r_o) < 1e-4, "max_ur_err={max_ur_err}");
+        assert!(max_uz_err / (eps * h) < 1e-4, "max_uz_err={max_uz_err}");
+        assert!(max_vm < 1e3, "Free axisymmetric thermal expansion σ_vm should be ~0, got {max_vm}");
+
+        // 2. Pressurized Lamé cylinder inner-wall derived reaction force = -p_i * 2π R_i H
+        let p_i = 1.0e7_f64;
+        let mut p_lame = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            &format!("{}", r_o - r_i),
+            "0.004",
+            &format!("{h}"),
+            [&format!("{}", 0.5 * (r_i + r_o)), "0.002", &format!("{}", 0.5 * h)],
+            vec![
+                SolidBc {
+                    id: 1,
+                    boundary: 5,
+                    kind: SolidBcKind::PrescribedDisplacement,
+                    values: ["0".into(), "0".into(), "0".into()],
+                    mask: [false, false, true],
+                    selection: None,
+                },
+                SolidBc {
+                    id: 2,
+                    boundary: 1,
+                    kind: SolidBcKind::BoundaryLoad,
+                    values: [format!("{p_i}"), "0".into(), "0".into()],
+                    mask: [true, false, false],
+                    selection: None,
+                },
+            ],
+        );
+        p_lame.mesh.preset = MeshPreset::Finer;
+        let params_l = p_lame.param_map();
+        let feats_l = resolve_features(&p_lame, &params_l).unwrap();
+        let mesh_l = std::sync::Arc::new(generate_mesh(&p_lame, &params_l).unwrap());
+        let (field_l, stats_l, _) = solve_case(&p_lame, &params_l, &mesh_l, &feats_l, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(stats_l.converged);
+        let case_l = crate::fem::CaseSolution {
+            case_label: "axi_lame".into(),
+            param_value: None,
+            physics: p_lame.physics.kind,
+            mesh: std::sync::Arc::clone(&mesh_l),
+            features: std::sync::Arc::new(feats_l),
+            result: field_l,
+            stats: stats_l,
+            convergence: vec![],
+        };
+        let defs_l = vec![DerivedValueDef {
+            id: "f".into(),
+            name: "F_inner".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            domain: None,
+            boundary: Some(1),
+            point: ["0".into(), "0".into(), "0".into()],
+        }];
+        let evals_l = evaluate_derived_values(&defs_l, &p_lame, &params_l, &case_l);
+        let f_exact = -p_i * std::f64::consts::TAU * r_i * h;
+        let f_fem = evals_l[0].value.unwrap();
+        let rel_f = (f_fem - f_exact).abs() / f_exact.abs();
+        // P1 tet stress is constant at parent centroid r_c > r_i where σ_rr ~ 1/r^2 decays ~10%
+        assert!(rel_f < 0.12, "Axisymmetric Lamé inner reaction force={f_fem}, exact={f_exact}, rel={rel_f}");
+
+        // 3. Uniform axial tension on annular endcap z = H: exact force = σ_z * π(R_o^2 - R_i^2)
+        let sigma_z = 1.0e7_f64;
+        let p_ax = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            &format!("{}", r_o - r_i),
+            "0.004",
+            &format!("{h}"),
+            [&format!("{}", 0.5 * (r_i + r_o)), "0.002", &format!("{}", 0.5 * h)],
+            vec![
+                SolidBc {
+                    id: 1,
+                    boundary: 5,
+                    kind: SolidBcKind::PrescribedDisplacement,
+                    values: ["0".into(), "0".into(), "0".into()],
+                    mask: [false, false, true],
+                    selection: None,
+                },
+                SolidBc {
+                    id: 2,
+                    boundary: 6, // z = H annular cap
+                    kind: SolidBcKind::BoundaryLoad,
+                    values: ["0".into(), "0".into(), format!("{sigma_z}")],
+                    mask: [false, false, true],
+                    selection: None,
+                },
+            ],
+        );
+        let params_a = p_ax.param_map();
+        let feats_a = resolve_features(&p_ax, &params_a).unwrap();
+        let mesh_a = std::sync::Arc::new(generate_mesh(&p_ax, &params_a).unwrap());
+        let (field_a, stats_a, _) = solve_case(&p_ax, &params_a, &mesh_a, &feats_a, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(stats_a.converged);
+        let case_a = crate::fem::CaseSolution {
+            case_label: "axi_axial".into(),
+            param_value: None,
+            physics: p_ax.physics.kind,
+            mesh: std::sync::Arc::clone(&mesh_a),
+            features: std::sync::Arc::new(feats_a),
+            result: field_a,
+            stats: stats_a,
+            convergence: vec![],
+        };
+        let defs_a = vec![DerivedValueDef {
+            id: "fz".into(),
+            name: "F_top".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            domain: None,
+            boundary: Some(6),
+            point: ["0".into(), "0".into(), "0".into()],
+        }];
+        let evals_a = evaluate_derived_values(&defs_a, &p_ax, &params_a, &case_a);
+        let fz_exact = sigma_z * std::f64::consts::PI * (r_o * r_o - r_i * r_i);
+        let fz_fem = evals_a[0].value.unwrap();
+        assert!((fz_fem - fz_exact).abs() / fz_exact < 1e-3, "Fz={fz_fem}, exact={fz_exact}");
+    }
+
+    #[test]
+    fn axisymmetric_virtual_y_faces_zero_axis_robin_joule_and_staggered_y_guards() {
+        use crate::model::{CurrentBc, CurrentBcKind, DerivedValueDef, DerivedValueKind, HeatBc, HeatBcKind};
+        use crate::results::evaluate_derived_values;
+
+        let cancel = AtomicBool::new(false);
+
+        // 1. Virtual ±Y face convection (boundaries 3 & 4) must be ignored in axisymmetric HeatTransfer
+        let mut p_base = make_slab_project(
+            SolidFormulation::default(),
+            "0.04",
+            "0.005",
+            "0.04",
+            ["0.04", "0.0025", "0.02"],
+            vec![],
+        );
+        p_base.physics.kind = PhysicsKind::HeatTransfer;
+        p_base.physics.heat.axisymmetric = true;
+        p_base.physics.heat.domain_sources.clear();
+        p_base.materials[0].k = "50".into();
+        p_base.physics.heat.boundaries = vec![
+            HeatBc { id: 1, boundary: 1, selection: None, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "300".into() },
+            HeatBc { id: 2, boundary: 2, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into() },
+        ];
+        let params_b = p_base.param_map();
+        let feats_b = resolve_features(&p_base, &params_b).unwrap();
+        let mesh_b = std::sync::Arc::new(generate_mesh(&p_base, &params_b).unwrap());
+        let (f_clean, s_clean, _) = solve_case(&p_base, &params_b, &mesh_b, &feats_b, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(s_clean.converged);
+
+        let mut p_yconv = p_base.clone();
+        p_yconv.physics.heat.boundaries.push(HeatBc {
+            id: 3, boundary: 3, selection: None, kind: HeatBcKind::Convection, value: "0".into(), h: "5000".into(), t_inf: "200".into(),
+        });
+        p_yconv.physics.heat.boundaries.push(HeatBc {
+            id: 4, boundary: 4, selection: None, kind: HeatBcKind::Convection, value: "0".into(), h: "5000".into(), t_inf: "200".into(),
+        });
+        let (f_yconv, s_yconv, _) = solve_case(&p_yconv, &params_b, &mesh_b, &feats_b, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(s_yconv.converged);
+        let max_diff = f_clean.values.iter().zip(&f_yconv.values).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+        assert!(max_diff < 1e-9, "Virtual ±Y convection leaked into axisymmetric solve: max_diff={max_diff}");
+
+        // 2. Convection solely on r = 0 axis (boundary 1 at X = 0) has zero measure and must fail constraint check
+        let mut p_axis = make_slab_project(
+            SolidFormulation::default(),
+            "0.04",
+            "0.005",
+            "0.04",
+            ["0.02", "0.0025", "0.02"],
+            vec![],
+        );
+        p_axis.physics.kind = PhysicsKind::HeatTransfer;
+        p_axis.physics.heat.axisymmetric = true;
+        p_axis.physics.heat.domain_sources.clear();
+        p_axis.physics.heat.boundaries = vec![HeatBc {
+            id: 1, boundary: 1, selection: None, kind: HeatBcKind::Convection, value: "0".into(), h: "100".into(), t_inf: "300".into(),
+        }];
+        let params_ax = p_axis.param_map();
+        let feats_ax = resolve_features(&p_axis, &params_ax).unwrap();
+        let mesh_ax = std::sync::Arc::new(generate_mesh(&p_axis, &params_ax).unwrap());
+        assert!(
+            solve_case(&p_axis, &params_ax, &mesh_ax, &feats_ax, &cancel, &mut |_, _, _| {}).is_err(),
+            "Zero-measure r=0 convection must not satisfy steady thermal constraint check"
+        );
+
+        // 3. Axisymmetric JouleHeating radial potential V(r) matches logarithmic analytical solution
+        let mut p_joule = p_base.clone();
+        p_joule.physics.kind = PhysicsKind::JouleHeating;
+        p_joule.materials[0].sigma = "1.0e4".into();
+        p_joule.physics.current.domain_sources.clear();
+        p_joule.physics.current.boundaries = vec![
+            CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+            CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+        ];
+        let (f_j, s_j, _) = solve_case(&p_joule, &params_b, &mesh_b, &feats_b, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(s_j.converged);
+        let v_field = f_j.secondary_values.as_deref().expect("JouleHeating must produce electric potential");
+        let ln_ratio = (0.06_f64 / 0.02_f64).ln();
+        let max_v_err = mesh_b.nodes.iter().enumerate().map(|(i, pos)| {
+            let v_exact = 10.0 * (0.06 / pos[0]).ln() / ln_ratio;
+            (v_field[i] - v_exact).abs()
+        }).fold(0.0_f64, f64::max);
+        assert!(max_v_err < 0.15, "Axisymmetric JouleHeating V(r) max error = {max_v_err} V");
+
+        // 4. Multi-domain mesh with mismatched Y extents must be rejected by axisymmetric derived values
+        let mut p_multi = p_base.clone();
+        p_multi.geometry_finalization = crate::model::GeometryFinalization::FormAssembly;
+        p_multi.geometry.push(GeometryFeature {
+            name: "偏移域".into(),
+            material: 0,
+            kind: crate::model::GeometryKind::Box {
+                width: "0.04".into(),
+                depth: "0.005".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.04".into(), "0.0075".into(), "0.08".into()],
+        });
+        let params_m = p_multi.param_map();
+        let feats_m = resolve_features(&p_multi, &params_m).unwrap();
+        let mesh_m = std::sync::Arc::new(generate_mesh(&p_multi, &params_m).unwrap());
+        let dummy_field = crate::fem::FieldResult::from_values(vec![300.0; mesh_m.nodes.len()], PhysicsKind::HeatTransfer).unwrap();
+        let case_m = crate::fem::CaseSolution {
+            case_label: "staggered_y".into(),
+            param_value: None,
+            physics: PhysicsKind::HeatTransfer,
+            mesh: std::sync::Arc::clone(&mesh_m),
+            features: std::sync::Arc::new(feats_m),
+            result: dummy_field,
+            stats: s_clean,
+            convergence: vec![],
+        };
+        let eval_m = evaluate_derived_values(
+            &[DerivedValueDef {
+                id: "v".into(), name: "V".into(), kind: DerivedValueKind::VolumeIntegral, domain: Some(0), boundary: None, point: ["0".into(), "0".into(), "0".into()],
+            }],
+            &p_multi,
+            &params_m,
+            &case_m,
+        );
+        assert!(eval_m[0].value.is_none());
+        assert!(eval_m[0].message.as_deref().unwrap_or("").contains("拉伸区间不一致"));
+
+        // 5. Virtual ±Y structural load/constraint (boundary 3) must be ignored in Axisymmetric2D
+        let mut p_s_clean = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.03",
+            "0.004",
+            "0.04",
+            ["0.035", "0.002", "0.02"],
+            vec![
+                SolidBc {
+                    id: 1, boundary: 5, kind: SolidBcKind::PrescribedDisplacement,
+                    values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None,
+                },
+                SolidBc {
+                    id: 2, boundary: 1, kind: SolidBcKind::BoundaryLoad,
+                    values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None,
+                },
+            ],
+        );
+        let params_s = p_s_clean.param_map();
+        let feats_s = resolve_features(&p_s_clean, &params_s).unwrap();
+        let mesh_s = std::sync::Arc::new(generate_mesh(&p_s_clean, &params_s).unwrap());
+        let (fs_clean, ss_clean, _) = solve_case(&p_s_clean, &params_s, &mesh_s, &feats_s, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(ss_clean.converged);
+
+        p_s_clean.physics.solid.boundaries.push(SolidBc {
+            id: 3, boundary: 3, kind: SolidBcKind::BoundaryLoad,
+            values: ["5.0e8".into(), "0".into(), "5.0e8".into()], mask: [true, false, true], selection: None,
+        });
+        let (fs_y, ss_y, _) = solve_case(&p_s_clean, &params_s, &mesh_s, &feats_s, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(ss_y.converged);
+        let max_u_diff = fs_clean.values.iter().zip(&fs_y.values).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+        assert!(max_u_diff < 1e-12, "Virtual ±Y structural load leaked into Axisymmetric2D solve: max_u_diff={max_u_diff}");
     }
 }

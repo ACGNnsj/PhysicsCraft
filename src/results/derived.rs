@@ -264,11 +264,21 @@ pub(super) fn exposed_triangle_contribution(
     area: f64,
     polys: &[Vec<DVec3>],
     _tol: f64,
+    axi_scale: Option<f64>,
 ) -> Option<(f64, f64, f64, f64)> {
-    let full_int = ((u[0] + u[1] + u[2]) / 3.0) * area;
     if polys.is_empty() {
         let mn = u[0].min(u[1]).min(u[2]);
         let mx = u[0].max(u[1]).max(u[2]);
+        if let Some(scale) = axi_scale {
+            let r = [tri[0].x.max(0.0), tri[1].x.max(0.0), tri[2].x.max(0.0)];
+            let r_sum = r[0] + r[1] + r[2];
+            let eff_area = area * (r_sum / 3.0) * scale;
+            let weighted_u =
+                u[0] * (r[0] + r_sum) + u[1] * (r[1] + r_sum) + u[2] * (r[2] + r_sum);
+            let eff_int = scale * (area / 12.0) * weighted_u;
+            return Some((eff_area, eff_int, mn, mx));
+        }
+        let full_int = ((u[0] + u[1] + u[2]) / 3.0) * area;
         return Some((area, full_int, mn, mx));
     }
     let e0 = tri[1] - tri[0];
@@ -337,6 +347,7 @@ pub(super) fn exposed_triangle_contribution(
         exposed_pieces = next_pieces;
     }
 
+    let mut exposed_raw_area = 0.0f64;
     let mut exposed_area = 0.0f64;
     let mut exposed_int = 0.0f64;
     let mut smin = f64::INFINITY;
@@ -354,6 +365,7 @@ pub(super) fn exposed_triangle_contribution(
             smax = smax.max(uk);
         }
         let q0 = piece[0];
+        let r0 = if axi_scale.is_some() { from_2d(q0).x.max(0.0) } else { 0.0 };
         for k in 1..piece.len() - 1 {
             let q1 = piece[k];
             let q2 = piece[k + 1];
@@ -363,11 +375,22 @@ pub(super) fn exposed_triangle_contribution(
             }
             let u1 = eval_u_2d(q1);
             let u2 = eval_u_2d(q2);
-            exposed_area += da;
-            exposed_int += ((u0 + u1 + u2) / 3.0) * da;
+            exposed_raw_area += da;
+            if let Some(scale) = axi_scale {
+                let r1 = from_2d(q1).x.max(0.0);
+                let r2 = from_2d(q2).x.max(0.0);
+                let r_sum = r0 + r1 + r2;
+                exposed_area += da * (r_sum / 3.0) * scale;
+                let weighted_u =
+                    u0 * (r0 + r_sum) + u1 * (r1 + r_sum) + u2 * (r2 + r_sum);
+                exposed_int += scale * (da / 12.0) * weighted_u;
+            } else {
+                exposed_area += da;
+                exposed_int += ((u0 + u1 + u2) / 3.0) * da;
+            }
         }
     }
-    if exposed_area <= 1e-10 * area || !smin.is_finite() || !smax.is_finite() {
+    if exposed_raw_area <= 1e-10 * area || !smin.is_finite() || !smax.is_finite() {
         return None;
     }
     Some((exposed_area, exposed_int, smin, smax))
@@ -382,6 +405,45 @@ pub(super) struct DerivedFluxContext<'a> {
     internal_overlaps: &'a [Vec<Vec<DVec3>>],
     parsed_materials: &'a [Result<(String, expr::Expr), String>],
     untagged_external_multi_domain: bool,
+    axisymmetric: bool,
+}
+
+fn axisymmetric_inv_ty(mesh: &MeshData) -> Result<f64, String> {
+    let y_min = mesh.bbox.min.y;
+    let y_max = mesh.bbox.max.y;
+    let ty = y_max - y_min;
+    if !(ty > 1e-12 && ty.is_finite()) {
+        return Err("2D 轴对称网格的 Y 方向厚度无效，无法计算 2πr 旋转测度".to_owned());
+    }
+    if mesh.domains.len() > 1 {
+        let n_dom = mesh.domains.len();
+        let mut dom_min = vec![f64::INFINITY; n_dom];
+        let mut dom_max = vec![f64::NEG_INFINITY; n_dom];
+        for (ti, tet) in mesh.tets.iter().enumerate() {
+            let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+            if dom >= n_dom {
+                continue;
+            }
+            for &ni in tet {
+                let y = mesh.nodes[ni as usize][1];
+                dom_min[dom] = dom_min[dom].min(y);
+                dom_max[dom] = dom_max[dom].max(y);
+            }
+        }
+        let tol = (1e-4 * ty).max(1e-9);
+        for d in 0..n_dom {
+            if !dom_min[d].is_finite() || !dom_max[d].is_finite() {
+                continue;
+            }
+            if (dom_min[d] - y_min).abs() > tol || (dom_max[d] - y_max).abs() > tol {
+                return Err(
+                    "2D 轴对称多域网格各域的 Y 方向拉伸区间不一致，无法使用统一 2πr/t_y 旋转测度（请确保所有域具有相同的 Y 坐标范围）"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    Ok(std::f64::consts::TAU / ty)
 }
 
 pub(super) fn eval_derived_volume(
@@ -389,6 +451,7 @@ pub(super) fn eval_derived_volume(
     mesh: &MeshData,
     values: &[f64],
     untagged_external_multi_domain: bool,
+    axisymmetric: bool,
 ) -> DerivedEvalTuple {
     if def.domain.is_some() && untagged_external_multi_domain {
         return (
@@ -397,6 +460,14 @@ pub(super) fn eval_derived_volume(
             Some("外部求解器返回的替换网格未保留多域映射，无法按单个域统计（请切换为“全部域”）".to_owned()),
         );
     }
+    let inv_ty = if axisymmetric {
+        match axisymmetric_inv_ty(mesh) {
+            Ok(v) => Some(v),
+            Err(e) => return (None, None, Some(e)),
+        }
+    } else {
+        None
+    };
     let mut vol_sum = 0.0f64;
     let mut int_sum = 0.0f64;
     let mut vmin = f64::INFINITY;
@@ -421,8 +492,19 @@ pub(super) fn eval_derived_volume(
             values[tet[2] as usize],
             values[tet[3] as usize],
         ];
-        vol_sum += vol;
-        int_sum += 0.25 * (u[0] + u[1] + u[2] + u[3]) * vol;
+        if let Some(scale) = inv_ty {
+            let r = [p0.x.max(0.0), p1.x.max(0.0), p2.x.max(0.0), p3.x.max(0.0)];
+            let r_sum = r[0] + r[1] + r[2] + r[3];
+            vol_sum += vol * (0.25 * r_sum) * scale;
+            let weighted_u = u[0] * (r[0] + r_sum)
+                + u[1] * (r[1] + r_sum)
+                + u[2] * (r[2] + r_sum)
+                + u[3] * (r[3] + r_sum);
+            int_sum += scale * (vol / 20.0) * weighted_u;
+        } else {
+            vol_sum += vol;
+            int_sum += 0.25 * (u[0] + u[1] + u[2] + u[3]) * vol;
+        }
         for &uv in &u {
             vmin = vmin.min(uv);
             vmax = vmax.max(uv);
@@ -450,15 +532,36 @@ pub(super) fn eval_derived_surface(
     def: &DerivedValueDef,
     mesh: &MeshData,
     values: &[f64],
+    face_normals: &[Option<DVec3>],
     internal_overlaps: &[Vec<Vec<DVec3>>],
+    axisymmetric: bool,
 ) -> DerivedEvalTuple {
+    let inv_ty = if axisymmetric {
+        match axisymmetric_inv_ty(mesh) {
+            Ok(v) => Some(v),
+            Err(e) => return (None, None, Some(e)),
+        }
+    } else {
+        None
+    };
     let mut area_sum = 0.0f64;
     let mut int_sum = 0.0f64;
     let mut smin = f64::INFINITY;
     let mut smax = f64::NEG_INFINITY;
     let mut count = 0usize;
+    let mut skipped_slab_faces = 0usize;
     for (fi, face) in mesh.boundary_faces.iter().enumerate() {
         if def.boundary.is_some_and(|target| face.boundary_id != target) {
+            continue;
+        }
+        if axisymmetric
+            && face_normals
+                .get(fi)
+                .copied()
+                .flatten()
+                .is_some_and(|n| n.y.abs() > 0.5)
+        {
+            skipped_slab_faces += 1;
             continue;
         }
         let p0 = mesh.node_vec(face.tri[0]);
@@ -479,7 +582,7 @@ pub(super) fn eval_derived_surface(
             &[]
         };
         let Some((exp_area, exp_int, fmin, fmax)) =
-            exposed_triangle_contribution([p0, p1, p2], u, area, polys, mesh.contact_tol)
+            exposed_triangle_contribution([p0, p1, p2], u, area, polys, mesh.contact_tol, inv_ty)
         else {
             continue;
         };
@@ -490,7 +593,12 @@ pub(super) fn eval_derived_surface(
         count += 1;
     }
     if count == 0 || area_sum <= 0.0 {
-        return (None, None, Some("选定边界内没有有效面片".to_owned()));
+        let msg = if axisymmetric && skipped_slab_faces > 0 && def.boundary.is_some() {
+            "选定边界为 2D 轴对称虚拟截面（±Y 平面），不参与 2πr 旋转边界积分"
+        } else {
+            "选定边界内没有有效面片"
+        };
+        return (None, None, Some(msg.to_owned()));
     }
     let v = match def.kind {
         DerivedValueKind::SurfaceAverage => int_sum / area_sum,
@@ -504,6 +612,81 @@ pub(super) fn eval_derived_surface(
     } else {
         (None, Some(area_sum), Some("面积分结果非有限数值".to_owned()))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_solid_face_normal_traction(
+    formulation: crate::model::SolidFormulation,
+    mesh: &MeshData,
+    case: &CaseSolution,
+    mat_exprs: &[(expr::Expr, expr::Expr)],
+    thermal_ctx: Option<(&[f64], f64, &[expr::Expr])>,
+    disp: &[[f64; 3]],
+    params: &HashMap<String, f64>,
+    ti: usize,
+    outward: DVec3,
+) -> Result<Option<f64>, String> {
+    let tet = mesh.tets[ti];
+    let centroid = (mesh.node_vec(tet[0])
+        + mesh.node_vec(tet[1])
+        + mesh.node_vec(tet[2])
+        + mesh.node_vec(tet[3]))
+        * 0.25;
+    let (_, d_mat) = crate::fem::eval_tet_elasticity_with_formulation(
+        formulation,
+        mesh,
+        &case.features,
+        mat_exprs,
+        params,
+        ti,
+        centroid,
+    )?;
+    let eps_th = if let Some((temp, t_ref, alpha_exprs)) = thermal_ctx {
+        crate::fem::eval_tet_thermal_strain(
+            mesh,
+            &case.features,
+            alpha_exprs,
+            params,
+            ti,
+            tet,
+            centroid,
+            temp,
+            t_ref,
+        )?
+    } else {
+        0.0
+    };
+    let Some((_, s)) = crate::fem::tet_stress_voigt_for_formulation(
+        formulation,
+        mesh,
+        disp,
+        tet,
+        &d_mat,
+        eps_th,
+    ) else {
+        return Ok(None);
+    };
+    let (nx, ny, nz) = (outward.x, outward.y, outward.z);
+    let tx = s[0] * nx + s[3] * ny + s[5] * nz;
+    let ty = s[3] * nx + s[1] * ny + s[4] * nz;
+    let tz = s[5] * nx + s[4] * ny + s[2] * nz;
+    Ok(Some(tx * nx + ty * ny + tz * nz))
+}
+
+fn eval_scalar_face_normal_flux(
+    ctx: &DerivedFluxContext<'_>,
+    case: &CaseSolution,
+    mesh: &MeshData,
+    values: &[f64],
+    params: &HashMap<String, f64>,
+    ti: usize,
+    outward: DVec3,
+) -> Result<Option<f64>, String> {
+    let Some((centroid, _vol, grad_u)) = tet_grad_vol_centroid(mesh, values, mesh.tets[ti]) else {
+        return Ok(None);
+    };
+    let coeff = tet_diffusivity(ctx.project, case, ctx.parsed_materials, params, ti, centroid)?;
+    Ok(Some(-coeff * grad_u.dot(outward)))
 }
 
 pub(super) fn eval_derived_surface_flux(
@@ -520,8 +703,26 @@ pub(super) fn eval_derived_surface_flux(
         );
     }
     let mesh = case.mesh.as_ref();
+    let inv_ty = if ctx.axisymmetric {
+        match axisymmetric_inv_ty(mesh) {
+            Ok(v) => Some(v),
+            Err(e) => return (None, None, Some(e)),
+        }
+    } else {
+        None
+    };
     let values = &case.result.values;
     let solid_mats = if case.physics.is_structural() {
+        if case.result.topology_density.is_some() {
+            return (
+                None,
+                None,
+                Some("拓扑优化结果的单元刚度按 SIMP 密度惩罚缩放，暂不支持直接用满密度弹性矩阵计算边界面法向合力".to_owned()),
+            );
+        }
+        if case.result.displacement.is_none() {
+            return (None, None, Some("缺少节点位移矢量场，无法计算面法向合力".to_owned()));
+        }
         match crate::fem::parse_solid_materials(ctx.project) {
             Ok(m) => Some(m),
             Err(e) => return (None, None, Some(e)),
@@ -546,9 +747,11 @@ pub(super) fn eval_derived_surface_flux(
     } else {
         None
     };
+    let formulation = ctx.project.physics.solid.formulation;
     let mut area_sum = 0.0f64;
     let mut flux_sum = 0.0f64;
     let mut count = 0usize;
+    let mut skipped_slab_faces = 0usize;
     for (fi, face) in mesh.boundary_faces.iter().enumerate() {
         if def.boundary.is_some_and(|target| face.boundary_id != target) {
             continue;
@@ -556,6 +759,10 @@ pub(super) fn eval_derived_surface_flux(
         let Some(outward) = ctx.face_normals.get(fi).copied().flatten() else {
             continue;
         };
+        if ctx.axisymmetric && outward.y.abs() > 0.5 {
+            skipped_slab_faces += 1;
+            continue;
+        }
         let mut key = face.tri;
         key.sort_unstable();
         let Some(&ti) = ctx.face_parent.get(&key) else {
@@ -573,111 +780,61 @@ pub(super) fn eval_derived_surface_flux(
         } else {
             &[]
         };
-        let Some((area, _, _, _)) =
-            exposed_triangle_contribution([p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol)
+        let Some((eff_area, _, _, _)) =
+            exposed_triangle_contribution([p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol, inv_ty)
         else {
             continue;
         };
-        if let Some(mat_exprs) = solid_mats.as_deref() {
-            let formulation = ctx.project.physics.solid.formulation;
-            if formulation == crate::model::SolidFormulation::Axisymmetric2D {
-                return (
-                    None,
-                    None,
-                    Some("2D 轴对称模式的边界面法向合力需按 2πr 旋转测度积分，当前暂不支持（请使用点探针或剖线查看局部应力/位移）".to_owned()),
-                );
-            }
-            if case.result.topology_density.is_some() {
-                return (
-                    None,
-                    None,
-                    Some("拓扑优化结果的单元刚度按 SIMP 密度惩罚缩放，暂不支持直接用满密度弹性矩阵计算边界面法向合力".to_owned()),
-                );
-            }
-            let Some(disp) = case.result.displacement.as_deref() else {
-                return (None, None, Some("缺少节点位移矢量场，无法计算面法向合力".to_owned()));
-            };
-            let tet = mesh.tets[ti];
-            let centroid = (mesh.node_vec(tet[0])
-                + mesh.node_vec(tet[1])
-                + mesh.node_vec(tet[2])
-                + mesh.node_vec(tet[3]))
-                * 0.25;
-            let d_mat = match crate::fem::eval_tet_elasticity_with_formulation(
+        let density = if let Some(mat_exprs) = solid_mats.as_deref() {
+            let disp = case.result.displacement.as_deref().unwrap();
+            let th_ref = thermal_ctx.as_ref().map(|(t, tr, a)| (t.as_slice(), *tr, a.as_slice()));
+            match eval_solid_face_normal_traction(
                 formulation,
                 mesh,
-                &case.features,
+                case,
                 mat_exprs,
+                th_ref,
+                disp,
                 params,
                 ti,
-                centroid,
+                outward,
             ) {
-                Ok((_, d)) => d,
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
                 Err(e) => return (None, None, Some(e)),
-            };
-            let eps_th = if let Some((temp, t_ref, ref alpha_exprs)) = thermal_ctx {
-                match crate::fem::eval_tet_thermal_strain(
-                    mesh,
-                    &case.features,
-                    alpha_exprs,
-                    params,
-                    ti,
-                    tet,
-                    centroid,
-                    temp,
-                    t_ref,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => return (None, None, Some(e)),
-                }
-            } else {
-                0.0
-            };
-            let Some((_, s)) = crate::fem::tet_stress_voigt_for_formulation(
-                formulation,
-                mesh,
-                disp,
-                tet,
-                &d_mat,
-                eps_th,
-            ) else {
-                continue;
-            };
-            let (nx, ny, nz) = (outward.x, outward.y, outward.z);
-            let tx = s[0] * nx + s[3] * ny + s[5] * nz;
-            let ty = s[3] * nx + s[1] * ny + s[4] * nz;
-            let tz = s[5] * nx + s[4] * ny + s[2] * nz;
-            flux_sum += (tx * nx + ty * ny + tz * nz) * area;
-            area_sum += area;
-            count += 1;
-            continue;
-        }
-        if case.physics == PhysicsKind::LaminarFlow {
+            }
+        } else if case.physics == PhysicsKind::LaminarFlow {
             if let Some(vel) = case.result.velocity.as_deref() {
                 let u_avg = (DVec3::from_array(vel[face.tri[0] as usize])
                     + DVec3::from_array(vel[face.tri[1] as usize])
                     + DVec3::from_array(vel[face.tri[2] as usize]))
                     / 3.0;
-                flux_sum += u_avg.dot(outward) * area;
-                area_sum += area;
-                count += 1;
-                continue;
+                u_avg.dot(outward)
+            } else {
+                match eval_scalar_face_normal_flux(ctx, case, mesh, values, params, ti, outward) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => continue,
+                    Err(e) => return (None, None, Some(e)),
+                }
             }
-        }
-        let Some((centroid, _vol, grad_u)) = tet_grad_vol_centroid(mesh, values, mesh.tets[ti]) else {
-            continue;
+        } else {
+            match eval_scalar_face_normal_flux(ctx, case, mesh, values, params, ti, outward) {
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
+                Err(e) => return (None, None, Some(e)),
+            }
         };
-        match tet_diffusivity(ctx.project, case, ctx.parsed_materials, params, ti, centroid) {
-            Ok(coeff) => {
-                flux_sum += -coeff * grad_u.dot(outward) * area;
-                area_sum += area;
-                count += 1;
-            }
-            Err(e) => return (None, None, Some(e)),
-        }
+        flux_sum += density * eff_area;
+        area_sum += eff_area;
+        count += 1;
     }
     if count == 0 || area_sum <= 0.0 {
-        (None, None, Some("选定边界内没有有效面片".to_owned()))
+        let msg = if ctx.axisymmetric && skipped_slab_faces > 0 && def.boundary.is_some() {
+            "选定边界为 2D 轴对称虚拟截面（±Y 平面），不参与 2πr 旋转边界通量/合力积分"
+        } else {
+            "选定边界内没有有效面片"
+        };
+        (None, None, Some(msg.to_owned()))
     } else if flux_sum.is_finite() {
         (Some(flux_sum), Some(area_sum), None)
     } else {
@@ -715,7 +872,15 @@ pub fn evaluate_derived_values(
     let values = &case.result.values;
     let physics = case.physics;
 
+    let axisymmetric = if physics.is_structural() {
+        project.physics.solid.formulation == crate::model::SolidFormulation::Axisymmetric2D
+    } else if matches!(physics, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) {
+        project.physics.heat.axisymmetric
+    } else {
+        false
+    };
     let needs_flux = defs.iter().any(|d| d.kind == DerivedValueKind::SurfaceFluxIntegral);
+    let needs_surface = defs.iter().any(|d| d.kind.is_surface());
     let needs_all_exterior_surface = defs.iter().any(|d| d.kind.is_surface() && d.boundary.is_none());
     let active_pairs = if needs_all_exterior_surface {
         project.active_identity_pairs(&mesh.identity_pairs)
@@ -725,7 +890,7 @@ pub fn evaluate_derived_values(
     let untagged_external_multi_domain =
         case.stats.external && case.features.len() > 1 && mesh.domains.len() != case.features.len();
 
-    let face_normals = if needs_flux || !active_pairs.is_empty() {
+    let face_normals = if needs_flux || !active_pairs.is_empty() || (axisymmetric && needs_surface) {
         boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces)
     } else {
         Vec::new()
@@ -757,6 +922,7 @@ pub fn evaluate_derived_values(
         internal_overlaps: &internal_overlaps,
         parsed_materials: &parsed_materials,
         untagged_external_multi_domain,
+        axisymmetric,
     };
 
     let mut out = Vec::with_capacity(defs.len());
@@ -768,36 +934,21 @@ pub fn evaluate_derived_values(
         } else {
             def.name.trim().to_owned()
         };
-        let is_axi_integral = physics.is_structural()
-            && project.physics.solid.formulation == crate::model::SolidFormulation::Axisymmetric2D
-            && matches!(
-                def.kind,
-                DerivedValueKind::VolumeAverage
-                    | DerivedValueKind::VolumeIntegral
-                    | DerivedValueKind::SurfaceAverage
-                    | DerivedValueKind::SurfaceIntegral
-            );
         let eval = if values.len() != mesh.nodes.len() {
             (None, None, Some("结果数组长度与网格节点数不匹配".to_owned()))
-        } else if is_axi_integral {
-            (
-                None,
-                None,
-                Some("2D 轴对称模式的体/面积分与均值需按 2πr 旋转测度计算，当前暂不支持（可使用最大值、最小值或点探针）".to_owned()),
-            )
         } else {
             match def.kind {
                 DerivedValueKind::VolumeAverage
                 | DerivedValueKind::VolumeIntegral
                 | DerivedValueKind::VolumeMax
                 | DerivedValueKind::VolumeMin => {
-                    eval_derived_volume(def, mesh, values, untagged_external_multi_domain)
+                    eval_derived_volume(def, mesh, values, untagged_external_multi_domain, axisymmetric)
                 }
                 DerivedValueKind::SurfaceAverage
                 | DerivedValueKind::SurfaceIntegral
                 | DerivedValueKind::SurfaceMax
                 | DerivedValueKind::SurfaceMin => {
-                    eval_derived_surface(def, mesh, values, &internal_overlaps)
+                    eval_derived_surface(def, mesh, values, &face_normals, &internal_overlaps, axisymmetric)
                 }
                 DerivedValueKind::SurfaceFluxIntegral => {
                     eval_derived_surface_flux(def, case, params, &flux_ctx)

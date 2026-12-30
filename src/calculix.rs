@@ -86,7 +86,9 @@ pub fn find_calculix_solver(override_path: &str) -> Result<String, String> {
 
 /// Validate that the project's physics and study type are supported by CalculiX.
 pub fn validate_calculix_project(project: &Project) -> Result<(), String> {
-    if project.physics.kind.is_structural() && project.physics.solid.formulation.is_2d() {
+    if (project.physics.kind.is_structural() && project.physics.solid.formulation.is_2d())
+        || project.physics.is_axisymmetric_active()
+    {
         return Err("CalculiX 外部导出当前仅支持 3D 实体模型；2D 平面应力/应变/轴对称模型请使用内置求解器求解".to_owned());
     }
     match project.physics.kind {

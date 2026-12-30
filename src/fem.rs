@@ -841,6 +841,7 @@ fn assemble_volume_terms(
     features: &[ResolvedFeature],
     params: &HashMap<String, f64>,
     kind: PhysicsKind,
+    axisymmetric: bool,
     source_asts: &[Expr],
     mat_asts: &HashMap<usize, Expr>,
     extra_tet_source: Option<&[f64]>,
@@ -871,6 +872,16 @@ fn assemble_volume_terms(
             mesh.node_vec(tet[2]),
             mesh.node_vec(tet[3]),
         ];
+        if axisymmetric {
+            for pt in &p {
+                if pt.x < -1e-7 {
+                    return Err(format!(
+                        "2D 轴对称网格节点径向坐标 r = X 必须 >= 0（检测到 X = {:.4e} m）",
+                        pt.x
+                    ));
+                }
+            }
+        }
         let j = glam::DMat3::from_cols(p[1] - p[0], p[2] - p[0], p[3] - p[0]);
         let vol = j.determinant().abs() / 6.0;
         if vol < 1e-26 || !vol.is_finite() {
@@ -921,7 +932,12 @@ fn assemble_volume_terms(
             dom_diff_sum[domain] += coeff;
             dom_diff_cnt[domain] += 1;
         }
-        let factor = coeff * vol;
+        let axi_scale = if axisymmetric {
+            std::f64::consts::TAU * centroid.x.max(1e-12)
+        } else {
+            1.0
+        };
+        let factor = coeff * vol * axi_scale;
         for a in 0..4 {
             for b in 0..4 {
                 let val = factor * grads[a].dot(grads[b]);
@@ -939,7 +955,12 @@ fn assemble_volume_terms(
                 .map_err(|e| format!("域 {} 的{}求值失败: {e}", domain + 1, kind.source_label()))?;
             if q != 0.0 {
                 let q_scaled = if kind == PhysicsKind::Electrostatics { q / EPS0 } else { q };
-                let w = vol * 0.25 * q_scaled;
+                let q_weight = if axisymmetric {
+                    std::f64::consts::TAU * x.x.max(0.0)
+                } else {
+                    1.0
+                };
+                let w = vol * 0.25 * q_scaled * q_weight;
                 for a in 0..4 {
                     rhs[tet[a] as usize] += w * bary[a];
                 }
@@ -947,9 +968,18 @@ fn assemble_volume_terms(
         }
         if let Some(qe) = extra_tet_source.and_then(|extra| extra.get(ti).copied()) {
             if qe != 0.0 {
-                let w = vol * 0.25 * qe;
-                for &node in tet {
-                    rhs[node as usize] += w;
+                if axisymmetric {
+                    let r = [p[0].x.max(0.0), p[1].x.max(0.0), p[2].x.max(0.0), p[3].x.max(0.0)];
+                    let r_sum = r[0] + r[1] + r[2] + r[3];
+                    let base = std::f64::consts::TAU * qe * vol / 20.0;
+                    for a in 0..4 {
+                        rhs[tet[a] as usize] += base * (r[a] + r_sum);
+                    }
+                } else {
+                    let w = vol * 0.25 * qe;
+                    for &node in tet {
+                        rhs[node as usize] += w;
+                    }
                 }
             }
         }
@@ -962,6 +992,7 @@ fn assemble_volume_terms(
         .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_heat_bc_face(
     heat_bcs: &[ParsedHeatBc],
     bid: u32,
@@ -969,9 +1000,12 @@ fn apply_heat_bc_face(
     pos: [glam::DVec3; 3],
     centroid: glam::DVec3,
     area: f64,
+    axisymmetric: bool,
     params: &HashMap<String, f64>,
     state: &mut BoundaryAssemblyState<'_>,
 ) -> Result<(), String> {
+    let r = [pos[0].x.max(0.0), pos[1].x.max(0.0), pos[2].x.max(0.0)];
+    let r_sum = r[0] + r[1] + r[2];
     for bc in heat_bcs {
         match bc {
             ParsedHeatBc::Temperature { boundary, value } if *boundary == bid => {
@@ -984,8 +1018,15 @@ fn apply_heat_bc_face(
             ParsedHeatBc::HeatFlux { boundary, value } if *boundary == bid => {
                 let q = eval_spatial(value, params, centroid)
                     .map_err(|e| format!("热通量边界 {bid} 求值失败: {e}"))?;
-                for node in nodes {
-                    state.rhs[node as usize] += q * area / 3.0;
+                if axisymmetric {
+                    let base = q * std::f64::consts::TAU * area / 12.0;
+                    for a in 0..3 {
+                        state.rhs[nodes[a] as usize] += base * (r[a] + r_sum);
+                    }
+                } else {
+                    for node in nodes {
+                        state.rhs[node as usize] += q * area / 3.0;
+                    }
                 }
             }
             ParsedHeatBc::Convection { boundary, h, t_inf } if *boundary == bid => {
@@ -997,15 +1038,34 @@ fn apply_heat_bc_face(
                     return Err(format!("对流换热系数 h 不能为负数（边界 {bid}: {hv}）"));
                 }
                 if hv > 0.0 {
+                    if axisymmetric && r_sum <= 1e-12 {
+                        continue;
+                    }
                     for node in nodes {
                         state.is_robin[node as usize] = true;
                     }
                     for a in 0..3 {
                         for b in 0..3 {
-                            let m = if a == b { area / 6.0 } else { area / 12.0 };
+                            let m = if axisymmetric {
+                                let tau_area = std::f64::consts::TAU * area;
+                                if a == b {
+                                    tau_area / 30.0 * (2.0 * r[a] + r_sum)
+                                } else {
+                                    tau_area / 60.0 * (r[a] + r[b] + r_sum)
+                                }
+                            } else if a == b {
+                                area / 6.0
+                            } else {
+                                area / 12.0
+                            };
                             state.triplets.push((nodes[a], nodes[b], hv * m));
                         }
-                        state.rhs[nodes[a] as usize] += hv * tv * area / 3.0;
+                        let rhs_a = if axisymmetric {
+                            hv * tv * std::f64::consts::TAU * area / 12.0 * (r[a] + r_sum)
+                        } else {
+                            hv * tv * area / 3.0
+                        };
+                        state.rhs[nodes[a] as usize] += rhs_a;
                     }
                 }
             }
@@ -1053,6 +1113,7 @@ fn apply_electro_bc_face(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_current_bc_face(
     current_bcs: &[ParsedCurrentBc],
     bid: u32,
@@ -1060,9 +1121,12 @@ fn apply_current_bc_face(
     pos: [glam::DVec3; 3],
     centroid: glam::DVec3,
     area: f64,
+    axisymmetric: bool,
     params: &HashMap<String, f64>,
     state: &mut BoundaryAssemblyState<'_>,
 ) -> Result<(), String> {
+    let r = [pos[0].x.max(0.0), pos[1].x.max(0.0), pos[2].x.max(0.0)];
+    let r_sum = r[0] + r[1] + r[2];
     for bc in current_bcs {
         match bc {
             ParsedCurrentBc::Ground { boundary } if *boundary == bid => {
@@ -1080,8 +1144,15 @@ fn apply_current_bc_face(
             ParsedCurrentBc::NormalCurrentDensity { boundary, value } if *boundary == bid => {
                 let jn = eval_spatial(value, params, centroid)
                     .map_err(|e| format!("法向电流密度边界 {bid} 求值失败: {e}"))?;
-                for node in nodes {
-                    state.rhs[node as usize] += jn * area / 3.0;
+                if axisymmetric {
+                    let base = jn * std::f64::consts::TAU * area / 12.0;
+                    for a in 0..3 {
+                        state.rhs[nodes[a] as usize] += base * (r[a] + r_sum);
+                    }
+                } else {
+                    for node in nodes {
+                        state.rhs[node as usize] += jn * area / 3.0;
+                    }
                 }
             }
             _ => {}
@@ -1093,22 +1164,33 @@ fn apply_current_bc_face(
 fn assemble_boundary_terms(
     mesh: &MeshData,
     bcs: &ParsedPhysicsBcs,
+    axisymmetric: bool,
     params: &HashMap<String, f64>,
     state: &mut BoundaryAssemblyState<'_>,
 ) -> Result<(), String> {
     for face in &mesh.boundary_faces {
         let nodes = face.tri;
         let pos = [mesh.node_vec(nodes[0]), mesh.node_vec(nodes[1]), mesh.node_vec(nodes[2])];
-        let area = (pos[1] - pos[0]).cross(pos[2] - pos[0]).length() * 0.5;
+        let cross = (pos[1] - pos[0]).cross(pos[2] - pos[0]);
+        let n_len = cross.length();
+        let area = n_len * 0.5;
         if area < 1e-26 || !area.is_finite() {
+            continue;
+        }
+        // In 2D axisymmetric (r-z) slabs, ±Y faces are virtual extrusion planes, not physical boundaries.
+        if axisymmetric && (cross.y.abs() / n_len) > 0.5 {
             continue;
         }
         let centroid = (pos[0] + pos[1] + pos[2]) / 3.0;
         let bid = face.boundary_id;
         match bcs {
-            ParsedPhysicsBcs::Heat(list) => apply_heat_bc_face(list, bid, nodes, pos, centroid, area, params, state)?,
+            ParsedPhysicsBcs::Heat(list) => {
+                apply_heat_bc_face(list, bid, nodes, pos, centroid, area, axisymmetric, params, state)?
+            }
             ParsedPhysicsBcs::Electro(list) => apply_electro_bc_face(list, bid, nodes, pos, centroid, area, params, state)?,
-            ParsedPhysicsBcs::Current(list) => apply_current_bc_face(list, bid, nodes, pos, centroid, area, params, state)?,
+            ParsedPhysicsBcs::Current(list) => {
+                apply_current_bc_face(list, bid, nodes, pos, centroid, area, axisymmetric, params, state)?
+            }
         }
     }
     Ok(())
@@ -1164,11 +1246,13 @@ fn assemble_scalar_system(
     let mut dir_value = vec![0.0f64; n];
     let mut is_robin = vec![false; n];
 
+    let axisymmetric = project.physics.is_axisymmetric_active();
     let dom_k = assemble_volume_terms(
         mesh,
         features,
         params,
         kind,
+        axisymmetric,
         &source_asts,
         &mat_asts,
         extra_tet_source,
@@ -1185,19 +1269,20 @@ fn assemble_scalar_system(
         dir_value: &mut dir_value,
         is_robin: &mut is_robin,
     };
-    assemble_boundary_terms(mesh, &parsed_bcs, params, &mut bc_state)?;
+    assemble_boundary_terms(mesh, &parsed_bcs, axisymmetric, params, &mut bc_state)?;
 
     let mut coupled_edges: Vec<(u32, u32)> = Vec::new();
     let active_pairs = project.active_identity_pairs(&mesh.identity_pairs);
     if !active_pairs.is_empty() {
         let explicit_bcs = collect_explicit_bc_boundaries(project, kind);
-        assemble_identity_pairs(
+        assemble_identity_pairs_with_measure(
             mesh,
             &active_pairs,
             &explicit_bcs,
             &dom_k,
             1,
             kind.uses_heat(),
+            axisymmetric,
             params,
             &mut triplets,
             &mut coupled_edges,

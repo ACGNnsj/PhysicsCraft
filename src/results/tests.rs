@@ -492,7 +492,7 @@ fn derived_values_form_assembly_excludes_internal_contact_faces() {
         DVec3::new(0.0, 0.5, 0.0),
     ];
     let (exp_a, _exp_i, exp_min, exp_max) =
-        exposed_triangle_contribution(tri, [10.0, 0.0, 0.0], 0.5, &[contact], 1e-9).unwrap();
+        exposed_triangle_contribution(tri, [10.0, 0.0, 0.0], 0.5, &[contact], 1e-9, None).unwrap();
     assert!((exp_a - 0.375).abs() < 1e-9, "exp_a={exp_a}");
     assert!((exp_min - 0.0).abs() < 1e-9, "exp_min={exp_min}");
     assert!((exp_max - 5.0).abs() < 1e-9, "exp_max={exp_max}");
@@ -741,4 +741,28 @@ fn isosurface_marching_tetrahedra_and_thin_plate_streamlines_work() {
     };
     let thin_sl = build_streamline_segments(&tcase, &thin, &tparams, ColormapKind::Viridis, 12, 40).unwrap();
     assert!(!thin_sl.is_empty(), "expected non-empty streamlines in thin plate");
+}
+
+#[test]
+fn exposed_triangle_axisymmetric_partial_contact_integrates_exact_radial_moments() {
+    // Triangle in z=0 plane: (1,0,0), (3,0,0), (1,1,0), area = 1.0.
+    // Contact partner covers r >= 2, leaving trapezoid (1,0)-(2,0)-(2,0.5)-(1,1) of area 0.75.
+    // Exact ∫_exposed r dA = ∫_1^2 r * (3 - r)/2 dr = 13/12.
+    // For linear field u(r) = r, exact ∫_exposed r * u dA = ∫_1^2 r^2 * (3 - r)/2 dr = 13/8.
+    let tri = [
+        DVec3::new(1.0, 0.0, 0.0),
+        DVec3::new(3.0, 0.0, 0.0),
+        DVec3::new(1.0, 1.0, 0.0),
+    ];
+    let covered = vec![
+        DVec3::new(2.0, 0.0, 0.0),
+        DVec3::new(3.0, 0.0, 0.0),
+        DVec3::new(2.0, 0.5, 0.0),
+    ];
+    let (r_area, r_int, mn, mx) =
+        exposed_triangle_contribution(tri, [1.0, 3.0, 1.0], 1.0, &[covered], 1e-9, Some(1.0))
+            .expect("exposed portion must be non-empty");
+    assert!((r_area - 13.0 / 12.0).abs() < 1e-10, "r_area={r_area}, exact={}", 13.0 / 12.0);
+    assert!((r_int - 13.0 / 8.0).abs() < 1e-10, "r_int={r_int}, exact={}", 13.0 / 8.0);
+    assert!((mn - 1.0).abs() < 1e-10 && (mx - 2.0).abs() < 1e-10);
 }

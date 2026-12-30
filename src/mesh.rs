@@ -476,12 +476,19 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
                 box_feat.center = feat.bbox.center();
                 mesh_box(&mut b, &box_feat, feat.bbox.extents() * 0.5, h_dom, box_grid.as_ref());
             }
-            Shape::Boolean { .. } | Shape::Cone { .. } | Shape::Torus { .. } | Shape::Extrude2D { .. } | Shape::Revolve2D { .. } | Shape::Fillet { .. } | Shape::Mirror { .. } => mesh_voxel_predicate(
+            Shape::Revolve2D { .. } => mesh_voxel_predicate(
                 &mut b,
                 feat,
                 h_dom,
                 |p| shape_contains_point(feat, p),
-                "布尔运算结果体积为空，请检查几何体位置与尺寸",
+                "2D 旋转体体素化结果为空（可能壁厚过薄），请增大截面壁厚、改用更细网格预设或切换 Gmsh 外部网格器",
+            )?,
+            Shape::Boolean { .. } | Shape::Cone { .. } | Shape::Torus { .. } | Shape::Extrude2D { .. } | Shape::Fillet { .. } | Shape::Mirror { .. } => mesh_voxel_predicate(
+                &mut b,
+                feat,
+                h_dom,
+                |p| shape_contains_point(feat, p),
+                "体素化结果体积为空，请检查几何体位置、壁厚尺寸或改用更细网格预设",
             )?,
         }
     }

@@ -259,6 +259,30 @@ impl WorkbenchApp {
                 PhysicsKind::ConjugateHeatTransfer => "流-热顺序耦合：先求层流速度场 u 与压力场 p，再通过 SUPG 稳定化对流扩散方程 ρ·Cp·(u·∇T) − ∇·(k∇T) = Q 求解温度分布。",
             },
         );
+        if matches!(kind, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) {
+            let mut axi_changed = false;
+            card(ui, pal, |ui| {
+                ui.add_enabled_ui(!self.solving, |ui| {
+                    axi_changed |= ui
+                        .checkbox(
+                            &mut self.project.physics.heat.axisymmetric,
+                            "2D 轴对称 (r = X ≥ 0, z = Z，绕 X = 0 旋转)",
+                        )
+                        .changed();
+                });
+                if self.project.physics.heat.axisymmetric {
+                    ui.label(
+                        RichText::new("启用柱坐标 2πr 加权传导、热容与对流/热通量积分，派生值自动按旋转测度计算。")
+                            .size(11.0)
+                            .color(pal.text_faint),
+                    );
+                }
+            });
+            if axi_changed {
+                self.solution = None;
+                self.invalidate_results();
+            }
+        }
         if matches!(
             kind,
             PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress

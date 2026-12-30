@@ -966,6 +966,10 @@ pub struct BoxSelectionDef {
 pub struct HeatPhysics {
     pub domain_sources: Vec<DomainCondition>,
     pub boundaries: Vec<HeatBc>,
+    /// Enable 2D axisymmetric (r = X >= 0, z = Z) cylindrical coordinate assembly for
+    /// standalone HeatTransfer / JouleHeating studies.
+    #[serde(default)]
+    pub axisymmetric: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1182,6 +1186,19 @@ pub struct PhysicsConfig {
     pub solid: SolidPhysics,
     #[serde(default)]
     pub fluid: FluidPhysics,
+}
+
+impl PhysicsConfig {
+    /// Whether the active physics interface is configured in 2D axisymmetric (r-z) mode.
+    pub fn is_axisymmetric_active(&self) -> bool {
+        if self.kind.is_structural() {
+            self.solid.formulation == SolidFormulation::Axisymmetric2D
+        } else if matches!(self.kind, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) {
+            self.heat.axisymmetric
+        } else {
+            false
+        }
+    }
 }
 
 impl Default for PhysicsConfig {
