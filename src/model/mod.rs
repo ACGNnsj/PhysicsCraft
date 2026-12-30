@@ -1052,6 +1052,48 @@ fn default_ref_temperature() -> String {
     "293.15".to_owned()
 }
 
+fn default_plane_thickness() -> String {
+    "0.01".to_owned()
+}
+
+/// Structural mechanics dimension / constitutive assumption.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SolidFormulation {
+    /// Standard 3D solid mechanics.
+    #[default]
+    Full3D,
+    /// 2D Plane Stress in XY plane (σ_zz = τ_xz = τ_yz = 0, u_z = 0).
+    PlaneStress,
+    /// 2D Plane Strain in XY plane (ε_zz = γ_xz = γ_yz = 0, u_z = 0).
+    PlaneStrain,
+    /// 2D Axisymmetric in r-z (XZ) plane (r = X >= 0, u_θ = u_y = 0, hoop strain ε_θ = u_r / r).
+    Axisymmetric2D,
+}
+
+impl SolidFormulation {
+    pub fn label(self) -> &'static str {
+        match self {
+            SolidFormulation::Full3D => "3D 实体",
+            SolidFormulation::PlaneStress => "2D 平面应力 (XY)",
+            SolidFormulation::PlaneStrain => "2D 平面应变 (XY)",
+            SolidFormulation::Axisymmetric2D => "2D 轴对称 (r-z)",
+        }
+    }
+
+    pub fn is_2d(self) -> bool {
+        !matches!(self, SolidFormulation::Full3D)
+    }
+
+    pub fn all() -> [SolidFormulation; 4] {
+        [
+            SolidFormulation::Full3D,
+            SolidFormulation::PlaneStress,
+            SolidFormulation::PlaneStrain,
+            SolidFormulation::Axisymmetric2D,
+        ]
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SolidPhysics {
@@ -1060,6 +1102,12 @@ pub struct SolidPhysics {
     /// Strain-free reference temperature T_ref [K] for thermal expansion.
     #[serde(default = "default_ref_temperature")]
     pub ref_temperature: String,
+    /// Structural formulation (3D, 2D Plane Stress, 2D Plane Strain, or 2D Axisymmetric).
+    #[serde(default)]
+    pub formulation: SolidFormulation,
+    /// Out-of-plane reference thickness [m] for 2D Plane Stress / Plane Strain.
+    #[serde(default = "default_plane_thickness")]
+    pub thickness: String,
 }
 
 impl Default for SolidPhysics {
@@ -1068,6 +1116,8 @@ impl Default for SolidPhysics {
             domain_sources: Vec::new(),
             boundaries: Vec::new(),
             ref_temperature: default_ref_temperature(),
+            formulation: SolidFormulation::Full3D,
+            thickness: default_plane_thickness(),
         }
     }
 }

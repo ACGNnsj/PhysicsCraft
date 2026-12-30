@@ -259,6 +259,81 @@ impl WorkbenchApp {
                 PhysicsKind::ConjugateHeatTransfer => "流-热顺序耦合：先求层流速度场 u 与压力场 p，再通过 SUPG 稳定化对流扩散方程 ρ·Cp·(u·∇T) − ∇·(k∇T) = Q 求解温度分布。",
             },
         );
+        if matches!(
+            kind,
+            PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress
+        ) {
+            let params_snap = self.params.clone();
+            let mut form_changed = false;
+            let mut thickness_changed = false;
+            card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("力学假定").size(12.5).color(pal.text_muted));
+                    ui.add_enabled_ui(!self.solving, |ui| {
+                        egui::ComboBox::from_id_salt("solid_formulation_combo")
+                            .selected_text(self.project.physics.solid.formulation.label())
+                            .width(172.0)
+                            .show_ui(ui, |ui| {
+                                for f in crate::model::SolidFormulation::all() {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.project.physics.solid.formulation,
+                                            f,
+                                            f.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        form_changed = true;
+                                    }
+                                }
+                            });
+                    });
+                });
+                match self.project.physics.solid.formulation {
+                    crate::model::SolidFormulation::Full3D => {}
+                    crate::model::SolidFormulation::PlaneStress
+                    | crate::model::SolidFormulation::PlaneStrain => {
+                        thickness_changed |= expr_field(
+                            ui,
+                            pal,
+                            "参考厚度 d_z (元数据)",
+                            "solid_plane_t",
+                            &mut self.project.physics.solid.thickness,
+                            &params_snap,
+                            None,
+                            "m",
+                            1000.0,
+                            "mm",
+                        );
+                        let hint = if self.project.physics.solid.formulation
+                            == crate::model::SolidFormulation::PlaneStress
+                        {
+                            "XY 平面应力 (σ_zz = 0, u_z = 0)：适合薄板受面内载荷。"
+                        } else {
+                            "XY 平面应变 (ε_zz = 0, u_z = 0)：适合长柱/坝体横截面。"
+                        };
+                        ui.label(RichText::new(hint).size(11.0).color(pal.text_faint));
+                    }
+                    crate::model::SolidFormulation::Axisymmetric2D => {
+                        ui.label(
+                            RichText::new("2D 轴对称 (r = X ≥ 0, z = Z, u_y = 0)：自动计入环向应变 ε_θ = u_r/r 与 2πr 柱坐标积分。")
+                                .size(11.0)
+                                .color(pal.text_faint),
+                        );
+                    }
+                }
+            });
+            if form_changed {
+                self.solution = None;
+                self.deform_anim_playing = false;
+                self.deform_anim_active = false;
+                self.deform_anim_phase = 0.0;
+                self.deform_anim_case_ptr = 0;
+                self.invalidate_results();
+            } else if thickness_changed {
+                self.project_rev = self.project_rev.wrapping_add(1);
+            }
+        }
         if matches!(kind, PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress) {
             let params_snap = self.params.clone();
             card(ui, pal, |ui| {

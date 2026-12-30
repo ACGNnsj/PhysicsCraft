@@ -424,6 +424,9 @@ pub fn write_elmer_case_with_options(
     options: &ElmerExportOptions,
 ) -> Result<PathBuf, String> {
     let resolved = options.resolve_for_study(project.physics.kind, project.study.kind)?;
+    if resolved.uses_solid() && project.physics.solid.formulation.is_2d() {
+        return Err("Elmer 外部导出当前仅支持 3D 实体固体力学；2D 平面应力/应变/轴对称模型请使用内置求解器求解".to_owned());
+    }
     if mesh.nodes.is_empty() || mesh.tets.is_empty() {
         return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
     }

@@ -340,6 +340,14 @@ pub fn solve_transient_cases(
             progress,
         );
     }
+    if cfg.kind.is_structural()
+        && project.physics.solid.formulation == crate::model::SolidFormulation::Axisymmetric2D
+    {
+        return Err(
+            "2D 轴对称模式当前暂不支持瞬态热应力/焦耳热应力耦合（前置传热与电流求解器仍采用笛卡尔传导），请使用 3D 实体或 2D 平面应力/平面应变模式"
+                .to_owned(),
+        );
+    }
     if cfg.kind.is_structural() && plasticity::has_plasticity(project, features, params)? {
         return Err(
             "瞬态热应力/电热力暂不支持 J2 弹塑性历史累积（请将屈服强度 σ_y 留空或设为 0，或改用稳态/参数化扫描进行弹塑性分析）"

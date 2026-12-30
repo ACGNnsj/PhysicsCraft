@@ -1,6 +1,7 @@
 //! Model Wizard builder and built-in Application Library (8 classic solvable models).
 
 use super::{
+    SolidFormulation,
     CurrentBc, CurrentBcKind, CutLineDef, DomainCondition, ElectroBc, ElectroBcKind, ElementOrder,
     FluidBc, FluidBcKind, GeometryFeature, GeometryKind, HeatBc, HeatBcKind, MeshPreset, Parameter,
     PhysicsKind, ProbeDef, Project, SolidBc, SolidBcKind, StudyKind,
@@ -193,6 +194,26 @@ pub fn application_library() -> &'static [AppLibraryEntry] {
             summary: "发热铝基板（固体域）与上方冷却液流道（流体域）的双域共轭传热模型，同步求解流场与温度场。",
             tags: &["3D", "共轭传热", "双域", "散热器"],
             build: Project::demo_heatsink_cht,
+        },
+        AppLibraryEntry {
+            id: "plane-stress-plate",
+            title: "薄板单轴拉伸 (2D 平面应力)",
+            category: LibraryCategory::Structural,
+            physics: PhysicsKind::SolidMechanics,
+            study: StudyKind::Stationary,
+            summary: "100×40×5 mm 铝薄板在 XY 平面内受 10 MPa 均布拉应力，采用 2D 平面应力假定 (σ_zz = 0) 精确验证泊松收缩与等效应力。",
+            tags: &["2D", "平面应力", "固体力学", "解析验证"],
+            build: demo_plane_stress_plate,
+        },
+        AppLibraryEntry {
+            id: "axisymmetric-pressure-vessel",
+            title: "厚壁压力容器 (2D 轴对称)",
+            category: LibraryCategory::Structural,
+            physics: PhysicsKind::SolidMechanics,
+            study: StudyKind::Stationary,
+            summary: "内半径 20 mm、外半径 40 mm 厚壁钢筒受 10 MPa 内压的 2D 轴对称 (r-z) 模型，自动计入环向应变 ε_θ = u_r/r 与 2πr 柱坐标积分（Lamé 基准）。",
+            tags: &["2D", "轴对称", "压力容器", "Lamé"],
+            build: demo_axisymmetric_pressure_vessel,
         },
     ];
     ENTRIES
@@ -725,6 +746,94 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
     }
 
     reset_sampling_results(&mut p, "中心探针", probe_pt, cut_start, cut_end);
+    p
+}
+
+fn demo_plane_stress_plate() -> Project {
+    let mut p = Project::demo();
+    p.name = "薄板单轴拉伸 (2D 平面应力)".into();
+    upsert_params(
+        &mut p,
+        &[
+            ("L", "0.10", "薄板长度 [m]"),
+            ("W", "0.04", "薄板宽度 [m]"),
+            ("t_plate", "0.005", "薄板厚度 [m]"),
+            ("sigma_0", "1.0e7", "端面均布拉应力 [Pa]"),
+        ],
+    );
+    p.geometry = vec![GeometryFeature {
+        name: "铝薄板".into(),
+        kind: GeometryKind::Box {
+            width: "L".into(),
+            depth: "W".into(),
+            height: "t_plate".into(),
+        },
+        position: ["L/2".into(), "W/2".into(), "t_plate/2".into()],
+        material: 1,
+    }];
+    p.physics.kind = PhysicsKind::SolidMechanics;
+    p.physics.solid.formulation = SolidFormulation::PlaneStress;
+    p.physics.solid.thickness = "t_plate".into();
+    p.physics.solid.domain_sources.clear();
+    p.physics.solid.boundaries = vec![
+        solid_bc(1, 1, SolidBcKind::Roller, ["0", "0", "0"]),
+        solid_bc(2, 3, SolidBcKind::Roller, ["0", "0", "0"]),
+        solid_bc(3, 2, SolidBcKind::BoundaryLoad, ["sigma_0", "0", "0"]),
+    ];
+    p.mesh.preset = MeshPreset::Coarser;
+    p.study.kind = StudyKind::Stationary;
+    reset_sampling_results(
+        &mut p,
+        "薄板中心探针",
+        ["L/2", "W/2", "t_plate/2"],
+        ["0", "W/2", "t_plate/2"],
+        ["L", "W/2", "t_plate/2"],
+    );
+    p
+}
+
+fn demo_axisymmetric_pressure_vessel() -> Project {
+    let mut p = Project::demo();
+    p.name = "厚壁压力容器 (2D 轴对称)".into();
+    upsert_params(
+        &mut p,
+        &[
+            ("r_in", "0.02", "内半径 a [m]"),
+            ("r_out", "0.04", "外半径 b [m]"),
+            ("H_cyl", "0.04", "筒体高度 [m]"),
+            ("p_in", "1.0e7", "内壁压力 [Pa]"),
+        ],
+    );
+    p.materials[0].name = "结构钢 (Steel)".into();
+    p.materials[0].youngs_modulus = "2.0e11".into();
+    p.materials[0].poisson_ratio = "0.3".into();
+    p.geometry = vec![GeometryFeature {
+        name: "压力容器壁截面 (r-z)".into(),
+        kind: GeometryKind::Box {
+            width: "r_out - r_in".into(),
+            depth: "0.004".into(),
+            height: "H_cyl".into(),
+        },
+        position: ["(r_in + r_out)/2".into(), "0".into(), "H_cyl/2".into()],
+        material: 0,
+    }];
+    p.physics.kind = PhysicsKind::SolidMechanics;
+    p.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+    p.physics.solid.domain_sources.clear();
+    p.physics.solid.boundaries = vec![
+        solid_bc(1, 1, SolidBcKind::BoundaryLoad, ["p_in", "0", "0"]),
+        solid_bc(2, 5, SolidBcKind::Roller, ["0", "0", "0"]),
+        solid_bc(3, 6, SolidBcKind::Roller, ["0", "0", "0"]),
+    ];
+    p.mesh.preset = MeshPreset::Normal;
+    p.study.kind = StudyKind::Stationary;
+    reset_sampling_results(
+        &mut p,
+        "壁厚中心探针",
+        ["(r_in+r_out)/2", "0", "H_cyl/2"],
+        ["r_in", "0", "H_cyl/2"],
+        ["r_out", "0", "H_cyl/2"],
+    );
     p
 }
 
