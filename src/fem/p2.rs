@@ -970,8 +970,17 @@ pub(super) fn assemble_solid_p2_mass_triplets(
     Ok(triplets)
 }
 
-/// Compute volume-averaged vertex von Mises stress [Pa] from a P2 displacement vector `u_p2` (len `3 * p2.nodes.len()`).
-#[allow(clippy::too_many_arguments)]
+#[inline]
+fn tet_vertex_pts(mesh: &MeshData, ti: usize) -> ([u32; 4], [DVec3; 4]) {
+    let vnodes = mesh.tets[ti];
+    let pts = [
+        DVec3::from_array(mesh.nodes[vnodes[0] as usize]),
+        DVec3::from_array(mesh.nodes[vnodes[1] as usize]),
+        DVec3::from_array(mesh.nodes[vnodes[2] as usize]),
+        DVec3::from_array(mesh.nodes[vnodes[3] as usize]),
+    ];
+    (vnodes, pts)
+}
 
 /// Evaluate P2 tet10 Voigt stress `[σ_xx, σ_yy, σ_zz, σ_xy, σ_yz, σ_xz]` at barycentric coordinates `l`.
 #[allow(clippy::too_many_arguments)]
@@ -1031,9 +1040,8 @@ pub(crate) fn p2_tet_stress_voigt_at_bary(
     sig
 }
 
-
 #[inline]
-fn voigt_normal_traction(s: [f64; 6], outward: DVec3) -> f64 {
+pub(crate) fn voigt_normal_traction(s: [f64; 6], outward: DVec3) -> f64 {
     let (nx, ny, nz) = (outward.x, outward.y, outward.z);
     let tx = s[0] * nx + s[3] * ny + s[5] * nz;
     let ty = s[3] * nx + s[1] * ny + s[4] * nz;
@@ -1055,13 +1063,7 @@ pub(crate) fn p2_tet_face_normal_traction_corners(
     eps_th: f64,
     outward: DVec3,
 ) -> Option<[f64; 3]> {
-    let vnodes = mesh.tets[ti];
-    let pts = [
-        DVec3::from_array(mesh.nodes[vnodes[0] as usize]),
-        DVec3::from_array(mesh.nodes[vnodes[1] as usize]),
-        DVec3::from_array(mesh.nodes[vnodes[2] as usize]),
-        DVec3::from_array(mesh.nodes[vnodes[3] as usize]),
-    ];
+    let (vnodes, pts) = tet_vertex_pts(mesh, ti);
     let (_, gl) = tet_shape_grads(pts)?;
     let t10 = p2.tets10[ti];
     let mut out = [0.0f64; 3];
@@ -1075,8 +1077,9 @@ pub(crate) fn p2_tet_face_normal_traction_corners(
     Some(out)
 }
 
-/// Integrate axisymmetric P2 normal traction `∫ (σ · n)·n * (2πr / t_y) dA` over an unclipped boundary
-/// triangle `face_tri` using 6-point degree-4 positive-weight interior Dunavant quadrature.
+/// Integrate axisymmetric P2 normal traction `∫ (σ · n)·n * (2πr / t_y) dA` over one or more
+/// exposed sub-triangles (expressed in barycentric coordinates of `face_tri`) using 6-point
+/// degree-4 positive-weight interior Dunavant quadrature (`TRI_Q6`). Returns `(eff_area, face_int)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn p2_tet_face_axi_normal_traction_integral(
     mesh: &MeshData,
@@ -1084,12 +1087,12 @@ pub(crate) fn p2_tet_face_axi_normal_traction_integral(
     u_p2: &[[f64; 3]],
     ti: usize,
     face_tri: [u32; 3],
-    raw_area: f64,
+    sub_tris: &[([f64; 3], [f64; 3], [f64; 3], f64)],
     inv_ty_tau: f64,
     dmat: &[[f64; 6]; 6],
     eps_th: f64,
     outward: DVec3,
-) -> Option<f64> {
+) -> Option<(f64, f64)> {
     const A1: f64 = 0.816_847_572_980_458_5;
     const B1: f64 = 0.091_576_213_509_770_75;
     const W1: f64 = 0.109_951_743_655_321_87;
@@ -1104,41 +1107,53 @@ pub(crate) fn p2_tet_face_axi_normal_traction_integral(
         ([B2, A2, B2], W2),
         ([B2, B2, A2], W2),
     ];
-    let vnodes = mesh.tets[ti];
-    let pts = [
-        DVec3::from_array(mesh.nodes[vnodes[0] as usize]),
-        DVec3::from_array(mesh.nodes[vnodes[1] as usize]),
-        DVec3::from_array(mesh.nodes[vnodes[2] as usize]),
-        DVec3::from_array(mesh.nodes[vnodes[3] as usize]),
-    ];
+    let (vnodes, pts) = tet_vertex_pts(mesh, ti);
     let (_, gl) = tet_shape_grads(pts)?;
     let t10 = p2.tets10[ti];
     let c0 = vnodes.iter().position(|&v| v == face_tri[0])?;
     let c1 = vnodes.iter().position(|&v| v == face_tri[1])?;
     let c2 = vnodes.iter().position(|&v| v == face_tri[2])?;
-    let mut sum = 0.0;
-    for &(q, qw) in &TRI_Q6 {
-        let mut l = [0.0f64; 4];
-        l[c0] = q[0];
-        l[c1] = q[1];
-        l[c2] = q[2];
-        let rq = (pts[c0].x * q[0] + pts[c1].x * q[1] + pts[c2].x * q[2]).max(0.0);
-        let sig = p2_tet_stress_voigt_at_bary(
-            SolidFormulation::Axisymmetric2D,
-            pts,
-            gl,
-            t10,
-            u_p2,
-            dmat,
-            eps_th,
-            l,
-        );
-        let tn = voigt_normal_traction(sig, outward);
-        sum += tn * rq * raw_area * qw * inv_ty_tau;
+    let r_face = [pts[c0].x, pts[c1].x, pts[c2].x];
+    let mut area_sum = 0.0;
+    let mut flux_sum = 0.0;
+    for &(ba, bb, bc, sub_area) in sub_tris {
+        if sub_area < 1e-26 || !sub_area.is_finite() {
+            continue;
+        }
+        for &(q, qw) in &TRI_Q6 {
+            let wf0 = ba[0] * q[0] + bb[0] * q[1] + bc[0] * q[2];
+            let wf1 = ba[1] * q[0] + bb[1] * q[1] + bc[1] * q[2];
+            let wf2 = ba[2] * q[0] + bb[2] * q[1] + bc[2] * q[2];
+            let mut l = [0.0f64; 4];
+            l[c0] = wf0;
+            l[c1] = wf1;
+            l[c2] = wf2;
+            let rq = (r_face[0] * wf0 + r_face[1] * wf1 + r_face[2] * wf2).max(0.0);
+            let sig = p2_tet_stress_voigt_at_bary(
+                SolidFormulation::Axisymmetric2D,
+                pts,
+                gl,
+                t10,
+                u_p2,
+                dmat,
+                eps_th,
+                l,
+            );
+            let tn = voigt_normal_traction(sig, outward);
+            let da = rq * sub_area * qw * inv_ty_tau;
+            area_sum += da;
+            flux_sum += tn * da;
+        }
     }
-    Some(sum)
+    if area_sum <= 1e-26 {
+        None
+    } else {
+        Some((area_sum, flux_sum))
+    }
 }
 
+/// Compute volume-averaged vertex von Mises stress [Pa] from a P2 displacement vector `u_p2` (len `3 * p2.nodes.len()`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn compute_solid_p2_von_mises(
     formulation: SolidFormulation,
     mesh: &MeshData,

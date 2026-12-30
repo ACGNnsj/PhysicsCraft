@@ -258,28 +258,15 @@ pub(super) fn clip_poly_halfplane_2d(
 /// area, linear-field integral, and extrema exclude all covered regions
 /// (including original vertices strictly inside the contact union and internal
 /// seams between adjacent overlap polygons) without double-subtracting.
-pub(super) fn exposed_triangle_contribution(
+/// Clip triangle `tri` against coplanar contact polygons `polys` and return each exposed
+/// sub-triangle as `(bary_a, bary_b, bary_c, sub_area)` relative to `tri`.
+fn exposed_subtriangles(
     tri: [DVec3; 3],
-    u: [f64; 3],
     area: f64,
     polys: &[Vec<DVec3>],
-    _tol: f64,
-    axi_scale: Option<f64>,
-) -> Option<(f64, f64, f64, f64)> {
+) -> Option<Vec<([f64; 3], [f64; 3], [f64; 3], f64)>> {
     if polys.is_empty() {
-        let mn = u[0].min(u[1]).min(u[2]);
-        let mx = u[0].max(u[1]).max(u[2]);
-        if let Some(scale) = axi_scale {
-            let r = [tri[0].x.max(0.0), tri[1].x.max(0.0), tri[2].x.max(0.0)];
-            let r_sum = r[0] + r[1] + r[2];
-            let eff_area = area * (r_sum / 3.0) * scale;
-            let weighted_u =
-                u[0] * (r[0] + r_sum) + u[1] * (r[1] + r_sum) + u[2] * (r[2] + r_sum);
-            let eff_int = scale * (area / 12.0) * weighted_u;
-            return Some((eff_area, eff_int, mn, mx));
-        }
-        let full_int = ((u[0] + u[1] + u[2]) / 3.0) * area;
-        return Some((area, full_int, mn, mx));
+        return Some(vec![([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], area)]);
     }
     let e0 = tri[1] - tri[0];
     let e0_len = e0.length();
@@ -298,13 +285,9 @@ pub(super) fn exposed_triangle_contribution(
         [d.dot(bx), d.dot(by)]
     };
     let from_2d = |q: [f64; 2]| -> DVec3 { tri[0] + bx * q[0] + by * q[1] };
-    let eval_u_2d = |q: [f64; 2]| -> f64 {
-        let p = from_2d(q);
-        triangle_barycentric(p, tri[0], tri[1], tri[2])
-            .map(|w| w[0] * u[0] + w[1] * u[1] + w[2] * u[2])
-            .unwrap_or((u[0] + u[1] + u[2]) / 3.0)
+    let bary_2d = |q: [f64; 2]| -> [f64; 3] {
+        triangle_barycentric(from_2d(q), tri[0], tri[1], tri[2]).unwrap_or([1.0 / 3.0; 3])
     };
-
     let eps = 1e-12 * area;
     let min_piece_area = 1e-12 * area;
     let mut tri_2d = vec![to_2d(tri[0]), to_2d(tri[1]), to_2d(tri[2])];
@@ -312,7 +295,6 @@ pub(super) fn exposed_triangle_contribution(
         tri_2d.reverse();
     }
     let mut exposed_pieces: Vec<Vec<[f64; 2]>> = vec![tri_2d];
-
     for poly in polys {
         if poly.len() < 3 || exposed_pieces.is_empty() {
             continue;
@@ -346,26 +328,14 @@ pub(super) fn exposed_triangle_contribution(
         }
         exposed_pieces = next_pieces;
     }
-
-    let mut exposed_raw_area = 0.0f64;
-    let mut exposed_area = 0.0f64;
-    let mut exposed_int = 0.0f64;
-    let mut smin = f64::INFINITY;
-    let mut smax = f64::NEG_INFINITY;
+    let mut sub_tris = Vec::new();
+    let mut exposed_raw_area = 0.0;
     for piece in &exposed_pieces {
         if piece.len() < 3 {
             continue;
         }
-        let u0 = eval_u_2d(piece[0]);
-        smin = smin.min(u0);
-        smax = smax.max(u0);
-        for k in 1..piece.len() {
-            let uk = eval_u_2d(piece[k]);
-            smin = smin.min(uk);
-            smax = smax.max(uk);
-        }
         let q0 = piece[0];
-        let r0 = if axi_scale.is_some() { from_2d(q0).x.max(0.0) } else { 0.0 };
+        let b0 = bary_2d(q0);
         for k in 1..piece.len() - 1 {
             let q1 = piece[k];
             let q2 = piece[k + 1];
@@ -373,24 +343,51 @@ pub(super) fn exposed_triangle_contribution(
             if da < 1e-26 || !da.is_finite() {
                 continue;
             }
-            let u1 = eval_u_2d(q1);
-            let u2 = eval_u_2d(q2);
             exposed_raw_area += da;
-            if let Some(scale) = axi_scale {
-                let r1 = from_2d(q1).x.max(0.0);
-                let r2 = from_2d(q2).x.max(0.0);
-                let r_sum = r0 + r1 + r2;
-                exposed_area += da * (r_sum / 3.0) * scale;
-                let weighted_u =
-                    u0 * (r0 + r_sum) + u1 * (r1 + r_sum) + u2 * (r2 + r_sum);
-                exposed_int += scale * (da / 12.0) * weighted_u;
-            } else {
-                exposed_area += da;
-                exposed_int += ((u0 + u1 + u2) / 3.0) * da;
-            }
+            sub_tris.push((b0, bary_2d(q1), bary_2d(q2), da));
         }
     }
-    if exposed_raw_area <= 1e-10 * area || !smin.is_finite() || !smax.is_finite() {
+    if exposed_raw_area <= 1e-10 * area || sub_tris.is_empty() {
+        None
+    } else {
+        Some(sub_tris)
+    }
+}
+
+pub(super) fn exposed_triangle_contribution(
+    tri: [DVec3; 3],
+    u: [f64; 3],
+    area: f64,
+    polys: &[Vec<DVec3>],
+    _tol: f64,
+    axi_scale: Option<f64>,
+) -> Option<(f64, f64, f64, f64)> {
+    let sub_tris = exposed_subtriangles(tri, area, polys)?;
+    let r_tri = [tri[0].x.max(0.0), tri[1].x.max(0.0), tri[2].x.max(0.0)];
+    let eval_lin = |b: [f64; 3], v: [f64; 3]| b[0] * v[0] + b[1] * v[1] + b[2] * v[2];
+    let mut exposed_area = 0.0f64;
+    let mut exposed_int = 0.0f64;
+    let mut smin = f64::INFINITY;
+    let mut smax = f64::NEG_INFINITY;
+    for &(b0, b1, b2, da) in &sub_tris {
+        let u0 = eval_lin(b0, u);
+        let u1 = eval_lin(b1, u);
+        let u2 = eval_lin(b2, u);
+        smin = smin.min(u0).min(u1).min(u2);
+        smax = smax.max(u0).max(u1).max(u2);
+        if let Some(scale) = axi_scale {
+            let r0 = eval_lin(b0, r_tri).max(0.0);
+            let r1 = eval_lin(b1, r_tri).max(0.0);
+            let r2 = eval_lin(b2, r_tri).max(0.0);
+            let r_sum = r0 + r1 + r2;
+            exposed_area += da * (r_sum / 3.0) * scale;
+            exposed_int += scale * (da / 12.0) * (u0 * (r0 + r_sum) + u1 * (r1 + r_sum) + u2 * (r2 + r_sum));
+        } else {
+            exposed_area += da;
+            exposed_int += ((u0 + u1 + u2) / 3.0) * da;
+        }
+    }
+    if exposed_area <= 1e-26 || !smin.is_finite() || !smax.is_finite() {
         return None;
     }
     Some((exposed_area, exposed_int, smin, smax))
@@ -712,7 +709,17 @@ pub(super) fn eval_derived_surface_flux(
         None
     };
     let values = &case.result.values;
-    let elem_stress_voigt = if case.physics.is_structural() {
+    let solid_formulation = ctx.project.physics.solid.formulation;
+    let is_yielded_plastic = case
+        .result
+        .plastic_strain
+        .as_deref()
+        .is_some_and(|ep| ep.iter().any(|&v| v.abs() > 1e-12));
+    // Axisymmetric2D J2 stores 2πr volume-averaged element stress, which cannot be extrapolated to
+    // curved radial boundaries (R_i != r_centroid). Only use element_stress_voigt on Cartesian P1.
+    let elem_stress_voigt = if case.physics.is_structural()
+        && solid_formulation != crate::model::SolidFormulation::Axisymmetric2D
+    {
         case.result
             .element_stress_voigt
             .as_deref()
@@ -729,20 +736,15 @@ pub(super) fn eval_derived_surface_flux(
                 Some("拓扑优化结果的单元刚度按 SIMP 密度惩罚缩放，暂不支持直接用满密度弹性矩阵计算边界面法向合力".to_owned()),
             );
         }
-        if case
-            .result
-            .plastic_strain
-            .as_deref()
-            .is_some_and(|ep| ep.iter().any(|&v| v.abs() > 1e-12))
-            && elem_stress_voigt.is_none()
-        {
-            return (
-                None,
-                None,
-                Some("外部弹塑性结果已发生屈服且缺少收敛单元应力张量，暂不支持基于线弹性本构重构边界面法向合力".to_owned()),
-            );
+        if is_yielded_plastic && elem_stress_voigt.is_none() {
+            let msg = if solid_formulation == crate::model::SolidFormulation::Axisymmetric2D {
+                "轴对称弹塑性结果已发生屈服，体高斯点平均应力无法外推至径向边界面，暂不支持边界面法向合力积分（请参考节点 von Mises 应力与等效塑性应变）"
+            } else {
+                "外部弹塑性结果已发生屈服且缺少收敛单元应力张量，暂不支持基于线弹性本构重构边界面法向合力"
+            };
+            return (None, None, Some(msg.to_owned()));
         }
-        if case.result.is_p2 {
+        if case.result.is_p2 && elem_stress_voigt.is_none() {
             let Some(p2_disp) = case.result.p2_displacement.as_deref() else {
                 return (
                     None,
@@ -828,25 +830,21 @@ pub(super) fn eval_derived_surface_flux(
         } else {
             &[]
         };
-        // Path 1: Nonlinear constitutive converged stress tensor (e.g. J2 elastoplasticity)
+        // Path 1: Nonlinear constitutive converged stress tensor (Cartesian P1 J2 elastoplasticity)
         if let Some(elem_sig) = elem_stress_voigt {
             let Some((eff_area, _, _, _)) =
                 exposed_triangle_contribution([p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol, inv_ty)
             else {
                 continue;
             };
-            let s = elem_sig[ti];
-            let (nx, ny, nz) = (outward.x, outward.y, outward.z);
-            let tx = s[0] * nx + s[3] * ny + s[5] * nz;
-            let ty = s[3] * nx + s[1] * ny + s[4] * nz;
-            let tz = s[5] * nx + s[4] * ny + s[2] * nz;
-            let density = tx * nx + ty * ny + tz * nz;
+            let density = crate::fem::p2::voigt_normal_traction(elem_sig[ti], outward);
             flux_sum += density * eff_area;
             area_sum += eff_area;
             count += 1;
             continue;
         }
         // Path 2: Quadratic P2 (tet10) exact traction recovery over exposed face
+        // (material elasticity & thermal strain evaluated at tet centroid, matching P2 assembly)
         if let (Some((ref p2_mesh, p2_disp)), Some(mat_exprs)) = (&p2_ctx, solid_mats.as_deref()) {
             let tet = mesh.tets[ti];
             let centroid = (mesh.node_vec(tet[0])
@@ -884,16 +882,17 @@ pub(super) fn eval_derived_surface_flux(
             } else {
                 0.0
             };
-            if let (Some(scale), true) = (inv_ty, polys.is_empty()) {
-                let r_sum = p0.x.max(0.0) + p1.x.max(0.0) + p2.x.max(0.0);
-                let eff_area = raw_area * (r_sum / 3.0) * scale;
-                let Some(face_int) = crate::fem::p2::p2_tet_face_axi_normal_traction_integral(
+            if let Some(scale) = inv_ty {
+                let Some(sub_tris) = exposed_subtriangles([p0, p1, p2], raw_area, polys) else {
+                    continue;
+                };
+                let Some((eff_area, face_int)) = crate::fem::p2::p2_tet_face_axi_normal_traction_integral(
                     mesh,
                     p2_mesh,
                     p2_disp,
                     ti,
                     face.tri,
-                    raw_area,
+                    &sub_tris,
                     scale,
                     &d_mat,
                     eps_th,
@@ -920,7 +919,7 @@ pub(super) fn eval_derived_surface_flux(
                 continue;
             };
             let Some((eff_area, eff_int, _, _)) =
-                exposed_triangle_contribution([p0, p1, p2], tn_corners, raw_area, polys, mesh.contact_tol, inv_ty)
+                exposed_triangle_contribution([p0, p1, p2], tn_corners, raw_area, polys, mesh.contact_tol, None)
             else {
                 continue;
             };

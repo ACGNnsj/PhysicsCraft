@@ -2249,6 +2249,24 @@ mod tests {
         assert!(mean(&ep_in) > 1e-4, "Inner wall must yield significantly, got eq_p={}", mean(&ep_in));
         assert!(mean(&ep_in) > mean(&ep_out), "Plastic strain must peak at inner wall: in={}, out={}", mean(&ep_in), mean(&ep_out));
         assert!(mean(&ur_pl_in) > mean(&ur_el_in) * 1.05, "Plastic softening must increase inner radial expansion: pl={}, el={}", mean(&ur_pl_in), mean(&ur_el_in));
+        // Yielded Axisymmetric2D J2 must be guarded (volume-averaged stress cannot be extrapolated to radial walls)
+        let yielded_axi_case = crate::fem::CaseSolution {
+            mesh: m_axi.clone(),
+            features: std::sync::Arc::new(f_axi.clone()),
+            result: res_axi_pl.clone(),
+            stats: st_axi_pl.clone(),
+            convergence: Vec::new(),
+            param_value: None,
+            physics: p_axi.physics.kind,
+            case_label: "axi_yielded".into(),
+        };
+        let flux_yielded_axi = evaluate_derived_values(&axi_flux_def, &p_axi, &pr_axi, &yielded_axi_case);
+        assert!(
+            flux_yielded_axi[0].value.is_none()
+                && flux_yielded_axi[0].message.as_deref().unwrap_or("").contains("轴对称弹塑性"),
+            "Yielded Axisymmetric2D J2 must be guarded: {:?}",
+            flux_yielded_axi[0]
+        );
     }
 
     #[test]
@@ -2920,6 +2938,94 @@ mod tests {
         assert!(
             ((tip_uy_nm - eb_ref) / eb_ref).abs() < 0.08,
             "Nonmatching P2 continuity bending tip uy={tip_uy_nm:.3e} m should match cantilever ref {eb_ref:.3e} m"
+        );
+    }
+
+    #[test]
+    fn axisymmetric_p2_clipped_face_constant_ur_integrates_exact_hoop_contribution() {
+        // Exact counterexample: annular end face (n = +z) on r in [a, 2a] with uniform u_r = c, u_z = 0,
+        // partially covered by a coplanar contact polygon on [a, 1.5a].
+        // Exact integral over exposed sub-region: ∫ (λ c / r) * (2π r / t_y) dA = λ c * (2π / t_y) * A_exposed.
+        // Linear corner interpolation of σ_zz(r) = λ c / r gives +8.33% error; TRI_Q6 on clipped sub-tris is exact.
+        use crate::fem::p2::{p2_tet_face_axi_normal_traction_integral, P2Mesh};
+        use crate::mesh::MeshData;
+        use glam::DVec3;
+
+        let a = 0.02_f64;
+        let ty = 0.005_f64;
+        let h = 0.01_f64;
+        let c = 1.0e-4_f64;
+        let e = 200.0e9_f64;
+        let nu = 0.3_f64;
+        let lam = e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+        let mu = e / (2.0 * (1.0 + nu));
+        let dmat = [
+            [lam + 2.0 * mu, lam, lam, 0.0, 0.0, 0.0],
+            [lam, lam + 2.0 * mu, lam, 0.0, 0.0, 0.0],
+            [lam, lam, lam + 2.0 * mu, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, mu, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, mu, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, mu],
+        ];
+        // Single tet whose top face (0,1,2) lies on z = h with radii [a, 2a, 2a]
+        let nodes = vec![
+            [a, 0.0, h],
+            [2.0 * a, 0.0, h],
+            [2.0 * a, ty, h],
+            [a, 0.0, 0.0],
+        ];
+        let tets = vec![[0u32, 1, 2, 3]];
+        let bbox = crate::geometry::Bounds {
+            min: DVec3::new(a, 0.0, 0.0),
+            max: DVec3::new(2.0 * a, ty, h),
+        };
+        let mesh = MeshData {
+            nodes: nodes.clone(),
+            tets: tets.clone(),
+            tet_domain: vec![0],
+            boundary_faces: Vec::new(),
+            boundaries: Vec::new(),
+            domains: Vec::new(),
+            bbox,
+            edges: Vec::new(),
+            locator: crate::mesh::TetLocator::build(&nodes, &tets, bbox),
+            generation_ms: 0.0,
+            preset: crate::model::MeshPreset::Normal,
+            identity_pairs: Vec::new(),
+            contact_tol: 1e-6,
+        };
+        let p2 = P2Mesh::from_mesh(&mesh);
+        let u_p2: Vec<[f64; 3]> = vec![[c, 0.0, 0.0]; p2.nodes.len()];
+        let inv_ty_tau = std::f64::consts::TAU / ty;
+
+        // Exposed clipped sub-triangle: r in [1.5a, 2a] (half the triangle edge along r -> 3/4 of area? Wait:
+        // barycentric corners on the outer half [0.5, 0.5, 0], [1,0,0]? Specifically:
+        // m01 = 0.5*v0 + 0.5*v1 (r=1.5a), m02 = 0.5*v0 + 0.5*v2 (r=1.5a), v1 (r=2a), v2 (r=2a)
+        // split quad (m01, v1, v2, m02) into 2 sub-triangles with total raw area = 0.75 * A_full.
+        let a_full = 0.5 * a * ty;
+        let sub_tris = [
+            ([0.5, 0.5, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], 0.5 * a_full),
+            ([0.5, 0.5, 0.0], [0.0, 0.0, 1.0], [0.5, 0.0, 0.5], 0.25 * a_full),
+        ];
+        let (_eff_area, face_int) = p2_tet_face_axi_normal_traction_integral(
+            &mesh,
+            &p2,
+            &u_p2,
+            0,
+            [0, 1, 2],
+            &sub_tris,
+            inv_ty_tau,
+            &dmat,
+            0.0,
+            DVec3::Z,
+        )
+        .expect("Clipped axisymmetric P2 integral must succeed");
+
+        let exact_int = lam * c * (0.75 * a_full) * inv_ty_tau;
+        let rel_err = (face_int - exact_int).abs() / exact_int.abs();
+        assert!(
+            rel_err < 1e-10,
+            "Clipped axisymmetric P2 hoop integral must be exact: got {face_int:.6}, exact {exact_int:.6} (rel_err={rel_err:.2e})"
         );
     }
 }
