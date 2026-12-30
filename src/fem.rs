@@ -1038,6 +1038,9 @@ fn apply_heat_bc_face(
                     return Err(format!("对流换热系数 h 不能为负数（边界 {bid}: {hv}）"));
                 }
                 if hv > 0.0 {
+                    if axisymmetric && r_sum <= 1e-12 {
+                        continue;
+                    }
                     for node in nodes {
                         state.is_robin[node as usize] = true;
                     }
@@ -1168,8 +1171,14 @@ fn assemble_boundary_terms(
     for face in &mesh.boundary_faces {
         let nodes = face.tri;
         let pos = [mesh.node_vec(nodes[0]), mesh.node_vec(nodes[1]), mesh.node_vec(nodes[2])];
-        let area = (pos[1] - pos[0]).cross(pos[2] - pos[0]).length() * 0.5;
+        let cross = (pos[1] - pos[0]).cross(pos[2] - pos[0]);
+        let n_len = cross.length();
+        let area = n_len * 0.5;
         if area < 1e-26 || !area.is_finite() {
+            continue;
+        }
+        // In 2D axisymmetric (r-z) slabs, ±Y faces are virtual extrusion planes, not physical boundaries.
+        if axisymmetric && (cross.y.abs() / n_len) > 0.5 {
             continue;
         }
         let centroid = (pos[0] + pos[1] + pos[2]) / 3.0;

@@ -1426,5 +1426,28 @@ fn elmer_export_rejects_2d_solid_formulations_and_allows_inactive_heat_only() {
     )
     .expect_err("Elmer 3D export must reject active axisymmetric HeatTransfer");
     assert!(axi_err.contains("2D"), "unexpected error: {axi_err}");
+
+    // Axisymmetric JouleHeating with explicit ElectricCurrents-only override must also be rejected
+    let mut p_joule = p_heat.clone();
+    p_joule.physics.kind = PhysicsKind::JouleHeating;
+    let mut ec_opts = ElmerExportOptions::default();
+    ec_opts.mode = ElmerPhysicsMode::ElectricCurrents;
+    let ec_err = write_elmer_case_with_options(&p_joule, &params, &mesh, &tmp, &ec_opts)
+        .expect_err("Elmer ElectricCurrents override must reject active axisymmetric JouleHeating");
+    assert!(ec_err.contains("2D"), "unexpected error: {ec_err}");
+
+    // Dormant heat.axisymmetric = true must NOT block 3D SolidMechanics export
+    let mut p_solid3d = p.clone();
+    p_solid3d.physics.kind = PhysicsKind::SolidMechanics;
+    p_solid3d.physics.solid.formulation = SolidFormulation::default();
+    p_solid3d.physics.heat.axisymmetric = true;
+    write_elmer_case_with_options(
+        &p_solid3d,
+        &params,
+        &mesh,
+        &tmp,
+        &ElmerExportOptions::default(),
+    )
+    .expect("3D SolidMechanics export should ignore dormant heat.axisymmetric");
     let _ = std::fs::remove_dir_all(&tmp);
 }

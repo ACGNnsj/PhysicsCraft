@@ -264,11 +264,21 @@ pub(super) fn exposed_triangle_contribution(
     area: f64,
     polys: &[Vec<DVec3>],
     _tol: f64,
+    axi_scale: Option<f64>,
 ) -> Option<(f64, f64, f64, f64)> {
-    let full_int = ((u[0] + u[1] + u[2]) / 3.0) * area;
     if polys.is_empty() {
         let mn = u[0].min(u[1]).min(u[2]);
         let mx = u[0].max(u[1]).max(u[2]);
+        if let Some(scale) = axi_scale {
+            let r = [tri[0].x.max(0.0), tri[1].x.max(0.0), tri[2].x.max(0.0)];
+            let r_sum = r[0] + r[1] + r[2];
+            let eff_area = area * (r_sum / 3.0) * scale;
+            let weighted_u =
+                u[0] * (r[0] + r_sum) + u[1] * (r[1] + r_sum) + u[2] * (r[2] + r_sum);
+            let eff_int = scale * (area / 12.0) * weighted_u;
+            return Some((eff_area, eff_int, mn, mx));
+        }
+        let full_int = ((u[0] + u[1] + u[2]) / 3.0) * area;
         return Some((area, full_int, mn, mx));
     }
     let e0 = tri[1] - tri[0];
@@ -337,6 +347,7 @@ pub(super) fn exposed_triangle_contribution(
         exposed_pieces = next_pieces;
     }
 
+    let mut exposed_raw_area = 0.0f64;
     let mut exposed_area = 0.0f64;
     let mut exposed_int = 0.0f64;
     let mut smin = f64::INFINITY;
@@ -354,6 +365,7 @@ pub(super) fn exposed_triangle_contribution(
             smax = smax.max(uk);
         }
         let q0 = piece[0];
+        let r0 = if axi_scale.is_some() { from_2d(q0).x.max(0.0) } else { 0.0 };
         for k in 1..piece.len() - 1 {
             let q1 = piece[k];
             let q2 = piece[k + 1];
@@ -363,11 +375,22 @@ pub(super) fn exposed_triangle_contribution(
             }
             let u1 = eval_u_2d(q1);
             let u2 = eval_u_2d(q2);
-            exposed_area += da;
-            exposed_int += ((u0 + u1 + u2) / 3.0) * da;
+            exposed_raw_area += da;
+            if let Some(scale) = axi_scale {
+                let r1 = from_2d(q1).x.max(0.0);
+                let r2 = from_2d(q2).x.max(0.0);
+                let r_sum = r0 + r1 + r2;
+                exposed_area += da * (r_sum / 3.0) * scale;
+                let weighted_u =
+                    u0 * (r0 + r_sum) + u1 * (r1 + r_sum) + u2 * (r2 + r_sum);
+                exposed_int += scale * (da / 12.0) * weighted_u;
+            } else {
+                exposed_area += da;
+                exposed_int += ((u0 + u1 + u2) / 3.0) * da;
+            }
         }
     }
-    if exposed_area <= 1e-10 * area || !smin.is_finite() || !smax.is_finite() {
+    if exposed_raw_area <= 1e-10 * area || !smin.is_finite() || !smax.is_finite() {
         return None;
     }
     Some((exposed_area, exposed_int, smin, smax))
@@ -386,9 +409,39 @@ pub(super) struct DerivedFluxContext<'a> {
 }
 
 fn axisymmetric_inv_ty(mesh: &MeshData) -> Result<f64, String> {
-    let ty = mesh.bbox.max.y - mesh.bbox.min.y;
+    let y_min = mesh.bbox.min.y;
+    let y_max = mesh.bbox.max.y;
+    let ty = y_max - y_min;
     if !(ty > 1e-12 && ty.is_finite()) {
         return Err("2D 轴对称网格的 Y 方向厚度无效，无法计算 2πr 旋转测度".to_owned());
+    }
+    if mesh.domains.len() > 1 {
+        let n_dom = mesh.domains.len();
+        let mut dom_min = vec![f64::INFINITY; n_dom];
+        let mut dom_max = vec![f64::NEG_INFINITY; n_dom];
+        for (ti, tet) in mesh.tets.iter().enumerate() {
+            let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+            if dom >= n_dom {
+                continue;
+            }
+            for &ni in tet {
+                let y = mesh.nodes[ni as usize][1];
+                dom_min[dom] = dom_min[dom].min(y);
+                dom_max[dom] = dom_max[dom].max(y);
+            }
+        }
+        let tol = (1e-4 * ty).max(1e-9);
+        for d in 0..n_dom {
+            if !dom_min[d].is_finite() || !dom_max[d].is_finite() {
+                continue;
+            }
+            if (dom_min[d] - y_min).abs() > tol || (dom_max[d] - y_max).abs() > tol {
+                return Err(
+                    "2D 轴对称多域网格各域的 Y 方向拉伸区间不一致，无法使用统一 2πr/t_y 旋转测度（请确保所有域具有相同的 Y 坐标范围）"
+                        .to_owned(),
+                );
+            }
+        }
     }
     Ok(std::f64::consts::TAU / ty)
 }
@@ -529,25 +582,12 @@ pub(super) fn eval_derived_surface(
             &[]
         };
         let Some((exp_area, exp_int, fmin, fmax)) =
-            exposed_triangle_contribution([p0, p1, p2], u, area, polys, mesh.contact_tol)
+            exposed_triangle_contribution([p0, p1, p2], u, area, polys, mesh.contact_tol, inv_ty)
         else {
             continue;
         };
-        if let Some(scale) = inv_ty {
-            let r = [p0.x.max(0.0), p1.x.max(0.0), p2.x.max(0.0)];
-            let r_sum = r[0] + r[1] + r[2];
-            let r_avg = r_sum / 3.0;
-            area_sum += exp_area * r_avg * scale;
-            if polys.is_empty() {
-                let weighted_u = u[0] * (r[0] + r_sum) + u[1] * (r[1] + r_sum) + u[2] * (r[2] + r_sum);
-                int_sum += scale * (exp_area / 12.0) * weighted_u;
-            } else {
-                int_sum += exp_int * r_avg * scale;
-            }
-        } else {
-            area_sum += exp_area;
-            int_sum += exp_int;
-        }
+        area_sum += exp_area;
+        int_sum += exp_int;
         smin = smin.min(fmin);
         smax = smax.max(fmax);
         count += 1;
@@ -740,16 +780,10 @@ pub(super) fn eval_derived_surface_flux(
         } else {
             &[]
         };
-        let Some((area, _, _, _)) =
-            exposed_triangle_contribution([p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol)
+        let Some((eff_area, _, _, _)) =
+            exposed_triangle_contribution([p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol, inv_ty)
         else {
             continue;
-        };
-        let eff_area = if let Some(scale) = inv_ty {
-            let r_avg = (p0.x.max(0.0) + p1.x.max(0.0) + p2.x.max(0.0)) / 3.0;
-            area * r_avg * scale
-        } else {
-            area
         };
         let density = if let Some(mat_exprs) = solid_mats.as_deref() {
             let disp = case.result.displacement.as_deref().unwrap();

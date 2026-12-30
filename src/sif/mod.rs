@@ -425,7 +425,7 @@ pub fn write_elmer_case_with_options(
 ) -> Result<PathBuf, String> {
     let resolved = options.resolve_for_study(project.physics.kind, project.study.kind)?;
     if (resolved.uses_solid() && project.physics.solid.formulation.is_2d())
-        || (resolved.uses_heat() && project.physics.is_axisymmetric_active())
+        || project.physics.is_axisymmetric_active()
     {
         return Err("Elmer 外部导出当前仅支持 3D 笛卡尔模型；2D 平面应力/应变或 2D 轴对称模型请使用内置求解器求解".to_owned());
     }
