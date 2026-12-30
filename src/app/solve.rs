@@ -286,19 +286,6 @@ impl WorkbenchApp {
         };
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        if matches!(
-            self.project.study.kind,
-            crate::model::StudyKind::Eigenfrequency | crate::model::StudyKind::FrequencyDomain
-        ) {
-            self.push_log(
-                LogLevel::Warn,
-                format!(
-                    "已导出 Elmer 特征频率案例: {}（Elmer 一键运行暂不支持多阶模态 VTU 回读，请使用内置求解器或手动运行 ElmerSolver）",
-                    sif_path.display()
-                ),
-            );
-            return;
-        }
         let elmer_is_transient = matches!(elmer_options.time, crate::sif::ElmerTimeMode::Transient { .. });
         match crate::sif::spawn_elmer_solver(
             &solver,

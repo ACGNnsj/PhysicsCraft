@@ -1451,3 +1451,100 @@ fn elmer_export_rejects_2d_solid_formulations_and_allows_inactive_heat_only() {
     .expect("3D SolidMechanics export should ignore dormant heat.axisymmetric");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn elmer_eigen_and_harmonic_vtu_readback() {
+    // 1. Eigenvalue stdout parsing
+    assert_eq!(
+        parse_elmer_eigenvalue_line("EigenSolve:     1:  ( 3.94784176E+05,  0.00000000E+00 )"),
+        Some((1, 3.94784176e5))
+    );
+    assert_eq!(
+        parse_elmer_eigenvalue_line("EigenSolve:   2: 1.5791367E+06"),
+        Some((2, 1.5791367e6))
+    );
+    assert_eq!(
+        parse_elmer_line("EigenSolve:     1:  ( 3.94784176E+05,  0.00000000E+00 )"),
+        Some(ElmerLine::Eigenvalue(1, 3.94784176e5))
+    );
+
+    let dir = std::env::temp_dir().join(format!("physiccraft_elmer_eig_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 2. Multi-file eigenmode VTUs (case_t0001.vtu, case_t0002.vtu)
+    let vtu1 = dir.join("case_t0001.vtu");
+    let vtu2 = dir.join("case_t0002.vtu");
+    std::fs::write(
+        &vtu1,
+        r#"<VTKFile><UnstructuredGrid><Piece><PointData>
+        <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="ascii">
+        0 0 0  3 4 0
+        </DataArray>
+        <DataArray type="Float64" Name="vonmises" format="ascii">10.0 20.0</DataArray>
+        </PointData></Piece></UnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &vtu2,
+        r#"<VTKFile><UnstructuredGrid><Piece><PointData>
+        <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="ascii">
+        0 0 0  0 0 12
+        </DataArray>
+        </PointData></Piece></UnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+    let vtus = find_all_vtus(&dir, "case");
+    assert_eq!(vtus.len(), 2);
+    let modes = load_elmer_eigen_vtu_results(&vtus, 2, PhysicsKind::SolidMechanics).unwrap();
+    assert_eq!(modes.len(), 2);
+    assert_eq!(modes[0].0, 1);
+    assert!((modes[0].1.values[1] - 5.0).abs() < 1e-12);
+    assert!(modes[0].1.von_mises.is_some());
+    assert_eq!(modes[1].0, 2);
+    assert!((modes[1].1.values[1] - 12.0).abs() < 1e-12);
+
+    // 3. Single-file multi-mode VTU (`displacement eigenmode 1`, `displacement eigenmode 2`)
+    let vtu_single = dir.join("single_t0001.vtu");
+    std::fs::write(
+        &vtu_single,
+        r#"<VTKFile><UnstructuredGrid><Piece><PointData>
+        <DataArray type="Float64" Name="displacement eigenmode 1" NumberOfComponents="3" format="ascii">
+        1 0 0  0 2 0
+        </DataArray>
+        <DataArray type="Float64" Name="displacement eigenmode 2" NumberOfComponents="3" format="ascii">
+        0 0 3  4 0 0
+        </DataArray>
+        </PointData></Piece></UnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+    let single_modes = load_elmer_eigen_vtu_results(&[(1, vtu_single)], 2, PhysicsKind::SolidMechanics).unwrap();
+    assert_eq!(single_modes.len(), 2);
+    assert!((single_modes[0].1.values[1] - 2.0).abs() < 1e-12);
+    assert!((single_modes[1].1.values[0] - 3.0).abs() < 1e-12);
+
+    // 4. Harmonic complex VTU (`displacement re` + `displacement im`)
+    let vtu_harm = dir.join("harm_t0001.vtu");
+    std::fs::write(
+        &vtu_harm,
+        r#"<VTKFile><UnstructuredGrid><Piece><PointData>
+        <DataArray type="Float64" Name="displacement re" NumberOfComponents="3" format="ascii">
+        3 0 0  0 0 0
+        </DataArray>
+        <DataArray type="Float64" Name="displacement im" NumberOfComponents="3" format="ascii">
+        0 4 0  0 0 5
+        </DataArray>
+        <DataArray type="Float64" Name="vonmises re" format="ascii">30.0 0.0</DataArray>
+        <DataArray type="Float64" Name="vonmises im" format="ascii">40.0 10.0</DataArray>
+        </PointData></Piece></UnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+    let harm = load_elmer_harmonic_vtu_result(&vtu_harm, 2, PhysicsKind::SolidMechanics).unwrap();
+    assert!((harm.values[0] - 5.0).abs() < 1e-12, "Complex RSS amplitude must be 5.0");
+    assert!((harm.values[1] - 5.0).abs() < 1e-12);
+    let vm = harm.von_mises.as_deref().unwrap();
+    assert!((vm[0] - 50.0).abs() < 1e-12);
+    assert!((vm[1] - 10.0).abs() < 1e-12);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,4 +1,4 @@
-//! External 3D mesh & CAD importer: Gmsh `.msh` (v2.2 / v4.1 ASCII) and `.stl` (ASCII / Binary),
+//! External 3D mesh & CAD importer: Gmsh `.msh` (v2.2 / v4.1 ASCII & Binary) and `.stl` (ASCII / Binary),
 //! with automatic feature-angle boundary face grouping for applying physics boundary conditions.
 
 use crate::geometry::{classify_normal, Bounds, BoundaryInfo, BIN_LABELS};
@@ -23,16 +23,52 @@ pub fn import_mesh_file(
     let bytes = std::fs::read(path)
         .map_err(|e| format!("无法读取网格文件 {}: {e}", path.display()))?;
     match ext.as_str() {
-        "msh" => {
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|_| "当前仅支持 ASCII 格式的 Gmsh .msh 文件（请用 ASCII v2.2 或 v4.1 导出）".to_owned())?;
-            parse_gmsh_msh(text, preset, feature_angle_deg)
-        }
+        "msh" => parse_gmsh_msh_bytes(&bytes, preset, feature_angle_deg),
         "stl" => parse_stl_bytes(&bytes, preset, feature_angle_deg),
         _ => Err(format!(
             "不支持的网格文件格式 '.{ext}'（目前支持 Gmsh .msh 与 .stl）"
         )),
     }
+}
+
+/// Parse an ASCII or Binary Gmsh `.msh` (version 2.2 or 4.1) from raw bytes into `MeshData`.
+pub fn parse_gmsh_msh_bytes(
+    bytes: &[u8],
+    preset: MeshPreset,
+    feature_angle_deg: f64,
+) -> Result<MeshData, String> {
+    let header = detect_msh_format_bytes(bytes)?;
+    if !header.is_binary {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| "ASCII Gmsh .msh 文件包含无效 UTF-8 字节".to_owned())?;
+        return parse_gmsh_msh(text, preset, feature_angle_deg);
+    }
+    parse_gmsh_msh_binary(bytes, &header, preset, feature_angle_deg)
+}
+
+/// Rebuild a `MeshData` with updated per-tetrahedron domain IDs (e.g. after Gmsh FormUnion remapping).
+pub(crate) fn rebuild_mesh_with_domains(
+    mesh: MeshData,
+    tet_domain: Vec<u32>,
+    feature_angle_deg: f64,
+) -> Result<MeshData, String> {
+    if tet_domain.len() != mesh.tets.len() {
+        return Err(format!(
+            "重映射域数组长度 ({}) 与四面体数量 ({}) 不匹配",
+            tet_domain.len(),
+            mesh.tets.len()
+        ));
+    }
+    let empty_tags = HashMap::new();
+    build_mesh_data(
+        mesh.nodes,
+        mesh.tets,
+        tet_domain,
+        &empty_tags,
+        mesh.preset,
+        feature_angle_deg,
+        Instant::now(),
+    )
 }
 
 /// Parse an ASCII Gmsh `.msh` (version 2.2 or 4.1) into `MeshData`.
@@ -212,6 +248,517 @@ fn detect_msh_version(text: &str) -> Result<String, String> {
         }
     }
     Err("无效的 Gmsh .msh 文件：缺少 $MeshFormat 段".to_owned())
+}
+
+struct MshFormatHeader {
+    version: String,
+    is_binary: bool,
+    data_size: usize,
+    little_endian: bool,
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Find the raw byte slice inside `<start_tag> ... <end_tag>`.
+fn find_binary_section<'a>(bytes: &'a [u8], start_tag: &[u8], end_tag: &[u8]) -> Option<&'a [u8]> {
+    let mut search_from = 0usize;
+    while let Some(rel) = find_subslice(&bytes[search_from..], start_tag) {
+        let pos = search_from + rel;
+        let at_line_start = pos == 0 || bytes[pos - 1] == b'\n' || bytes[pos - 1] == b'\r';
+        let after_tag = pos + start_tag.len();
+        let after_ok = after_tag < bytes.len()
+            && (bytes[after_tag] == b'\n' || bytes[after_tag] == b'\r');
+        if at_line_start && after_ok {
+            let mut body_start = after_tag;
+            if bytes.get(body_start) == Some(&b'\r') {
+                body_start += 1;
+            }
+            if bytes.get(body_start) == Some(&b'\n') {
+                body_start += 1;
+            }
+            let end_rel = find_subslice(&bytes[body_start..], end_tag)?;
+            return Some(&bytes[body_start..body_start + end_rel]);
+        }
+        search_from = pos + start_tag.len();
+    }
+    None
+}
+
+fn detect_msh_format_bytes(bytes: &[u8]) -> Result<MshFormatHeader, String> {
+    let sec = find_binary_section(bytes, b"$MeshFormat", b"$EndMeshFormat")
+        .ok_or_else(|| "无效的 Gmsh .msh 文件：缺少 $MeshFormat 段".to_owned())?;
+    let nl = sec.iter().position(|&b| b == b'\n').unwrap_or(sec.len());
+    let first_line = std::str::from_utf8(&sec[..nl])
+        .map_err(|_| "无效的 Gmsh $MeshFormat 头行".to_owned())?
+        .trim();
+    let mut parts = first_line.split_whitespace();
+    let version = parts.next().unwrap_or("2.2").to_owned();
+    let file_type = parts.next().unwrap_or("0");
+    let data_size: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(8);
+    let is_binary = file_type == "1";
+    if file_type != "0" && file_type != "1" {
+        return Err(format!("不支持的 Gmsh .msh file_type: {file_type}"));
+    }
+    let mut little_endian = true;
+    if is_binary {
+        let rest = sec.get(nl + 1..).unwrap_or(&[]);
+        if rest.len() < 4 {
+            return Err("二进制 Gmsh $MeshFormat 缺少 4 字节字节序标记".to_owned());
+        }
+        let marker: [u8; 4] = [rest[0], rest[1], rest[2], rest[3]];
+        if i32::from_le_bytes(marker) == 1 {
+            little_endian = true;
+        } else if i32::from_be_bytes(marker) == 1 {
+            little_endian = false;
+        } else {
+            return Err("二进制 Gmsh $MeshFormat 字节序标记校验失败（期望值 1）".to_owned());
+        }
+        if version.starts_with('4') && data_size != 4 && data_size != 8 {
+            return Err(format!(
+                "不支持的 Gmsh v4 二进制 size_t 字节宽度: {data_size}（仅支持 4 或 8）"
+            ));
+        }
+    }
+    Ok(MshFormatHeader {
+        version,
+        is_binary,
+        data_size,
+        little_endian,
+    })
+}
+
+struct BinCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+    le: bool,
+    size_t_bytes: usize,
+}
+
+impl<'a> BinCursor<'a> {
+    fn new(data: &'a [u8], le: bool, size_t_bytes: usize) -> Self {
+        Self {
+            data,
+            pos: 0,
+            le,
+            size_t_bytes,
+        }
+    }
+
+    fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "二进制 Gmsh .msh 偏移溢出".to_owned())?;
+        if end > self.data.len() {
+            return Err("二进制 Gmsh .msh 数据段被截断".to_owned());
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn skip(&mut self, n: usize) -> Result<(), String> {
+        self.read_bytes(n)?;
+        Ok(())
+    }
+
+    fn read_i32(&mut self) -> Result<i32, String> {
+        let b = self.read_bytes(4)?;
+        let arr = [b[0], b[1], b[2], b[3]];
+        Ok(if self.le {
+            i32::from_le_bytes(arr)
+        } else {
+            i32::from_be_bytes(arr)
+        })
+    }
+
+    fn read_f64(&mut self) -> Result<f64, String> {
+        let b = self.read_bytes(8)?;
+        let arr = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+        Ok(if self.le {
+            f64::from_le_bytes(arr)
+        } else {
+            f64::from_be_bytes(arr)
+        })
+    }
+
+    fn read_size_t(&mut self) -> Result<usize, String> {
+        match self.size_t_bytes {
+            8 => {
+                let b = self.read_bytes(8)?;
+                let arr = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+                let v = if self.le {
+                    u64::from_le_bytes(arr)
+                } else {
+                    u64::from_be_bytes(arr)
+                };
+                usize::try_from(v).map_err(|_| "二进制 Gmsh size_t 值超出平台范围".to_owned())
+            }
+            4 => {
+                let b = self.read_bytes(4)?;
+                let arr = [b[0], b[1], b[2], b[3]];
+                let v = if self.le {
+                    u32::from_le_bytes(arr)
+                } else {
+                    u32::from_be_bytes(arr)
+                };
+                Ok(v as usize)
+            }
+            other => Err(format!("不支持的 size_t 宽度: {other}")),
+        }
+    }
+
+    fn read_ascii_line(&mut self) -> Result<&'a str, String> {
+        let start = self.pos;
+        let rel_nl = self.data[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or_else(|| "二进制 Gmsh .msh 缺少 ASCII 计数头行".to_owned())?;
+        let line_bytes = &self.data[start..start + rel_nl];
+        self.pos = start + rel_nl + 1;
+        std::str::from_utf8(line_bytes)
+            .map(|s| s.trim())
+            .map_err(|_| "二进制 Gmsh .msh 计数头行包含无效 UTF-8".to_owned())
+    }
+}
+
+fn gmsh_elem_node_count(elem_type: i32) -> Result<usize, String> {
+    match elem_type {
+        1 => Ok(2),   // 2-node line
+        2 => Ok(3),   // 3-node triangle
+        3 => Ok(4),   // 4-node quad
+        4 => Ok(4),   // 4-node tet
+        5 => Ok(8),   // 8-node hex
+        6 => Ok(6),   // 6-node prism
+        7 => Ok(5),   // 5-node pyramid
+        8 => Ok(3),   // 3-node line
+        9 => Ok(6),   // 6-node triangle
+        10 => Ok(9),  // 9-node quad
+        11 => Ok(10), // 10-node tet
+        12 => Ok(27), // 27-node hex
+        13 => Ok(18), // 18-node prism
+        14 => Ok(14), // 14-node pyramid
+        15 => Ok(1),  // 1-node point
+        16 => Ok(8),  // 8-node quad
+        17 => Ok(20), // 20-node hex
+        18 => Ok(15), // 15-node prism
+        19 => Ok(13), // 13-node pyramid
+        _ => Err(format!("二进制 Gmsh .msh 包含不支持的单元类型编号: {elem_type}")),
+    }
+}
+
+fn parse_gmsh_msh_binary(
+    bytes: &[u8],
+    header: &MshFormatHeader,
+    preset: MeshPreset,
+    feature_angle_deg: f64,
+) -> Result<MeshData, String> {
+    let t0 = Instant::now();
+    let (nodes, id_to_idx, raw_tets, raw_tet_doms, surf_tri_tags) = if header.version.starts_with('4') {
+        let vol_phys = parse_msh4_binary_entities(bytes, header);
+        let (nodes, id_to_idx) = parse_msh4_binary_nodes(bytes, header)?;
+        let (tets, doms, surfs) = parse_msh4_binary_elements(bytes, header, &id_to_idx, &vol_phys)?;
+        (nodes, id_to_idx, tets, doms, surfs)
+    } else {
+        let (nodes, id_to_idx) = parse_msh2_binary_nodes(bytes, header)?;
+        let (tets, doms, surfs) = parse_msh2_binary_elements(bytes, header, &id_to_idx)?;
+        (nodes, id_to_idx, tets, doms, surfs)
+    };
+    let _ = id_to_idx;
+    if nodes.is_empty() {
+        return Err("Gmsh 二进制 .msh 文件中未找到任何节点".to_owned());
+    }
+    if raw_tets.is_empty() {
+        return Err("Gmsh 二进制 .msh 文件中未找到任何 3D 四面体单元（类型 4）".to_owned());
+    }
+    build_mesh_data(
+        nodes,
+        raw_tets,
+        raw_tet_doms,
+        &surf_tri_tags,
+        preset,
+        feature_angle_deg,
+        t0,
+    )
+}
+
+fn parse_msh2_binary_nodes(
+    bytes: &[u8],
+    header: &MshFormatHeader,
+) -> Result<(Vec<[f64; 3]>, HashMap<usize, u32>), String> {
+    let sec = find_binary_section(bytes, b"$Nodes", b"$EndNodes")
+        .ok_or_else(|| "Gmsh v2 二进制 .msh 缺少 $Nodes 段".to_owned())?;
+    let mut cur = BinCursor::new(sec, header.little_endian, header.data_size);
+    let count: usize = cur
+        .read_ascii_line()?
+        .parse()
+        .map_err(|_| "Gmsh v2 二进制 $Nodes 节点数无效".to_owned())?;
+    let mut nodes = Vec::with_capacity(count.min(1_000_000));
+    let mut map = HashMap::with_capacity(count.min(1_000_000));
+    for _ in 0..count {
+        let id = cur.read_i32()?;
+        if id < 0 {
+            return Err(format!("Gmsh v2 二进制节点编号为负: {id}"));
+        }
+        let x = cur.read_f64()?;
+        let y = cur.read_f64()?;
+        let z = cur.read_f64()?;
+        map.insert(id as usize, nodes.len() as u32);
+        nodes.push([x, y, z]);
+    }
+    Ok((nodes, map))
+}
+
+fn parse_msh2_binary_elements(
+    bytes: &[u8],
+    header: &MshFormatHeader,
+    id_to_idx: &HashMap<usize, u32>,
+) -> Result<(Vec<[u32; 4]>, Vec<u32>, HashMap<[u32; 3], u32>), String> {
+    let sec = find_binary_section(bytes, b"$Elements", b"$EndElements")
+        .ok_or_else(|| "Gmsh v2 二进制 .msh 缺少 $Elements 段".to_owned())?;
+    let mut cur = BinCursor::new(sec, header.little_endian, header.data_size);
+    let total_elems: usize = cur
+        .read_ascii_line()?
+        .parse()
+        .map_err(|_| "Gmsh v2 二进制 $Elements 单元数无效".to_owned())?;
+    let mut tets = Vec::new();
+    let mut tet_doms = Vec::new();
+    let mut surf_tags: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut dom_remap: HashMap<usize, u32> = HashMap::new();
+    let mut read_elems = 0usize;
+    while read_elems < total_elems {
+        let elem_type = cur.read_i32()?;
+        let num_follow = cur.read_i32()?;
+        let num_tags = cur.read_i32()?;
+        if num_follow < 0 || num_tags < 0 {
+            return Err("Gmsh v2 二进制 $Elements 块头包含负数值".to_owned());
+        }
+        let n_nodes = gmsh_elem_node_count(elem_type)?;
+        let n_follow = num_follow as usize;
+        let n_tags = num_tags as usize;
+        let mut node_buf = vec![0usize; n_nodes];
+        for _ in 0..n_follow {
+            let _elem_num = cur.read_i32()?;
+            let mut phys_tag = 1usize;
+            for t in 0..n_tags {
+                let tv = cur.read_i32()?;
+                if t == 0 && tv > 0 {
+                    phys_tag = tv as usize;
+                }
+            }
+            for slot in &mut node_buf {
+                let nid = cur.read_i32()?;
+                if nid < 0 {
+                    return Err(format!("Gmsh v2 二进制单元节点编号为负: {nid}"));
+                }
+                *slot = nid as usize;
+            }
+            if elem_type == 4 {
+                if let Some(tet) = map_nodes_4(&node_buf[..4], id_to_idx) {
+                    let next_id = dom_remap.len() as u32;
+                    let dom = *dom_remap.entry(phys_tag).or_insert(next_id);
+                    tets.push(tet);
+                    tet_doms.push(dom);
+                }
+            } else if elem_type == 2 && n_tags > 0 {
+                if let Some(tri) = map_nodes_3(&node_buf[..3], id_to_idx) {
+                    surf_tags.insert(sorted_tri(tri), phys_tag as u32);
+                }
+            }
+            read_elems += 1;
+        }
+    }
+    Ok((tets, tet_doms, surf_tags))
+}
+
+fn parse_msh4_binary_entities(bytes: &[u8], header: &MshFormatHeader) -> HashMap<usize, usize> {
+    let mut map = HashMap::new();
+    let Some(sec) = find_binary_section(bytes, b"$Entities", b"$EndEntities") else {
+        return map;
+    };
+    let mut cur = BinCursor::new(sec, header.little_endian, header.data_size);
+    let (Ok(n_pts), Ok(n_curves), Ok(n_surfs), Ok(n_vols)) = (
+        cur.read_size_t(),
+        cur.read_size_t(),
+        cur.read_size_t(),
+        cur.read_size_t(),
+    ) else {
+        return map;
+    };
+    for _ in 0..n_pts {
+        if cur.skip(4 + 3 * 8).is_err() {
+            return map;
+        }
+        let Ok(n_phys) = cur.read_size_t() else {
+            return map;
+        };
+        if cur.skip(n_phys * 4).is_err() {
+            return map;
+        }
+    }
+    for _ in 0..(n_curves + n_surfs) {
+        if cur.skip(4 + 6 * 8).is_err() {
+            return map;
+        }
+        let Ok(n_phys) = cur.read_size_t() else {
+            return map;
+        };
+        if cur.skip(n_phys * 4).is_err() {
+            return map;
+        }
+        let Ok(n_bnd) = cur.read_size_t() else {
+            return map;
+        };
+        if cur.skip(n_bnd * 4).is_err() {
+            return map;
+        }
+    }
+    for _ in 0..n_vols {
+        let Ok(vol_tag) = cur.read_i32() else {
+            return map;
+        };
+        if cur.skip(6 * 8).is_err() {
+            return map;
+        }
+        let Ok(n_phys) = cur.read_size_t() else {
+            return map;
+        };
+        let mut first_phys: Option<usize> = None;
+        for p in 0..n_phys {
+            let Ok(ptag) = cur.read_i32() else {
+                return map;
+            };
+            if p == 0 && ptag > 0 {
+                first_phys = Some(ptag as usize);
+            }
+        }
+        if let (true, Some(pt)) = (vol_tag > 0, first_phys) {
+            map.insert(vol_tag as usize, pt);
+        }
+        let Ok(n_bnd) = cur.read_size_t() else {
+            return map;
+        };
+        if cur.skip(n_bnd * 4).is_err() {
+            return map;
+        }
+    }
+    map
+}
+
+fn parse_msh4_binary_nodes(
+    bytes: &[u8],
+    header: &MshFormatHeader,
+) -> Result<(Vec<[f64; 3]>, HashMap<usize, u32>), String> {
+    let sec = find_binary_section(bytes, b"$Nodes", b"$EndNodes")
+        .ok_or_else(|| "Gmsh v4 二进制 .msh 缺少 $Nodes 段".to_owned())?;
+    let mut cur = BinCursor::new(sec, header.little_endian, header.data_size);
+    let num_blocks = cur.read_size_t()?;
+    let num_nodes = cur.read_size_t()?;
+    let _min_tag = cur.read_size_t()?;
+    let _max_tag = cur.read_size_t()?;
+    let mut nodes = Vec::with_capacity(num_nodes.min(1_000_000));
+    let mut map = HashMap::with_capacity(num_nodes.min(1_000_000));
+    for _ in 0..num_blocks {
+        let entity_dim = cur.read_i32()?;
+        let _entity_tag = cur.read_i32()?;
+        let parametric = cur.read_i32()?;
+        let count = cur.read_size_t()?;
+        let mut ids = Vec::with_capacity(count.min(1_000_000));
+        for _ in 0..count {
+            ids.push(cur.read_size_t()?);
+        }
+        let extra_param_f64 = if parametric != 0 && entity_dim > 0 {
+            entity_dim as usize
+        } else {
+            0
+        };
+        for id in ids {
+            let x = cur.read_f64()?;
+            let y = cur.read_f64()?;
+            let z = cur.read_f64()?;
+            if extra_param_f64 > 0 {
+                cur.skip(extra_param_f64 * 8)?;
+            }
+            map.insert(id, nodes.len() as u32);
+            nodes.push([x, y, z]);
+        }
+    }
+    Ok((nodes, map))
+}
+
+fn parse_msh4_binary_elements(
+    bytes: &[u8],
+    header: &MshFormatHeader,
+    id_to_idx: &HashMap<usize, u32>,
+    vol_phys: &HashMap<usize, usize>,
+) -> Result<(Vec<[u32; 4]>, Vec<u32>, HashMap<[u32; 3], u32>), String> {
+    let sec = find_binary_section(bytes, b"$Elements", b"$EndElements")
+        .ok_or_else(|| "Gmsh v4 二进制 .msh 缺少 $Elements 段".to_owned())?;
+    let mut cur = BinCursor::new(sec, header.little_endian, header.data_size);
+    let num_blocks = cur.read_size_t()?;
+    let _num_elems = cur.read_size_t()?;
+    let _min_tag = cur.read_size_t()?;
+    let _max_tag = cur.read_size_t()?;
+
+    let mut tets = Vec::new();
+    let mut tet_raw_keys: Vec<(u8, usize)> = Vec::new();
+    let mut surf_tags: HashMap<[u32; 3], u32> = HashMap::new();
+
+    for _ in 0..num_blocks {
+        let _entity_dim = cur.read_i32()?;
+        let entity_tag = cur.read_i32()?;
+        let elem_type = cur.read_i32()?;
+        let count = cur.read_size_t()?;
+        let n_nodes = gmsh_elem_node_count(elem_type)?;
+        let mut node_buf = vec![0usize; n_nodes];
+        let etag = entity_tag.max(0) as usize;
+        let group_key = match vol_phys.get(&etag) {
+            Some(&phys) => (0u8, phys),
+            None => (1u8, etag),
+        };
+        for _ in 0..count {
+            let _elem_tag = cur.read_size_t()?;
+            for slot in &mut node_buf {
+                *slot = cur.read_size_t()?;
+            }
+            if elem_type == 4 {
+                if let Some(tet) = map_nodes_4(&node_buf[..4], id_to_idx) {
+                    tets.push(tet);
+                    tet_raw_keys.push(group_key);
+                }
+            } else if elem_type == 2 && etag > 0 {
+                if let Some(tri) = map_nodes_3(&node_buf[..3], id_to_idx) {
+                    surf_tags.insert(sorted_tri(tri), etag.max(1) as u32);
+                }
+            }
+        }
+    }
+    let mut dom_remap: HashMap<(u8, usize), u32> = HashMap::new();
+    if !vol_phys.is_empty() {
+        let mut distinct_phys: Vec<(u8, usize)> = tet_raw_keys
+            .iter()
+            .copied()
+            .filter(|(ns, _)| *ns == 0)
+            .collect();
+        distinct_phys.sort_unstable();
+        distinct_phys.dedup();
+        for k in distinct_phys {
+            let next_id = dom_remap.len() as u32;
+            dom_remap.insert(k, next_id);
+        }
+    }
+    let mut tet_doms = Vec::with_capacity(tet_raw_keys.len());
+    for k in tet_raw_keys {
+        let next_id = dom_remap.len() as u32;
+        let dom = *dom_remap.entry(k).or_insert(next_id);
+        tet_doms.push(dom);
+    }
+    Ok((tets, tet_doms, surf_tags))
 }
 
 fn find_section<'a>(text: &'a str, start_tag: &str, end_tag: &str) -> Option<Vec<&'a str>> {
@@ -1110,5 +1657,122 @@ $EndElements
         let mesh_b = parse_stl_bytes(&bin, MeshPreset::Coarser, 35.0).unwrap();
         assert_eq!(mesh_b.tet_count(), mesh_a.tet_count());
         assert_eq!(mesh_b.boundaries.len(), 6);
+    }
+
+    #[test]
+    fn gmsh_msh2_and_msh4_binary_import_roundtrip() {
+        // Two adjacent unit-scale tetrahedra sharing face (1,2,3) in domains 1 and 2
+        let pts: [[f64; 3]; 5] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ];
+
+        // 1. Binary v2.2 (little-endian)
+        let mut b2 = Vec::new();
+        b2.extend_from_slice(b"$MeshFormat\n2.2 1 8\n");
+        b2.extend_from_slice(&1i32.to_le_bytes());
+        b2.extend_from_slice(b"\n$EndMeshFormat\n$Nodes\n5\n");
+        for (i, p) in pts.iter().enumerate() {
+            b2.extend_from_slice(&((i + 1) as i32).to_le_bytes());
+            for &c in p {
+                b2.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        b2.extend_from_slice(b"\n$EndNodes\n$Elements\n2\n");
+        // Block: elem_type=4 (tet4), num_follow=2, num_tags=2
+        b2.extend_from_slice(&4i32.to_le_bytes());
+        b2.extend_from_slice(&2i32.to_le_bytes());
+        b2.extend_from_slice(&2i32.to_le_bytes());
+        // Tet 1 -> phys 10
+        for v in [1i32, 10, 1, 1, 2, 3, 4] {
+            b2.extend_from_slice(&v.to_le_bytes());
+        }
+        // Tet 2 -> phys 20
+        for v in [2i32, 20, 2, 2, 3, 4, 5] {
+            b2.extend_from_slice(&v.to_le_bytes());
+        }
+        b2.extend_from_slice(b"\n$EndElements\n");
+
+        let m2 = parse_gmsh_msh_bytes(&b2, MeshPreset::Normal, 35.0).expect("Binary msh2 must parse");
+        assert_eq!(m2.nodes.len(), 5);
+        assert_eq!(m2.tets.len(), 2);
+        assert_eq!(m2.domains.len(), 2);
+        assert_eq!(m2.tet_domain, vec![0, 1]);
+
+        // 2. Binary v4.1 (little-endian 8-byte size_t) with $Entities volume physical tags
+        let build_v4_bin = |le: bool, size_t_bytes: usize| -> Vec<u8> {
+            let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+                if le { buf.extend_from_slice(&v.to_le_bytes()); } else { buf.extend_from_slice(&v.to_be_bytes()); }
+            };
+            let push_f64 = |buf: &mut Vec<u8>, v: f64| {
+                if le { buf.extend_from_slice(&v.to_le_bytes()); } else { buf.extend_from_slice(&v.to_be_bytes()); }
+            };
+            let push_sz = |buf: &mut Vec<u8>, v: u64| {
+                if size_t_bytes == 8 {
+                    if le { buf.extend_from_slice(&v.to_le_bytes()); } else { buf.extend_from_slice(&v.to_be_bytes()); }
+                } else {
+                    let v32 = v as u32;
+                    if le { buf.extend_from_slice(&v32.to_le_bytes()); } else { buf.extend_from_slice(&v32.to_be_bytes()); }
+                }
+            };
+            let mut buf = Vec::new();
+            buf.extend_from_slice(format!("$MeshFormat\n4.1 1 {size_t_bytes}\n").as_bytes());
+            push_i32(&mut buf, 1);
+            buf.extend_from_slice(b"\n$EndMeshFormat\n$Entities\n");
+            // 0 pts, 0 curves, 0 surfs, 2 vols
+            for c in [0u64, 0, 0, 2] { push_sz(&mut buf, c); }
+            // Vol tag 101 -> phys 2, Vol tag 102 -> phys 1 (intentionally reversed to test sorted physical-tag order)
+            for (vtag, ptag) in [(101i32, 2i32), (102i32, 1i32)] {
+                push_i32(&mut buf, vtag);
+                for _ in 0..6 { push_f64(&mut buf, 0.0); }
+                push_sz(&mut buf, 1);
+                push_i32(&mut buf, ptag);
+                push_sz(&mut buf, 0);
+            }
+            buf.extend_from_slice(b"\n$EndEntities\n$Nodes\n");
+            // 1 block, 5 nodes, min=1, max=5
+            for v in [1u64, 5, 1, 5] { push_sz(&mut buf, v); }
+            push_i32(&mut buf, 3); // dim
+            push_i32(&mut buf, 101); // tag
+            push_i32(&mut buf, 0); // parametric=0
+            push_sz(&mut buf, 5);
+            for id in 1..=5u64 { push_sz(&mut buf, id); }
+            for p in &pts {
+                for &c in p { push_f64(&mut buf, c); }
+            }
+            buf.extend_from_slice(b"\n$EndNodes\n$Elements\n");
+            // 2 blocks, 2 elems, min=1, max=2
+            for v in [2u64, 2, 1, 2] { push_sz(&mut buf, v); }
+            // Block 1: vol 101 (phys 2)
+            push_i32(&mut buf, 3);
+            push_i32(&mut buf, 101);
+            push_i32(&mut buf, 4);
+            push_sz(&mut buf, 1);
+            for v in [1u64, 1, 2, 3, 4] { push_sz(&mut buf, v); }
+            // Block 2: vol 102 (phys 1)
+            push_i32(&mut buf, 3);
+            push_i32(&mut buf, 102);
+            push_i32(&mut buf, 4);
+            push_sz(&mut buf, 1);
+            for v in [2u64, 2, 3, 4, 5] { push_sz(&mut buf, v); }
+            buf.extend_from_slice(b"\n$EndElements\n");
+            buf
+        };
+
+        let m4_le = parse_gmsh_msh_bytes(&build_v4_bin(true, 8), MeshPreset::Normal, 35.0)
+            .expect("Binary msh4 LE must parse");
+        assert_eq!(m4_le.nodes.len(), 5);
+        assert_eq!(m4_le.tets.len(), 2);
+        assert_eq!(m4_le.domains.len(), 2);
+        // Phys 1 -> domain 0, Phys 2 -> domain 1
+        assert_eq!(m4_le.tet_domain, vec![1, 0]);
+
+        let m4_be = parse_gmsh_msh_bytes(&build_v4_bin(false, 4), MeshPreset::Normal, 35.0)
+            .expect("Binary msh4 BE 32-bit size_t must parse");
+        assert_eq!(m4_be.tets.len(), 2);
+        assert_eq!(m4_be.tet_domain, vec![1, 0]);
     }
 }
