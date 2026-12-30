@@ -712,14 +712,53 @@ pub(super) fn emit_sif_materials(
             .ok_or_else(|| format!("缺少材料定义（索引 {mid}）"))?;
         let name = mat.name.as_str();
         s.push_str(&format!("Material {}\n  Name = \"{name}\"\n", i + 1));
+        let mut t_ref_cached: Option<f64> = None;
+        let mut resolve_t_ref = || -> Result<f64, String> {
+            if let Some(v) = t_ref_cached {
+                return Ok(v);
+            }
+            let v = if mat.ref_temp.trim().is_empty() {
+                293.15
+            } else {
+                eval_material_prop(name, "参考温度 T_ref", &mat.ref_temp, params)?
+            };
+            t_ref_cached = Some(v);
+            Ok(v)
+        };
         if resolved.uses_heat() {
             let k = eval_material_prop(name, "导热系数 k", &mat.k, params)?;
             let rho = eval_material_prop(name, "密度 ρ", &mat.rho, params)?;
             let cp = eval_material_prop(name, "比热容 Cp", &mat.cp, params)?;
             mat_rho.insert(mid, rho);
+            let ak = eval_temp_coeff(name, "导热温度系数 α_k", &mat.k_temp_coeff, params)?;
+            if ak.abs() > 0.0 {
+                // Exact clamped piecewise-linear table matching MaterialDef::eval_k over all T,
+                // with flat outer segments so Elmer's linear extrapolation stays constant at clamps.
+                let t_ref_nl = resolve_t_ref()?;
+                let t_a = t_ref_nl + (0.05 - 1.0) / ak;
+                let t_b = t_ref_nl + (20.0 - 1.0) / ak;
+                let (t_lo, k_lo, t_hi, k_hi) = if t_a <= t_b {
+                    (t_a, (0.05 * k).max(1e-9), t_b, (20.0 * k).max(1e-9))
+                } else {
+                    (t_b, (20.0 * k).max(1e-9), t_a, (0.05 * k).max(1e-9))
+                };
+                let pad = (t_hi - t_lo).max(1.0);
+                s.push_str(&format!(
+                    "  Heat Conductivity = Variable Temperature\n    Real\n      {} {}\n      {} {}\n      {} {}\n      {} {}\n    End\n",
+                    fmt_sif(t_lo - pad),
+                    fmt_sif(k_lo),
+                    fmt_sif(t_lo),
+                    fmt_sif(k_lo),
+                    fmt_sif(t_hi),
+                    fmt_sif(k_hi),
+                    fmt_sif(t_hi + pad),
+                    fmt_sif(k_hi)
+                ));
+            } else {
+                s.push_str(&format!("  Heat Conductivity = Real {}\n", fmt_sif(k)));
+            }
             s.push_str(&format!(
-                "  Heat Conductivity = Real {}\n  Density = Real {}\n  Specific Heat = Real {}\n",
-                fmt_sif(k),
+                "  Density = Real {}\n  Specific Heat = Real {}\n",
                 fmt_sif(rho),
                 fmt_sif(cp)
             ));
@@ -730,11 +769,45 @@ pub(super) fn emit_sif_materials(
         }
         if resolved.uses_current() {
             let sigma = eval_material_prop(name, "电导率 σ", &mat.sigma, params)?;
-            s.push_str(&format!("  Electric Conductivity = Real {}\n", fmt_sif(sigma)));
+            let asig = if resolved.uses_heat() {
+                eval_temp_coeff(name, "电阻率温度系数 α_σ", &mat.sigma_temp_coeff, params)?
+            } else {
+                0.0
+            };
+            if asig.abs() > 0.0 {
+                let t_ref_nl = resolve_t_ref()?;
+                let dt = format!("({}) * (tx - {})", fmt_sif(asig), fmt_sif(t_ref_nl));
+                let raw_sig = format!(
+                    "{} / (0.5 * (50.05 + abs(0.95 + {dt}) - abs(-49.0 + {dt})))",
+                    fmt_sif(sigma)
+                );
+                s.push_str(&format!(
+                    "  Electric Conductivity = Variable Temperature\n    Real MATC \"0.5 * (({raw_sig}) + 1e-18 + abs(({raw_sig}) - 1e-18))\"\n"
+                ));
+            } else {
+                s.push_str(&format!("  Electric Conductivity = Real {}\n", fmt_sif(sigma)));
+            }
         }
         if resolved.uses_fluid() {
             let mu = eval_material_prop(name, "动力粘度 μ", &mat.mu, params)?;
-            s.push_str(&format!("  Viscosity = Real {}\n", fmt_sif(mu)));
+            let bmu = if resolved.uses_heat() {
+                eval_temp_coeff(name, "粘度温度系数 β_μ", &mat.mu_temp_coeff, params)?
+            } else {
+                0.0
+            };
+            if bmu.abs() > 0.0 {
+                let t_ref_nl = resolve_t_ref()?;
+                let ex = format!("-({}) * (tx - {})", fmt_sif(bmu), fmt_sif(t_ref_nl));
+                let raw_mu = format!(
+                    "{} * exp(0.5 * (abs({ex} + 3.0) - abs({ex} - 3.0)))",
+                    fmt_sif(mu)
+                );
+                s.push_str(&format!(
+                    "  Viscosity = Variable Temperature\n    Real MATC \"0.5 * (({raw_mu}) + 1e-9 + abs(({raw_mu}) - 1e-9))\"\n"
+                ));
+            } else {
+                s.push_str(&format!("  Viscosity = Real {}\n", fmt_sif(mu)));
+            }
             if !resolved.uses_heat() {
                 let rho = eval_material_prop(name, "密度 ρ", &mat.rho, params)?;
                 mat_rho.insert(mid, rho);
