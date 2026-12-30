@@ -985,7 +985,11 @@ pub fn build_axisymmetric_revolved_tris(
     if scalars.len() != mesh.nodes.len() || mesh.boundary_faces.is_empty() {
         return (mesh.surface_tris(features, Some(scalars)), mesh.bbox);
     }
-    let angle_clamped = angle_deg.clamp(15.0, 360.0) as f64;
+    let angle_clamped = if angle_deg.is_finite() {
+        angle_deg.clamp(15.0, 360.0) as f64
+    } else {
+        270.0
+    };
     let segs = segments.clamp(8, 128);
     let closed_full = angle_clamped >= 359.5;
     let angle_rad = if closed_full {
