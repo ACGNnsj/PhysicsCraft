@@ -1187,6 +1187,7 @@ pub fn parse_calculix_dat_factors(text: &str) -> (Vec<f64>, Vec<f64>) {
 }
 
 /// Convert parsed `.frd` steps (+ optional `.dat` factors) into `CaseSolution`s.
+#[allow(clippy::too_many_arguments)]
 pub fn build_solutions_from_frd(
     steps: Vec<FrdStepData>,
     eigen_hz: &[f64],
@@ -1195,6 +1196,7 @@ pub fn build_solutions_from_frd(
     features: &Arc<Vec<ResolvedFeature>>,
     physics: PhysicsKind,
     study: StudyKind,
+    is_p2: bool,
     elapsed_ms: f64,
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
     let n_nodes = mesh.nodes.len();
@@ -1260,6 +1262,7 @@ pub fn build_solutions_from_frd(
         };
 
         let mut field_res = FieldResult::from_values(primary_values, physics)?;
+        field_res.is_p2 = is_p2;
         if let Some(disp) = st.displacement {
             field_res.displacement = Some(Arc::new(disp));
         }
@@ -1339,6 +1342,7 @@ pub fn spawn_calculix_solver(
     features: Arc<Vec<ResolvedFeature>>,
     physics: PhysicsKind,
     study: StudyKind,
+    is_p2: bool,
     tx: Sender<SolverMsg>,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
@@ -1474,6 +1478,7 @@ pub fn spawn_calculix_solver(
                 &features,
                 physics,
                 study,
+                is_p2,
                 elapsed_ms,
             ) {
                 Ok(c) => c,
@@ -1823,10 +1828,12 @@ mod tests {
             &feats_demo,
             PhysicsKind::SolidMechanics,
             StudyKind::LinearBuckling,
+            true,
             10.0,
         )
         .unwrap();
         assert_eq!(cases.len(), 2);
+        assert!(cases[0].result.is_p2 && cases[1].result.is_p2);
         assert!((cases[0].result.buckling_factor.unwrap() - 2.456789).abs() < 1e-6);
         assert!((cases[0].result.values[0] - 1e-2).abs() < 1e-9);
         assert!((cases[1].result.buckling_factor.unwrap() - 5.123456).abs() < 1e-6);
@@ -1841,6 +1848,7 @@ mod tests {
             &feats_demo,
             PhysicsKind::SolidMechanics,
             StudyKind::LinearBuckling,
+            false,
             10.0,
         )
         .is_err());

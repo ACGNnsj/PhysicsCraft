@@ -769,6 +769,7 @@ fn run_external_solve(
                 Arc::new(features),
                 project.physics.kind,
                 project.study.kind,
+                project.mesh.element_order == crate::model::ElementOrder::QuadraticP2,
                 tx,
                 cancel,
             )?;

@@ -217,6 +217,7 @@ fn run_calculix_e2e(
         features,
         project.physics.kind,
         project.study.kind,
+        project.mesh.element_order == ElementOrder::QuadraticP2,
         tx,
         Arc::new(AtomicBool::new(false)),
     )

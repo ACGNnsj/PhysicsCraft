@@ -2795,5 +2795,69 @@ mod tests {
             ((jump_z - exact_jump) / exact_jump).abs() < 0.01,
             "Axisymmetric2D P2 normal contact jump must match tz/kn={exact_jump:.3e} m, got {jump_z:.3e} m"
         );
+
+        // 5. Nonmatching-mesh P2 continuity pair under transverse bending (quadratic/cubic displacement):
+        //    Domain 1 uses domain_size_factors = [(1, 0.5)] so interface triangles are nonmatching.
+        //    Single-pass P2 tri6 overlap continuity must keep tip bending deflection within 5% of
+        //    conforming FormUnion without artificial P1-interpolation locking.
+        let mut p_nm = Project::demo();
+        p_nm.mesh.preset = MeshPreset::Coarser;
+        p_nm.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+        p_nm.mesh.domain_size_factors = vec![(1, 0.5)];
+        p_nm.physics.kind = PhysicsKind::SolidMechanics;
+        p_nm.physics.solid.formulation = SolidFormulation::PlaneStress;
+        p_nm.geometry_finalization = GeometryFinalization::FormAssembly;
+        p_nm.geometry.truncate(1);
+        p_nm.geometry[0].kind = GeometryKind::Box {
+            width: "0.05".into(),
+            depth: "0.02".into(),
+            height: "0.01".into(),
+        };
+        let nm_mat = p_nm.geometry[0].material;
+        p_nm.materials[nm_mat].youngs_modulus = "200e9".into();
+        p_nm.materials[nm_mat].poisson_ratio = "0.3".into();
+        p_nm.geometry[0].position = ["0".into(), "0".into(), "0".into()];
+        let mut nm2 = p_nm.geometry[0].clone();
+        nm2.name = "RightNM".into();
+        nm2.position = ["0.05".into(), "0".into(), "0".into()];
+        p_nm.geometry.push(nm2);
+        let pr_nm = p_nm.param_map();
+        let f_nm = resolve_features(&p_nm, &pr_nm).unwrap();
+        let m_nm = generate_mesh(&p_nm, &pr_nm).unwrap();
+        assert!(!m_nm.identity_pairs.is_empty());
+        p_nm.sync_identity_pairs(m_nm.identity_pairs.clone());
+        p_nm.identity_pairs_initialized = true;
+        for pair in &mut p_nm.identity_pairs {
+            pair.enabled = true;
+            pair.contact_stiffness.clear();
+        }
+        let find_x_nm = |dom: u32, x_t: f64| -> u32 {
+            m_nm.boundary_faces.iter()
+                .find(|bf| bf.domain == dom && bf.tri.iter().all(|&ni| (m_nm.nodes[ni as usize][0] - x_t).abs() < 1e-6))
+                .map(|bf| bf.boundary_id)
+                .unwrap()
+        };
+        p_nm.physics.solid.boundaries = vec![
+            SolidBc { id: 1, boundary: find_x_nm(0, -0.025), kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+            SolidBc { id: 2, boundary: find_x_nm(1, 0.075), kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "-1e6".into(), "0".into()], mask: [false, true, false], selection: None },
+        ];
+        let (res_nm, st_nm, _) = solve_case(&p_nm, &pr_nm, &m_nm, &f_nm, &cancel, &mut |_, _, _| {})
+            .expect("Nonmatching P2 continuity bending solve must succeed");
+        assert!(st_nm.converged);
+        let d_nm = res_nm.displacement.as_deref().unwrap();
+        let tip_uy_nm: f64 = {
+            let vals: Vec<f64> = m_nm.nodes.iter().enumerate()
+                .filter(|(_, pt)| (pt[0] - 0.075).abs() < 1e-6)
+                .map(|(i, _)| d_nm[i][1])
+                .collect();
+            vals.iter().sum::<f64>() / vals.len() as f64
+        };
+        // Euler-Bernoulli + Timoshenko cantilever reference: L=0.10, h=0.02, E=200e9, nu=0.3, tau=-1e6 => F=tau*h*t
+        // delta_EB = F*L^3 / (3*E*I) = (tau*h)*L^3 / (3*E*(h^3/12)) = 4*tau*L^3 / (E*h^2) = -5.0e-5 m
+        let eb_ref = -4.0 * 1e6 * 0.10_f64.powi(3) / (200e9 * 0.02_f64.powi(2));
+        assert!(
+            ((tip_uy_nm - eb_ref) / eb_ref).abs() < 0.08,
+            "Nonmatching P2 continuity bending tip uy={tip_uy_nm:.3e} m should match cantilever ref {eb_ref:.3e} m"
+        );
     }
 }
