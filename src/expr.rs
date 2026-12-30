@@ -267,7 +267,8 @@ fn greek_unicode_to_latex(c: char) -> Option<&'static str> {
         'β' => r"\beta",
         'γ' => r"\gamma",
         'δ' => r"\delta",
-        'ε' | 'ϵ' => r"\varepsilon",
+        'ε' => r"\varepsilon",
+        'ϵ' => r"\epsilon",
         'ζ' => r"\zeta",
         'η' => r"\eta",
         'θ' => r"\theta",
@@ -282,7 +283,8 @@ fn greek_unicode_to_latex(c: char) -> Option<&'static str> {
         'σ' => r"\sigma",
         'τ' => r"\tau",
         'υ' => r"\upsilon",
-        'φ' | 'ϕ' => r"\phi",
+        'φ' => r"\varphi",
+        'ϕ' => r"\phi",
         'χ' => r"\chi",
         'ψ' => r"\psi",
         'ω' => r"\omega",
@@ -470,7 +472,7 @@ pub fn builtin_constant(name: &str) -> Option<f64> {
     match name {
         "pi" | "PI" | "π" => Some(std::f64::consts::PI),
         "e" | "E" => Some(std::f64::consts::E),
-        "tau" => Some(std::f64::consts::TAU),
+        "tau" | "τ" => Some(std::f64::consts::TAU),
         _ => None,
     }
 }
@@ -849,7 +851,11 @@ mod tests {
         assert_eq!(to_latex_opt("q_heat_1 + 1").unwrap(), r"q_{\mathrm{heat\_1}} + 1");
         assert_eq!(to_latex_opt("2 * (5 % 3)").unwrap(), r"2 \cdot (5\,\mathrm{mod}\,3)");
         assert_eq!(to_latex_opt("π").unwrap(), r"\pi");
+        assert_eq!(to_latex_opt("τ").unwrap(), r"\tau");
+        assert_eq!(builtin_constant("τ"), builtin_constant("tau"));
         assert_eq!(to_latex_opt("α_ref + β_ref").unwrap(), r"\alpha_{\mathrm{ref}} + \beta_{\mathrm{ref}}");
+        assert_ne!(format_ident_latex("ε"), format_ident_latex("ϵ"));
+        assert_ne!(format_ident_latex("φ"), format_ident_latex("ϕ"));
         assert_ne!(format_ident_latex("α_ref"), format_ident_latex("β_ref"));
         assert_eq!(format_ident_latex(""), "");
         assert_eq!(format_ident_latex("   "), "");
@@ -875,6 +881,7 @@ mod tests {
             "_lead + trail_",
             "2 * (5 % 3)",
             "π * α_ref + β_ref",
+            "ε + ϵ + φ + ϕ + τ",
         ] {
             let latex = to_latex_opt(src).unwrap();
             let font = crate::math_render::test_font();
@@ -896,8 +903,14 @@ mod tests {
         assert_eq!(to_latex_opt("asin(0.5)").unwrap(), r"\arcsin(0.5)");
         set_user_functions(&[("asin".to_owned(), vec!["t".to_owned()], "2 * t".to_owned())]);
         assert_eq!(to_latex_opt("asin(0.5)").unwrap(), r"\mathrm{asin}(0.5)");
-        // Different arity still uses built-in notation.
-        assert_eq!(to_latex_opt("sin(x)").unwrap(), r"\sin(x)");
+        // Different arity for the same function name still uses built-in notation.
+        set_user_functions(&[(
+            "asin".to_owned(),
+            vec!["x".to_owned(), "y".to_owned()],
+            "x + y".to_owned(),
+        )]);
+        assert_eq!(to_latex_opt("asin(0.5)").unwrap(), r"\arcsin(0.5)");
+        assert_eq!(to_latex_opt("asin(1, 2)").unwrap(), r"\mathrm{asin}(1, 2)");
         clear_user_functions();
     }
 }
