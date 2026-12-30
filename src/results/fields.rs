@@ -1017,39 +1017,7 @@ pub fn build_axisymmetric_revolved_tris(
         }
     };
 
-    // Select the +Y side faces of the thin 2D r-z slab using undeformed geometry.
-    let collect_side = |sign_y: f64| -> Vec<(u32, u32, u32, u32, u32, [f32; 3])> {
-        let mut tris = Vec::new();
-        for face in &mesh.boundary_faces {
-            let [ia, ib, ic] = face.tri;
-            let pa = mesh.node_vec(ia);
-            let pb = mesh.node_vec(ib);
-            let pc = mesh.node_vec(ic);
-            let cross = (pb - pa).cross(pc - pa);
-            let len = cross.length();
-            if len <= 1e-24 {
-                continue;
-            }
-            if (cross.y / len) * sign_y > 0.9 {
-                let (ra, za) = node_rz(ia);
-                let (rb, zb) = node_rz(ib);
-                let (rc, zc) = node_rz(ic);
-                let area2 = (rb - ra) * (zc - za) - (zb - za) * (rc - ra);
-                let (t0, t1, t2) = if area2 < 0.0 { (ia, ic, ib) } else { (ia, ib, ic) };
-                let color = features
-                    .get(face.domain as usize)
-                    .map(|f| f.color)
-                    .unwrap_or([0.55, 0.65, 0.78]);
-                tris.push((t0, t1, t2, face.domain, face.boundary_id, color));
-            }
-        }
-        tris
-    };
-
-    let mut sec_tris = collect_side(1.0);
-    if sec_tris.is_empty() {
-        sec_tris = collect_side(-1.0);
-    }
+    let sec_tris = collect_axisymmetric_section_tris(mesh, features, &node_rz);
     if sec_tris.is_empty() {
         return (mesh.surface_tris(features, Some(scalars)), mesh.bbox);
     }
@@ -1203,4 +1171,251 @@ pub fn build_axisymmetric_revolved_tris(
         bounds = mesh.bbox;
     }
     (out, bounds)
+}
+
+
+/// Collect the 2D `(r, z)` cross-section triangles on the `+Y` (or `-Y`) face of a thin
+/// axisymmetric slab, oriented counter-clockwise in `(r, z)`.
+fn collect_axisymmetric_section_tris<F>(
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    node_rz: &F,
+) -> Vec<(u32, u32, u32, u32, u32, [f32; 3])>
+where
+    F: Fn(u32) -> (f64, f64),
+{
+    let collect_side = |sign_y: f64| -> Vec<(u32, u32, u32, u32, u32, [f32; 3])> {
+        let mut tris = Vec::new();
+        for face in &mesh.boundary_faces {
+            let [ia, ib, ic] = face.tri;
+            let pa = mesh.node_vec(ia);
+            let pb = mesh.node_vec(ib);
+            let pc = mesh.node_vec(ic);
+            let cross = (pb - pa).cross(pc - pa);
+            let len = cross.length();
+            if len <= 1e-24 {
+                continue;
+            }
+            if (cross.y / len) * sign_y > 0.9 {
+                let (ra, za) = node_rz(ia);
+                let (rb, zb) = node_rz(ib);
+                let (rc, zc) = node_rz(ic);
+                let area2 = (rb - ra) * (zc - za) - (zb - za) * (rc - ra);
+                let (t0, t1, t2) = if area2 < 0.0 { (ia, ic, ib) } else { (ia, ib, ic) };
+                let color = features
+                    .get(face.domain as usize)
+                    .map(|f| f.color)
+                    .unwrap_or([0.55, 0.65, 0.78]);
+                tris.push((t0, t1, t2, face.domain, face.boundary_id, color));
+            }
+        }
+        tris
+    };
+    let mut sec = collect_side(1.0);
+    if sec.is_empty() {
+        sec = collect_side(-1.0);
+    }
+    sec
+}
+
+/// Slice a single tetrahedron against an axis-aligned clip plane `p[ai] = plane_c`
+/// and append oriented contour triangles (`boundary_id = 0`) to `out`.
+fn slice_tet_by_axis_plane(
+    pts: [DVec3; 4],
+    vals: [f64; 4],
+    ai: usize,
+    plane_c: f64,
+    normal: [f32; 3],
+    domain: u32,
+    out: &mut Vec<SurfaceTri>,
+) {
+    let mut d = [0.0f64; 4];
+    let mut above = [0usize; 4];
+    let mut below = [0usize; 4];
+    let mut na = 0usize;
+    let mut nb = 0usize;
+    for i in 0..4 {
+        d[i] = pts[i][ai] - plane_c;
+        if d[i] >= 0.0 {
+            above[na] = i;
+            na += 1;
+        } else {
+            below[nb] = i;
+            nb += 1;
+        }
+    }
+    if na == 0 || nb == 0 {
+        return;
+    }
+    let lerp_pt = |i: usize, j: usize| -> (DVec3, f32) {
+        let denom = d[j] - d[i];
+        let t = if denom.abs() > 1e-30 {
+            (-d[i] / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let mut p = pts[i] + (pts[j] - pts[i]) * t;
+        p[ai] = plane_c;
+        let s = (vals[i] + (vals[j] - vals[i]) * t) as f32;
+        (p, s)
+    };
+    let n_vec = DVec3::new(normal[0] as f64, normal[1] as f64, normal[2] as f64);
+    let mut push_tri = |a: (DVec3, f32), b: (DVec3, f32), c: (DVec3, f32)| {
+        let cross = (b.0 - a.0).cross(c.0 - a.0);
+        if cross.length_squared() <= 1e-28 {
+            return;
+        }
+        let (p0, p1, p2, s0, s1, s2) = if cross.dot(n_vec) >= 0.0 {
+            (a.0, b.0, c.0, a.1, b.1, c.1)
+        } else {
+            (a.0, c.0, b.0, a.1, c.1, b.1)
+        };
+        out.push(SurfaceTri {
+            p: [
+                [p0.x as f32, p0.y as f32, p0.z as f32],
+                [p1.x as f32, p1.y as f32, p1.z as f32],
+                [p2.x as f32, p2.y as f32, p2.z as f32],
+            ],
+            n: [normal; 3],
+            boundary_id: 0,
+            domain,
+            color: [0.75, 0.78, 0.82],
+            scalar: [s0, s1, s2],
+        });
+    };
+
+    if na == 1 {
+        let a = above[0];
+        push_tri(
+            lerp_pt(a, below[0]),
+            lerp_pt(a, below[1]),
+            lerp_pt(a, below[2]),
+        );
+    } else if nb == 1 {
+        let b = below[0];
+        push_tri(
+            lerp_pt(b, above[0]),
+            lerp_pt(b, above[1]),
+            lerp_pt(b, above[2]),
+        );
+    } else {
+        let q00 = lerp_pt(above[0], below[0]);
+        let q01 = lerp_pt(above[0], below[1]);
+        let q11 = lerp_pt(above[1], below[1]);
+        let q10 = lerp_pt(above[1], below[0]);
+        push_tri(q00, q01, q11);
+        push_tri(q00, q11, q10);
+    }
+}
+
+/// Build filled clip-plane contour triangles across the 3D revolved volume of a 2D
+/// axisymmetric `(r, z)` mesh using a conforming 3-tetrahedron prism decomposition.
+#[allow(clippy::too_many_arguments)]
+pub fn build_axisymmetric_revolved_slice_tris(
+    mesh: &MeshData,
+    scalars: &[f64],
+    displacement: Option<(&[[f64; 3]], f32)>,
+    angle_deg: f32,
+    segments: usize,
+    rev_bbox: Bounds,
+    axis: ClipAxis,
+    offset: f32,
+) -> Vec<SurfaceTri> {
+    if scalars.len() != mesh.nodes.len()
+        || mesh.boundary_faces.is_empty()
+        || rev_bbox.is_empty()
+        || !offset.is_finite()
+    {
+        return Vec::new();
+    }
+    let angle_clamped = if angle_deg.is_finite() {
+        angle_deg.clamp(15.0, 360.0) as f64
+    } else {
+        270.0
+    };
+    let segs = segments.clamp(8, 128);
+    let closed_full = angle_clamped >= 359.5;
+    let angle_rad = if closed_full {
+        std::f64::consts::TAU
+    } else {
+        angle_clamped.to_radians()
+    };
+    let disp_valid = displacement.and_then(|(d, s)| {
+        if d.len() == mesh.nodes.len() && s.is_finite() {
+            Some((d, s as f64))
+        } else {
+            None
+        }
+    });
+    let node_rz = |idx: u32| -> (f64, f64) {
+        let p = mesh.nodes[idx as usize];
+        if let Some((d, s)) = disp_valid {
+            let u = d[idx as usize];
+            ((p[0] + s * u[0]).max(0.0), p[2] + s * u[2])
+        } else {
+            (p[0].max(0.0), p[2])
+        }
+    };
+    let sec_tris = collect_axisymmetric_section_tris(mesh, &[], &node_rz);
+    if sec_tris.is_empty() {
+        return Vec::new();
+    }
+
+    let ai = axis.index();
+    let plane_c = super::slice_plane_coord(rev_bbox, axis, offset);
+    let mut normal = [0.0f32; 3];
+    normal[ai] = 1.0;
+
+    let mut trig = Vec::with_capacity(segs + 1);
+    for k in 0..=segs {
+        if closed_full && k == segs {
+            trig.push((1.0, 0.0));
+        } else {
+            let theta = angle_rad * (k as f64) / (segs as f64);
+            trig.push((theta.cos(), theta.sin()));
+        }
+    }
+
+    let mut out = Vec::new();
+    for &(a, b, c, domain, _, _) in &sec_tris {
+        // Canonical node-ID ordering ensures matching diagonals across adjacent prisms.
+        let mut ids = [a, b, c];
+        ids.sort_unstable();
+        let (r0, z0) = node_rz(ids[0]);
+        let (r1, z1) = node_rz(ids[1]);
+        let (r2, z2) = node_rz(ids[2]);
+        if axis == ClipAxis::Z {
+            let zmin = z0.min(z1).min(z2);
+            let zmax = z0.max(z1).max(z2);
+            if zmax < plane_c || zmin > plane_c {
+                continue;
+            }
+        }
+        let s0 = scalars[ids[0] as usize];
+        let s1 = scalars[ids[1] as usize];
+        let s2 = scalars[ids[2] as usize];
+        if !s0.is_finite() || !s1.is_finite() || !s2.is_finite() {
+            continue;
+        }
+        for k in 0..segs {
+            let (c0, sn0) = trig[k];
+            let (c1, sn1) = trig[k + 1];
+            let p0 = DVec3::new(r0 * c0, r0 * sn0, z0);
+            let p1 = DVec3::new(r1 * c0, r1 * sn0, z1);
+            let p2 = DVec3::new(r2 * c0, r2 * sn0, z2);
+            let q0 = DVec3::new(r0 * c1, r0 * sn1, z0);
+            let q1 = DVec3::new(r1 * c1, r1 * sn1, z1);
+            let q2 = DVec3::new(r2 * c1, r2 * sn1, z2);
+
+            let cmin = p0[ai].min(p1[ai]).min(p2[ai]).min(q0[ai]).min(q1[ai]).min(q2[ai]);
+            let cmax = p0[ai].max(p1[ai]).max(p2[ai]).max(q0[ai]).max(q1[ai]).max(q2[ai]);
+            if cmax < plane_c || cmin > plane_c {
+                continue;
+            }
+            slice_tet_by_axis_plane([p0, p1, p2, q2], [s0, s1, s2, s2], ai, plane_c, normal, domain, &mut out);
+            slice_tet_by_axis_plane([p0, p1, q2, q1], [s0, s1, s2, s1], ai, plane_c, normal, domain, &mut out);
+            slice_tet_by_axis_plane([p0, q1, q2, q0], [s0, s1, s2, s0], ai, plane_c, normal, domain, &mut out);
+        }
+    }
+    out
 }

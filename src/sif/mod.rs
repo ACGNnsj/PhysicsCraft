@@ -378,15 +378,10 @@ impl ElmerExportOptions {
             if matches!(self.time, ElmerTimeMode::Transient { .. }) {
                 return Err(format!("{kind_name}不支持瞬态时间步，请切换为稳态模式导出"));
             }
-            if study_kind == crate::model::StudyKind::FrequencyDomain
-                && raw != ResolvedElmerPhysics::SolidMechanics
-            {
-                return Err(format!(
-                    "Elmer SIF 导出暂不支持{}的频域谐响应耦合激励（仅支持纯固体力学单频点谐响应），请改用内置求解器",
-                    raw.short_label()
-                ));
+            if study_kind == crate::model::StudyKind::Eigenfrequency {
+                return Ok(ResolvedElmerPhysics::SolidMechanics);
             }
-            return Ok(ResolvedElmerPhysics::SolidMechanics);
+            return Ok(raw);
         }
         self.validate(project_kind)
     }

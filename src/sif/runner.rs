@@ -511,6 +511,23 @@ pub(super) fn load_elmer_harmonic_vtu_result(
         };
         r.von_mises = Some(Arc::new(vm));
     }
+    if matches!(
+        display_physics,
+        PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress
+    ) {
+        if let Some(t) =
+            read_optional_vtu_scalar_pd(pd, &pd_lower, "temperature", expected_nodes)?
+        {
+            r.temperature = Some(Arc::new(t));
+        }
+    }
+    if display_physics == PhysicsKind::ElectroThermalStress {
+        if let Some(v) =
+            read_optional_vtu_scalar_pd(pd, &pd_lower, "potential", expected_nodes)?
+        {
+            r.secondary_values = Some(Arc::new(v));
+        }
+    }
     Ok(r)
 }
 

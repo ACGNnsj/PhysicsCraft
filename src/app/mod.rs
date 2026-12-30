@@ -33,7 +33,8 @@ use crate::model::{
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
-    build_axisymmetric_revolved_tris, build_deformed_slice_tris, build_deformed_surface_tris,
+    build_axisymmetric_revolved_slice_tris, build_axisymmetric_revolved_tris,
+    build_deformed_slice_tris, build_deformed_surface_tris,
     build_deformed_wire_segments, deformed_bbox, build_isosurface_tris,
     build_slice_tris, build_streamline_segments, build_vector_arrows, compute_auto_iso_levels,
     compute_cut_line, compute_plot_nodal_values, evaluate_plot_group, evaluate_probes,
@@ -1627,9 +1628,21 @@ impl WorkbenchApp {
                     }
                     tris = rev_tris;
                     display_bbox = Some(rev_bbox);
-                    clip_active = results.clip_enabled;
+                    clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
                     if clip_active {
                         clip_plane = Some((results.clip_axis, results.clip_offset, rev_bbox));
+                        if results.clip_show_slice || mode == DisplayMode::SliceContour {
+                            tris.extend(build_axisymmetric_revolved_slice_tris(
+                                mesh,
+                                &active_values,
+                                disp_pair,
+                                results.axisym_revolve_angle_deg,
+                                results.axisym_revolve_segments,
+                                rev_bbox,
+                                results.clip_axis,
+                                results.clip_offset,
+                            ));
+                        }
                     }
                 } else {
                     if deform_active {

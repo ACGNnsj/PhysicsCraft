@@ -1748,25 +1748,132 @@ fn elmer_export_supports_temperature_dependent_nonlinear_materials() {
 }
 
 #[test]
-fn elmer_export_rejects_coupled_thermal_frequency_domain() {
+fn elmer_export_supports_coupled_thermal_frequency_domain() {
     let (mut p, params, mesh) = demo_case();
     p.study.kind = crate::model::StudyKind::FrequencyDomain;
     p.study.freq_start_hz = "50.0".into();
     p.study.freq_steps = 1;
 
+    // 1. ThermalStress: steady HeatSolver + harmonic StressSolver + complex ResultOutputSolver
     p.physics.kind = PhysicsKind::ThermalStress;
-    let err_ts = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap_err();
-    assert!(err_ts.contains("频域谐响应") || err_ts.contains("纯固体力学"), "unexpected err: {err_ts}");
+    let sif_ts = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    assert!(sif_ts.contains("Active Solvers(2) = 1 2"), "ThermalStress must activate solvers 1 & 2:\n{sif_ts}");
+    assert!(sif_ts.contains("\"HeatSolver\""), "ThermalStress must emit HeatSolver:\n{sif_ts}");
+    assert!(sif_ts.contains("\"StressSolver\""), "ThermalStress must emit StressSolver:\n{sif_ts}");
+    assert!(sif_ts.contains("Harmonic Analysis = Logical True"), "StressSolver must enable Harmonic Analysis:\n{sif_ts}");
+    assert!(sif_ts.contains("Frequency = Real 50"), "StressSolver must emit Frequency = Real 50:\n{sif_ts}");
+    assert!(sif_ts.contains("Reference Temperature = Real"), "ThermalStress must emit Reference Temperature:\n{sif_ts}");
+    assert!(sif_ts.contains("Eigen Vector Component = String \"complex\""), "ResultOutputSolver must output complex harmonic fields:\n{sif_ts}");
 
+    // 2. ElectroThermalStress: steady StatCurrentSolver + HeatSolver + harmonic StressSolver
     p.physics.kind = PhysicsKind::ElectroThermalStress;
-    let err_ets = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap_err();
-    assert!(err_ets.contains("频域谐响应") || err_ets.contains("纯固体力学"), "unexpected err: {err_ets}");
+    let sif_ets = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    assert!(sif_ets.contains("Active Solvers(3) = 1 2 3"), "ElectroThermalStress must activate solvers 1 2 3:\n{sif_ets}");
+    assert!(sif_ets.contains("\"StatCurrentSolver\""), "ElectroThermalStress must emit StatCurrentSolver:\n{sif_ets}");
+    assert!(sif_ets.contains("\"HeatSolver\""), "ElectroThermalStress must emit HeatSolver:\n{sif_ets}");
+    assert!(sif_ets.contains("Harmonic Analysis = Logical True"));
+    assert!(sif_ets.contains("Eigen Vector Component = String \"complex\""));
 
-    // Pure SolidMechanics FrequencyDomain remains supported
+    // Multi-frequency sweep remains explicitly rejected for single-point Elmer export
+    p.study.freq_steps = 5;
+    assert!(build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).is_err());
+    p.study.freq_steps = 1;
+
+    // 3. Pure SolidMechanics FrequencyDomain remains supported
     p.physics.kind = PhysicsKind::SolidMechanics;
     assert!(build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).is_ok());
+
+    // 4. Harmonic VTU readback preserves coupled temperature and potential fields when present
+    let base_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("target"));
+    let vtu_path = base_dir.join(format!("pc_coupled_harmonic_{}.vtu", std::process::id()));
+    let vtu = r#"<VTKFile type="UnstructuredGrid"><UnstructuredGrid><Piece NumberOfPoints="2" NumberOfCells="0">
+<PointData>
+  <DataArray type="Float64" Name="displacement HarmonicMode1" NumberOfComponents="3" format="ascii">
+    3.0 0.0 0.0  0.0 0.0 0.0
+  </DataArray>
+  <DataArray type="Float64" Name="displacement Im HarmonicMode1" NumberOfComponents="3" format="ascii">
+    4.0 0.0 0.0  0.0 0.0 0.0
+  </DataArray>
+  <DataArray type="Float64" Name="temperature" NumberOfComponents="1" format="ascii">
+    310.5 345.0
+  </DataArray>
+  <DataArray type="Float64" Name="potential" NumberOfComponents="1" format="ascii">
+    0.0 5.0
+  </DataArray>
+</PointData>
+</Piece></UnstructuredGrid></VTKFile>"#;
+    std::fs::write(&vtu_path, vtu).unwrap();
+    let res = super::runner::load_elmer_harmonic_vtu_result(
+        &vtu_path,
+        2,
+        PhysicsKind::ElectroThermalStress,
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&vtu_path);
+    assert!((res.values[0] - 5.0).abs() < 1e-9, "complex displacement magnitude expected 5.0");
+    assert_eq!(res.temperature.as_deref().map(Vec::as_slice), Some(&[310.5, 345.0][..]));
+    assert_eq!(res.secondary_values.as_deref().map(Vec::as_slice), Some(&[0.0, 5.0][..]));
 }
 
+#[test]
+fn elmer_matc_low_sigma_and_mu_emit_floor_wrapper() {
+    let (mut p, params, mesh) = demo_case();
+    let mat_idx = p.geometry[0].material;
+
+    let matc_after = |sif: &str, header: &str| -> String {
+        let mut lines = sif.lines();
+        while let Some(line) = lines.next() {
+            if line.trim_start().starts_with(header) {
+                return lines.next().unwrap_or("").to_owned();
+            }
+        }
+        panic!("missing header '{header}' in SIF:\n{sif}");
+    };
+
+    // 1. Extreme low electric conductivity (sigma / 50.0 < 1e-18) triggers outer 1e-18 floor wrapper
+    p.physics.kind = PhysicsKind::JouleHeating;
+    p.materials[mat_idx].sigma = "1e-17".into();
+    p.materials[mat_idx].sigma_temp_coeff = "0.004".into();
+    p.materials[mat_idx].ref_temp = "293.15".into();
+    let sif_jh = build_sif(&p, &params, &mesh).unwrap();
+    let sig_matc = matc_after(&sif_jh, "Electric Conductivity = Variable Temperature");
+    assert!(
+        sig_matc.contains("0.5*((") && sig_matc.contains("+1e-18+abs(") && sig_matc.contains("-1e-18))"),
+        "expected outer 1e-18 MATC floor wrapper when sigma/50 < 1e-18, got: {sig_matc}"
+    );
+
+    // Normal conductivity (sigma / 50.0 >= 1e-18) omits the redundant outer 1e-18 wrapper
+    p.materials[mat_idx].sigma = "1e6".into();
+    let sif_jh_hi = build_sif(&p, &params, &mesh).unwrap();
+    let sig_matc_hi = matc_after(&sif_jh_hi, "Electric Conductivity = Variable Temperature");
+    assert!(
+        !sig_matc_hi.contains("+1e-18+abs("),
+        "normal sigma should not wrap in outer 1e-18 floor: {sig_matc_hi}"
+    );
+
+    // 2. Extreme low viscosity (mu * exp(-3.0) < 1e-9) triggers outer 1e-9 floor wrapper
+    p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
+    p.materials[mat_idx].mu = "1e-8".into();
+    p.materials[mat_idx].mu_temp_coeff = "0.02".into();
+    p.materials[mat_idx].ref_temp = "293.15".into();
+    let sif_cht = build_sif(&p, &params, &mesh).unwrap();
+    let mu_matc = matc_after(&sif_cht, "Viscosity = Variable Temperature");
+    assert!(
+        mu_matc.contains("0.5*((") && mu_matc.contains("+1e-9+abs(") && mu_matc.contains("-1e-9))"),
+        "expected outer 1e-9 MATC floor wrapper when mu*exp(-3) < 1e-9, got: {mu_matc}"
+    );
+
+    // Normal viscosity (mu * exp(-3.0) >= 1e-9) omits the redundant outer 1e-9 wrapper
+    p.materials[mat_idx].mu = "1e-3".into();
+    let sif_cht_hi = build_sif(&p, &params, &mesh).unwrap();
+    let mu_matc_hi = matc_after(&sif_cht_hi, "Viscosity = Variable Temperature");
+    assert!(
+        !mu_matc_hi.contains("+1e-9+abs("),
+        "normal mu should not wrap in outer 1e-9 floor: {mu_matc_hi}"
+    );
+}
 
 #[test]
 fn elmer_export_sanitizes_untrusted_names_in_sif_and_mesh_names() {

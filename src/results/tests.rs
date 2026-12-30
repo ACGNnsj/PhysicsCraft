@@ -832,3 +832,119 @@ fn axisymmetric_revolved_3d_view_generates_cutaway_and_full_revolution_meshes() 
     let (_tris_def, bbox_def) = build_axisymmetric_revolved_tris(&mesh, &feats, &scalars, Some((&disp, 1.0)), 360.0, 36);
     assert!((bbox_def.max.x - 0.06).abs() < 1e-3, "deformed outer radius expected 0.06, got {}", bbox_def.max.x);
 }
+
+#[test]
+fn axisymmetric_revolved_slice_tris_fill_clip_planes() {
+    use crate::mesh::generate_mesh;
+    use crate::model::{GeometryFeature, GeometryKind, MeshPreset, PhysicsKind, Project, SolidFormulation};
+
+    // Annular cylinder cross-section: r in [0.02, 0.05], z in [0.0, 0.08], thin slab in Y.
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::HeatTransfer;
+    p.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry = vec![GeometryFeature {
+        name: "annulus".into(),
+        kind: GeometryKind::Box {
+            width: "0.03".into(),
+            depth: "0.005".into(),
+            height: "0.08".into(),
+        },
+        position: ["0.035".into(), "0".into(), "0.04".into()],
+        material: 0,
+    }];
+
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let feats = crate::geometry::resolve_features(&p, &params).unwrap();
+    // Linear field T(r, z) = 300 + 1000 * z so mid-plane z = 0.04 interpolates to ~340.
+    let scalars: Vec<f64> = mesh.nodes.iter().map(|n| 300.0 + 1000.0 * n[2]).collect();
+
+    let (_tris_360, bbox_360) =
+        build_axisymmetric_revolved_tris(&mesh, &feats, &scalars, None, 360.0, 24);
+
+    // 1. Z mid-plane (offset 0.0 -> z = 0.04) across 360° annulus
+    let z_slice = build_axisymmetric_revolved_slice_tris(
+        &mesh,
+        &scalars,
+        None,
+        360.0,
+        24,
+        bbox_360,
+        ClipAxis::Z,
+        0.0,
+    );
+    assert!(!z_slice.is_empty(), "Z mid-plane must produce filled slice triangles");
+    for tri in &z_slice {
+        assert_eq!(tri.boundary_id, 0, "slice triangles must use boundary_id 0");
+        for pt in &tri.p {
+            assert!((pt[2] - 0.04).abs() < 1e-4, "slice vertex must lie on z=0.04, got {}", pt[2]);
+            let r = (pt[0] * pt[0] + pt[1] * pt[1]).sqrt();
+            assert!((0.019..=0.051).contains(&r), "annulus radius out of range: {r}");
+        }
+        for &s in &tri.scalar {
+            assert!((s - 340.0).abs() < 0.5, "linear field on z=0.04 expected ~340, got {s}");
+        }
+    }
+
+    // 2. X and Y clip planes also produce non-empty slices on the exact plane
+    let x_slice = build_axisymmetric_revolved_slice_tris(
+        &mesh,
+        &scalars,
+        None,
+        270.0,
+        24,
+        bbox_360,
+        ClipAxis::X,
+        0.0,
+    );
+    assert!(!x_slice.is_empty(), "X=0 clip plane must produce filled slice triangles");
+    assert!(x_slice.iter().all(|t| t.boundary_id == 0 && t.p.iter().all(|pt| pt[0].abs() < 1e-4)));
+
+    let y_slice = build_axisymmetric_revolved_slice_tris(
+        &mesh,
+        &scalars,
+        None,
+        270.0,
+        24,
+        bbox_360,
+        ClipAxis::Y,
+        0.0,
+    );
+    assert!(!y_slice.is_empty(), "Y=0 clip plane must produce filled slice triangles");
+    assert!(y_slice.iter().all(|t| t.boundary_id == 0 && t.p.iter().all(|pt| pt[1].abs() < 1e-4)));
+
+    // 3. Deformed radial expansion (+0.01 m) shifts outer slice radius to ~0.06 m
+    let disp = vec![[0.01, 0.0, 0.0]; mesh.nodes.len()];
+    let (_tris_def, bbox_def) =
+        build_axisymmetric_revolved_tris(&mesh, &feats, &scalars, Some((&disp, 1.0)), 360.0, 24);
+    let def_slice = build_axisymmetric_revolved_slice_tris(
+        &mesh,
+        &scalars,
+        Some((&disp, 1.0)),
+        360.0,
+        24,
+        bbox_def,
+        ClipAxis::Z,
+        0.0,
+    );
+    let max_r = def_slice
+        .iter()
+        .flat_map(|t| t.p.iter())
+        .map(|pt| (pt[0] * pt[0] + pt[1] * pt[1]).sqrt())
+        .fold(0.0f32, f32::max);
+    assert!((max_r - 0.06).abs() < 2e-3, "deformed slice outer radius expected ~0.06, got {max_r}");
+
+    // 4. Non-finite offset safely returns empty
+    let nan_slice = build_axisymmetric_revolved_slice_tris(
+        &mesh,
+        &scalars,
+        None,
+        360.0,
+        24,
+        bbox_360,
+        ClipAxis::Z,
+        f32::NAN,
+    );
+    assert!(nan_slice.is_empty());
+}
