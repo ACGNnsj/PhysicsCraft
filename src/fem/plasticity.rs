@@ -520,6 +520,35 @@ pub fn solve_solid_elastoplastic(
 /// Solve a nonlinear J2 elastoplastic structural step, optionally continuing from and updating
 /// a committed `PlasticHistory` (used for path-dependent transient thermo-elastoplasticity).
 #[allow(clippy::too_many_arguments)]
+
+fn init_plastic_continuation(
+    prev_hist: Option<&PlasticHistory>,
+    dof: usize,
+    n_gp: usize,
+    n_tets: usize,
+) -> (Vec<f64>, Vec<TetPlasticState>, Option<&[f64]>, bool) {
+    match prev_hist {
+        Some(prev)
+            if prev.u.len() == dof
+                && prev.gp_states.len() == n_gp
+                && prev.prev_eps_th.len() == n_tets =>
+        {
+            (
+                prev.u.clone(),
+                prev.gp_states.clone(),
+                Some(prev.prev_eps_th.as_slice()),
+                true,
+            )
+        }
+        _ => (
+            vec![0.0f64; dof],
+            vec![TetPlasticState::default(); n_gp],
+            None,
+            false,
+        ),
+    }
+}
+
 pub fn solve_solid_elastoplastic_with_history(
     project: &Project,
     params: &HashMap<String, f64>,
@@ -527,7 +556,7 @@ pub fn solve_solid_elastoplastic_with_history(
     features: &[ResolvedFeature],
     temperature: Option<&[f64]>,
     potential: Option<Arc<Vec<f64>>>,
-    mut history: Option<&mut Option<PlasticHistory>>,
+    history: Option<&mut Option<PlasticHistory>>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
@@ -759,27 +788,8 @@ pub fn solve_solid_elastoplastic_with_history(
     let nl_tol = tol.clamp(1e-7, 1e-4);
     let inner_tol = (nl_tol * 0.1).clamp(1e-10, 1e-6);
 
-    let prev_hist = history.as_deref().and_then(|slot| slot.as_ref());
-    let (mut u, mut committed_states, prev_eps_th_opt, is_continuation) = match prev_hist {
-        Some(prev)
-            if prev.u.len() == dof
-                && prev.gp_states.len() == gp_list.len()
-                && prev.prev_eps_th.len() == tet_cache.len() =>
-        {
-            (
-                prev.u.clone(),
-                prev.gp_states.clone(),
-                Some(prev.prev_eps_th.as_slice()),
-                true,
-            )
-        }
-        _ => (
-            vec![0.0f64; dof],
-            vec![TetPlasticState::default(); gp_list.len()],
-            None,
-            false,
-        ),
-    };
+    let (mut u, mut committed_states, prev_eps_th_opt, is_continuation) =
+        init_plastic_continuation(history.as_deref().and_then(|s| s.as_ref()), dof, gp_list.len(), tet_cache.len());
     let mut final_vm_elem = vec![0.0f64; tet_cache.len()];
     let mut final_sig_elem = vec![[0.0f64; 6]; tet_cache.len()];
     let mut convergence = Vec::new();
@@ -955,7 +965,7 @@ pub fn solve_solid_elastoplastic_with_history(
         }
     }
 
-    if let Some(slot) = history.as_deref_mut() {
+    if let Some(slot) = history {
         *slot = Some(PlasticHistory {
             u: u.clone(),
             gp_states: committed_states.clone(),

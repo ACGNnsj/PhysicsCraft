@@ -1859,6 +1859,35 @@ fn frequency_domain_coupled_thermal_and_electro_thermal_stress_matches_static_li
         "free thermal expansion at quasi-static harmonic limit should be stress-free, got max_vm={max_vm:.2e} Pa"
     );
 
+    // P2 quadratic elements must also assemble thermal expansion loads accurately at the static limit.
+    let mut p_p2 = p.clone();
+    p_p2.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+    p_p2.study.freq_steps = 1;
+    let (tx_p2, rx_p2) = std::sync::mpsc::channel();
+    run_study(p_p2, tx_p2, Arc::new(AtomicBool::new(false)));
+    let mut cases_p2 = Vec::new();
+    for msg in rx_p2 {
+        if let SolverMsg::CaseDone { solution, .. } = msg {
+            cases_p2.push(solution);
+        } else if let SolverMsg::Failed { message } = msg {
+            panic!("P2 frequency-domain ThermalStress failed: {message}");
+        }
+    }
+    assert_eq!(cases_p2.len(), 1);
+    let c_p2 = &cases_p2[0];
+    assert!(c_p2.result.is_p2);
+    let disp_p2 = c_p2.result.displacement.as_ref().unwrap();
+    let max_ux_p2 = disp_p2.iter().map(|d| d[0]).fold(0.0f64, f64::max);
+    assert!(
+        (max_ux_p2 - exact_ux).abs() / exact_ux < 1e-3,
+        "P2 quasi-static harmonic thermal expansion ux={max_ux_p2:.6e} vs exact {exact_ux:.6e}"
+    );
+    let max_vm_p2 = c_p2.result.von_mises.as_ref().unwrap().iter().copied().fold(0.0f64, f64::max);
+    assert!(
+        max_vm_p2 < 1e5,
+        "P2 free thermal expansion at quasi-static harmonic limit should be stress-free, got max_vm_p2={max_vm_p2:.2e} Pa"
+    );
+
     // ElectroThermalStress under FrequencyDomain must also populate both potential and temperature.
     p.physics.kind = PhysicsKind::ElectroThermalStress;
     p.physics.current.domain_sources.clear();

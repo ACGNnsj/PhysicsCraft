@@ -337,8 +337,18 @@ pub fn solve_frequency_domain_cases(
 
     let formulation = project.physics.solid.formulation;
     let p2_mode = uses_p2(project);
+    let p2_thermal = thermal_owned.as_ref().map(|(_, tr, a)| (a.as_slice(), *tr));
     let (p2_opt, sys, m_trips_raw) = if p2_mode {
-        let (p2, sys) = assemble_solid_p2_system(project, params, mesh, features, &mat_exprs, temp_arc.as_deref().map(Vec::as_slice), None, cancel)?;
+        let (p2, sys) = assemble_solid_p2_system(
+            project,
+            params,
+            mesh,
+            features,
+            &mat_exprs,
+            temp_arc.as_deref().map(Vec::as_slice),
+            p2_thermal.as_ref(),
+            cancel,
+        )?;
         let m_trips = assemble_solid_p2_mass_triplets(project, params, mesh, features, &p2, cancel)?;
         (Some(p2), sys, m_trips)
     } else {
@@ -390,59 +400,19 @@ pub fn solve_frequency_domain_cases(
         let omega = 2.0 * std::f64::consts::PI * f_hz;
         let w2 = omega * omega;
 
-        // Build A_re = K - ω² M
-        let mut re_trips = Vec::with_capacity(k_triplets.len() + m_triplets.len());
-        re_trips.extend_from_slice(&k_triplets);
-        for &(r, c, v) in &m_triplets {
-            re_trips.push((r, c, -w2 * v));
-        }
-        let mut a_re = Csr::from_triplets(dof, re_trips)?;
-        let mut rhs_re = rhs_base.clone();
-        a_re.apply_dirichlet(&is_dir, &dir_val, &mut rhs_re);
-
-        // Build A_im = ω (α_d M + β_d K)
-        let mut im_trips = Vec::with_capacity(k_triplets.len() + m_triplets.len() + dof);
-        for i in 0..dof {
-            im_trips.push((i as u32, i as u32, 0.0));
-        }
-        if omega > 0.0 {
-            if beta_d > 0.0 {
-                for &(r, c, v) in &k_triplets {
-                    im_trips.push((r, c, omega * beta_d * v));
-                }
-            }
-            if alpha_d > 0.0 {
-                for &(r, c, v) in &m_triplets {
-                    im_trips.push((r, c, omega * alpha_d * v));
-                }
-            }
-        }
-        let mut a_im = Csr::from_triplets(dof, im_trips)?;
-        // Zero out Dirichlet rows and columns in A_im (Dirichlet value is real `dir_val`, imag 0).
-        let mut rhs_im = vec![0.0f64; dof];
-        for i in 0..dof {
-            let start = a_im.row_ptr[i];
-            let end = a_im.row_ptr[i + 1];
-            if is_dir[i] {
-                for k in start..end {
-                    a_im.values[k] = 0.0;
-                }
-                rhs_im[i] = 0.0;
-            } else {
-                let mut acc = 0.0;
-                for k in start..end {
-                    let c = a_im.col_idx[k] as usize;
-                    if is_dir[c] {
-                        acc += a_im.values[k] * dir_val[c];
-                        a_im.values[k] = 0.0;
-                    }
-                }
-                rhs_im[i] -= acc;
-            }
-        }
+        let (a_re, a_im, rhs_c) = assemble_harmonic_step_system(
+            dof,
+            omega,
+            w2,
+            alpha_d,
+            beta_d,
+            &k_triplets,
+            &m_triplets,
+            &rhs_base,
+            &is_dir,
+            &dir_val,
+        )?;
         let _ = &dir_zero;
-
-        let rhs_c: Vec<C64> = (0..dof).map(|i| C64::new(rhs_re[i], rhs_im[i])).collect();
         let blocks = extract_complex_block3_precond(&a_re, &a_im, n_nodes_sys);
         let (u_c, iters, rel_res, converged) =
             solve_complex_bicgstab(&a_re, &a_im, &rhs_c, &blocks, tol, max_iter, cancel)?;
@@ -532,4 +502,70 @@ pub fn solve_frequency_domain_cases(
     }
 
     Ok(out)
+}
+
+fn assemble_harmonic_step_system(
+    dof: usize,
+    omega: f64,
+    w2: f64,
+    alpha_d: f64,
+    beta_d: f64,
+    k_triplets: &[(u32, u32, f64)],
+    m_triplets: &[(u32, u32, f64)],
+    rhs_base: &[f64],
+    is_dir: &[bool],
+    dir_val: &[f64],
+) -> Result<(Csr, Csr, Vec<C64>), String> {
+    // Build A_re = K - ω² M
+    let mut re_trips = Vec::with_capacity(k_triplets.len() + m_triplets.len());
+    re_trips.extend_from_slice(k_triplets);
+    for &(r, c, v) in m_triplets {
+        re_trips.push((r, c, -w2 * v));
+    }
+    let mut a_re = Csr::from_triplets(dof, re_trips)?;
+    let mut rhs_re = rhs_base.to_vec();
+    a_re.apply_dirichlet(is_dir, dir_val, &mut rhs_re);
+
+    // Build A_im = ω (α_d M + β_d K)
+    let mut im_trips = Vec::with_capacity(k_triplets.len() + m_triplets.len() + dof);
+    for i in 0..dof {
+        im_trips.push((i as u32, i as u32, 0.0));
+    }
+    if omega > 0.0 {
+        if beta_d > 0.0 {
+            for &(r, c, v) in k_triplets {
+                im_trips.push((r, c, omega * beta_d * v));
+            }
+        }
+        if alpha_d > 0.0 {
+            for &(r, c, v) in m_triplets {
+                im_trips.push((r, c, omega * alpha_d * v));
+            }
+        }
+    }
+    let mut a_im = Csr::from_triplets(dof, im_trips)?;
+    // Zero out Dirichlet rows and columns in A_im (Dirichlet value is real `dir_val`, imag 0).
+    let mut rhs_im = vec![0.0f64; dof];
+    for i in 0..dof {
+        let start = a_im.row_ptr[i];
+        let end = a_im.row_ptr[i + 1];
+        if is_dir[i] {
+            for k in start..end {
+                a_im.values[k] = 0.0;
+            }
+            rhs_im[i] = 0.0;
+        } else {
+            let mut acc = 0.0;
+            for k in start..end {
+                let c = a_im.col_idx[k] as usize;
+                if is_dir[c] {
+                    acc += a_im.values[k] * dir_val[c];
+                    a_im.values[k] = 0.0;
+                }
+            }
+            rhs_im[i] -= acc;
+        }
+    }
+    let rhs_c: Vec<C64> = (0..dof).map(|i| C64::new(rhs_re[i], rhs_im[i])).collect();
+    Ok((a_re, a_im, rhs_c))
 }
