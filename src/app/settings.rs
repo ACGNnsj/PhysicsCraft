@@ -510,11 +510,25 @@ impl WorkbenchApp {
                 );
                 changed |= resp.changed();
                 // Live LaTeX preview of the function body.
-                let preview = expr::to_latex_opt(&f.expression);
-                let preview: Option<String> = preview.map(|body| {
-                    let args = if f.args.is_empty() { " ".to_owned() } else { f.args.join(", ") };
-                    format!(r"{}({}) = {}", f.name.trim(), args, body)
-                });
+                let fn_name_tex = expr::format_ident_latex(&f.name);
+                let preview: Option<String> = if fn_name_tex.is_empty() {
+                    None
+                } else {
+                    expr::to_latex_opt(&f.expression).map(|body| {
+                        let args_vec: Vec<String> = f
+                            .args
+                            .iter()
+                            .map(|a| expr::format_ident_latex(a))
+                            .filter(|a| !a.is_empty())
+                            .collect();
+                        let args = if args_vec.is_empty() {
+                            " ".to_owned()
+                        } else {
+                            args_vec.join(", ")
+                        };
+                        format!(r"{}({}) = {}", fn_name_tex, args, body)
+                    })
+                };
                 if let Some(latex) = preview {
                     crate::math_render::equation_box(
                         ui,
@@ -624,18 +638,20 @@ impl WorkbenchApp {
                     changed |= resp.changed();
                 });
                 // Live LaTeX preview of the variable definition.
-                if let Some(body) = expr::to_latex_opt(&self.project.variables[i].expression) {
-                    let name = self.project.variables[i].name.trim();
-                    let preview = format!(r"{} = {}", name, body);
-                    crate::math_render::equation_box(
-                        ui,
-                        &mut self.math_cache,
-                        &preview,
-                        12.5,
-                        pal.text,
-                        pal.input_bg,
-                        pal.stroke,
-                    );
+                let var_name_tex = expr::format_ident_latex(&self.project.variables[i].name);
+                if !var_name_tex.is_empty() {
+                    if let Some(body) = expr::to_latex_opt(&self.project.variables[i].expression) {
+                        let preview = format!(r"{} = {}", var_name_tex, body);
+                        crate::math_render::equation_box(
+                            ui,
+                            &mut self.math_cache,
+                            &preview,
+                            12.5,
+                            pal.text,
+                            pal.input_bg,
+                            pal.stroke,
+                        );
+                    }
                 }
                 let (sep, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
                 ui.painter().rect_filled(sep, 0.0, pal.stroke.gamma_multiply(0.55));
@@ -691,78 +707,17 @@ impl WorkbenchApp {
         };
         let kind = self.project.physics.kind;
         let is_transient = self.project.study.kind == StudyKind::Transient;
-        let (title, pde, pde_latex, weak_latex) = match (kind, is_transient) {
-            (PhysicsKind::HeatTransfer, false) => (
-                "固体传热 (ht · 稳态)",
-                "−∇·( k ∇T ) = Q(x, y, z)    in Ω",
-                r"-\nabla \cdot (k \nabla T) = Q(x, y, z) \quad (\Omega)",
-                r"\int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} Q v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
-            ),
-            (PhysicsKind::HeatTransfer, true) => (
-                "固体传热 (ht · 瞬态 BDF1)",
-                "ρ Cp ∂T/∂t − ∇·( k ∇T ) = Q(x, y, z)    in Ω",
-                r"\rho C_p \frac{\partial T}{\partial t} - \nabla \cdot (k \nabla T) = Q(x, y, z) \quad (\Omega)",
-                r"\int_{\Omega} \rho C_p \frac{\partial T}{\partial t} v \,\mathrm{d}\Omega + \int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} Q v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
-            ),
-            (PhysicsKind::Electrostatics, _) => (
-                "静电场 (es · 稳态)",
-                "−∇·( ε0 εr ∇V ) = ρ(x, y, z)    in Ω",
-                r"-\nabla \cdot (\varepsilon_0 \varepsilon_r \nabla V) = \rho(x, y, z) \quad (\Omega)",
-                r"\int_{\Omega} \varepsilon_0 \varepsilon_r \nabla V \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} \rho v \,\mathrm{d}\Omega + \int_{\partial\Omega} D_n v \,\mathrm{d}S",
-            ),
-            (PhysicsKind::ElectricCurrents, _) => (
-                "静电流场 (ec · 稳态)",
-                "−∇·( σ ∇V ) = Qj(x, y, z)    in Ω",
-                r"-\nabla \cdot (\sigma \nabla V) = Q_j(x, y, z) \quad (\Omega)",
-                r"\int_{\Omega} \sigma \nabla V \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} Q_j v \,\mathrm{d}\Omega + \int_{\partial\Omega} J_n v \,\mathrm{d}S",
-            ),
-            (PhysicsKind::JouleHeating, false) => (
-                "焦耳热耦合 (jh · 稳态 ec + ht)",
-                "−∇·( σ ∇V ) = Qj,  −∇·( k ∇T ) = Q + σ|∇V|²    in Ω",
-                r"-\nabla \cdot (\sigma \nabla V) = Q_j,\; -\nabla \cdot (k \nabla T) = Q + \sigma |\nabla V|^2",
-                r"\int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} (Q + \sigma |\nabla V|^2) v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
-            ),
-            (PhysicsKind::JouleHeating, true) => (
-                "焦耳热耦合 (jh · 瞬态 ec + ht)",
-                "−∇·( σ ∇V ) = Qj,  ρ Cp ∂T/∂t − ∇·( k ∇T ) = Q + σ|∇V|²    in Ω",
-                r"-\nabla \cdot (\sigma \nabla V) = Q_j,\; \rho C_p \frac{\partial T}{\partial t} - \nabla \cdot (k \nabla T) = Q + \sigma |\nabla V|^2",
-                r"\int_{\Omega} \rho C_p \frac{\partial T}{\partial t} v \,\mathrm{d}\Omega + \int_{\Omega} k \nabla T \cdot \nabla v \,\mathrm{d}\Omega = \int_{\Omega} (Q + \sigma |\nabla V|^2) v \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n v \,\mathrm{d}S",
-            ),
-            (PhysicsKind::SolidMechanics, _) => (
-                "固体力学（线弹性）",
-                "−∇·σ(u) = f,  σ = D(E, ν) : ε(u)    in Ω",
-                r"-\nabla \cdot \boldsymbol{\sigma}(\mathbf{u}) = \mathbf{f},\; \boldsymbol{\sigma} = \mathbf{D}(E,\nu):\boldsymbol{\varepsilon}(\mathbf{u})",
-                r"\int_{\Omega} \boldsymbol{\sigma}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega + \int_{\partial\Omega} \mathbf{t} \cdot \mathbf{v} \,\mathrm{d}S",
-            ),
-            (PhysicsKind::ThermalStress, _) => (
-                "热应力耦合 (ts · ht + solid)",
-                "−∇·(k∇T) = Q,  −∇·σ(u, T) = f,  σ = D : (ε(u) − α(T − T_ref)I)",
-                r"-\nabla \cdot (k\nabla T) = Q,\; -\nabla \cdot \boldsymbol{\sigma} = \mathbf{f},\; \boldsymbol{\sigma} = \mathbf{D}:(\boldsymbol{\varepsilon}(\mathbf{u}) - \alpha(T - T_{\mathrm{ref}})\mathbf{I})",
-                r"\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}} : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega",
-            ),
-            (PhysicsKind::ElectroThermalStress, _) => (
-                "焦耳热应力耦合 (ets · ec + ht + solid)",
-                "−∇·(σ∇V) = Qj,  −∇·(k∇T) = Q + σ|∇V|²,  −∇·σ(u, T) = f",
-                r"-\nabla \cdot (\sigma \nabla V) = Q_j,\; -\nabla \cdot (k\nabla T) = Q + \sigma|\nabla V|^2,\; -\nabla \cdot \boldsymbol{\sigma}(\mathbf{u}, T) = \mathbf{f}",
-                r"\int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}(\mathbf{u}) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega = \int_{\Omega} \mathbf{D}\boldsymbol{\varepsilon}_{\mathrm{th}}(T) : \boldsymbol{\varepsilon}(\mathbf{v}) \,\mathrm{d}\Omega + \int_{\Omega} \mathbf{f} \cdot \mathbf{v} \,\mathrm{d}\Omega",
-            ),
-            (PhysicsKind::LaminarFlow, _) => (
-                "层流 (spf · 不可压缩 Navier-Stokes)",
-                "ρ(u·∇)u − ∇·(μ(∇u + ∇uᵀ)) + ∇p = f,   ∇·u = 0    in Ω",
-                r"\rho(\mathbf{u}\cdot\nabla)\mathbf{u} - \nabla\cdot(\mu(\nabla\mathbf{u}+\nabla\mathbf{u}^T)) + \nabla p = \mathbf{f},\; \nabla\cdot\mathbf{u} = 0",
-                r"\int_{\Omega}\left[\rho(\mathbf{u}\cdot\nabla)\mathbf{u}\cdot\mathbf{v} + 2\mu\,\boldsymbol{\varepsilon}(\mathbf{u}):\boldsymbol{\varepsilon}(\mathbf{v}) - p\nabla\cdot\mathbf{v} + q\nabla\cdot\mathbf{u}\right]\mathrm{d}\Omega = \int_{\Omega}\mathbf{f}\cdot\mathbf{v}\,\mathrm{d}\Omega",
-            ),
-            (PhysicsKind::ConjugateHeatTransfer, _) => (
-                "共轭传热 (cht · 层流 + 对流扩散传热)",
-                "ρ(u·∇)u − ∇·(μ(∇u+∇uᵀ)) + ∇p = f,   ρCp u·∇T − ∇·(k∇T) = Q",
-                r"\rho(\mathbf{u}\cdot\nabla)\mathbf{u} - \nabla\cdot(2\mu\boldsymbol{\varepsilon}) + \nabla p = \mathbf{f},\; \rho C_p\,\mathbf{u}\cdot\nabla T - \nabla\cdot(k\nabla T) = Q",
-                r"\int_{\Omega} \rho C_p (\mathbf{u}\cdot\nabla T) w \,\mathrm{d}\Omega + \int_{\Omega} k\nabla T\cdot\nabla w \,\mathrm{d}\Omega = \int_{\Omega} Q w \,\mathrm{d}\Omega + \int_{\partial\Omega} q_n w \,\mathrm{d}S",
-            ),
-        };
+        let (title, pde_latex, weak_latex) = crate::math_render::physics_equations(
+            kind,
+            is_transient,
+            self.project.physics.heat.axisymmetric,
+            self.project.physics.solid.formulation,
+        );
         ui.label(RichText::new(title).size(13.5).strong().color(pal.accent));
         ui.add_space(4.0);
         // Collapsible "方程" block with the LaTeX-typeset control equation and
-        // weak form (COMSOL-style), followed by the plain-text fallback.
+        // weak form (COMSOL-style); `equation_box` automatically falls back to
+        // plain text on any render error.
         egui::CollapsingHeader::new(RichText::new("方程").size(12.5).strong().color(pal.text))
             .default_open(true)
             .show(ui, |ui| {
@@ -776,7 +731,6 @@ impl WorkbenchApp {
                     pal.input_bg,
                     pal.stroke,
                 );
-                mono(ui, pde, pal.text_faint);
                 ui.add_space(4.0);
                 mono(ui, "弱形式", pal.text_muted);
                 crate::math_render::equation_box(
