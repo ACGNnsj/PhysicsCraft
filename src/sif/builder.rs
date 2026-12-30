@@ -940,8 +940,15 @@ pub(super) fn emit_sif_solvers(
         ResolvedElmerPhysics::ElectroThermalStress => 4,
         _ => 2,
     };
+    let harmonic_complex_extra = if project.study.kind == crate::model::StudyKind::FrequencyDomain
+        && resolved.uses_solid()
+    {
+        "  Eigen Vector Component = String \"complex\"\n"
+    } else {
+        ""
+    };
     s.push_str(&format!(
-        "Solver {result_solver_id}\n  Exec Solver = After Saving\n  Equation = ResultOutput\n  Procedure = \"ResultOutputSolve\" \"ResultOutputSolver\"\n  Output File Name = case\n  Output Format = Vtu\n  Ascii Output = Logical True\n  Binary Output = Logical False\n  Single Precision = Logical False\nEnd\n\n"
+        "Solver {result_solver_id}\n  Exec Solver = After Saving\n  Equation = ResultOutput\n  Procedure = \"ResultOutputSolve\" \"ResultOutputSolver\"\n  Output File Name = case\n  Output Format = Vtu\n  Ascii Output = Logical True\n  Binary Output = Logical False\n  Single Precision = Logical False\n{harmonic_complex_extra}End\n\n"
     ));
     let es_extra = "  Calculate Electric Field = Logical True\n  Calculate Electric Flux = Logical True\n  Calculate Electric Energy = Logical True\n";
     let ec_extra = "  Calculate Volume Current = Logical True\n  Calculate Joule Heating = Logical True\n";

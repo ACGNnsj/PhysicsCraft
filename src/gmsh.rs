@@ -576,26 +576,41 @@ pub fn build_gmsh_geo(
                         max_local_h = max_local_h.max(lh);
                         dom_h.push(lh);
                     }
-                    // BoxField + Min cannot coarsen an inner feature enclosed by a finer outer feature's AABB.
-                    for (outer_i, outer_f) in resolved_feats.iter().enumerate() {
-                        for (inner_i, inner_f) in resolved_feats.iter().enumerate() {
-                            if outer_i == inner_i {
+                    // BoxField + Min applies the minimum size over each feature's AABB. When two features
+                    // with differing target sizes have overlapping 3D AABBs, the finer AABB leaks into the
+                    // coarser domain unless the finer feature is an axis-aligned Box (exact AABB == solid)
+                    // ordered after the coarser feature (last-feature-wins owns the entire overlap).
+                    for i in 0..resolved_feats.len() {
+                        for j in (i + 1)..resolved_feats.len() {
+                            if (dom_h[i] - dom_h[j]).abs() <= 1e-6 * dom_h[i].max(dom_h[j]) {
                                 continue;
                             }
-                            let ob = outer_f.bbox;
-                            let ib = inner_f.bbox;
-                            let eps = 1e-9 * ob.extents().max_element().max(1.0);
-                            let encloses = ob.min.x <= ib.min.x + eps
-                                && ob.max.x >= ib.max.x - eps
-                                && ob.min.y <= ib.min.y + eps
-                                && ob.max.y >= ib.max.y - eps
-                                && ob.min.z <= ib.min.z + eps
-                                && ob.max.z >= ib.max.z - eps;
-                            if encloses && dom_h[inner_i] > dom_h[outer_i] * (1.0 + 1e-6) {
-                                return Err(format!(
-                                    "FormUnion 模式下域「{}」的局部网格尺寸 ({:.3e}) 粗于包围它的域「{}」({:.3e})，Gmsh Box+Min 背景场无法在嵌套内部放大尺寸；请改用 FormAssembly 模式或调小内部域尺寸系数。",
-                                    inner_f.name, dom_h[inner_i], outer_f.name, dom_h[outer_i]
-                                ));
+                            let a = resolved_feats[i].bbox;
+                            let b = resolved_feats[j].bbox;
+                            let scale = a
+                                .extents()
+                                .max_element()
+                                .max(b.extents().max_element())
+                                .max(1e-12);
+                            let eps = 1e-9 * scale;
+                            let ox = a.max.x.min(b.max.x) - a.min.x.max(b.min.x);
+                            let oy = a.max.y.min(b.max.y) - a.min.y.max(b.min.y);
+                            let oz = a.max.z.min(b.max.z) - a.min.z.max(b.min.z);
+                            if ox > eps && oy > eps && oz > eps {
+                                let (finer_i, coarser_i) = if dom_h[i] < dom_h[j] { (i, j) } else { (j, i) };
+                                let exact_last_box = matches!(
+                                    project.geometry[finer_i].kind,
+                                    GeometryKind::Box { .. }
+                                ) && finer_i > coarser_i;
+                                if !exact_last_box {
+                                    return Err(format!(
+                                        "FormUnion 模式下域「{}」(尺寸 {:.3e}) 与域「{}」(尺寸 {:.3e}) 的包围盒重叠，Gmsh Box+Min 背景场会导致更细尺寸泄漏到相邻/外部粗网格域；请改用 FormAssembly 模式，或仅对后置轴对齐长方体(Box)设置更细局部尺寸。",
+                                        resolved_feats[finer_i].name,
+                                        dom_h[finer_i],
+                                        resolved_feats[coarser_i].name,
+                                        dom_h[coarser_i],
+                                    ));
+                                }
                             }
                         }
                     }
@@ -895,7 +910,7 @@ pub(crate) fn remap_fused_union_mesh_domains(
                 let mut best_di = None;
                 let mut best_v = 0.0_f64;
                 for (di, &v) in votes.iter().enumerate() {
-                    if v > best_v {
+                    if v >= best_v && v > 0.0 {
                         best_v = v;
                         best_di = Some(di);
                     }
@@ -937,7 +952,7 @@ pub(crate) fn remap_fused_union_mesh_domains(
         ));
     }
 
-    let mut rebuilt = crate::mesh_import::rebuild_mesh_with_domains(mesh, new_tet_doms, feature_angle_deg)?;
+    let mut rebuilt = crate::mesh_import::rebuild_mesh_with_domains(mesh, new_tet_doms, feature_angle_deg, false)?;
     for dom in &mut rebuilt.domains {
         if let Some(feat) = project.geometry.get(dom.index) {
             dom.name = feat.name.clone();
@@ -972,7 +987,7 @@ mod tests {
                 radius: "0.02".into(),
                 height: "0.08".into(),
             },
-            position: ["0.05".into(), "0.05".into(), "0.04".into()],
+            position: ["0.20".into(), "0.05".into(), "0.04".into()],
             material: p.geometry[0].material,
         });
         let params = p.param_map();
@@ -1101,9 +1116,25 @@ mod tests {
             .expect_err("Nested coarser inner feature must fail in FormUnion Box+Min");
         assert!(err.contains("FormAssembly"), "unexpected error: {err}");
 
-        // Finer inner sphere inside coarser outer box is valid
+        // Finer inner curved Sphere inside coarser outer box must also be rejected (AABB corners leak into outer box)
         p.mesh.domain_size_factors = vec![(0, 1.0), (1, 0.3)];
-        assert!(build_gmsh_geo(&p, &params, &GmshOptions::default()).is_ok());
+        let curved_err = build_gmsh_geo(&p, &params, &GmshOptions::default())
+            .expect_err("Finer inner curved sphere must fail due to Box+Min AABB corner leakage");
+        assert!(curved_err.contains("FormAssembly"), "unexpected error: {curved_err}");
+
+        // Finer inner axis-aligned Box (later index > outer index) inside coarser outer box is exact and valid
+        let mut p_box_in_box = p.clone();
+        p_box_in_box.geometry[1] = GeometryFeature {
+            name: "InnerBox".into(),
+            kind: GeometryKind::Box {
+                width: "0.04".into(),
+                depth: "0.04".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.05".into(), "0.05".into(), "0.05".into()],
+            material: 1,
+        };
+        assert!(build_gmsh_geo(&p_box_in_box, &params, &GmshOptions::default()).is_ok());
 
         // Synthetic 2-fragment mesh:
         // Fragment 0 (outer shell): 1 large interior tet in OuterBox + 1 curved-boundary sliver tet

@@ -196,6 +196,18 @@ pub(super) fn read_vtu_data_array_from_point_data(
             .ok_or_else(|| VtuArrayError::Invalid("VTU DataArray 标签格式异常".to_owned()))?;
         let tag_end = after + gt_rel;
         let tag_attrs = &point_data_lower[after..tag_end];
+        if tag_attrs.trim_end().ends_with('/') {
+            search_from = tag_end + 1;
+            if tag_attrs.contains(&needle_lower) {
+                if expected_len == 0 {
+                    return Ok(Vec::new());
+                }
+                return Err(VtuArrayError::Invalid(format!(
+                    "VTU 字段 '{field_name}' 为空自闭合标签（期望 {expected_len} 个数值）"
+                )));
+            }
+            continue;
+        }
         let body_start = tag_end + 1;
         let close_rel = point_data_lower[body_start..]
             .find("</dataarray>")
@@ -404,7 +416,9 @@ pub(super) fn load_elmer_vtu_result(
 }
 
 /// Load a single harmonic (frequency-domain) Elmer VTU result.
-/// Supports both complex split fields (`displacement re` + `displacement im`) and real `displacement`.
+/// Supports Elmer's `ResultOutputSolver` complex naming (`displacement HarmonicMode1` +
+/// `displacement Im HarmonicMode1`), split `displacement re`/`displacement im`, and
+/// plain `displacement` (+ optional `displacement im`).
 pub(super) fn load_elmer_harmonic_vtu_result(
     vtu: &Path,
     expected_nodes: usize,
@@ -413,42 +427,79 @@ pub(super) fn load_elmer_harmonic_vtu_result(
     let text = std::fs::read_to_string(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
     let (pd, pd_lower) = extract_vtu_point_data(&text).map_err(VtuArrayError::into_string)?;
 
-    let (disp_re, disp_im, mag) =
-        if let Some(re) = read_optional_vtu_vector3_pd(pd, &pd_lower, "displacement re", expected_nodes)? {
-            let im_opt = read_optional_vtu_vector3_pd(pd, &pd_lower, "displacement im", expected_nodes)?;
-            let mag: Vec<f64> = if let Some(ref im) = im_opt {
-                re.iter()
-                    .zip(im.iter())
-                    .map(|(a, b)| {
-                        let s = a[0] * a[0] + a[1] * a[1] + a[2] * a[2]
-                            + b[0] * b[0] + b[1] * b[1] + b[2] * b[2];
-                        s.sqrt()
-                    })
-                    .collect()
-            } else {
-                re.iter()
-                    .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
-                    .collect()
-            };
-            (re, im_opt, mag)
-        } else {
-            let disp = read_vtu_vector3_from_point_data(pd, &pd_lower, "displacement", expected_nodes)
-                .map_err(VtuArrayError::into_string)?;
-            let mag: Vec<f64> = disp
-                .iter()
-                .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
-                .collect();
-            (disp, None, mag)
-        };
+    let (disp_re, disp_im) = if let Some(re) =
+        read_optional_vtu_vector3_pd(pd, &pd_lower, "displacement harmonicmode1", expected_nodes)?
+    {
+        let im_opt = read_optional_vtu_vector3_pd(
+            pd,
+            &pd_lower,
+            "displacement im harmonicmode1",
+            expected_nodes,
+        )?;
+        (re, im_opt)
+    } else if let Some(re) =
+        read_optional_vtu_vector3_pd(pd, &pd_lower, "displacement re", expected_nodes)?
+    {
+        let im_opt =
+            read_optional_vtu_vector3_pd(pd, &pd_lower, "displacement im", expected_nodes)?;
+        (re, im_opt)
+    } else {
+        let re = read_vtu_vector3_from_point_data(pd, &pd_lower, "displacement", expected_nodes)
+            .map_err(VtuArrayError::into_string)?;
+        let im_opt =
+            read_optional_vtu_vector3_pd(pd, &pd_lower, "displacement im", expected_nodes)?;
+        (re, im_opt)
+    };
+    let mag: Vec<f64> = if let Some(ref im) = disp_im {
+        disp_re
+            .iter()
+            .zip(im.iter())
+            .map(|(a, b)| {
+                let s = a[0] * a[0]
+                    + a[1] * a[1]
+                    + a[2] * a[2]
+                    + b[0] * b[0]
+                    + b[1] * b[1]
+                    + b[2] * b[2];
+                s.sqrt()
+            })
+            .collect()
+    } else {
+        disp_re
+            .iter()
+            .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+            .collect()
+    };
     let mut r = FieldResult::from_values(mag, display_physics)?;
     r.displacement = Some(Arc::new(disp_re));
     if let Some(im) = disp_im {
         r.displacement_imag = Some(Arc::new(im));
     }
-    if let Some(vm) = read_optional_vtu_scalar_pd(pd, &pd_lower, "vonmises", expected_nodes)? {
-        r.von_mises = Some(Arc::new(vm));
-    } else if let Some(vm_re) = read_optional_vtu_scalar_pd(pd, &pd_lower, "vonmises re", expected_nodes)? {
-        let vm_im_opt = read_optional_vtu_scalar_pd(pd, &pd_lower, "vonmises im", expected_nodes)?;
+
+    let vm_pair = if let Some(vm_re) =
+        read_optional_vtu_scalar_pd(pd, &pd_lower, "vonmises harmonicmode1", expected_nodes)?
+    {
+        let vm_im = read_optional_vtu_scalar_pd(
+            pd,
+            &pd_lower,
+            "vonmises im harmonicmode1",
+            expected_nodes,
+        )?;
+        Some((vm_re, vm_im))
+    } else if let Some(vm_re) =
+        read_optional_vtu_scalar_pd(pd, &pd_lower, "vonmises re", expected_nodes)?
+    {
+        let vm_im = read_optional_vtu_scalar_pd(pd, &pd_lower, "vonmises im", expected_nodes)?;
+        Some((vm_re, vm_im))
+    } else if let Some(vm_re) =
+        read_optional_vtu_scalar_pd(pd, &pd_lower, "vonmises", expected_nodes)?
+    {
+        let vm_im = read_optional_vtu_scalar_pd(pd, &pd_lower, "vonmises im", expected_nodes)?;
+        Some((vm_re, vm_im))
+    } else {
+        None
+    };
+    if let Some((vm_re, vm_im_opt)) = vm_pair {
         let vm: Vec<f64> = if let Some(vm_im) = vm_im_opt {
             vm_re
                 .iter()
@@ -514,8 +565,6 @@ pub(super) fn load_elmer_eigen_vtu_results(
                 };
             if let Some(disp) = disp_opt {
                 modes.push((m, build_mode_from_pd(disp, pd, &pd_lower, m)?, vtu.clone()));
-            } else if m > 1 {
-                break;
             }
         }
         if !modes.is_empty() {
@@ -532,8 +581,8 @@ pub(super) fn load_elmer_eigen_vtu_results(
     }
 
     let mut modes = Vec::with_capacity(vtus.len());
-    for (file_idx, vtu) in vtus {
-        let mode_num = (*file_idx).max(1) as usize;
+    for (idx, (file_idx, vtu)) in vtus.iter().enumerate() {
+        let mode_num = if *file_idx > 0 { *file_idx as usize } else { idx + 1 };
         let text = std::fs::read_to_string(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
         let (pd, pd_lower) = extract_vtu_point_data(&text).map_err(VtuArrayError::into_string)?;
         let compact = format!("displacement eigenmode{mode_num}");
@@ -656,7 +705,7 @@ pub fn spawn_elmer_solver(
                             "[Elmer] 警告：模态 #{mode_idx} 特征值 λ = {lambda:.4e} < 0（可能为刚体模态或数值不稳定），频率已钳位为 0 Hz"
                         )));
                     }
-                    if let Some((_, _, Some(im))) = parse_elmer_eigenvalue_parts(&line) {
+                    if let Some((_, _, Some(im))) = parse_elmer_eigenvalue_parts(line.trim()) {
                         if im.abs() > 1e-6 * lambda.abs().max(1.0) {
                             let _ = tx_out.send(SolverMsg::Log(format!(
                                 "[Elmer] 警告：模态 #{mode_idx} 特征值含非零虚部 ({im:.4e})，仅取实部 λ = {lambda:.4e} 计算频率"

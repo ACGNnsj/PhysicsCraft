@@ -1468,7 +1468,7 @@ fn elmer_eigen_and_harmonic_vtu_readback() {
         Some(ElmerLine::Eigenvalue(1, 3.94784176e5))
     );
 
-    let dir = std::env::temp_dir().join(format!("physiccraft_elmer_eig_test_{}", std::process::id()));
+    let dir = std::env::current_dir().unwrap().join("target").join(format!("physiccraft_elmer_eig_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -1609,6 +1609,47 @@ fn elmer_eigen_and_harmonic_vtu_readback() {
     assert!(
         load_elmer_harmonic_vtu_result(&vtu_bad_im, 2, PhysicsKind::SolidMechanics).is_err(),
         "Truncated displacement im must fail instead of silently falling back to zeros"
+    );
+
+    // 6. Elmer literal harmonic VTU naming (`displacement HarmonicMode1` + `displacement Im HarmonicMode1`)
+    //    plus leading self-closing `<DataArray ... />` tag must not swallow subsequent arrays
+    let vtu_elmer_harm = dir.join("harm_elmer_literal.vtu");
+    std::fs::write(
+        &vtu_elmer_harm,
+        r#"<VTKFile><UnstructuredGrid><Piece><PointData>
+        <DataArray type="Float64" Name="empty_meta" format="ascii" />
+        <DataArray type="Float64" Name="displacement HarmonicMode1" NumberOfComponents="3" format="ascii">
+        3 0 0  0 0 0
+        </DataArray>
+        <DataArray type="Float64" Name="displacement Im HarmonicMode1" NumberOfComponents="3" format="ascii">
+        0 4 0  0 0 5
+        </DataArray>
+        <DataArray type="Float64" Name="vonmises HarmonicMode1" format="ascii">30.0 0.0</DataArray>
+        <DataArray type="Float64" Name="vonmises Im HarmonicMode1" format="ascii">40.0 10.0</DataArray>
+        </PointData></Piece></UnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+    let harm_lit = load_elmer_harmonic_vtu_result(&vtu_elmer_harm, 2, PhysicsKind::SolidMechanics).unwrap();
+    assert!((harm_lit.values[0] - 5.0).abs() < 1e-12);
+    assert!((harm_lit.values[1] - 5.0).abs() < 1e-12);
+    assert!((harm_lit.displacement_imag.as_deref().unwrap()[0][1] - 4.0).abs() < 1e-12);
+    assert!((harm_lit.von_mises.as_deref().unwrap()[0] - 50.0).abs() < 1e-12);
+
+    // Self-closing matching array must fail when expected_len > 0
+    assert!(read_vtu_scalar(&vtu_elmer_harm, "empty_meta", 2).is_err());
+
+    // 7. Verify FrequencyDomain SIF emits `Eigen Vector Component = String "complex"` in ResultOutputSolver
+    let mut p_freq = Project::demo();
+    p_freq.physics.kind = PhysicsKind::SolidMechanics;
+    p_freq.study.kind = crate::model::StudyKind::FrequencyDomain;
+    p_freq.study.freq_start_hz = "50.0".into();
+    p_freq.study.freq_steps = 1;
+    let params = p_freq.param_map();
+    let mesh = crate::mesh::generate_mesh(&p_freq, &params).unwrap();
+    let sif_freq = build_sif_with_options(&p_freq, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    assert!(
+        sif_freq.contains(r#"Eigen Vector Component = String "complex""#),
+        "FrequencyDomain ResultOutputSolver must request complex harmonic VTU output"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
