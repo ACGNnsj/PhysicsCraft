@@ -313,8 +313,8 @@ pub fn solve_frequency_domain_cases(
     cancel: &AtomicBool,
     mut on_step: impl FnMut(usize, usize, Arc<CaseSolution>),
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
-    if project.physics.kind != PhysicsKind::SolidMechanics {
-        return Err("频域谐响应分析目前仅支持固体力学（SolidMechanics）；热应力/电热力谐波耦合尚未支持".to_owned());
+    if !project.physics.kind.is_structural() {
+        return Err("频域谐响应分析仅支持结构力学、热应力或电热力耦合。".to_owned());
     }
     if super::plasticity::has_plasticity(project, features, params)? {
         return Err("频域谐响应分析当前仅支持线弹性材料，请先关闭弹塑性本构".to_owned());
@@ -322,14 +322,27 @@ pub fn solve_frequency_domain_cases(
     let (freqs, alpha_d, beta_d) = parse_frequency_sweep(project, params)?;
     let mat_exprs = parse_solid_materials(project)?;
 
+    let (temp_opt, pot_opt) =
+        solve_coupled_thermal_presolve(project, params, mesh, features, "频域谐响应", cancel)?;
+    let temp_arc = temp_opt.map(Arc::new);
+    let thermal_owned = if let Some(ref temp) = temp_arc {
+        let t_ref = expr::eval(&project.physics.solid.ref_temperature, params)
+            .map_err(|e| format!("参考温度 T_ref '{}': {e}", project.physics.solid.ref_temperature))?;
+        let alpha_exprs = parse_solid_cte(project)?;
+        Some((temp.as_slice(), t_ref, alpha_exprs))
+    } else {
+        None
+    };
+    let thermal_ref = thermal_owned.as_ref().map(|(t, tr, a)| (*t, *tr, a.as_slice()));
+
     let formulation = project.physics.solid.formulation;
     let p2_mode = uses_p2(project);
     let (p2_opt, sys, m_trips_raw) = if p2_mode {
-        let (p2, sys) = assemble_solid_p2_system(project, params, mesh, features, &mat_exprs, None, None, cancel)?;
+        let (p2, sys) = assemble_solid_p2_system(project, params, mesh, features, &mat_exprs, temp_arc.as_deref().map(Vec::as_slice), None, cancel)?;
         let m_trips = assemble_solid_p2_mass_triplets(project, params, mesh, features, &p2, cancel)?;
         (Some(p2), sys, m_trips)
     } else {
-        let sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, None, cancel)?;
+        let sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, thermal_ref, cancel)?;
         let m_trips = assemble_solid_mass_triplets(project, params, mesh, features)?;
         (None, sys, m_trips)
     };
@@ -459,12 +472,21 @@ pub fn solve_frequency_domain_cases(
                 (ure_sys, uim_sys)
             };
             (
-                compute_solid_p2_von_mises(formulation, mesh, p2, &ure_full, &mat_exprs, None, features, params)?,
+                compute_solid_p2_von_mises(
+                    formulation,
+                    mesh,
+                    p2,
+                    &ure_full,
+                    &mat_exprs,
+                    thermal_owned.as_ref().map(|(t, tr, a)| (*t, a.as_slice(), *tr)),
+                    features,
+                    params,
+                )?,
                 compute_solid_p2_von_mises(formulation, mesh, p2, &uim_full, &mat_exprs, None, features, params)?,
             )
         } else {
             (
-                compute_solid_von_mises(project.physics.solid.formulation, mesh, &disp_re, &mat_exprs, None, features, params)?,
+                compute_solid_von_mises(project.physics.solid.formulation, mesh, &disp_re, &mat_exprs, thermal_ref, features, params)?,
                 compute_solid_von_mises(project.physics.solid.formulation, mesh, &disp_im, &mat_exprs, None, features, params)?,
             )
         };
@@ -478,6 +500,8 @@ pub fn solve_frequency_domain_cases(
         result.displacement = Some(Arc::new(disp_re));
         result.displacement_imag = Some(Arc::new(disp_im));
         result.von_mises = Some(Arc::new(vm));
+        result.temperature = temp_arc.clone();
+        result.secondary_values = pot_opt.clone();
         result.frequency_hz = Some(f_hz);
         result.is_p2 = p2_opt.is_some();
 

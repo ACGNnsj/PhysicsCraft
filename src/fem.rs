@@ -64,6 +64,8 @@ pub struct FieldResult {
     pub buckling_factor: Option<f64>,
     /// Nodal density field ρ ∈ [0, 1] when produced by a SIMP TopologyOptimization study.
     pub topology_density: Option<Arc<Vec<f64>>>,
+    /// Per-tetrahedron SIMP stiffness scale `E_min/E_0 + (1 - E_min/E_0) * ρ_e^p` for exact traction recovery.
+    pub topology_elem_scale: Option<Arc<Vec<f64>>>,
     /// Converged per-tetrahedron Cauchy stress tensor [σ_xx, σ_yy, σ_zz, σ_xy, σ_yz, σ_xz] [Pa]
     /// stored by nonlinear constitutive solvers (e.g. J2 elastoplasticity) for exact surface-traction recovery.
     pub element_stress_voigt: Option<Arc<Vec<[f64; 6]>>>,
@@ -117,6 +119,7 @@ impl FieldResult {
             plastic_strain: None,
             buckling_factor: None,
             topology_density: None,
+            topology_elem_scale: None,
             element_stress_voigt: None,
             p2_displacement: None,
             is_p2: false,

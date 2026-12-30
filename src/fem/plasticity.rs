@@ -88,6 +88,14 @@ pub fn has_plasticity(
         .any(|f| parsed.get(f.material).and_then(|p| *p).is_some()))
 }
 
+/// Committed elastoplastic state carried across transient time steps.
+#[derive(Clone, Debug)]
+pub struct PlasticHistory {
+    u: Vec<f64>,
+    gp_states: Vec<TetPlasticState>,
+    prev_eps_th: Vec<f64>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct TetPlasticState {
     /// Committed plastic strain in Voigt engineering form [e_xx, e_yy, e_zz, g_xy, g_yz, g_xz].
@@ -496,6 +504,33 @@ pub fn solve_solid_elastoplastic(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    solve_solid_elastoplastic_with_history(
+        project,
+        params,
+        mesh,
+        features,
+        temperature,
+        potential,
+        None,
+        cancel,
+        progress,
+    )
+}
+
+/// Solve a nonlinear J2 elastoplastic structural step, optionally continuing from and updating
+/// a committed `PlasticHistory` (used for path-dependent transient thermo-elastoplasticity).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_solid_elastoplastic_with_history(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    temperature: Option<&[f64]>,
+    potential: Option<Arc<Vec<f64>>>,
+    mut history: Option<&mut Option<PlasticHistory>>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let start = Instant::now();
     let n = mesh.nodes.len();
     let dof = 3 * n;
@@ -724,8 +759,27 @@ pub fn solve_solid_elastoplastic(
     let nl_tol = tol.clamp(1e-7, 1e-4);
     let inner_tol = (nl_tol * 0.1).clamp(1e-10, 1e-6);
 
-    let mut u = vec![0.0f64; dof];
-    let mut committed_states = vec![TetPlasticState::default(); gp_list.len()];
+    let prev_hist = history.as_deref().and_then(|slot| slot.as_ref());
+    let (mut u, mut committed_states, prev_eps_th_opt, is_continuation) = match prev_hist {
+        Some(prev)
+            if prev.u.len() == dof
+                && prev.gp_states.len() == gp_list.len()
+                && prev.prev_eps_th.len() == tet_cache.len() =>
+        {
+            (
+                prev.u.clone(),
+                prev.gp_states.clone(),
+                Some(prev.prev_eps_th.as_slice()),
+                true,
+            )
+        }
+        _ => (
+            vec![0.0f64; dof],
+            vec![TetPlasticState::default(); gp_list.len()],
+            None,
+            false,
+        ),
+    };
     let mut final_vm_elem = vec![0.0f64; tet_cache.len()];
     let mut final_sig_elem = vec![[0.0f64; 6]; tet_cache.len()];
     let mut convergence = Vec::new();
@@ -733,7 +787,7 @@ pub fn solve_solid_elastoplastic(
     let mut last_nnz = 0usize;
 
     let mut alpha = 0.0f64;
-    let mut d_alpha = 0.125f64; // 8 nominal load steps with adaptive bisection
+    let mut d_alpha = if is_continuation { 0.25f64 } else { 0.125f64 };
     let mut substep_halvings = 0u32;
     let mut k_bc_u = vec![0.0f64; dof];
 
@@ -742,11 +796,12 @@ pub fn solve_solid_elastoplastic(
             return Err(CANCELLED_MSG.to_owned());
         }
         let next_alpha = (alpha + d_alpha).min(1.0);
+        let ext_factor = if is_continuation { 1.0 } else { next_alpha };
         let u_saved = u.clone();
         // Enforce prescribed Dirichlet displacement at current load factor.
         for i in 0..dof {
             if is_dirichlet[i] {
-                u[i] = next_alpha * dir_value[i];
+                u[i] = ext_factor * dir_value[i];
             }
         }
 
@@ -786,10 +841,15 @@ pub fn solve_solid_elastoplastic(
                         }
                         strain[r] = s;
                     }
+                    let eps_th_step = if let Some(prev_th) = prev_eps_th_opt {
+                        prev_th[ei] + next_alpha * (tc.eps_th - prev_th[ei])
+                    } else {
+                        next_alpha * tc.eps_th
+                    };
                     let ret = j2_return_for_formulation(
                         formulation,
                         &strain,
-                        next_alpha * tc.eps_th,
+                        eps_th_step,
                         committed_states[gp_idx],
                         tc.e,
                         tc.nu,
@@ -834,7 +894,7 @@ pub fn solve_solid_elastoplastic(
                 if is_dirichlet[i] {
                     residual[i] = 0.0;
                 } else {
-                    let fe = next_alpha * f_ext_full[i];
+                    let fe = ext_factor * f_ext_full[i];
                     let r = fe - fi;
                     residual[i] = r;
                     res_norm_sq += r * r;
@@ -893,6 +953,14 @@ pub fn solve_solid_elastoplastic(
                 next_alpha
             ));
         }
+    }
+
+    if let Some(slot) = history.as_deref_mut() {
+        *slot = Some(PlasticHistory {
+            u: u.clone(),
+            gp_states: committed_states.clone(),
+            prev_eps_th: tet_cache.iter().map(|tc| tc.eps_th).collect(),
+        });
     }
 
     // Build nodal displacement, volume-averaged von Mises stress, and equivalent plastic strain.

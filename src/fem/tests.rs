@@ -1702,3 +1702,267 @@ fn simp_topology_optimization_runs_and_satisfies_volume_fraction() {
     assert!(mean_d > 0.25 && mean_d < 0.75, "unexpected mean nodal density {mean_d}");
     assert!(c.convergence.len() >= 2);
 }
+
+#[test]
+fn transient_thermo_elastoplastic_heating_cooling_preserves_residual_stress() {
+    use crate::model::{
+        HeatBc, HeatBcKind, PhysicsKind, SolidBcKind, StudyKind, TimeStepperKind,
+    };
+
+    // Uniaxial constrained bar (E = 200 GPa, nu = 0, alpha = 1e-5/K, sigma_y = 100 MPa, H = 10 GPa).
+    // Yield starts at dT_y = sigma_y / (E * alpha) = 50 K.
+    // Start at T0 = T_ref + 100 K (yields strongly in compression at t = 0), then cool boundaries to T_ref.
+    let mut p = solid_steel_box_project("0.1", "0.02", "0.02", ["0.025", "0.02", "0.02"]);
+    p.physics.kind = PhysicsKind::ThermalStress;
+    p.study.kind = StudyKind::Transient;
+    p.study.time_stepper = TimeStepperKind::Bdf1;
+    p.study.adaptive_time_step = false;
+    p.study.initial_temp = "393.15".into();
+    p.study.time_step = "0.5".into();
+    p.study.time_steps = 8;
+    p.study.tolerance = "1e-6".into();
+
+    let mat_idx = p.geometry[0].material;
+    let mat = &mut p.materials[mat_idx];
+    mat.k = "400".into();
+    mat.rho = "1000".into();
+    mat.cp = "200".into();
+    mat.youngs_modulus = "200e9".into();
+    mat.poisson_ratio = "0.0".into();
+    mat.thermal_expansion = "1e-5".into();
+    mat.yield_stress = "100e6".into();
+    mat.hardening_modulus = "10e9".into();
+    p.physics.solid.ref_temperature = "293.15".into();
+    p.physics.heat.domain_sources.clear();
+
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let find_b = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+    let (bx0, bx1) = (find_b("-X"), find_b("+X"));
+
+    p.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
+    ];
+    p.physics.solid.boundaries = vec![
+        mk_solid_bc(1, bx0, SolidBcKind::FixedConstraint, ["0", "0", "0"]),
+        mk_solid_bc(2, bx1, SolidBcKind::FixedConstraint, ["0", "0", "0"]),
+    ];
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    run_study(p, tx, Arc::new(AtomicBool::new(false)));
+    let mut cases = Vec::new();
+    for msg in rx {
+        if let SolverMsg::CaseDone { solution, .. } = msg {
+            cases.push(solution);
+        } else if let SolverMsg::Failed { message } = msg {
+            panic!("transient thermo-elastoplasticity failed: {message}");
+        }
+    }
+    assert_eq!(cases.len(), 9);
+
+    let c0 = &cases[0];
+    let ep0 = c0.result.plastic_strain.as_ref().expect("t=0 plastic_strain");
+    let max_ep0 = ep0.iter().copied().fold(0.0f64, f64::max);
+    assert!(
+        max_ep0 > 3e-4 && max_ep0 < 1.2e-3,
+        "expected compressive yielding at t=0 (~4.76e-4), got max_ep0={max_ep0:.3e}"
+    );
+
+    let cf = cases.last().unwrap();
+    let tf = cf.result.temperature.as_ref().expect("final temperature");
+    let max_dt_final = tf.iter().map(|&t| (t - 293.15).abs()).fold(0.0f64, f64::max);
+    assert!(
+        max_dt_final < 5.0,
+        "expected bar to cool near T_ref, got max |T - T_ref| = {max_dt_final:.2} K"
+    );
+
+    let epf = cf.result.plastic_strain.as_ref().expect("final plastic_strain");
+    let max_epf = epf.iter().copied().fold(0.0f64, f64::max);
+    assert!(
+        max_epf >= 0.95 * max_ep0,
+        "permanent plastic strain must persist after cooling: max_epf={max_epf:.3e} vs max_ep0={max_ep0:.3e}"
+    );
+
+    let vmf = cf.result.von_mises.as_ref().expect("final von_mises");
+    let avg_vmf = vmf.iter().sum::<f64>() / vmf.len() as f64;
+    // Residual tensile stress ~ E * eps_p ~ 95 MPa (would be ~0 without plastic history!)
+    assert!(
+        avg_vmf > 60e6,
+        "expected strong residual tensile stress after cooling (~95 MPa), got avg_vmf={:.2} MPa",
+        avg_vmf / 1e6
+    );
+}
+
+#[test]
+fn frequency_domain_coupled_thermal_and_electro_thermal_stress_matches_static_limit() {
+    use crate::model::{
+        CurrentBc, CurrentBcKind, HeatBc, HeatBcKind, PhysicsKind, SolidBcKind, StudyKind,
+    };
+
+    // Free thermal expansion bar: at quasi-static f = 1e-3 Hz, displacement must match alpha * dT * L
+    // and von Mises stress must stay near zero (proving thermal strain subtraction in vm_re).
+    let mut p = solid_steel_box_project("0.1", "0.02", "0.02", ["0.025", "0.02", "0.02"]);
+    p.physics.kind = PhysicsKind::ThermalStress;
+    p.study.kind = StudyKind::FrequencyDomain;
+    p.study.freq_start_hz = "1e-3".into();
+    p.study.freq_end_hz = "500".into();
+    p.study.freq_steps = 2;
+    p.study.damping_alpha = "0".into();
+    p.study.damping_beta = "0".into();
+    let mat_idx = p.geometry[0].material;
+    p.materials[mat_idx].youngs_modulus = "100e9".into();
+    p.materials[mat_idx].poisson_ratio = "0.3".into();
+    p.materials[mat_idx].thermal_expansion = "1e-5".into();
+    p.materials[mat_idx].rho = "7850".into();
+    p.physics.solid.ref_temperature = "293.15".into();
+    p.physics.heat.domain_sources.clear();
+
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let find_b = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+    let (bx0, bx1, by0, bz0) = (find_b("-X"), find_b("+X"), find_b("-Y"), find_b("-Z"));
+
+    p.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "393.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "393.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
+    ];
+    p.physics.solid.boundaries = vec![
+        mk_solid_bc(1, bx0, SolidBcKind::Roller, ["0", "0", "0"]),
+        mk_solid_bc(2, by0, SolidBcKind::Roller, ["0", "0", "0"]),
+        mk_solid_bc(3, bz0, SolidBcKind::Roller, ["0", "0", "0"]),
+    ];
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    run_study(p.clone(), tx, Arc::new(AtomicBool::new(false)));
+    let mut cases = Vec::new();
+    for msg in rx {
+        if let SolverMsg::CaseDone { solution, .. } = msg {
+            cases.push(solution);
+        } else if let SolverMsg::Failed { message } = msg {
+            panic!("frequency-domain ThermalStress failed: {message}");
+        }
+    }
+    assert_eq!(cases.len(), 2);
+    let c_low = &cases[0];
+    assert!(c_low.result.temperature.is_some());
+    let disp = c_low.result.displacement.as_ref().unwrap();
+    let max_ux = disp.iter().map(|d| d[0]).fold(0.0f64, f64::max);
+    let exact_ux = 1e-5 * 100.0 * 0.1; // 1e-4 m
+    assert!(
+        (max_ux - exact_ux).abs() / exact_ux < 1e-3,
+        "quasi-static harmonic thermal expansion ux={max_ux:.6e} vs exact {exact_ux:.6e}"
+    );
+    let max_vm = c_low.result.von_mises.as_ref().unwrap().iter().copied().fold(0.0f64, f64::max);
+    assert!(
+        max_vm < 1e5,
+        "free thermal expansion at quasi-static harmonic limit should be stress-free, got max_vm={max_vm:.2e} Pa"
+    );
+
+    // ElectroThermalStress under FrequencyDomain must also populate both potential and temperature.
+    p.physics.kind = PhysicsKind::ElectroThermalStress;
+    p.physics.current.domain_sources.clear();
+    p.physics.current.boundaries = vec![
+        CurrentBc { id: 1, boundary: bx0, kind: CurrentBcKind::Ground, value: "0".into(), selection: None },
+        CurrentBc { id: 2, boundary: bx1, kind: CurrentBcKind::Potential, value: "0.05".into(), selection: None },
+    ];
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    run_study(p, tx2, Arc::new(AtomicBool::new(false)));
+    let mut ets_cases = Vec::new();
+    for msg in rx2 {
+        if let SolverMsg::CaseDone { solution, .. } = msg {
+            ets_cases.push(solution);
+        } else if let SolverMsg::Failed { message } = msg {
+            panic!("frequency-domain ElectroThermalStress failed: {message}");
+        }
+    }
+    assert_eq!(ets_cases.len(), 2);
+    assert!(ets_cases[0].result.temperature.is_some());
+    assert!(ets_cases[0].result.secondary_values.is_some());
+}
+
+#[test]
+fn derived_surface_flux_simp_topology_satisfies_global_force_equilibrium() {
+    use crate::model::{DerivedValueDef, DerivedValueKind, PhysicsKind, SolidBcKind, StudyKind};
+    use crate::results::evaluate_derived_values;
+
+    let mut p = solid_steel_box_project("0.08", "0.02", "0.02", ["0.02", "0.02", "0.02"]);
+    p.physics.kind = PhysicsKind::SolidMechanics;
+    p.study.kind = StudyKind::TopologyOptimization;
+    p.study.topo_vol_frac = "0.6".into();
+    p.study.topo_penalty = "3.0".into();
+    p.study.topo_filter_radius = "0.025".into();
+    p.study.topo_max_iter = 4;
+    let mat_idx = p.geometry[0].material;
+    p.materials[mat_idx].youngs_modulus = "100e9".into();
+    p.materials[mat_idx].poisson_ratio = "0.3".into();
+
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let find_b = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
+    let (bx0, bx1) = (find_b("-X"), find_b("+X"));
+
+    let traction = 1e6; // Pa
+    let area = 0.02 * 0.02;
+    let f_applied = traction * area; // 400 N
+    p.physics.solid.boundaries = vec![
+        mk_solid_bc(1, bx0, SolidBcKind::FixedConstraint, ["0", "0", "0"]),
+        mk_solid_bc(2, bx1, SolidBcKind::BoundaryLoad, ["1e6", "0", "0"]),
+    ];
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    run_study(p.clone(), tx, Arc::new(AtomicBool::new(false)));
+    let mut cases = Vec::new();
+    for msg in rx {
+        if let SolverMsg::CaseDone { solution, .. } = msg {
+            cases.push(solution);
+        } else if let SolverMsg::Failed { message } = msg {
+            panic!("SIMP topology failed: {message}");
+        }
+    }
+    assert_eq!(cases.len(), 1);
+    let sol = &cases[0];
+    assert!(sol.result.topology_elem_scale.is_some());
+
+    let defs = vec![
+        DerivedValueDef {
+            id: "1".into(),
+            name: "loaded_end".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            boundary: Some(bx1),
+            domain: None,
+            point: ["0".into(), "0".into(), "0".into()],
+        },
+        DerivedValueDef {
+            id: "2".into(),
+            name: "fixed_end".into(),
+            kind: DerivedValueKind::SurfaceFluxIntegral,
+            boundary: Some(bx0),
+            domain: None,
+            point: ["0".into(), "0".into(), "0".into()],
+        },
+    ];
+    let evals = evaluate_derived_values(&defs, &p, &params, sol);
+    assert!(evals[0].message.is_none(), "loaded_end note: {:?}", evals[0].message);
+    assert!(evals[1].message.is_none(), "fixed_end note: {:?}", evals[1].message);
+    let f_load = evals[0].value.unwrap();
+    let f_fix = evals[1].value.unwrap();
+    assert!(
+        (f_load - f_applied).abs() / f_applied < 0.15,
+        "SIMP loaded-end normal force {f_load:.2} N should track applied {f_applied:.2} N"
+    );
+    assert!(
+        (f_fix - f_applied).abs() / f_applied < 0.15,
+        "SIMP fixed-end reaction normal force {f_fix:.2} N should balance applied {f_applied:.2} N"
+    );
+
+    // Stripping topology_elem_scale must cleanly fail instead of silently using full density.
+    let mut stripped_res = sol.result.clone();
+    stripped_res.topology_elem_scale = None;
+    let stripped_case = CaseSolution {
+        result: stripped_res,
+        ..(**sol).clone()
+    };
+    let stripped_evals = evaluate_derived_values(&defs[..1], &p, &params, &stripped_case);
+    assert!(stripped_evals[0].message.is_some());
+}
