@@ -319,7 +319,7 @@ impl WorkbenchApp {
             }
             let orig_name = orig.name.clone();
             let mat = orig.material;
-            self.project.geometry[i] = GeometryFeature {
+            let candidate = GeometryFeature {
                 name: format!("{orig_name} (圆角)"),
                 kind: GeometryKind::Fillet {
                     source: Box::new(orig),
@@ -328,6 +328,15 @@ impl WorkbenchApp {
                 position: ["0".into(), "0".into(), "0".into()],
                 material: mat,
             };
+            if let Err(err) = crate::geometry::validate_feature(
+                &candidate,
+                &self.params,
+                self.project.materials.len(),
+            ) {
+                self.push_log(LogLevel::Warn, format!("无法对「{orig_name}」施加 3D 倒角：{err}"));
+                return;
+            }
+            self.project.geometry[i] = candidate;
             self.selection = Selection::GeometryFeature(i);
             self.active_ribbon = RibbonTab::Geometry;
             self.recompute_model(true);

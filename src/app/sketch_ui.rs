@@ -154,7 +154,14 @@ pub(super) fn ui_workplane_sketch_editor(
                 poly.verts.clone()
             };
 
-            let mut active_drag: Option<usize> = ui.data(|d| d.get_temp(drag_id));
+            let mut active_drag: Option<usize> = ui.data(|d| d.get_temp::<usize>(drag_id));
+            if active_drag.is_some_and(|vi| vi >= poly.verts.len()) {
+                active_drag = None;
+                ui.data_mut(|d| {
+                    d.remove::<usize>(drag_id);
+                    d.remove::<DragViewTransform>(xform_id);
+                });
+            }
             let frozen_xform: Option<DragViewTransform> = ui.data(|d| d.get_temp(xform_id));
 
             let inner = rect.shrink(14.0);
@@ -170,14 +177,14 @@ pub(super) fn ui_workplane_sketch_editor(
                 if is_revolve {
                     min_u = min_u.min(0.0);
                 }
-                let span = (max_u - min_u).max(max_v - min_v).max(0.02);
+                let span = (max_u - min_u).max(max_v - min_v).max(1e-4);
                 let pad = span * 0.22;
                 let half_world = 0.5 * span + pad;
                 DragViewTransform {
                     cu: 0.5 * (min_u + max_u),
                     cv: 0.5 * (min_v + max_v),
                     scale: (inner.width().min(inner.height()) as f64) / (2.0 * half_world),
-                    step: (span / 40.0).max(1e-4),
+                    step: (span / 40.0).max(span * 1e-6),
                 }
             };
             // Keep the viewport transform and snap interval frozen while actively dragging
@@ -288,10 +295,11 @@ pub(super) fn ui_workplane_sketch_editor(
                     }
                     active_drag = best;
                     ui.data_mut(|d| {
-                        d.insert_temp(drag_id, active_drag);
-                        if active_drag.is_some() {
+                        if let Some(vi) = active_drag {
+                            d.insert_temp(drag_id, vi);
                             d.insert_temp(xform_id, live_xform);
                         } else {
+                            d.remove::<usize>(drag_id);
                             d.remove::<DragViewTransform>(xform_id);
                         }
                     });
@@ -299,19 +307,27 @@ pub(super) fn ui_workplane_sketch_editor(
             }
             if resp.dragged() {
                 if let (Some(vi), Some(pointer)) = (active_drag, resp.interact_pointer_pos()) {
-                    if vi < poly.tokens.len() {
+                    let n = poly.verts.len();
+                    if vi < poly.tokens.len() && n >= 3 {
                         let [nu, nv] = to_world(pointer);
-                        poly.verts[vi] = [nu, nv];
-                        poly.tokens[vi] = (format_coord(nu), format_coord(nv));
-                        *polygon = format_tokens_string(&poly.tokens, poly.reversed);
-                        changed = true;
+                        let prev = poly.verts[(vi + n - 1) % n];
+                        let next = poly.verts[(vi + 1) % n];
+                        let min_sep = (xform.step * 0.25).max(1e-8);
+                        let too_close = (nu - prev[0]).hypot(nv - prev[1]) <= min_sep
+                            || (nu - next[0]).hypot(nv - next[1]) <= min_sep;
+                        if !too_close {
+                            poly.verts[vi] = [nu, nv];
+                            poly.tokens[vi] = (format_coord(nu), format_coord(nv));
+                            *polygon = format_tokens_string(&poly.tokens, poly.reversed);
+                            changed = true;
+                        }
                     }
                 }
             }
             if resp.drag_stopped() {
                 active_drag = None;
                 ui.data_mut(|d| {
-                    d.insert_temp(drag_id, active_drag);
+                    d.remove::<usize>(drag_id);
                     d.remove::<DragViewTransform>(xform_id);
                 });
             }
@@ -369,7 +385,7 @@ pub(super) fn ui_workplane_sketch_editor(
         Err(err) => {
             // Clear drag state if an edit produced an invalid/self-intersecting polygon
             ui.data_mut(|d| {
-                d.insert_temp(drag_id, None::<usize>);
+                d.remove::<usize>(drag_id);
                 d.remove::<DragViewTransform>(xform_id);
             });
             let msg_rect = Rect::from_center_size(rect.center(), Vec2::new(rect.width() - 16.0, 48.0));

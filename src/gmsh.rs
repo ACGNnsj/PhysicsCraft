@@ -419,17 +419,8 @@ impl<'a> GeoBuilder<'a> {
                 Ok(format!("vol_{vid}"))
             }
             GeometryKind::Fillet { source, radius } => {
-                if !crate::geometry::is_fillet_source_supported(&source.kind) {
-                    return Err(format!(
-                        "3D 倒角「{}」当前仅支持长方体、圆柱、2D 拉伸及其镜像（不支持「{}」）",
-                        feat.name,
-                        source.kind.kind_label()
-                    ));
-                }
+                crate::geometry::validate_feature(feat, self.params, usize::MAX)?;
                 let r = eval_f64(radius, self.params, &format!("{} fillet radius", feat.name))?;
-                if r <= 0.0 {
-                    return Err(format!("3D 倒角「{}」半径必须为正数", feat.name));
-                }
                 let src_vid = self.emit_feature(source, [cx, cy, cz])?;
                 let vid = self.alloc();
                 let _ = writeln!(self.buf, "fs_{vid}[] = Boundary{{ Volume{{{src_vid}}}; }};");
@@ -988,6 +979,18 @@ mod tests {
                     material: 0,
                 }),
                 radius: "0.002".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        assert!(build_gmsh_geo(&p, &params, &GmshOptions::default()).is_err());
+
+        // Over-limit fillet radius on a supported Box (0.04m cube with r=0.03m > 0.02m half-size) must be rejected
+        p.geometry = vec![GeometryFeature {
+            name: "超限圆角块".into(),
+            kind: GeometryKind::Fillet {
+                source: Box::new(GeometryFeature::box_feature("源块", "0.04", "0.04", "0.04", 0)),
+                radius: "0.03".into(),
             },
             position: ["0".into(), "0".into(), "0".into()],
             material: 0,

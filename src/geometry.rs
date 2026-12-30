@@ -101,6 +101,8 @@ pub enum Shape {
     /// 2D closed polygon on `plane` extruded along the plane normal (centered at feature position).
     Extrude2D {
         vertices: Vec<[f64; 2]>,
+        raw_vertices: Vec<[f64; 2]>,
+        fillet_radius_2d: f64,
         half_height: f64,
         plane: WorkPlane,
     },
@@ -352,7 +354,7 @@ pub fn classify_shape_boundary_bin(feat: &ResolvedFeature, pos: DVec3, face_norm
             }
             normal_to_bin(face_normal)
         }
-        Shape::Extrude2D { vertices, half_height, plane } => {
+        Shape::Extrude2D { vertices, half_height, plane, .. } => {
             let (u_ax, v_ax, w_ax) = workplane_basis(*plane);
             let local = workplane_to_local(*plane, pos - feat.center);
             let n_w = face_normal.dot(w_ax);
@@ -386,7 +388,75 @@ pub fn classify_shape_boundary_bin(feat: &ResolvedFeature, pos: DVec3, face_norm
                 normal_to_bin(u_ax * best_n_2d.0 + v_ax * best_n_2d.1)
             }
         }
-        Shape::Revolve2D { .. } => normal_to_bin(face_normal),
+        Shape::Revolve2D { vertices, angle_rad, plane, .. } => {
+            let (u_ax, v_ax, w_ax) = workplane_basis(*plane);
+            let local = workplane_to_local(*plane, pos - feat.center);
+            let r = local.x.hypot(local.z);
+            let v = local.y;
+
+            // Find nearest non-axis profile edge in the (r, v) meridian plane.
+            let mut best_d2 = f64::INFINITY;
+            let mut best_nu_nv = None;
+            let n = vertices.len();
+            for i in 0..n {
+                let a = vertices[i];
+                let b = vertices[(i + 1) % n];
+                if a[0] <= 1e-9 && b[0] <= 1e-9 {
+                    continue;
+                }
+                let du = b[0] - a[0];
+                let dv = b[1] - a[1];
+                let len2 = du * du + dv * dv;
+                if len2 <= 1e-30 {
+                    continue;
+                }
+                let t = (((r - a[0]) * du + (v - a[1]) * dv) / len2).clamp(0.0, 1.0);
+                let dr = r - (a[0] + t * du);
+                let dz = v - (a[1] + t * dv);
+                let d2 = dr * dr + dz * dz;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_nu_nv = Some((dv, -du));
+                }
+            }
+            let d_prof = best_d2.sqrt();
+
+            // Partial-sweep start/end cap planes (matching `preview_revolve2d`).
+            if *angle_rad < std::f64::consts::TAU - 1e-6 {
+                let n_start = w_ax;
+                let (sa, ca) = angle_rad.sin_cos();
+                let n_end = (-u_ax * sa - w_ax * ca).normalize_or_zero();
+                let d_start = if local.x >= -1e-6 { local.z.abs() } else { f64::INFINITY };
+                let proj_end = local.x * ca - local.z * sa;
+                let d_end = if proj_end >= -1e-6 {
+                    (local.x * sa + local.z * ca).abs()
+                } else {
+                    f64::INFINITY
+                };
+                if d_start <= d_prof + 1e-6 && d_start <= d_end && face_normal.dot(n_start) > 0.25 {
+                    return normal_to_bin(n_start);
+                }
+                if d_end <= d_prof + 1e-6 && face_normal.dot(n_end) > 0.25 {
+                    return normal_to_bin(n_end);
+                }
+            }
+
+            if let Some((nu, nv)) = best_nu_nv {
+                let n_3d = if r > 1e-9 {
+                    let cp = local.x / r;
+                    let sp = -local.z / r;
+                    (u_ax * (nu * cp) + v_ax * nv - w_ax * (nu * sp)).normalize_or_zero()
+                } else if nv.abs() > 1e-9 {
+                    v_ax * nv.signum()
+                } else {
+                    face_normal
+                };
+                if n_3d.length_squared() > 1e-12 {
+                    return normal_to_bin(n_3d);
+                }
+            }
+            normal_to_bin(face_normal)
+        }
         Shape::Fillet { source, .. } => {
             classify_shape_boundary_bin(source, pos - feat.center, face_normal)
         }
@@ -594,7 +664,16 @@ fn resolve_single_feature(
                 bbox.union_point(center + workplane_to_world(*plane, DVec3::new(u, v, -half_height)));
                 bbox.union_point(center + workplane_to_world(*plane, DVec3::new(u, v, half_height)));
             }
-            (Shape::Extrude2D { vertices: verts, half_height, plane: *plane }, bbox)
+            (
+                Shape::Extrude2D {
+                    vertices: verts,
+                    raw_vertices: raw_verts,
+                    fillet_radius_2d: r_fillet,
+                    half_height,
+                    plane: *plane,
+                },
+                bbox,
+            )
         }
         GeometryKind::Revolve2D { polygon, angle_deg, plane, fillet_radius, segments } => {
             let deg = eval_geom(angle_deg, params, "旋转角度 angle_deg").map_err(|e| format!("[{label}] {e}"))?;
@@ -934,7 +1013,7 @@ pub fn shape_contains_point(feat: &ResolvedFeature, p: DVec3) -> bool {
             let q = (d.x * d.x + d.y * d.y).sqrt() - major_radius;
             q * q + d.z * d.z <= (minor_radius + EPS) * (minor_radius + EPS)
         }
-        Shape::Extrude2D { vertices, half_height, plane } => {
+        Shape::Extrude2D { vertices, half_height, plane, .. } => {
             let local = workplane_to_local(*plane, p - feat.center);
             local.z.abs() <= half_height + EPS && point_in_polygon_2d(local.x, local.y, vertices)
         }
@@ -1006,7 +1085,7 @@ fn push_feature_signature(sig: &mut Vec<u64>, f: &ResolvedFeature) {
             sig.push(major_radius.to_bits());
             sig.push(minor_radius.to_bits());
         }
-        Shape::Extrude2D { vertices, half_height, plane } => {
+        Shape::Extrude2D { vertices, half_height, plane, .. } => {
             sig.push(8);
             sig.push(*plane as u64);
             sig.push(half_height.to_bits());
@@ -1102,7 +1181,7 @@ pub fn build_preview(features: &[ResolvedFeature]) -> PreviewScene {
             Shape::Torus { major_radius, minor_radius } => {
                 preview_torus(feat, *major_radius, *minor_radius, &mut tris, &mut wire)
             }
-            Shape::Extrude2D { vertices, half_height, plane } => {
+            Shape::Extrude2D { vertices, half_height, plane, .. } => {
                 preview_extrude2d(feat, vertices, *half_height, *plane, &mut tris, &mut wire)
             }
             Shape::Revolve2D { vertices, angle_rad, plane, segments } => {
@@ -2234,7 +2313,7 @@ fn validate_fillet_radius(shape: &Shape, r: f64, label: &str) -> Result<(), Stri
             }
             Ok(())
         }
-        Shape::Extrude2D { vertices, half_height, .. } => {
+        Shape::Extrude2D { raw_vertices, half_height, .. } => {
             if r >= *half_height - 1e-9 {
                 return Err(format!(
                     "[{label}] 倒角半径 ({r:.4} m) 必须小于拉伸半高 ({half_height:.4} m)"
@@ -2242,7 +2321,7 @@ fn validate_fillet_radius(shape: &Shape, r: f64, label: &str) -> Result<(), Stri
             }
             let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
             let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
-            for &[u, v] in vertices {
+            for &[u, v] in raw_vertices {
                 min_u = min_u.min(u);
                 max_u = max_u.max(u);
                 min_v = min_v.min(v);
@@ -2252,6 +2331,18 @@ fn validate_fillet_radius(shape: &Shape, r: f64, label: &str) -> Result<(), Stri
             if r >= half_span - 1e-9 {
                 return Err(format!(
                     "[{label}] 倒角半径 ({r:.4} m) 必须小于拉伸截面最小半宽 ({half_span:.4} m)"
+                ));
+            }
+            let local_half_thick = polygon_min_local_half_thickness_2d(raw_vertices);
+            if r >= local_half_thick - 1e-9 {
+                return Err(format!(
+                    "[{label}] 倒角半径 ({r:.4} m) 超过拉伸截面局部半厚 ({local_half_thick:.4} m)，请减小圆角半径"
+                ));
+            }
+            let max_corner_r = polygon_max_corner_fillet_radius_2d(raw_vertices);
+            if r >= max_corner_r - 1e-9 {
+                return Err(format!(
+                    "[{label}] 倒角半径 ({r:.4} m) 超过拉伸截面邻边可容纳圆角上限 ({max_corner_r:.4} m)，请减小圆角半径"
                 ));
             }
             Ok(())
@@ -2264,12 +2355,113 @@ fn validate_fillet_radius(shape: &Shape, r: f64, label: &str) -> Result<(), Stri
     }
 }
 
+/// Estimate the minimum local interior half-thickness of a CCW 2D polygon by casting
+/// inward rays from edge sample points against all non-self edges.
+fn polygon_min_local_half_thickness_2d(verts: &[[f64; 2]]) -> f64 {
+    let n = verts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut min_thick = f64::INFINITY;
+    for i in 0..n {
+        let a = verts[i];
+        let b = verts[(i + 1) % n];
+        let ex = b[0] - a[0];
+        let ey = b[1] - a[1];
+        let len = ex.hypot(ey);
+        if len <= 1e-12 {
+            continue;
+        }
+        let nx = -ey / len;
+        let ny = ex / len;
+        for &frac in &[0.25, 0.5, 0.75] {
+            let ox = a[0] + frac * ex;
+            let oy = a[1] + frac * ey;
+            let mut best_t = f64::INFINITY;
+            for j in 0..n {
+                if j == i {
+                    continue;
+                }
+                let c = verts[j];
+                let d = verts[(j + 1) % n];
+                let sx = d[0] - c[0];
+                let sy = d[1] - c[1];
+                let denom = nx * sy - ny * sx;
+                if denom.abs() <= 1e-14 {
+                    continue;
+                }
+                let rx = c[0] - ox;
+                let ry = c[1] - oy;
+                let t = (rx * sy - ry * sx) / denom;
+                let u = (rx * ny - ry * nx) / denom;
+                if t > 1e-9 && (-1e-9..=1.0 + 1e-9).contains(&u) && t < best_t {
+                    best_t = t;
+                }
+            }
+            if best_t.is_finite() {
+                min_thick = min_thick.min(best_t);
+            }
+        }
+    }
+    if min_thick.is_finite() {
+        0.5 * min_thick
+    } else {
+        0.0
+    }
+}
+
+/// Maximum uniform corner fillet radius `r` such that every edge `i` can accommodate the
+/// tangent trim distances `r / tan(theta_i / 2) + r / tan(theta_{i+1} / 2) < L_i`.
+fn polygon_max_corner_fillet_radius_2d(verts: &[[f64; 2]]) -> f64 {
+    let n = verts.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut k_trim = vec![0.0f64; n];
+    for i in 0..n {
+        let prev = verts[(i + n - 1) % n];
+        let curr = verts[i];
+        let next = verts[(i + 1) % n];
+        let u1x = prev[0] - curr[0];
+        let u1y = prev[1] - curr[1];
+        let u2x = next[0] - curr[0];
+        let u2y = next[1] - curr[1];
+        let l1 = u1x.hypot(u1y);
+        let l2 = u2x.hypot(u2y);
+        if l1 <= 1e-12 || l2 <= 1e-12 {
+            continue;
+        }
+        let dot = ((u1x * u2x + u1y * u2y) / (l1 * l2)).clamp(-1.0, 1.0);
+        let cross = (u1x * u2y - u1y * u2x) / (l1 * l2);
+        if cross.abs() <= 1e-4 {
+            continue;
+        }
+        let theta = dot.acos();
+        let half_tan = (0.5 * theta).tan();
+        if half_tan > 1e-9 {
+            k_trim[i] = 1.0 / half_tan;
+        }
+    }
+    let mut max_r = f64::INFINITY;
+    for i in 0..n {
+        let a = verts[i];
+        let b = verts[(i + 1) % n];
+        let edge_len = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let sum_k = k_trim[i] + k_trim[(i + 1) % n];
+        if sum_k > 1e-12 {
+            max_r = max_r.min(edge_len / sum_k);
+        }
+    }
+    if max_r.is_finite() { max_r } else { f64::INFINITY }
+}
+
 /// Round longitudinal corners of an `Extrude2D` (or mirrored `Extrude2D`) source in-place
-/// so 3D `Fillet` rounds both longitudinal edges and top/bottom cap edges consistently with Gmsh.
+/// from `raw_vertices` in a single pass so 3D `Fillet` never double-fillets 2D arc chords.
 fn pre_fillet_extrude_in_place(shape: &mut Shape, r: f64, label: &str) -> Result<(), String> {
     match shape {
-        Shape::Extrude2D { vertices, .. } => {
-            let rounded = apply_optional_polygon_fillet(vertices, r, false, label)?;
+        Shape::Extrude2D { vertices, raw_vertices, fillet_radius_2d, .. } => {
+            let eff_r = r.max(*fillet_radius_2d);
+            let rounded = apply_optional_polygon_fillet(raw_vertices, eff_r, false, label)?;
             *vertices = rounded;
             Ok(())
         }
@@ -2293,7 +2485,7 @@ fn fillet_contains_point(source: &ResolvedFeature, p: DVec3, r: f64, eps: f64) -
             let sdf = d_r.max(0.0).hypot(d_z.max(0.0)) + d_r.max(d_z).min(0.0) - r;
             sdf <= eps
         }
-        Shape::Extrude2D { vertices, half_height, plane } => {
+        Shape::Extrude2D { vertices, half_height, plane, .. } => {
             // `vertices` has already been longitudinally rounded by `pre_fillet_extrude_in_place`.
             let local = workplane_to_local(*plane, d);
             let d_2d = signed_distance_polygon_2d(local.x, local.y, vertices) + r;
@@ -2752,5 +2944,223 @@ mod sketch_and_cad_tests {
         let parsed = parse_polygon_2d_with_tokens("0,0; width,0; width,height; 0,height", &pmap, "test").unwrap();
         assert_eq!(parsed.tokens[1], ("width".to_owned(), "0".to_owned()));
         assert_eq!(parsed.tokens[2], ("width".to_owned(), "height".to_owned()));
+    }
+
+    #[test]
+    fn revolve2d_multi_plane_boundary_classification_and_local_fillet_thickness_validation() {
+        let params = HashMap::new();
+
+        // 1. Multi-plane (XY, XZ, YZ) and partial-sweep (180°) Revolve2D winding consistency
+        for plane in [WorkPlane::XY, WorkPlane::XZ, WorkPlane::YZ] {
+            for deg in ["180", "360"] {
+                let feat = GeometryFeature {
+                    name: format!("rev_{}_{}", plane.label(), deg),
+                    kind: GeometryKind::Revolve2D {
+                        polygon: "0.02,0; 0.04,0; 0.04,0.05; 0.02,0.05".into(),
+                        angle_deg: deg.into(),
+                        plane,
+                        fillet_radius: String::new(),
+                        segments: 16,
+                    },
+                    position: ["0".into(), "0".into(), "0".into()],
+                    material: 0,
+                };
+                let resolved = resolve_single_feature(&feat, 0, DVec3::ZERO, &params, 1).unwrap();
+                let preview = build_preview(&[resolved.clone()]);
+                assert!(!preview.tris.is_empty());
+                for tri in &preview.tris {
+                    let a = DVec3::from_array(tri.p[0].map(|v| v as f64));
+                    let b = DVec3::from_array(tri.p[1].map(|v| v as f64));
+                    let c = DVec3::from_array(tri.p[2].map(|v| v as f64));
+                    let cross = (b - a).cross(c - a);
+                    if cross.length_squared() > 1e-18 {
+                        let n0 = DVec3::from_array(tri.n[0].map(|v| v as f64));
+                        assert!(
+                            cross.dot(n0) > 0.0,
+                            "Revolve2D ({}, {deg}°) triangle winding disagrees with outward normal",
+                            plane.label()
+                        );
+                    }
+                }
+
+                // Partial-sweep start & end cap classification must match analytical cap normals
+                if deg == "180" {
+                    let (_, _, w_ax) = workplane_basis(plane);
+                    let start_pt = workplane_to_world(plane, DVec3::new(0.03, 0.025, 0.0));
+                    assert_eq!(
+                        classify_shape_boundary_bin(&resolved, start_pt, w_ax),
+                        normal_to_bin(w_ax)
+                    );
+                    let end_pt = workplane_to_world(plane, DVec3::new(-0.03, 0.025, 0.0));
+                    assert_eq!(
+                        classify_shape_boundary_bin(&resolved, end_pt, w_ax),
+                        normal_to_bin(w_ax)
+                    );
+                }
+            }
+        }
+
+        // 2. Sloped XZ cone `0,0; 1,0; 0,2` revolved 360°: upward voxel step on sloped side
+        // must classify into radial bins 0..3 (matching analytical preview), never bin 5 (+Z).
+        let cone_rev = GeometryFeature {
+            name: "斜圆锥旋转".into(),
+            kind: GeometryKind::Revolve2D {
+                polygon: "0,0; 1,0; 0,2".into(),
+                angle_deg: "360".into(),
+                plane: WorkPlane::XZ,
+                fillet_radius: String::new(),
+                segments: 24,
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let cone_res = resolve_single_feature(&cone_rev, 0, DVec3::ZERO, &params, 1).unwrap();
+        let sloped_pt = DVec3::new(0.5, 0.0, 1.0);
+        let bin = classify_shape_boundary_bin(&cone_res, sloped_pt, DVec3::Z);
+        assert!(bin <= 3, "sloped cone voxel +Z step must map to radial bin 0..3, got {bin}");
+
+        // 3. Diagonal thin rectangle (thickness ~0.00283m): r=0.02 must be rejected, r=0.001 accepted
+        let diag_ext = GeometryFeature {
+            name: "斜薄板".into(),
+            kind: GeometryKind::Extrude2D {
+                polygon: "0,0; 0.002,-0.002; 0.102,0.098; 0.1,0.1".into(),
+                height: "0.1".into(),
+                plane: WorkPlane::XY,
+                fillet_radius: String::new(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let diag_bad = GeometryFeature {
+            name: "斜薄板大圆角".into(),
+            kind: GeometryKind::Fillet {
+                source: Box::new(diag_ext.clone()),
+                radius: "0.02".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        assert!(validate_feature(&diag_bad, &params, 1).is_err());
+        let diag_ok = GeometryFeature {
+            name: "斜薄板小圆角".into(),
+            kind: GeometryKind::Fillet {
+                source: Box::new(diag_ext),
+                radius: "0.001".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        assert!(validate_feature(&diag_ok, &params, 1).is_ok());
+
+        // 4. Concave L-shape (arm thickness 0.01m -> half-thickness 0.005m): r=0.015 rejected, r=0.003 accepted
+        let l_ext = GeometryFeature {
+            name: "L形拉伸".into(),
+            kind: GeometryKind::Extrude2D {
+                polygon: "0,0; 0.06,0; 0.06,0.01; 0.01,0.01; 0.01,0.06; 0,0.06".into(),
+                height: "0.04".into(),
+                plane: WorkPlane::XY,
+                fillet_radius: String::new(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let l_bad = GeometryFeature {
+            name: "L形过大圆角".into(),
+            kind: GeometryKind::Fillet {
+                source: Box::new(l_ext.clone()),
+                radius: "0.015".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        assert!(validate_feature(&l_bad, &params, 1).is_err());
+        let l_ok = GeometryFeature {
+            name: "L形合理圆角".into(),
+            kind: GeometryKind::Fillet {
+                source: Box::new(l_ext),
+                radius: "0.003".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        assert!(validate_feature(&l_ok, &params, 1).is_ok());
+
+        // 5. Already 2D-filleted Extrude2D + 3D Fillet must not double-fillet the 12-segment chords
+        let pre2d = GeometryFeature {
+            name: "已圆角拉伸".into(),
+            kind: GeometryKind::Extrude2D {
+                polygon: "-0.02,-0.02; 0.02,-0.02; 0.02,0.02; -0.02,0.02".into(),
+                height: "0.04".into(),
+                plane: WorkPlane::XY,
+                fillet_radius: "0.003".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let single_2d = validate_feature(&pre2d, &params, 1).unwrap();
+        let single_count = match &single_2d.shape {
+            Shape::Extrude2D { vertices, .. } => vertices.len(),
+            _ => unreachable!(),
+        };
+        let filleted_3d = validate_feature(
+            &GeometryFeature {
+                name: "二次3D圆角".into(),
+                kind: GeometryKind::Fillet {
+                    source: Box::new(pre2d),
+                    radius: "0.005".into(),
+                },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+            &params,
+            1,
+        )
+        .unwrap();
+        let after_3d_count = match &filleted_3d.shape {
+            Shape::Fillet { source, .. } => match &source.shape {
+                Shape::Extrude2D { vertices, .. } => vertices.len(),
+                _ => unreachable!(),
+            },
+            _ => unreachable!(),
+        };
+        assert_eq!(after_3d_count, single_count, "3D fillet must re-fillet raw_vertices once, not 12-seg chords");
+
+        // 6. Mirror(Extrude2D) + 3D Fillet must validate and round longitudinal corners
+        let sq = GeometryFeature {
+            name: "方柱".into(),
+            kind: GeometryKind::Extrude2D {
+                polygon: "0.01,-0.02; 0.05,-0.02; 0.05,0.02; 0.01,0.02".into(),
+                height: "0.04".into(),
+                plane: WorkPlane::XY,
+                fillet_radius: String::new(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let mir_fillet = validate_feature(
+            &GeometryFeature {
+                name: "镜像方柱圆角".into(),
+                kind: GeometryKind::Fillet {
+                    source: Box::new(GeometryFeature {
+                        name: "镜像方柱".into(),
+                        kind: GeometryKind::Mirror {
+                            source: Box::new(sq),
+                            axis: MirrorAxis::X,
+                            offset: "0".into(),
+                        },
+                        position: ["0".into(), "0".into(), "0".into()],
+                        material: 0,
+                    }),
+                    radius: "0.005".into(),
+                },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+            &params,
+            1,
+        )
+        .unwrap();
+        assert!(shape_contains_point(&mir_fillet, DVec3::new(-0.03, 0.0, 0.0)));
+        assert!(!shape_contains_point(&mir_fillet, DVec3::new(-0.0495, 0.0195, 0.0)));
     }
 }

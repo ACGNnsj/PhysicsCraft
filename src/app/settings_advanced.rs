@@ -2,7 +2,7 @@
 //! Extrude2D, Mirror), two-point geometric measurement, sparse direct solver
 //! selection, and 3D SIMP topology optimization.
 
-use super::settings::expr_field;
+use super::settings::{expr_field, expr_field_optional};
 use super::LogLevel;
 
 fn shell_quote_path(s: &str) -> String {
@@ -48,8 +48,12 @@ impl WorkbenchApp {
             }
             GeometryKind::Extrude2D { polygon, height, plane, fillet_radius } => {
                 changed |= expr_field(ui, pal, "拉伸高度 H", "ext2d_h", height, params_snap, None, "m", 1000.0, "mm");
-                changed |= expr_field(ui, pal, "2D 圆角 R", "ext2d_r", fillet_radius, params_snap, None, "m", 1000.0, "0 为直角");
-                let r_val = crate::expr::eval(fillet_radius, params_snap).unwrap_or(0.0).max(0.0);
+                changed |= expr_field_optional(ui, pal, "2D 圆角 R", "ext2d_r", fillet_radius, params_snap, None, "m", 1000.0, "mm");
+                let r_val = if fillet_radius.trim().is_empty() {
+                    0.0
+                } else {
+                    crate::expr::eval(fillet_radius, params_snap).unwrap_or(0.0).max(0.0)
+                };
                 changed |= super::sketch_ui::ui_workplane_sketch_editor(
                     ui,
                     pal,
@@ -63,12 +67,16 @@ impl WorkbenchApp {
             }
             GeometryKind::Revolve2D { polygon, angle_deg, plane, fillet_radius, segments } => {
                 changed |= expr_field(ui, pal, "旋转角度", "rev2d_ang", angle_deg, params_snap, None, "°", 1.0, "360");
-                changed |= expr_field(ui, pal, "2D 圆角 R", "rev2d_r", fillet_radius, params_snap, None, "m", 1000.0, "0 为直角");
+                changed |= expr_field_optional(ui, pal, "2D 圆角 R", "rev2d_r", fillet_radius, params_snap, None, "m", 1000.0, "mm");
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("周向分段").size(12.0).color(pal.text_muted));
                     changed |= ui.add(egui::Slider::new(segments, 8..=96)).changed();
                 });
-                let r_val = crate::expr::eval(fillet_radius, params_snap).unwrap_or(0.0).max(0.0);
+                let r_val = if fillet_radius.trim().is_empty() {
+                    0.0
+                } else {
+                    crate::expr::eval(fillet_radius, params_snap).unwrap_or(0.0).max(0.0)
+                };
                 changed |= super::sketch_ui::ui_workplane_sketch_editor(
                     ui,
                     pal,

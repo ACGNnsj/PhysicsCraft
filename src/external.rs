@@ -81,7 +81,7 @@ pub fn write_job_file(
                     shape.insert("major_radius".into(), json!(major_radius));
                     shape.insert("minor_radius".into(), json!(minor_radius));
                 }
-                crate::geometry::Shape::Extrude2D { vertices, half_height, plane } => {
+                crate::geometry::Shape::Extrude2D { vertices, half_height, plane, .. } => {
                     shape.insert("type".into(), json!("extrude2d"));
                     shape.insert("plane".into(), json!(plane.label()));
                     shape.insert("vertices".into(), json!(vertices.len()));
