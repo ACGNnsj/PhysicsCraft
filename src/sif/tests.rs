@@ -1654,3 +1654,51 @@ fn elmer_eigen_and_harmonic_vtu_readback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn elmer_export_supports_temperature_dependent_nonlinear_materials() {
+    // 1. HeatTransfer with nonlinear k(T)
+    let (mut p_heat, params, mesh) = demo_case();
+    p_heat.physics.kind = PhysicsKind::HeatTransfer;
+    let mat_idx = p_heat.geometry[0].material;
+    p_heat.materials[mat_idx].k_temp_coeff = "2.0e-3".into();
+    let deck_heat = build_sif(&p_heat, &params, &mesh).unwrap();
+    assert!(
+        deck_heat.contains("Heat Conductivity = Variable Temperature")
+            && deck_heat.contains("Real"),
+        "expected Variable Temperature piecewise Real table for k(T):\n{deck_heat}"
+    );
+
+    // 2. JouleHeating with nonlinear k(T) and sigma(T)
+    let mut p_jh = p_heat.clone();
+    p_jh.physics.kind = PhysicsKind::JouleHeating;
+    p_jh.materials[mat_idx].sigma_temp_coeff = "3.9e-3".into();
+    let deck_jh = build_sif(&p_jh, &params, &mesh).unwrap();
+    assert!(
+        deck_jh.contains("Heat Conductivity = Variable Temperature"),
+        "JouleHeating must emit variable k(T)"
+    );
+    assert!(
+        deck_jh.contains("Electric Conductivity = Variable Temperature")
+            && deck_jh.contains("Real MATC"),
+        "JouleHeating must emit MATC variable sigma(T)"
+    );
+
+    // 3. ConjugateHeatTransfer with nonlinear mu(T)
+    let mut p_cht = p_heat.clone();
+    p_cht.physics.kind = PhysicsKind::ConjugateHeatTransfer;
+    p_cht.materials[mat_idx].mu_temp_coeff = "0.015".into();
+    let deck_cht = build_sif(&p_cht, &params, &mesh).unwrap();
+    assert!(
+        deck_cht.contains("Viscosity = Variable Temperature")
+            && deck_cht.contains("Real MATC"),
+        "CHT must emit MATC variable mu(T)"
+    );
+
+    // 4. Non-finite temperature coefficient must be rejected
+    p_heat.materials[mat_idx].k_temp_coeff = "1/0".into();
+    assert!(
+        build_sif(&p_heat, &params, &mesh).is_err(),
+        "NaN k_temp_coeff must fail validation"
+    );
+}

@@ -434,22 +434,19 @@ pub fn write_elmer_case_with_options(
     }
     for dom in &mesh.domains {
         if let Some(mat) = project.materials.get(dom.material) {
-            let has_ak = project.physics.kind.uses_heat()
-                && !mat.k_temp_coeff.trim().is_empty()
-                && crate::expr::eval(&mat.k_temp_coeff, params).map(|v| v.abs() > 0.0).unwrap_or(true);
-            let has_as = matches!(
-                project.physics.kind,
-                PhysicsKind::JouleHeating | PhysicsKind::ElectroThermalStress
-            ) && !mat.sigma_temp_coeff.trim().is_empty()
-                && crate::expr::eval(&mat.sigma_temp_coeff, params).map(|v| v.abs() > 0.0).unwrap_or(true);
-            let has_bmu = project.physics.kind == PhysicsKind::ConjugateHeatTransfer
-                && !mat.mu_temp_coeff.trim().is_empty()
-                && crate::expr::eval(&mat.mu_temp_coeff, params).map(|v| v.abs() > 0.0).unwrap_or(true);
-            if has_ak || has_as || has_bmu {
-                return Err(format!(
-                    "Elmer SIF 导出暂不支持材料 '{}' 的温度相关非线性物性（α_k/α_σ/β_μ），请改用内置求解器或清空温度系数",
-                    mat.name
-                ));
+            // Validate optional temperature-dependent coefficients (exported natively in builder.rs).
+            for (raw, label) in [
+                (&mat.k_temp_coeff, "导热温度系数 α_k"),
+                (&mat.sigma_temp_coeff, "电阻率温度系数 α_σ"),
+                (&mat.mu_temp_coeff, "粘度温度系数 β_μ"),
+            ] {
+                if !raw.trim().is_empty() {
+                    let v = crate::expr::eval(raw, params)
+                        .map_err(|e| format!("材料 '{}' 的{label} '{}' 求值失败: {e}", mat.name, raw))?;
+                    if !v.is_finite() {
+                        return Err(format!("材料 '{}' 的{label}必须为有限数值（当前 {v}）", mat.name));
+                    }
+                }
             }
             if resolved.uses_solid() && !mat.yield_stress.trim().is_empty() {
                 let sy = crate::expr::eval(&mat.yield_stress, params).map_err(|e| {

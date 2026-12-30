@@ -464,38 +464,110 @@ fn resolve_fluid_properties(
     Ok((rho, mu, nu, cp, k, beta))
 }
 
-fn reject_unsupported_domain_sources(
+fn resolve_uniform_domain_sources(
     project: &Project,
     params: &HashMap<String, f64>,
     mesh: &MeshData,
-) -> Result<(), String> {
+) -> Result<([f64; 3], f64), String> {
+    let mut uniform_f: Option<[f64; 3]> = None;
+    let mut uniform_q: Option<f64> = None;
     for d in &mesh.domains {
         let dom = d.index;
         let f_raw = project.domain_condition_expr(PhysicsKind::LaminarFlow, dom);
         let f_parts = crate::fem::split_vec3_expr(f_raw, &format!("域 #{} 流体体积力", dom + 1))?;
-        for part in &f_parts {
-            let is_zero = eval_f64(part, params, "").map_or(false, |v| v.abs() <= 1e-15);
-            if !is_zero {
-                return Err(format!(
-                    "OpenFOAM 导出暂不支持非零/空间分布流体域体积力（域 #{} = '{f_raw}'）；请清零体积力或使用内置求解器。",
+        let mut f_vec = [0.0f64; 3];
+        for (axis, part) in f_parts.iter().enumerate() {
+            let val = eval_f64(part, params, "").map_err(|_| {
+                format!(
+                    "OpenFOAM 导出暂不支持空间分布流体域体积力（域 #{} = '{f_raw}'）；请改用常量体积力或内置求解器。",
                     dom + 1
-                ));
-            }
+                )
+            })?;
+            f_vec[axis] = val;
         }
-        if project.physics.kind == PhysicsKind::ConjugateHeatTransfer {
-            let q_raw = project.domain_condition_expr(PhysicsKind::HeatTransfer, dom);
-            if !q_raw.trim().is_empty() {
-                let is_zero = eval_f64(q_raw, params, "").map_or(false, |v| v.abs() <= 1e-15);
-                if !is_zero {
+        match uniform_f {
+            None => uniform_f = Some(f_vec),
+            Some(prev) => {
+                if (0..3).any(|k| (prev[k] - f_vec[k]).abs() > 1e-12) {
                     return Err(format!(
-                        "OpenFOAM Boussinesq 导出暂不支持非零/空间分布体积热源（域 #{} = '{q_raw}'）；请清零热源或使用内置求解器/Elmer。",
+                        "OpenFOAM 单区导出暂不支持多流体域设置不同体积力（域 #{} = '{f_raw}'）；请统一体积力或使用内置求解器。",
                         dom + 1
                     ));
                 }
             }
         }
+        if project.physics.kind == PhysicsKind::ConjugateHeatTransfer {
+            let q_raw = project.domain_condition_expr(PhysicsKind::HeatTransfer, dom);
+            let q_val = if q_raw.trim().is_empty() {
+                0.0
+            } else {
+                eval_f64(q_raw, params, "").map_err(|_| {
+                    format!(
+                        "OpenFOAM Boussinesq 导出暂不支持空间分布体积热源（域 #{} = '{q_raw}'）；请改用常量热源或内置求解器/Elmer。",
+                        dom + 1
+                    )
+                })?
+            };
+            match uniform_q {
+                None => uniform_q = Some(q_val),
+                Some(prev) if (prev - q_val).abs() > 1e-12 => {
+                    return Err(format!(
+                        "OpenFOAM 单区导出暂不支持多流体域设置不同体积热源（域 #{} = '{q_raw}'）；请统一热源或使用内置求解器/Elmer。",
+                        dom + 1
+                    ));
+                }
+                _ => {}
+            }
+        }
     }
-    Ok(())
+    Ok((uniform_f.unwrap_or([0.0; 3]), uniform_q.unwrap_or(0.0)))
+}
+
+fn build_fv_options(body_force: [f64; 3], heat_source: f64, rho: f64, cp: f64) -> Option<String> {
+    let has_f = body_force.iter().any(|&v| v.abs() > 1e-15);
+    let has_q = heat_source.abs() > 1e-15;
+    if !has_f && !has_q {
+        return None;
+    }
+    let mut s = foam_header("dictionary", "system", "fvOptions");
+    if has_f {
+        let ax = body_force[0] / rho;
+        let ay = body_force[1] / rho;
+        let az = body_force[2] / rho;
+        let _ = writeln!(
+            s,
+            "bodyForceSource
+{{
+    type            vectorSemiImplicitSource;
+    active          true;
+    selectionMode   all;
+    volumeMode      specific;
+    injectionRateSuSp
+    {{
+        U           (({ax:.8e} {ay:.8e} {az:.8e}) 0);
+    }}
+}}
+"
+        );
+    }
+    if has_q {
+        let q_t = heat_source / (rho * cp);
+        let _ = writeln!(
+            s,
+            "heatSource
+{{
+    type            scalarSemiImplicitSource;
+    active          true;
+    selectionMode   all;
+    volumeMode      specific;
+    injectionRateSuSp
+    {{
+        T           ({q_t:.8e} 0);
+    }}
+}}"
+        );
+    }
+    Some(s)
 }
 
 const OPENFOAM_CASE_MARKER: &str = ".physiccraft_openfoam_case";
@@ -553,9 +625,11 @@ pub fn write_openfoam_case(
         );
     }
 
-    reject_unsupported_domain_sources(project, params, mesh)?;
+    let (uniform_body_force, uniform_heat_source) =
+        resolve_uniform_domain_sources(project, params, mesh)?;
 
     let (rho, mu, nu, cp, k_cond, beta) = resolve_fluid_properties(project, params, mesh)?;
+    let fv_options = build_fv_options(uniform_body_force, uniform_heat_source, rho, cp);
     let poly = build_polymesh(mesh, project)?;
     let is_cht = phys == PhysicsKind::ConjugateHeatTransfer;
     let is_transient = study == StudyKind::Transient;
@@ -668,6 +742,9 @@ pub fn write_openfoam_case(
         write_file(&dir_sys.join("controlDict"), &control)?;
         write_file(&dir_sys.join("fvSchemes"), &fv_schemes)?;
         write_file(&dir_sys.join("fvSolution"), &fv_solution)?;
+        if let Some(ref fvo) = fv_options {
+            write_file(&dir_sys.join("fvOptions"), fvo)?;
+        }
         Ok(())
     };
     populate_stage()?;
@@ -1740,7 +1817,7 @@ mod tests {
 
         p.physics.fluid.domain_sources = vec![DomainCondition {
             domain: 0,
-            expression: "10, 0, 0".into(),
+            expression: "10*x, 0, 0".into(),
         }];
         assert!(write_openfoam_case(&p, &params, &mesh, &tmp_cht, &OpenFoamOptions::default()).is_err());
         p.physics.fluid.domain_sources.clear();
@@ -1841,6 +1918,45 @@ mod tests {
         std::fs::write(existing_case.join(OPENFOAM_CASE_MARKER), "ok").unwrap();
         assert!(write_openfoam_case(&p, &params, &mesh, &existing_case, &OpenFoamOptions::default()).is_err());
         assert!(existing_case.join("10").is_dir(), "failed export must not delete old time dirs");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn openfoam_exports_fv_options_for_uniform_body_force_and_cht_heat_source() {
+        let mut p = Project::demo();
+        p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
+        p.study.kind = StudyKind::Stationary;
+        p.mesh.preset = MeshPreset::Coarser;
+        p.physics.heat.boundaries.clear();
+        p.physics.fluid.domain_sources = vec![crate::model::DomainCondition { domain: 0, expression: "0, 0, -9810".into() }];
+        p.physics.heat.domain_sources = vec![crate::model::DomainCondition {
+            domain: 0,
+            expression: "50000".into(),
+        }];
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+
+        let tmp = std::env::temp_dir().join(format!("physiccraft_of_fvopt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap();
+
+        let fv_opt = std::fs::read_to_string(tmp.join("system").join("fvOptions")).unwrap();
+        assert!(fv_opt.contains("vectorSemiImplicitSource"), "missing momentum source:\n{fv_opt}");
+        assert!(fv_opt.contains("bodyForceSource"), "missing momentum block");
+        assert!(fv_opt.contains("scalarSemiImplicitSource"), "missing thermal source:\n{fv_opt}");
+        assert!(fv_opt.contains("heatSource"), "missing thermal block");
+
+        // Spatial body force must still be rejected cleanly
+        p.physics.fluid.domain_sources = vec![crate::model::DomainCondition { domain: 0, expression: "100*x, 0, 0".into() }];
+        let err = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap_err();
+        assert!(err.contains("空间分布"), "unexpected err: {err}");
+
+        // Spatial heat source must still be rejected cleanly
+        p.physics.fluid.domain_sources = vec![crate::model::DomainCondition { domain: 0, expression: "0, 0, 0".into() }];
+        p.physics.heat.domain_sources[0].expression = "1000*x".into();
+        let err2 = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap_err();
+        assert!(err2.contains("空间分布"), "unexpected err2: {err2}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
