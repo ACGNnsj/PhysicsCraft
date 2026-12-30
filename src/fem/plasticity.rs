@@ -88,6 +88,14 @@ pub fn has_plasticity(
         .any(|f| parsed.get(f.material).and_then(|p| *p).is_some()))
 }
 
+/// Committed elastoplastic state carried across transient time steps.
+#[derive(Clone, Debug)]
+pub struct PlasticHistory {
+    u: Vec<f64>,
+    gp_states: Vec<TetPlasticState>,
+    prev_eps_th: Vec<f64>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct TetPlasticState {
     /// Committed plastic strain in Voigt engineering form [e_xx, e_yy, e_zz, g_xy, g_yz, g_xz].
@@ -496,6 +504,142 @@ pub fn solve_solid_elastoplastic(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    solve_solid_elastoplastic_with_history(
+        project,
+        params,
+        mesh,
+        features,
+        temperature,
+        potential,
+        None,
+        cancel,
+        progress,
+    )
+}
+
+struct GaussPoint {
+    b: [[f64; 12]; 6],
+    weight: f64,
+}
+
+struct TetCache {
+    tet_idx: usize,
+    tet: [u32; 4],
+    vol: f64,
+    gp_start: usize,
+    gp_len: usize,
+    e: f64,
+    nu: f64,
+    d_el: [[f64; 6]; 6],
+    eps_th: f64,
+    plast: Option<PlasticityParams>,
+}
+
+fn build_elastoplastic_field_result(
+    mesh: &MeshData,
+    physics_kind: crate::model::PhysicsKind,
+    u: &[f64],
+    tet_cache: &[TetCache],
+    gp_list: &[GaussPoint],
+    committed_states: &[TetPlasticState],
+    elem_stress: (&[f64], &[[f64; 6]]),
+) -> Result<FieldResult, String> {
+    let n = mesh.nodes.len();
+    let (final_vm_elem, final_sig_elem) = elem_stress;
+    let mut disp = Vec::with_capacity(n);
+    let mut mag = Vec::with_capacity(n);
+    for i in 0..n {
+        let ui = [u[3 * i], u[3 * i + 1], u[3 * i + 2]];
+        mag.push((ui[0] * ui[0] + ui[1] * ui[1] + ui[2] * ui[2]).sqrt());
+        disp.push(ui);
+    }
+
+    let mut vm_acc = vec![0.0f64; n];
+    let mut ep_acc = vec![0.0f64; n];
+    let mut vol_acc = vec![0.0f64; n];
+    for (ei, tc) in tet_cache.iter().enumerate() {
+        let vm = final_vm_elem[ei];
+        let mut ep_w_sum = 0.0;
+        let mut w_sum = 0.0;
+        for gp_idx in tc.gp_start..(tc.gp_start + tc.gp_len) {
+            let w = gp_list[gp_idx].weight;
+            ep_w_sum += committed_states[gp_idx].eq_p * w;
+            w_sum += w;
+        }
+        let ep = if w_sum > 0.0 { ep_w_sum / w_sum } else { 0.0 };
+        let w_elem = if w_sum > 0.0 { w_sum } else { tc.vol };
+        for &ni in &tc.tet {
+            let idx = ni as usize;
+            vm_acc[idx] += vm * w_elem;
+            ep_acc[idx] += ep * w_elem;
+            vol_acc[idx] += w_elem;
+        }
+    }
+    let vm_nodal: Vec<f64> = vm_acc
+        .into_iter()
+        .zip(vol_acc.iter())
+        .map(|(a, &w)| if w > 0.0 { a / w } else { 0.0 })
+        .collect();
+    let ep_nodal: Vec<f64> = ep_acc
+        .into_iter()
+        .zip(vol_acc.iter())
+        .map(|(a, &w)| if w > 0.0 { a / w } else { 0.0 })
+        .collect();
+
+    let mut result = FieldResult::from_values(mag, physics_kind)?;
+    result.displacement = Some(Arc::new(disp));
+    let mut elem_stress_voigt = vec![[0.0f64; 6]; mesh.tets.len()];
+    for (ei, tc) in tet_cache.iter().enumerate() {
+        elem_stress_voigt[tc.tet_idx] = final_sig_elem[ei];
+    }
+    result.von_mises = Some(Arc::new(vm_nodal));
+    result.plastic_strain = Some(Arc::new(ep_nodal));
+    result.element_stress_voigt = Some(Arc::new(elem_stress_voigt));
+    Ok(result)
+}
+
+fn init_plastic_continuation(
+    prev_hist: Option<&PlasticHistory>,
+    dof: usize,
+    n_gp: usize,
+    n_tets: usize,
+) -> (Vec<f64>, Vec<TetPlasticState>, Option<&[f64]>, bool) {
+    match prev_hist {
+        Some(prev)
+            if prev.u.len() == dof
+                && prev.gp_states.len() == n_gp
+                && prev.prev_eps_th.len() == n_tets =>
+        {
+            (
+                prev.u.clone(),
+                prev.gp_states.clone(),
+                Some(prev.prev_eps_th.as_slice()),
+                true,
+            )
+        }
+        _ => (
+            vec![0.0f64; dof],
+            vec![TetPlasticState::default(); n_gp],
+            None,
+            false,
+        ),
+    }
+}
+
+/// Solve a nonlinear J2 elastoplastic structural step, optionally continuing from and updating
+/// a committed `PlasticHistory` (used for path-dependent transient thermo-elastoplasticity).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_solid_elastoplastic_with_history(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    temperature: Option<&[f64]>,
+    potential: Option<Arc<Vec<f64>>>,
+    history: Option<&mut Option<PlasticHistory>>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let start = Instant::now();
     let n = mesh.nodes.len();
     let dof = 3 * n;
@@ -528,22 +672,6 @@ pub fn solve_solid_elastoplastic(
     let dom_loads = eval_solid_body_loads(project, features)?;
     let mut dom_e = vec![0.0f64; features.len()];
     let mut f_body = vec![0.0f64; dof];
-    struct GaussPoint {
-        b: [[f64; 12]; 6],
-        weight: f64,
-    }
-    struct TetCache {
-        tet_idx: usize,
-        tet: [u32; 4],
-        vol: f64,
-        gp_start: usize,
-        gp_len: usize,
-        e: f64,
-        nu: f64,
-        d_el: [[f64; 6]; 6],
-        eps_th: f64,
-        plast: Option<PlasticityParams>,
-    }
     let mut tet_cache = Vec::with_capacity(mesh.tets.len());
     let mut gp_list = Vec::with_capacity(mesh.tets.len() * if is_axi { 4 } else { 1 });
     for (ti, &tet) in mesh.tets.iter().enumerate() {
@@ -724,8 +852,8 @@ pub fn solve_solid_elastoplastic(
     let nl_tol = tol.clamp(1e-7, 1e-4);
     let inner_tol = (nl_tol * 0.1).clamp(1e-10, 1e-6);
 
-    let mut u = vec![0.0f64; dof];
-    let mut committed_states = vec![TetPlasticState::default(); gp_list.len()];
+    let (mut u, mut committed_states, prev_eps_th_opt, is_continuation) =
+        init_plastic_continuation(history.as_deref().and_then(|s| s.as_ref()), dof, gp_list.len(), tet_cache.len());
     let mut final_vm_elem = vec![0.0f64; tet_cache.len()];
     let mut final_sig_elem = vec![[0.0f64; 6]; tet_cache.len()];
     let mut convergence = Vec::new();
@@ -733,7 +861,7 @@ pub fn solve_solid_elastoplastic(
     let mut last_nnz = 0usize;
 
     let mut alpha = 0.0f64;
-    let mut d_alpha = 0.125f64; // 8 nominal load steps with adaptive bisection
+    let mut d_alpha = if is_continuation { 0.25f64 } else { 0.125f64 };
     let mut substep_halvings = 0u32;
     let mut k_bc_u = vec![0.0f64; dof];
 
@@ -742,11 +870,12 @@ pub fn solve_solid_elastoplastic(
             return Err(CANCELLED_MSG.to_owned());
         }
         let next_alpha = (alpha + d_alpha).min(1.0);
+        let ext_factor = if is_continuation { 1.0 } else { next_alpha };
         let u_saved = u.clone();
         // Enforce prescribed Dirichlet displacement at current load factor.
         for i in 0..dof {
             if is_dirichlet[i] {
-                u[i] = next_alpha * dir_value[i];
+                u[i] = ext_factor * dir_value[i];
             }
         }
 
@@ -786,10 +915,15 @@ pub fn solve_solid_elastoplastic(
                         }
                         strain[r] = s;
                     }
+                    let eps_th_step = if let Some(prev_th) = prev_eps_th_opt {
+                        prev_th[ei] + next_alpha * (tc.eps_th - prev_th[ei])
+                    } else {
+                        next_alpha * tc.eps_th
+                    };
                     let ret = j2_return_for_formulation(
                         formulation,
                         &strain,
-                        next_alpha * tc.eps_th,
+                        eps_th_step,
                         committed_states[gp_idx],
                         tc.e,
                         tc.nu,
@@ -834,7 +968,7 @@ pub fn solve_solid_elastoplastic(
                 if is_dirichlet[i] {
                     residual[i] = 0.0;
                 } else {
-                    let fe = next_alpha * f_ext_full[i];
+                    let fe = ext_factor * f_ext_full[i];
                     let r = fe - fi;
                     residual[i] = r;
                     res_norm_sq += r * r;
@@ -895,56 +1029,23 @@ pub fn solve_solid_elastoplastic(
         }
     }
 
-    // Build nodal displacement, volume-averaged von Mises stress, and equivalent plastic strain.
-    let mut disp = Vec::with_capacity(n);
-    let mut mag = Vec::with_capacity(n);
-    for i in 0..n {
-        let ui = [u[3 * i], u[3 * i + 1], u[3 * i + 2]];
-        mag.push((ui[0] * ui[0] + ui[1] * ui[1] + ui[2] * ui[2]).sqrt());
-        disp.push(ui);
+    if let Some(slot) = history {
+        *slot = Some(PlasticHistory {
+            u: u.clone(),
+            gp_states: committed_states.clone(),
+            prev_eps_th: tet_cache.iter().map(|tc| tc.eps_th).collect(),
+        });
     }
 
-    let mut vm_acc = vec![0.0f64; n];
-    let mut ep_acc = vec![0.0f64; n];
-    let mut vol_acc = vec![0.0f64; n];
-    for (ei, tc) in tet_cache.iter().enumerate() {
-        let vm = final_vm_elem[ei];
-        let mut ep_w_sum = 0.0;
-        let mut w_sum = 0.0;
-        for gp_idx in tc.gp_start..(tc.gp_start + tc.gp_len) {
-            let w = gp_list[gp_idx].weight;
-            ep_w_sum += committed_states[gp_idx].eq_p * w;
-            w_sum += w;
-        }
-        let ep = if w_sum > 0.0 { ep_w_sum / w_sum } else { 0.0 };
-        let w_elem = if w_sum > 0.0 { w_sum } else { tc.vol };
-        for &ni in &tc.tet {
-            let idx = ni as usize;
-            vm_acc[idx] += vm * w_elem;
-            ep_acc[idx] += ep * w_elem;
-            vol_acc[idx] += w_elem;
-        }
-    }
-    let vm_nodal: Vec<f64> = vm_acc
-        .into_iter()
-        .zip(vol_acc.iter())
-        .map(|(a, &w)| if w > 0.0 { a / w } else { 0.0 })
-        .collect();
-    let ep_nodal: Vec<f64> = ep_acc
-        .into_iter()
-        .zip(vol_acc.iter())
-        .map(|(a, &w)| if w > 0.0 { a / w } else { 0.0 })
-        .collect();
-
-    let mut result = FieldResult::from_values(mag, project.physics.kind)?;
-    result.displacement = Some(Arc::new(disp));
-    let mut elem_stress_voigt = vec![[0.0f64; 6]; mesh.tets.len()];
-    for (ei, tc) in tet_cache.iter().enumerate() {
-        elem_stress_voigt[tc.tet_idx] = final_sig_elem[ei];
-    }
-    result.von_mises = Some(Arc::new(vm_nodal));
-    result.plastic_strain = Some(Arc::new(ep_nodal));
-    result.element_stress_voigt = Some(Arc::new(elem_stress_voigt));
+    let mut result = build_elastoplastic_field_result(
+        mesh,
+        project.physics.kind,
+        &u,
+        &tet_cache,
+        &gp_list,
+        &committed_states,
+        (&final_vm_elem, &final_sig_elem),
+    )?;
     result.secondary_values = potential;
 
     let stats = SolveStats {

@@ -313,8 +313,8 @@ pub fn solve_frequency_domain_cases(
     cancel: &AtomicBool,
     mut on_step: impl FnMut(usize, usize, Arc<CaseSolution>),
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
-    if project.physics.kind != PhysicsKind::SolidMechanics {
-        return Err("频域谐响应分析目前仅支持固体力学（SolidMechanics）；热应力/电热力谐波耦合尚未支持".to_owned());
+    if !project.physics.kind.is_structural() {
+        return Err("频域谐响应分析仅支持结构力学、热应力或电热力耦合。".to_owned());
     }
     if super::plasticity::has_plasticity(project, features, params)? {
         return Err("频域谐响应分析当前仅支持线弹性材料，请先关闭弹塑性本构".to_owned());
@@ -322,14 +322,37 @@ pub fn solve_frequency_domain_cases(
     let (freqs, alpha_d, beta_d) = parse_frequency_sweep(project, params)?;
     let mat_exprs = parse_solid_materials(project)?;
 
+    let (temp_opt, pot_opt) =
+        solve_coupled_thermal_presolve(project, params, mesh, features, "频域谐响应", cancel)?;
+    let temp_arc = temp_opt.map(Arc::new);
+    let thermal_owned = if let Some(ref temp) = temp_arc {
+        let t_ref = expr::eval(&project.physics.solid.ref_temperature, params)
+            .map_err(|e| format!("参考温度 T_ref '{}': {e}", project.physics.solid.ref_temperature))?;
+        let alpha_exprs = parse_solid_cte(project)?;
+        Some((temp.as_slice(), t_ref, alpha_exprs))
+    } else {
+        None
+    };
+    let thermal_ref = thermal_owned.as_ref().map(|(t, tr, a)| (*t, *tr, a.as_slice()));
+
     let formulation = project.physics.solid.formulation;
     let p2_mode = uses_p2(project);
+    let p2_thermal = thermal_owned.as_ref().map(|(_, tr, a)| (a.as_slice(), *tr));
     let (p2_opt, sys, m_trips_raw) = if p2_mode {
-        let (p2, sys) = assemble_solid_p2_system(project, params, mesh, features, &mat_exprs, None, None, cancel)?;
+        let (p2, sys) = assemble_solid_p2_system(
+            project,
+            params,
+            mesh,
+            features,
+            &mat_exprs,
+            temp_arc.as_deref().map(Vec::as_slice),
+            p2_thermal.as_ref(),
+            cancel,
+        )?;
         let m_trips = assemble_solid_p2_mass_triplets(project, params, mesh, features, &p2, cancel)?;
         (Some(p2), sys, m_trips)
     } else {
-        let sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, None, cancel)?;
+        let sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, thermal_ref, cancel)?;
         let m_trips = assemble_solid_mass_triplets(project, params, mesh, features)?;
         (None, sys, m_trips)
     };
@@ -377,59 +400,19 @@ pub fn solve_frequency_domain_cases(
         let omega = 2.0 * std::f64::consts::PI * f_hz;
         let w2 = omega * omega;
 
-        // Build A_re = K - ω² M
-        let mut re_trips = Vec::with_capacity(k_triplets.len() + m_triplets.len());
-        re_trips.extend_from_slice(&k_triplets);
-        for &(r, c, v) in &m_triplets {
-            re_trips.push((r, c, -w2 * v));
-        }
-        let mut a_re = Csr::from_triplets(dof, re_trips)?;
-        let mut rhs_re = rhs_base.clone();
-        a_re.apply_dirichlet(&is_dir, &dir_val, &mut rhs_re);
-
-        // Build A_im = ω (α_d M + β_d K)
-        let mut im_trips = Vec::with_capacity(k_triplets.len() + m_triplets.len() + dof);
-        for i in 0..dof {
-            im_trips.push((i as u32, i as u32, 0.0));
-        }
-        if omega > 0.0 {
-            if beta_d > 0.0 {
-                for &(r, c, v) in &k_triplets {
-                    im_trips.push((r, c, omega * beta_d * v));
-                }
-            }
-            if alpha_d > 0.0 {
-                for &(r, c, v) in &m_triplets {
-                    im_trips.push((r, c, omega * alpha_d * v));
-                }
-            }
-        }
-        let mut a_im = Csr::from_triplets(dof, im_trips)?;
-        // Zero out Dirichlet rows and columns in A_im (Dirichlet value is real `dir_val`, imag 0).
-        let mut rhs_im = vec![0.0f64; dof];
-        for i in 0..dof {
-            let start = a_im.row_ptr[i];
-            let end = a_im.row_ptr[i + 1];
-            if is_dir[i] {
-                for k in start..end {
-                    a_im.values[k] = 0.0;
-                }
-                rhs_im[i] = 0.0;
-            } else {
-                let mut acc = 0.0;
-                for k in start..end {
-                    let c = a_im.col_idx[k] as usize;
-                    if is_dir[c] {
-                        acc += a_im.values[k] * dir_val[c];
-                        a_im.values[k] = 0.0;
-                    }
-                }
-                rhs_im[i] -= acc;
-            }
-        }
+        let (a_re, a_im, rhs_c) = assemble_harmonic_step_system(
+            dof,
+            omega,
+            w2,
+            alpha_d,
+            beta_d,
+            &k_triplets,
+            &m_triplets,
+            &rhs_base,
+            &is_dir,
+            &dir_val,
+        )?;
         let _ = &dir_zero;
-
-        let rhs_c: Vec<C64> = (0..dof).map(|i| C64::new(rhs_re[i], rhs_im[i])).collect();
         let blocks = extract_complex_block3_precond(&a_re, &a_im, n_nodes_sys);
         let (u_c, iters, rel_res, converged) =
             solve_complex_bicgstab(&a_re, &a_im, &rhs_c, &blocks, tol, max_iter, cancel)?;
@@ -459,12 +442,21 @@ pub fn solve_frequency_domain_cases(
                 (ure_sys, uim_sys)
             };
             (
-                compute_solid_p2_von_mises(formulation, mesh, p2, &ure_full, &mat_exprs, None, features, params)?,
+                compute_solid_p2_von_mises(
+                    formulation,
+                    mesh,
+                    p2,
+                    &ure_full,
+                    &mat_exprs,
+                    thermal_owned.as_ref().map(|(t, tr, a)| (*t, a.as_slice(), *tr)),
+                    features,
+                    params,
+                )?,
                 compute_solid_p2_von_mises(formulation, mesh, p2, &uim_full, &mat_exprs, None, features, params)?,
             )
         } else {
             (
-                compute_solid_von_mises(project.physics.solid.formulation, mesh, &disp_re, &mat_exprs, None, features, params)?,
+                compute_solid_von_mises(project.physics.solid.formulation, mesh, &disp_re, &mat_exprs, thermal_ref, features, params)?,
                 compute_solid_von_mises(project.physics.solid.formulation, mesh, &disp_im, &mat_exprs, None, features, params)?,
             )
         };
@@ -478,6 +470,8 @@ pub fn solve_frequency_domain_cases(
         result.displacement = Some(Arc::new(disp_re));
         result.displacement_imag = Some(Arc::new(disp_im));
         result.von_mises = Some(Arc::new(vm));
+        result.temperature = temp_arc.clone();
+        result.secondary_values = pot_opt.clone();
         result.frequency_hz = Some(f_hz);
         result.is_p2 = p2_opt.is_some();
 
@@ -508,4 +502,70 @@ pub fn solve_frequency_domain_cases(
     }
 
     Ok(out)
+}
+
+fn assemble_harmonic_step_system(
+    dof: usize,
+    omega: f64,
+    w2: f64,
+    alpha_d: f64,
+    beta_d: f64,
+    k_triplets: &[(u32, u32, f64)],
+    m_triplets: &[(u32, u32, f64)],
+    rhs_base: &[f64],
+    is_dir: &[bool],
+    dir_val: &[f64],
+) -> Result<(Csr, Csr, Vec<C64>), String> {
+    // Build A_re = K - ω² M
+    let mut re_trips = Vec::with_capacity(k_triplets.len() + m_triplets.len());
+    re_trips.extend_from_slice(k_triplets);
+    for &(r, c, v) in m_triplets {
+        re_trips.push((r, c, -w2 * v));
+    }
+    let mut a_re = Csr::from_triplets(dof, re_trips)?;
+    let mut rhs_re = rhs_base.to_vec();
+    a_re.apply_dirichlet(is_dir, dir_val, &mut rhs_re);
+
+    // Build A_im = ω (α_d M + β_d K)
+    let mut im_trips = Vec::with_capacity(k_triplets.len() + m_triplets.len() + dof);
+    for i in 0..dof {
+        im_trips.push((i as u32, i as u32, 0.0));
+    }
+    if omega > 0.0 {
+        if beta_d > 0.0 {
+            for &(r, c, v) in k_triplets {
+                im_trips.push((r, c, omega * beta_d * v));
+            }
+        }
+        if alpha_d > 0.0 {
+            for &(r, c, v) in m_triplets {
+                im_trips.push((r, c, omega * alpha_d * v));
+            }
+        }
+    }
+    let mut a_im = Csr::from_triplets(dof, im_trips)?;
+    // Zero out Dirichlet rows and columns in A_im (Dirichlet value is real `dir_val`, imag 0).
+    let mut rhs_im = vec![0.0f64; dof];
+    for i in 0..dof {
+        let start = a_im.row_ptr[i];
+        let end = a_im.row_ptr[i + 1];
+        if is_dir[i] {
+            for k in start..end {
+                a_im.values[k] = 0.0;
+            }
+            rhs_im[i] = 0.0;
+        } else {
+            let mut acc = 0.0;
+            for k in start..end {
+                let c = a_im.col_idx[k] as usize;
+                if is_dir[c] {
+                    acc += a_im.values[k] * dir_val[c];
+                    a_im.values[k] = 0.0;
+                }
+            }
+            rhs_im[i] -= acc;
+        }
+    }
+    let rhs_c: Vec<C64> = (0..dof).map(|i| C64::new(rhs_re[i], rhs_im[i])).collect();
+    Ok((a_re, a_im, rhs_c))
 }
