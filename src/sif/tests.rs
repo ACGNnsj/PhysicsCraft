@@ -1776,8 +1776,10 @@ fn elmer_export_sanitizes_untrusted_names_in_sif_and_mesh_names() {
     p.geometry[0].name = "dom$1 = 99;\n!injected".into();
     let params = p.param_map();
     let mut mesh = (*generate_mesh(&p, &params).unwrap()).clone();
-    mesh.domains[0].name = "dom$1 = 99;\n!injected".into();
-    mesh.boundaries[0].name = "bnd\"\n  Temperature = Real 9999\n$ x = 1".into();
+    mesh.domains[0].name = "1_dom-a+b$1 = 99;\n!injected".into();
+    mesh.boundaries[0].name = "alpha".into();
+    mesh.boundaries[1].name = "alpha_".into();
+    mesh.boundaries[2].name = "bnd\"\n  Temperature = Real 9999\n$ x = 1".into();
 
     let sif = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
     assert!(
@@ -1805,11 +1807,27 @@ fn elmer_export_sanitizes_untrusted_names_in_sif_and_mesh_names() {
     write_elmer_case(&p, &params, &mesh, &dir).unwrap();
     let mesh_names = std::fs::read_to_string(dir.join("mesh").join("mesh.names")).unwrap();
     assert!(!mesh_names.contains("!injected"), "mesh.names must strip newline injections:\n{mesh_names}");
+    let mut seen_names = std::collections::HashSet::new();
     for line in mesh_names.lines() {
         if let Some(rest) = line.strip_prefix("$ ") {
-            assert_eq!(rest.matches('=').count(), 1, "each MATC assignment must have exactly one '=': {line}");
-            assert!(!rest.contains('$') && !rest.contains(';'), "MATC metacharacters must be sanitized: {line}");
+            let parts: Vec<&str> = rest.split('=').collect();
+            assert_eq!(parts.len(), 2, "each MATC assignment must have exactly one '=': {line}");
+            let ident = parts[0].trim();
+            assert!(!ident.is_empty(), "MATC identifier must be non-empty: {line}");
+            assert!(
+                !ident.as_bytes()[0].is_ascii_digit(),
+                "MATC identifier must not start with a digit: {line}"
+            );
+            assert!(
+                ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "MATC identifier must only contain ASCII alphanumeric/underscore: {line}"
+            );
+            assert!(
+                seen_names.insert(ident.to_owned()),
+                "mesh.names identifiers must be globally unique (collision on '{ident}'):\n{mesh_names}"
+            );
         }
     }
+    assert!(seen_names.contains("alpha") && seen_names.contains("alpha_2"), "expected disambiguated alpha/alpha_2 in {seen_names:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
