@@ -15,6 +15,8 @@ pub enum ElmerLine {
     Iteration(usize),
     /// Transient time-step banner (`MAIN: Time: ...`).
     TimeStep(String),
+    /// Eigenvalue line `(1-based mode index, real eigenvalue λ = ω²)`.
+    Eigenvalue(usize, f64),
     /// Anything else, already trimmed.
     Other(String),
 }
@@ -37,6 +39,9 @@ pub fn parse_elmer_line(line: &str) -> Option<ElmerLine> {
             }
         }
     }
+    if let Some((mode_idx, lambda)) = parse_elmer_eigenvalue_line(line) {
+        return Some(ElmerLine::Eigenvalue(mode_idx, lambda));
+    }
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() == 2 {
         if let (Ok(iter), Ok(rel)) = (tokens[0].parse::<usize>(), tokens[1].parse::<f64>()) {
@@ -48,12 +53,49 @@ pub fn parse_elmer_line(line: &str) -> Option<ElmerLine> {
     Some(ElmerLine::Other(line.to_owned()))
 }
 
+/// Parse ElmerSolver stdout eigenvalue lines such as:
+/// `EigenSolve:     1:  ( 1.23456E+05,  0.00000E+00 )`
+/// `EigenSolve:     1:    1.23456E+05`
+/// `EigenSolve:     1     1.23456E+05`
+pub(super) fn parse_elmer_eigenvalue_parts(line: &str) -> Option<(usize, f64, Option<f64>)> {
+    let rest = line
+        .strip_prefix("EigenSolve:")
+        .or_else(|| line.strip_prefix("EigenAnalysis:"))?
+        .trim();
+    let mut it = rest.split_whitespace();
+    let idx_tok = it.next()?;
+    let idx: usize = idx_tok.trim_end_matches(':').parse().ok()?;
+    if idx == 0 {
+        return None;
+    }
+    let rem: String = it.collect::<Vec<_>>().join(" ");
+    let rem = rem.trim().trim_start_matches('(').trim();
+    let mut nums = rem.split([',', ' ', ')']).filter(|s| !s.is_empty());
+    let first_num = nums.next()?;
+    let val: f64 = first_num.parse().ok()?;
+    if !val.is_finite() {
+        return None;
+    }
+    let imag = nums
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite());
+    Some((idx, val, imag))
+}
+
+pub fn parse_elmer_eigenvalue_line(line: &str) -> Option<(usize, f64)> {
+    parse_elmer_eigenvalue_parts(line).map(|(idx, val, _)| (idx, val))
+}
+
 /// Pick the newest result file in a case directory. Elmer's VtuOutputSolver
 /// names its files `<stem>NNNN.vtu` (`case0002.vtu`), so both that form and the
 /// `_tNNNN` spelling are accepted; the highest index wins.
-pub fn find_latest_vtu(dir: &Path, stem: &str) -> Option<PathBuf> {
-    let mut best: Option<(u64, PathBuf)> = None;
-    let entries = std::fs::read_dir(dir).ok()?;
+/// Find all `<stem>[_t]NNNN.vtu` result files in `dir`, sorted ascending by index.
+pub fn find_all_vtus(dir: &Path, stem: &str) -> Vec<(u64, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let Some(rest) = name.strip_prefix(stem) else {
@@ -64,13 +106,18 @@ pub fn find_latest_vtu(dir: &Path, stem: &str) -> Option<PathBuf> {
             continue;
         };
         if let Ok(n) = idx.parse::<u64>() {
-            let p = e.path();
-            if best.as_ref().map(|(b, _)| n > *b).unwrap_or(true) {
-                best = Some((n, p));
-            }
+            out.push((n, e.path()));
         }
     }
-    best.map(|(_, p)| p)
+    out.sort_by_key(|(n, _)| *n);
+    out
+}
+
+/// Pick the newest result file in a case directory. Elmer's VtuOutputSolver
+/// names its files `<stem>NNNN.vtu` (`case0002.vtu`), so both that form and the
+/// `_tNNNN` spelling are accepted; the highest index wins.
+pub fn find_latest_vtu(dir: &Path, stem: &str) -> Option<PathBuf> {
+    find_all_vtus(dir, stem).into_iter().last().map(|(_, p)| p)
 }
 
 /// Remove stale `*.vtu` files from a directory before launching a fresh run.
@@ -93,6 +140,159 @@ pub fn read_vtu_scalar(vtu_path: &Path, field_name: &str, expected_nodes: usize)
     read_vtu_data_array(vtu_path, field_name, expected_nodes)
 }
 
+#[derive(Debug)]
+pub(super) enum VtuArrayError {
+    Missing(String),
+    Invalid(String),
+}
+
+impl VtuArrayError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Missing(s) | Self::Invalid(s) => s,
+        }
+    }
+}
+
+pub(super) fn extract_vtu_point_data(text: &str) -> Result<(&str, String), VtuArrayError> {
+    let lower = text.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    let open_end = loop {
+        let rel = lower[search_from..]
+            .find("<pointdata")
+            .ok_or_else(|| VtuArrayError::Invalid("VTU 缺少 <PointData> 节点数据段".to_owned()))?;
+        let tag_start = search_from + rel;
+        let after = tag_start + "<pointdata".len();
+        let next_byte = lower.as_bytes().get(after).copied();
+        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            let gt_rel = lower[after..]
+                .find('>')
+                .ok_or_else(|| VtuArrayError::Invalid("VTU <PointData> 标签格式异常".to_owned()))?;
+            break after + gt_rel + 1;
+        }
+        search_from = after;
+    };
+    let close_rel = lower[open_end..]
+        .find("</pointdata>")
+        .ok_or_else(|| VtuArrayError::Invalid("VTU 缺少 </PointData> 闭合标签".to_owned()))?;
+    let slice = &text[open_end..open_end + close_rel];
+    let slice_lower = lower[open_end..open_end + close_rel].to_owned();
+    Ok((slice, slice_lower))
+}
+
+pub(super) fn read_vtu_data_array_from_point_data(
+    point_data: &str,
+    point_data_lower: &str,
+    field_name: &str,
+    expected_len: usize,
+) -> Result<Vec<f64>, VtuArrayError> {
+    let needle_lower = format!("name=\"{}\"", field_name.to_ascii_lowercase());
+    let mut search_from = 0usize;
+    while let Some(rel) = point_data_lower[search_from..].find("<dataarray") {
+        let tag_start = search_from + rel;
+        let after = tag_start + "<dataarray".len();
+        let gt_rel = point_data_lower[after..]
+            .find('>')
+            .ok_or_else(|| VtuArrayError::Invalid("VTU DataArray 标签格式异常".to_owned()))?;
+        let tag_end = after + gt_rel;
+        let tag_attrs = &point_data_lower[after..tag_end];
+        if tag_attrs.trim_end().ends_with('/') {
+            search_from = tag_end + 1;
+            if tag_attrs.contains(&needle_lower) {
+                if expected_len == 0 {
+                    return Ok(Vec::new());
+                }
+                return Err(VtuArrayError::Invalid(format!(
+                    "VTU 字段 '{field_name}' 为空自闭合标签（期望 {expected_len} 个数值）"
+                )));
+            }
+            continue;
+        }
+        let body_start = tag_end + 1;
+        let close_rel = point_data_lower[body_start..]
+            .find("</dataarray>")
+            .ok_or_else(|| VtuArrayError::Invalid("VTU DataArray 缺少闭合标签".to_owned()))?;
+        let body_end = body_start + close_rel;
+        search_from = body_end + "</dataarray>".len();
+
+        if !tag_attrs.contains(&needle_lower) {
+            continue;
+        }
+        if !tag_attrs.contains("format=\"ascii\"") {
+            return Err(VtuArrayError::Invalid(format!(
+                "VTU 字段 '{field_name}' 不是 ASCII 格式（请启用 Ascii Output）"
+            )));
+        }
+        let mut values = Vec::with_capacity(expected_len);
+        for tok in point_data[body_start..body_end].split_whitespace() {
+            let v: f64 = tok
+                .parse()
+                .map_err(|e| VtuArrayError::Invalid(format!("解析数值失败({tok}): {e}")))?;
+            if !v.is_finite() {
+                return Err(VtuArrayError::Invalid(format!(
+                    "VTU 字段 '{field_name}' 包含非有限数值 ({tok})"
+                )));
+            }
+            values.push(v);
+        }
+        if values.len() != expected_len {
+            return Err(VtuArrayError::Invalid(format!(
+                "VTU 字段 '{field_name}' 数量不匹配: 期望 {expected_len}, 实际 {}",
+                values.len()
+            )));
+        }
+        return Ok(values);
+    }
+    Err(VtuArrayError::Missing(format!(
+        "VTU PointData 中未找到字段 {field_name}"
+    )))
+}
+
+pub(super) fn read_vtu_vector3_from_point_data(
+    point_data: &str,
+    point_data_lower: &str,
+    field_name: &str,
+    expected_nodes: usize,
+) -> Result<Vec<[f64; 3]>, VtuArrayError> {
+    let flat = read_vtu_data_array_from_point_data(
+        point_data,
+        point_data_lower,
+        field_name,
+        expected_nodes * 3,
+    )?;
+    let mut out = Vec::with_capacity(expected_nodes);
+    for chunk in flat.chunks_exact(3) {
+        out.push([chunk[0], chunk[1], chunk[2]]);
+    }
+    Ok(out)
+}
+
+fn read_optional_vtu_scalar_pd(
+    point_data: &str,
+    point_data_lower: &str,
+    field_name: &str,
+    expected_nodes: usize,
+) -> Result<Option<Vec<f64>>, String> {
+    match read_vtu_data_array_from_point_data(point_data, point_data_lower, field_name, expected_nodes) {
+        Ok(v) => Ok(Some(v)),
+        Err(VtuArrayError::Missing(_)) => Ok(None),
+        Err(VtuArrayError::Invalid(e)) => Err(e),
+    }
+}
+
+fn read_optional_vtu_vector3_pd(
+    point_data: &str,
+    point_data_lower: &str,
+    field_name: &str,
+    expected_nodes: usize,
+) -> Result<Option<Vec<[f64; 3]>>, String> {
+    match read_vtu_vector3_from_point_data(point_data, point_data_lower, field_name, expected_nodes) {
+        Ok(v) => Ok(Some(v)),
+        Err(VtuArrayError::Missing(_)) => Ok(None),
+        Err(VtuArrayError::Invalid(e)) => Err(e),
+    }
+}
+
 pub(super) fn read_vtu_data_array(
     vtu_path: &Path,
     field_name: &str,
@@ -100,31 +300,9 @@ pub(super) fn read_vtu_data_array(
 ) -> Result<Vec<f64>, String> {
     let text = std::fs::read_to_string(vtu_path)
         .map_err(|e| format!("读取 VTU 失败: {e}"))?;
-    let needle_lower = format!("name=\"{}\"", field_name.to_ascii_lowercase());
-    let text_lower = text.to_ascii_lowercase();
-    let pos = text_lower
-        .find(&needle_lower)
-        .ok_or_else(|| format!("VTU 中未找到字段 {field_name}"))?;
-    let body_start = text[pos..]
-        .find('>')
-        .map(|i| pos + i + 1)
-        .ok_or_else(|| "VTU DataArray 标签格式异常".to_owned())?;
-    let body_end = text[body_start..]
-        .find("</DataArray>")
-        .map(|i| body_start + i)
-        .ok_or_else(|| "VTU DataArray 缺少闭合标签".to_owned())?;
-    let mut values = Vec::with_capacity(expected_len);
-    for tok in text[body_start..body_end].split_whitespace() {
-        let v: f64 = tok.parse().map_err(|e| format!("解析数值失败({tok}): {e}"))?;
-        values.push(v);
-    }
-    if values.len() != expected_len {
-        return Err(format!(
-            "VTU 字段 '{field_name}' 数量不匹配: 期望 {expected_len}, 实际 {}",
-            values.len()
-        ));
-    }
-    Ok(values)
+    let (pd, pd_lower) = extract_vtu_point_data(&text).map_err(VtuArrayError::into_string)?;
+    read_vtu_data_array_from_point_data(pd, &pd_lower, field_name, expected_len)
+        .map_err(VtuArrayError::into_string)
 }
 
 pub fn read_vtu_vector3(
@@ -174,6 +352,7 @@ pub(super) struct ElmerRunStats {
     initial_residual: f64,
     final_rel_residual: f64,
     convergence: Vec<ConvergencePoint>,
+    eigen_freqs_hz: Vec<(usize, f64)>,
 }
 
 /// Spawn `ElmerSolver case.sif` in a background worker thread, streaming stdout
@@ -236,6 +415,213 @@ pub(super) fn load_elmer_vtu_result(
     FieldResult::from_values(values, display_physics)
 }
 
+/// Load a single harmonic (frequency-domain) Elmer VTU result.
+/// Supports Elmer's `ResultOutputSolver` complex naming (`displacement HarmonicMode1` +
+/// `displacement Im HarmonicMode1`), split `displacement re`/`displacement im`, and
+/// plain `displacement` (+ optional `displacement im`).
+pub(super) fn load_elmer_harmonic_vtu_result(
+    vtu: &Path,
+    expected_nodes: usize,
+    display_physics: PhysicsKind,
+) -> Result<FieldResult, String> {
+    let text = std::fs::read_to_string(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
+    let (pd, pd_lower) = extract_vtu_point_data(&text).map_err(VtuArrayError::into_string)?;
+
+    let (disp_re, disp_im) = if let Some(re) =
+        read_optional_vtu_vector3_pd(pd, &pd_lower, "displacement harmonicmode1", expected_nodes)?
+    {
+        let im_opt = read_optional_vtu_vector3_pd(
+            pd,
+            &pd_lower,
+            "displacement im harmonicmode1",
+            expected_nodes,
+        )?;
+        (re, im_opt)
+    } else if let Some(re) =
+        read_optional_vtu_vector3_pd(pd, &pd_lower, "displacement re", expected_nodes)?
+    {
+        let im_opt =
+            read_optional_vtu_vector3_pd(pd, &pd_lower, "displacement im", expected_nodes)?;
+        (re, im_opt)
+    } else {
+        let re = read_vtu_vector3_from_point_data(pd, &pd_lower, "displacement", expected_nodes)
+            .map_err(VtuArrayError::into_string)?;
+        let im_opt =
+            read_optional_vtu_vector3_pd(pd, &pd_lower, "displacement im", expected_nodes)?;
+        (re, im_opt)
+    };
+    let mag: Vec<f64> = if let Some(ref im) = disp_im {
+        disp_re
+            .iter()
+            .zip(im.iter())
+            .map(|(a, b)| {
+                let s = a[0] * a[0]
+                    + a[1] * a[1]
+                    + a[2] * a[2]
+                    + b[0] * b[0]
+                    + b[1] * b[1]
+                    + b[2] * b[2];
+                s.sqrt()
+            })
+            .collect()
+    } else {
+        disp_re
+            .iter()
+            .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+            .collect()
+    };
+    let mut r = FieldResult::from_values(mag, display_physics)?;
+    r.displacement = Some(Arc::new(disp_re));
+    if let Some(im) = disp_im {
+        r.displacement_imag = Some(Arc::new(im));
+    }
+
+    let vm_pair = if let Some(vm_re) =
+        read_optional_vtu_scalar_pd(pd, &pd_lower, "vonmises harmonicmode1", expected_nodes)?
+    {
+        let vm_im = read_optional_vtu_scalar_pd(
+            pd,
+            &pd_lower,
+            "vonmises im harmonicmode1",
+            expected_nodes,
+        )?;
+        Some((vm_re, vm_im))
+    } else if let Some(vm_re) =
+        read_optional_vtu_scalar_pd(pd, &pd_lower, "vonmises re", expected_nodes)?
+    {
+        let vm_im = read_optional_vtu_scalar_pd(pd, &pd_lower, "vonmises im", expected_nodes)?;
+        Some((vm_re, vm_im))
+    } else if let Some(vm_re) =
+        read_optional_vtu_scalar_pd(pd, &pd_lower, "vonmises", expected_nodes)?
+    {
+        let vm_im = read_optional_vtu_scalar_pd(pd, &pd_lower, "vonmises im", expected_nodes)?;
+        Some((vm_re, vm_im))
+    } else {
+        None
+    };
+    if let Some((vm_re, vm_im_opt)) = vm_pair {
+        let vm: Vec<f64> = if let Some(vm_im) = vm_im_opt {
+            vm_re
+                .iter()
+                .zip(vm_im.iter())
+                .map(|(a, b)| (a * a + b * b).sqrt())
+                .collect()
+        } else {
+            vm_re.into_iter().map(f64::abs).collect()
+        };
+        r.von_mises = Some(Arc::new(vm));
+    }
+    Ok(r)
+}
+
+/// Load one or more eigenmode results from Elmer VTU file(s).
+/// Handles both:
+/// - Multi-file output (`case_t0001.vtu`, `case_t0002.vtu`, ...), one mode per VTU;
+/// - Single-file output containing `displacement EigenMode1` (or legacy `displacement eigenmode 1`), ...
+pub(super) fn load_elmer_eigen_vtu_results(
+    vtus: &[(u64, PathBuf)],
+    expected_nodes: usize,
+    display_physics: PhysicsKind,
+) -> Result<Vec<(usize, FieldResult, PathBuf)>, String> {
+    if vtus.is_empty() {
+        return Err("未找到 Elmer 模态 VTU 结果文件".to_owned());
+    }
+    let build_mode_from_pd = |disp: Vec<[f64; 3]>,
+                              pd: &str,
+                              pd_lower: &str,
+                              mode_num: usize|
+     -> Result<FieldResult, String> {
+        let mag: Vec<f64> = disp
+            .iter()
+            .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+            .collect();
+        let mut r = FieldResult::from_values(mag, display_physics)?;
+        r.displacement = Some(Arc::new(disp));
+        let vm_compact = format!("vonmises eigenmode{mode_num}");
+        let vm_spaced = format!("vonmises eigenmode {mode_num}");
+        if let Some(vm) = read_optional_vtu_scalar_pd(pd, pd_lower, &vm_compact, expected_nodes)? {
+            r.von_mises = Some(Arc::new(vm));
+        } else if let Some(vm) = read_optional_vtu_scalar_pd(pd, pd_lower, &vm_spaced, expected_nodes)? {
+            r.von_mises = Some(Arc::new(vm));
+        } else if let Some(vm) = read_optional_vtu_scalar_pd(pd, pd_lower, "vonmises", expected_nodes)? {
+            r.von_mises = Some(Arc::new(vm));
+        }
+        Ok(r)
+    };
+
+    if vtus.len() == 1 {
+        let (file_idx, vtu) = &vtus[0];
+        let text = std::fs::read_to_string(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
+        let (pd, pd_lower) = extract_vtu_point_data(&text).map_err(VtuArrayError::into_string)?;
+        let mut modes = Vec::new();
+        for m in 1..=20 {
+            let compact = format!("displacement eigenmode{m}");
+            let spaced = format!("displacement eigenmode {m}");
+            let disp_opt =
+                if let Some(d) = read_optional_vtu_vector3_pd(pd, &pd_lower, &compact, expected_nodes)? {
+                    Some(d)
+                } else {
+                    read_optional_vtu_vector3_pd(pd, &pd_lower, &spaced, expected_nodes)?
+                };
+            if let Some(disp) = disp_opt {
+                modes.push((m, build_mode_from_pd(disp, pd, &pd_lower, m)?, vtu.clone()));
+            }
+        }
+        if !modes.is_empty() {
+            return Ok(modes);
+        }
+        let disp = read_vtu_vector3_from_point_data(pd, &pd_lower, "displacement", expected_nodes)
+            .map_err(VtuArrayError::into_string)?;
+        let mode_num = (*file_idx).max(1) as usize;
+        return Ok(vec![(
+            mode_num,
+            build_mode_from_pd(disp, pd, &pd_lower, mode_num)?,
+            vtu.clone(),
+        )]);
+    }
+
+    let mut modes = Vec::with_capacity(vtus.len());
+    for (idx, (file_idx, vtu)) in vtus.iter().enumerate() {
+        let mode_num = if *file_idx > 0 { *file_idx as usize } else { idx + 1 };
+        let text = std::fs::read_to_string(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
+        let (pd, pd_lower) = extract_vtu_point_data(&text).map_err(VtuArrayError::into_string)?;
+        let compact = format!("displacement eigenmode{mode_num}");
+        let spaced = format!("displacement eigenmode {mode_num}");
+        let disp = if let Some(d) =
+            read_optional_vtu_vector3_pd(pd, &pd_lower, &compact, expected_nodes)?
+        {
+            d
+        } else if let Some(d) =
+            read_optional_vtu_vector3_pd(pd, &pd_lower, &spaced, expected_nodes)?
+        {
+            d
+        } else {
+            read_vtu_vector3_from_point_data(pd, &pd_lower, "displacement", expected_nodes)
+                .map_err(VtuArrayError::into_string)?
+        };
+        modes.push((mode_num, build_mode_from_pd(disp, pd, &pd_lower, mode_num)?, vtu.clone()));
+    }
+    Ok(modes)
+}
+
+/// Parse `Frequency = Real <val>` from a generated `case.sif` for FrequencyDomain labeling.
+fn parse_sif_frequency_hz(sif_path: &Path) -> Option<f64> {
+    let text = std::fs::read_to_string(sif_path).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Frequency") {
+            let rest = rest.trim().strip_prefix('=')?.trim();
+            let val_str = rest.strip_prefix("Real").unwrap_or(rest).trim();
+            if let Ok(f) = val_str.parse::<f64>() {
+                if f.is_finite() && f > 0.0 {
+                    return Some(f);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_elmer_solver(
     solver_path: &str,
@@ -249,16 +635,15 @@ pub fn spawn_elmer_solver(
     cancel: Arc<AtomicBool>,
 ) -> Result<(), String> {
     const ELMER_MAX_ITER: u32 = 1000;
+
+    let resolved = options.resolve_for_study(physics, study_kind)?;
     if matches!(
         study_kind,
         crate::model::StudyKind::Eigenfrequency | crate::model::StudyKind::FrequencyDomain
-    ) {
-        return Err(
-            "Elmer 一键运行暂不支持多阶特征频率/多频点谐响应 VTU 自动回读；请使用「导出 Elmer」生成 case.sif，或使用内置求解器直接计算。"
-                .to_owned(),
-        );
+    ) && !resolved.uses_solid()
+    {
+        return Err("Elmer 特征频率/频域谐响应自动回读仅支持固体力学物理场".to_owned());
     }
-    let resolved = options.resolve_for_study(physics, study_kind)?;
     let vtu_field = resolved.vtu_field_name();
     let display_physics = resolved.display_physics();
     let time_tag = match options.time {
@@ -314,6 +699,31 @@ pub fn spawn_elmer_solver(
                 ElmerLine::TimeStep(info) => {
                     let _ = tx_out.send(SolverMsg::Log(format!("[Elmer] 时间步 {info}")));
                 }
+                ElmerLine::Eigenvalue(mode_idx, lambda) => {
+                    if lambda < 0.0 {
+                        let _ = tx_out.send(SolverMsg::Log(format!(
+                            "[Elmer] 警告：模态 #{mode_idx} 特征值 λ = {lambda:.4e} < 0（可能为刚体模态或数值不稳定），频率已钳位为 0 Hz"
+                        )));
+                    }
+                    if let Some((_, _, Some(im))) = parse_elmer_eigenvalue_parts(line.trim()) {
+                        if im.abs() > 1e-6 * lambda.abs().max(1.0) {
+                            let _ = tx_out.send(SolverMsg::Log(format!(
+                                "[Elmer] 警告：模态 #{mode_idx} 特征值含非零虚部 ({im:.4e})，仅取实部 λ = {lambda:.4e} 计算频率"
+                            )));
+                        }
+                    }
+                    let freq_hz = lambda.max(0.0).sqrt() / (2.0 * std::f64::consts::PI);
+                    if let Ok(mut guard) = stats_out.lock() {
+                        if let Some(existing) = guard.eigen_freqs_hz.iter_mut().find(|(m, _)| *m == mode_idx) {
+                            existing.1 = freq_hz;
+                        } else {
+                            guard.eigen_freqs_hz.push((mode_idx, freq_hz));
+                        }
+                    }
+                    let _ = tx_out.send(SolverMsg::Log(format!(
+                        "[Elmer] 模态 #{mode_idx}: f = {freq_hz:.3} Hz (λ = {lambda:.4e})"
+                    )));
+                }
                 ElmerLine::Other(text) => {
                     let _ = tx_out.send(SolverMsg::Log(format!("[Elmer] {text}")));
                 }
@@ -346,6 +756,89 @@ pub fn spawn_elmer_solver(
             });
             return;
         }
+        let run_stats = stats
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let features_arc = Arc::new(features);
+
+        if study_kind == crate::model::StudyKind::Eigenfrequency {
+            let mut vtus = find_all_vtus(&case_dir, "case");
+            if vtus.is_empty() {
+                vtus = find_all_vtus(&case_dir.join("mesh"), "case");
+            }
+            if vtus.is_empty() {
+                let _ = tx.send(SolverMsg::Failed {
+                    message: format!(
+                        "ElmerSolver 已退出，但未在 {} 或其 mesh 子目录中找到特征模态 case*.vtu 结果文件",
+                        case_dir.display()
+                    ),
+                });
+                return;
+            }
+            let modes = match load_elmer_eigen_vtu_results(&vtus, mesh.nodes.len(), display_physics) {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = tx.send(SolverMsg::Failed { message: e });
+                    return;
+                }
+            };
+            let n_modes = modes.len();
+            if !run_stats.eigen_freqs_hz.is_empty() && run_stats.eigen_freqs_hz.len() != n_modes {
+                let _ = tx.send(SolverMsg::Log(format!(
+                    "[Elmer] 警告：stdout 解析到 {} 个特征值，但 VTU 回读到 {} 阶模态，请检查模态编号对齐。",
+                    run_stats.eigen_freqs_hz.len(),
+                    n_modes
+                )));
+            }
+            for (idx, (mode_num, mut result, vtu_path)) in modes.into_iter().enumerate() {
+                let freq_hz = run_stats
+                    .eigen_freqs_hz
+                    .iter()
+                    .find(|(m, _)| *m == mode_num)
+                    .map(|(_, f)| *f);
+                result.eigenfrequency_hz = freq_hz;
+                let label = match freq_hz {
+                    Some(f) => format!("ElmerSolver 模态 #{mode_num} ({f:.2} Hz)"),
+                    None => format!("ElmerSolver 模态 #{mode_num}"),
+                };
+                let _ = tx.send(SolverMsg::Log(format!(
+                    "[Elmer] 已回读模态 #{mode_num}: {}（max={:.3e} {}）",
+                    vtu_path.display(),
+                    result.max,
+                    result.unit
+                )));
+                let sol = CaseSolution {
+                    mesh: mesh.clone(),
+                    features: features_arc.clone(),
+                    result,
+                    stats: SolveStats {
+                        iterations: run_stats.iterations,
+                        final_rel_residual: run_stats.final_rel_residual,
+                        initial_residual: run_stats.initial_residual,
+                        time_ms: elapsed_ms,
+                        dof: mesh.nodes.len(),
+                        nnz: 0,
+                        dirichlet_nodes: 0,
+                        converged: true,
+                        max_iterations: ELMER_MAX_ITER,
+                        external: true,
+                    },
+                    convergence: if idx == 0 { run_stats.convergence.clone() } else { Vec::new() },
+                    param_value: freq_hz,
+                    physics: display_physics,
+                    case_label: label,
+                };
+                let _ = tx.send(SolverMsg::CaseDone {
+                    index: idx,
+                    solution: Arc::new(sol),
+                });
+            }
+            let _ = tx.send(SolverMsg::Finished { cases: n_modes });
+            return;
+        }
+
         let vtu = match find_latest_vtu(&case_dir, "case")
             .or_else(|| find_latest_vtu(&case_dir.join("mesh"), "case"))
         {
@@ -360,17 +853,31 @@ pub fn spawn_elmer_solver(
                 return;
             }
         };
-        let result = match load_elmer_vtu_result(&vtu, vtu_field, mesh.nodes.len(), resolved, display_physics) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = tx.send(SolverMsg::Failed { message: e });
-                return;
-            }
+        let (result, param_value, final_label) = if study_kind == crate::model::StudyKind::FrequencyDomain {
+            let mut r = match load_elmer_harmonic_vtu_result(&vtu, mesh.nodes.len(), display_physics) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(SolverMsg::Failed { message: e });
+                    return;
+                }
+            };
+            let f_hz = parse_sif_frequency_hz(&case_dir.join("case.sif"));
+            r.frequency_hz = f_hz;
+            let lbl = match f_hz {
+                Some(f) => format!("ElmerSolver 谐响应 ({f:.2} Hz)"),
+                None => "ElmerSolver 谐响应".to_owned(),
+            };
+            (r, f_hz, lbl)
+        } else {
+            let r = match load_elmer_vtu_result(&vtu, vtu_field, mesh.nodes.len(), resolved, display_physics) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = tx.send(SolverMsg::Failed { message: e });
+                    return;
+                }
+            };
+            (r, None, case_label)
         };
-        let run_stats = stats
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
         let _ = tx.send(SolverMsg::Log(format!(
             "[Elmer] 已回读 VTU 结果: {}（min={:.3} {}, max={:.3} {}）",
             vtu.display(),
@@ -381,13 +888,13 @@ pub fn spawn_elmer_solver(
         )));
         let sol = CaseSolution {
             mesh: mesh.clone(),
-            features: Arc::new(features),
+            features: features_arc,
             result,
             stats: SolveStats {
                 iterations: run_stats.iterations,
                 final_rel_residual: run_stats.final_rel_residual,
                 initial_residual: run_stats.initial_residual,
-                time_ms: started.elapsed().as_secs_f64() * 1000.0,
+                time_ms: elapsed_ms,
                 dof: mesh.nodes.len(),
                 nnz: 0,
                 dirichlet_nodes: 0,
@@ -396,9 +903,9 @@ pub fn spawn_elmer_solver(
                 external: true,
             },
             convergence: run_stats.convergence,
-            param_value: None,
+            param_value,
             physics: display_physics,
-            case_label,
+            case_label: final_label,
         };
         let _ = tx.send(SolverMsg::CaseDone {
             index: 0,
