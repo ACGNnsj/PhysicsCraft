@@ -434,18 +434,22 @@ pub fn write_elmer_case_with_options(
     }
     for dom in &mesh.domains {
         if let Some(mat) = project.materials.get(dom.material) {
-            // Validate optional temperature-dependent coefficients (exported natively in builder.rs).
-            for (raw, label) in [
-                (&mat.k_temp_coeff, "导热温度系数 α_k"),
-                (&mat.sigma_temp_coeff, "电阻率温度系数 α_σ"),
-                (&mat.mu_temp_coeff, "粘度温度系数 β_μ"),
+            // Validate optional temperature-dependent coefficients only for active physics.
+            for (active, raw, label) in [
+                (resolved.uses_heat(), &mat.k_temp_coeff, "导热温度系数 α_k"),
+                (
+                    resolved.uses_current() && resolved.uses_heat(),
+                    &mat.sigma_temp_coeff,
+                    "电阻率温度系数 α_σ",
+                ),
+                (
+                    resolved.uses_fluid() && resolved.uses_heat(),
+                    &mat.mu_temp_coeff,
+                    "粘度温度系数 β_μ",
+                ),
             ] {
-                if !raw.trim().is_empty() {
-                    let v = crate::expr::eval(raw, params)
-                        .map_err(|e| format!("材料 '{}' 的{label} '{}' 求值失败: {e}", mat.name, raw))?;
-                    if !v.is_finite() {
-                        return Err(format!("材料 '{}' 的{label}必须为有限数值（当前 {v}）", mat.name));
-                    }
+                if active && !raw.trim().is_empty() {
+                    eval_temp_coeff(&mat.name, label, raw, params)?;
                 }
             }
             if resolved.uses_solid() && !mat.yield_stress.trim().is_empty() {
@@ -749,6 +753,35 @@ fn eval_material_prop(
     if !val.is_finite() || val <= 0.0 {
         return Err(format!(
             "材料「{mat_name}」的{prop_label}必须大于 0（当前为 {val}）"
+        ));
+    }
+    Ok(val)
+}
+
+/// Evaluate an optional temperature-dependent material coefficient (allows any finite real,
+/// including 0 for constant properties and negative slopes matching `MaterialDef::eval_*`).
+fn eval_temp_coeff(
+    mat_name: &str,
+    prop_label: &str,
+    expr_str: &str,
+    params: &HashMap<String, f64>,
+) -> Result<f64, String> {
+    let trimmed = expr_str.trim();
+    if trimmed.is_empty() {
+        return Ok(0.0);
+    }
+    let ast = crate::expr::parse(trimmed)
+        .map_err(|e| format!("材料「{mat_name}」的{prop_label}表达式解析失败: {e}"))?;
+    if uses_spatial_coords(&ast) {
+        return Err(format!(
+            "材料「{mat_name}」的{prop_label}表达式（{trimmed}）包含空间坐标，当前 Elmer 导出仅支持常数或参数材料物性"
+        ));
+    }
+    let val = crate::expr::eval(trimmed, params)
+        .map_err(|e| format!("材料「{mat_name}」的{prop_label}表达式求值失败: {e}"))?;
+    if !val.is_finite() {
+        return Err(format!(
+            "材料「{mat_name}」的{prop_label}必须为有限数值（当前为 {val}）"
         ));
     }
     Ok(val)

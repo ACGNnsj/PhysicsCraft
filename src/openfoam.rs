@@ -464,6 +464,18 @@ fn resolve_fluid_properties(
     Ok((rho, mu, nu, cp, k, beta))
 }
 
+fn expr_uses_spatial_coords(ast: &crate::expr::Expr) -> bool {
+    match ast {
+        crate::expr::Expr::Num(_) => false,
+        crate::expr::Expr::Var(name) => matches!(name.as_str(), "x" | "y" | "z"),
+        crate::expr::Expr::Neg(inner) => expr_uses_spatial_coords(inner),
+        crate::expr::Expr::Bin(_, a, b) => {
+            expr_uses_spatial_coords(a) || expr_uses_spatial_coords(b)
+        }
+        crate::expr::Expr::Call(_, args) => args.iter().any(expr_uses_spatial_coords),
+    }
+}
+
 fn resolve_uniform_domain_sources(
     project: &Project,
     params: &HashMap<String, f64>,
@@ -477,6 +489,18 @@ fn resolve_uniform_domain_sources(
         let f_parts = crate::fem::split_vec3_expr(f_raw, &format!("域 #{} 流体体积力", dom + 1))?;
         let mut f_vec = [0.0f64; 3];
         for (axis, part) in f_parts.iter().enumerate() {
+            let ast = crate::expr::parse(part).map_err(|_| {
+                format!(
+                    "OpenFOAM 导出暂不支持空间分布流体域体积力（域 #{} = '{f_raw}'）；请改用常量体积力或内置求解器。",
+                    dom + 1
+                )
+            })?;
+            if expr_uses_spatial_coords(&ast) {
+                return Err(format!(
+                    "OpenFOAM 导出暂不支持空间分布流体域体积力（域 #{} = '{f_raw}'）；请改用常量体积力或内置求解器。",
+                    dom + 1
+                ));
+            }
             let val = eval_f64(part, params, "").map_err(|_| {
                 format!(
                     "OpenFOAM 导出暂不支持空间分布流体域体积力（域 #{} = '{f_raw}'）；请改用常量体积力或内置求解器。",
@@ -501,6 +525,18 @@ fn resolve_uniform_domain_sources(
             let q_val = if q_raw.trim().is_empty() {
                 0.0
             } else {
+                let ast = crate::expr::parse(q_raw).map_err(|_| {
+                    format!(
+                        "OpenFOAM Boussinesq 导出暂不支持空间分布体积热源（域 #{} = '{q_raw}'）；请改用常量热源或内置求解器/Elmer。",
+                        dom + 1
+                    )
+                })?;
+                if expr_uses_spatial_coords(&ast) {
+                    return Err(format!(
+                        "OpenFOAM Boussinesq 导出暂不支持空间分布体积热源（域 #{} = '{q_raw}'）；请改用常量热源或内置求解器/Elmer。",
+                        dom + 1
+                    ));
+                }
                 eval_f64(q_raw, params, "").map_err(|_| {
                     format!(
                         "OpenFOAM Boussinesq 导出暂不支持空间分布体积热源（域 #{} = '{q_raw}'）；请改用常量热源或内置求解器/Elmer。",
@@ -1937,7 +1973,10 @@ mod tests {
         let params = p.param_map();
         let mesh = generate_mesh(&p, &params).unwrap();
 
-        let tmp = std::env::temp_dir().join(format!("physiccraft_of_fvopt_{}", std::process::id()));
+        let tmp = PathBuf::from(
+            std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "target".into()),
+        )
+        .join(format!("physiccraft_of_fvopt_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap();
 
@@ -1952,10 +1991,16 @@ mod tests {
         let err = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap_err();
         assert!(err.contains("空间分布"), "unexpected err: {err}");
 
-        // Spatial heat source must still be rejected cleanly
+        // Spatial body force must still be rejected even when a project variable `x` exists
+        let mut params_with_x = params.clone();
+        params_with_x.insert("x".into(), 1.0);
+        let err_x = write_openfoam_case(&p, &params_with_x, &mesh, &tmp, &OpenFoamOptions::default()).unwrap_err();
+        assert!(err_x.contains("空间分布"), "unexpected err_x: {err_x}");
+
+        // Spatial heat source must still be rejected cleanly (even with variable `x` in params)
         p.physics.fluid.domain_sources = vec![crate::model::DomainCondition { domain: 0, expression: "0, 0, 0".into() }];
         p.physics.heat.domain_sources[0].expression = "1000*x".into();
-        let err2 = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap_err();
+        let err2 = write_openfoam_case(&p, &params_with_x, &mesh, &tmp, &OpenFoamOptions::default()).unwrap_err();
         assert!(err2.contains("空间分布"), "unexpected err2: {err2}");
 
         let _ = std::fs::remove_dir_all(&tmp);

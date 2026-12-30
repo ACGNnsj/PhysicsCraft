@@ -1669,7 +1669,7 @@ fn elmer_export_supports_temperature_dependent_nonlinear_materials() {
         "expected Variable Temperature piecewise Real table for k(T):\n{deck_heat}"
     );
 
-    // 2. JouleHeating with nonlinear k(T) and sigma(T)
+    // 2. JouleHeating with nonlinear k(T) and clamped sigma(T)
     let mut p_jh = p_heat.clone();
     p_jh.physics.kind = PhysicsKind::JouleHeating;
     p_jh.materials[mat_idx].sigma_temp_coeff = "3.9e-3".into();
@@ -1680,22 +1680,59 @@ fn elmer_export_supports_temperature_dependent_nonlinear_materials() {
     );
     assert!(
         deck_jh.contains("Electric Conductivity = Variable Temperature")
-            && deck_jh.contains("Real MATC"),
-        "JouleHeating must emit MATC variable sigma(T)"
+            && deck_jh.contains("Real MATC")
+            && deck_jh.contains("50.05")
+            && deck_jh.contains("1e-18"),
+        "JouleHeating must emit clamped MATC variable sigma(T):
+{deck_jh}"
     );
 
-    // 3. ConjugateHeatTransfer with nonlinear mu(T)
+    // 3. ConjugateHeatTransfer with clamped nonlinear mu(T)
     let mut p_cht = p_heat.clone();
     p_cht.physics.kind = PhysicsKind::ConjugateHeatTransfer;
     p_cht.materials[mat_idx].mu_temp_coeff = "0.015".into();
     let deck_cht = build_sif(&p_cht, &params, &mesh).unwrap();
     assert!(
         deck_cht.contains("Viscosity = Variable Temperature")
-            && deck_cht.contains("Real MATC"),
-        "CHT must emit MATC variable mu(T)"
+            && deck_cht.contains("Real MATC")
+            && deck_cht.contains("3.0")
+            && deck_cht.contains("1e-9"),
+        "CHT must emit clamped MATC variable mu(T):
+{deck_cht}"
     );
 
-    // 4. Non-finite temperature coefficient must be rejected
+    // 4. Negative k_temp_coeff must succeed with 4-point flat-clamped table
+    let mut p_neg = p_heat.clone();
+    p_neg.materials[mat_idx].k_temp_coeff = "-2.0e-3".into();
+    let deck_neg = build_sif(&p_neg, &params, &mesh).unwrap();
+    assert!(
+        deck_neg.contains("Heat Conductivity = Variable Temperature"),
+        "negative k_temp_coeff must emit Variable Temperature table:
+{deck_neg}"
+    );
+
+    // 5. Explicit "0" temp coeff + stale ref_temp must export constant k without error
+    let mut p_zero = p_heat.clone();
+    p_zero.materials[mat_idx].k_temp_coeff = "0".into();
+    p_zero.materials[mat_idx].ref_temp = "deleted_stale_param".into();
+    let deck_zero = build_sif(&p_zero, &params, &mesh).unwrap();
+    assert!(
+        deck_zero.contains("Heat Conductivity = Real "),
+        "explicit 0 k_temp_coeff must emit constant Real k:
+{deck_zero}"
+    );
+
+    // 6. Inactive physics' bad temp coeff must not fail pure Electrostatics export
+    let mut p_es = p_heat.clone();
+    p_es.physics.kind = PhysicsKind::Electrostatics;
+    p_es.materials[mat_idx].k_temp_coeff = "1/0".into();
+    p_es.materials[mat_idx].ref_temp = "deleted_stale_param".into();
+    assert!(
+        build_sif(&p_es, &params, &mesh).is_ok(),
+        "inactive k_temp_coeff / ref_temp must not fail Electrostatics export"
+    );
+
+    // 7. Active non-finite temperature coefficient must be rejected
     p_heat.materials[mat_idx].k_temp_coeff = "1/0".into();
     assert!(
         build_sif(&p_heat, &params, &mesh).is_err(),

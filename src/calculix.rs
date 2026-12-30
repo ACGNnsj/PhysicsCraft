@@ -544,14 +544,17 @@ pub fn build_calculix_inp(
     // Classify Roller boundaries as axis-aligned (global DOF) or planar oblique (*TRANSFORM).
     let mut roller_axis_dof: HashMap<u32, usize> = HashMap::new();
     let mut oblique_roller_transforms: BTreeMap<u32, (DVec3, DVec3)> = BTreeMap::new();
+    let mut oblique_nodes: HashMap<usize, u32> = HashMap::new();
     if matches!(phys, PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress) {
-        let mut oblique_nodes: HashMap<usize, u32> = HashMap::new();
         for bc in &project.physics.solid.boundaries {
             if bc.kind != SolidBcKind::Roller {
                 continue;
             }
             let mut n_ref: Option<DVec3> = None;
             let mut face_count = 0usize;
+            let mut all_x = true;
+            let mut all_y = true;
+            let mut all_z = true;
             for bf in mesh.boundary_faces.iter().filter(|f| f.boundary_id == bc.boundary) {
                 let pa = DVec3::from_array(mesh.nodes[bf.tri[0] as usize]);
                 let pb = DVec3::from_array(mesh.nodes[bf.tri[1] as usize]);
@@ -563,10 +566,14 @@ pub fn build_calculix_inp(
                 }
                 face_count += 1;
                 let unit = n / len;
+                let u = unit.abs();
+                all_x &= u.x >= 1.0 - 1e-3 && u.y <= 1e-3 && u.z <= 1e-3;
+                all_y &= u.y >= 1.0 - 1e-3 && u.x <= 1e-3 && u.z <= 1e-3;
+                all_z &= u.z >= 1.0 - 1e-3 && u.x <= 1e-3 && u.y <= 1e-3;
                 match n_ref {
                     None => n_ref = Some(unit),
                     Some(prev) => {
-                        if prev.dot(unit).abs() < 1.0 - 1e-3 {
+                        if prev.dot(unit).abs() < 1.0 - 1e-6 {
                             return Err(format!(
                                 "CalculiX 导出暂不支持曲面或多法向辊支承边界 (边界 #{})，请改用平面辊支承或内置求解器。",
                                 bc.boundary
@@ -581,12 +588,11 @@ pub fn build_calculix_inp(
                     bc.boundary
                 )
             })?;
-            let u = unit.abs();
-            if u.x >= 1.0 - 1e-3 && u.y <= 1e-3 && u.z <= 1e-3 {
+            if all_x {
                 roller_axis_dof.insert(bc.boundary, 1);
-            } else if u.y >= 1.0 - 1e-3 && u.x <= 1e-3 && u.z <= 1e-3 {
+            } else if all_y {
                 roller_axis_dof.insert(bc.boundary, 2);
-            } else if u.z >= 1.0 - 1e-3 && u.x <= 1e-3 && u.y <= 1e-3 {
+            } else if all_z {
                 roller_axis_dof.insert(bc.boundary, 3);
             } else {
                 let ref_axis = if unit.z.abs() < 0.9 { DVec3::Z } else { DVec3::X };
@@ -607,7 +613,7 @@ pub fn build_calculix_inp(
                 oblique_roller_transforms.insert(bc.boundary, (unit, t1));
             }
         }
-        // Reject nodes shared between an oblique *TRANSFORM roller and a global PrescribedDisplacement.
+        // Reject nodes shared between an oblique *TRANSFORM roller and any global single-DOF/prescribed BC.
         if !oblique_nodes.is_empty() {
             for bc in &project.physics.solid.boundaries {
                 if bc.kind == SolidBcKind::PrescribedDisplacement {
@@ -615,6 +621,15 @@ pub fn build_calculix_inp(
                         if let Some(&ob_bnd) = nodes_on_bnd.iter().find_map(|nid| oblique_nodes.get(nid)) {
                             return Err(format!(
                                 "CalculiX 导出暂不支持与倾斜辊支承边界 #{ob_bnd} 共享节点的指定全局位移边界 #{}，请改用内置求解器。",
+                                bc.boundary
+                            ));
+                        }
+                    }
+                } else if bc.kind == SolidBcKind::Roller && roller_axis_dof.contains_key(&bc.boundary) {
+                    if let Some(nodes_on_bnd) = bnd_nodes.get(&bc.boundary) {
+                        if let Some(&ob_bnd) = nodes_on_bnd.iter().find_map(|nid| oblique_nodes.get(nid)) {
+                            return Err(format!(
+                                "CalculiX 导出暂不支持与倾斜辊支承边界 #{ob_bnd} 共享节点的轴对齐辊支承边界 #{}，请改用内置求解器。",
                                 bc.boundary
                             ));
                         }
@@ -845,7 +860,15 @@ pub fn build_calculix_inp(
         if !nodal_forces.is_empty() {
             let _ = writeln!(buf, "*CLOAD");
             for (nid, f) in nodal_forces {
-                for (dof_i, &val) in f.iter().enumerate() {
+                let f_out = if let Some(&ob_bid) = oblique_nodes.get(&nid) {
+                    let (n_dir, t1_dir) = oblique_roller_transforms[&ob_bid];
+                    let t2_dir = n_dir.cross(t1_dir);
+                    let fv = DVec3::from_array(f);
+                    [fv.dot(n_dir), fv.dot(t1_dir), fv.dot(t2_dir)]
+                } else {
+                    f
+                };
+                for (dof_i, &val) in f_out.iter().enumerate() {
                     if val.abs() > 1e-20 {
                         let _ = writeln!(buf, "{nid}, {}, {val:.8e}", dof_i + 1);
                     }
@@ -1824,6 +1847,10 @@ mod tests {
             node[0] = c45 * x - c45 * y;
             node[1] = c45 * x + c45 * y;
         }
+        p_ob.physics.solid.domain_sources = vec![crate::model::DomainCondition {
+            domain: 0,
+            expression: "1000, 0, 0".into(),
+        }];
         p_ob.physics.solid.boundaries = vec![SolidBc {
             id: 1,
             boundary: 1,
@@ -1838,6 +1865,35 @@ mod tests {
 {inp_ob}");
         assert!(inp_ob.contains("BND_1, 1, 1, 0.0"), "missing local DOF-1 roller BC:
 {inp_ob}");
+        // Global X body force on 45-degree rotated boundary 1 must project into both local DOF 1 and DOF 2.
+        let ob_nid = mesh_ob
+            .boundary_faces
+            .iter()
+            .find(|f| f.boundary_id == 1)
+            .unwrap()
+            .tri[0] as usize
+            + 1;
+        let cload_section = inp_ob.split("*CLOAD
+").nth(1).expect("missing *CLOAD");
+        let has_dof1 = cload_section.lines().any(|l| l.starts_with(&format!("{ob_nid}, 1,")));
+        let has_dof2 = cload_section.lines().any(|l| l.starts_with(&format!("{ob_nid}, 2,")));
+        assert!(
+            has_dof1 && has_dof2,
+            "oblique roller node {ob_nid} must have projected local DOF 1 & 2 forces:
+{cload_section}"
+        );
+
+        // Sharing nodes between an oblique roller (bnd 1) and an axis-aligned Z roller (bnd 5) must be rejected.
+        p_ob.physics.solid.boundaries.push(SolidBc {
+            id: 2,
+            boundary: 5,
+            kind: SolidBcKind::Roller,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        });
+        let err_shared = build_calculix_inp(&p_ob, &params, &mesh_ob, &CalculixOptions::default()).unwrap_err();
+        assert!(err_shared.contains("轴对齐辊支承"), "unexpected shared-roller err: {err_shared}");
 
         // Invalid IdentityPair combinations: hc > 0 with kn == 0, and kn > 0 with hc == 0 in ThermalStress
         let mut p2 = Project::demo();
