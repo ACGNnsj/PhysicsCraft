@@ -1562,10 +1562,33 @@ fn axisymmetric_revolved_isosurfaces_match_analytical_cylinder_plane_and_deform(
         surf_bbox_60.min.x
     );
 
-    // 6. NaN radial displacement is rejected cleanly across surface, slice, and isosurface builders
-    // without silently clamping to r=0 or emitting NaN vertices.
+    // 6. NaN radial displacement on a node incident to BOTH the r=0.035 contour and z=0.04 slice
+    // is rejected cleanly across surface, slice, and isosurface builders while retaining valid geometry.
+    let y_max = mesh
+        .nodes
+        .iter()
+        .map(|n| n[1])
+        .fold(f64::NEG_INFINITY, f64::max);
+    let target_node = mesh
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| (n[1] - y_max).abs() < 1e-6)
+        .min_by(|(_, a), (_, b)| {
+            let da = (a[0] - 0.035).hypot(a[2] - 0.04);
+            let db = (b[0] - 0.035).hypot(b[2] - 0.04);
+            da.total_cmp(&db)
+        })
+        .map(|(i, _)| i)
+        .expect("must find a +Y cross-section node near (r=0.035, z=0.04)");
+    assert!(
+        (mesh.nodes[target_node][0] - 0.035).abs() < 0.01
+            && (mesh.nodes[target_node][2] - 0.04).abs() < 0.01,
+        "selected node {:?} must lie near tested contour/slice",
+        mesh.nodes[target_node]
+    );
     let mut nan_disp = vec![[0.0, 0.0, 0.0]; mesh.nodes.len()];
-    nan_disp[0][0] = f64::NAN;
+    nan_disp[target_node][0] = f64::NAN;
     let (surf_nan_d, _) = build_axisymmetric_revolved_tris(
         &mesh,
         &feats,
@@ -1597,6 +1620,7 @@ fn axisymmetric_revolved_isosurfaces_match_analytical_cylinder_plane_and_deform(
         ("isosurface", &iso_nan_d),
         ("slice", &slice_nan_d),
     ] {
+        assert!(!tris.is_empty(), "{label} must retain valid geometry when one node has NaN");
         for t in tris {
             for pt in &t.p {
                 assert!(
