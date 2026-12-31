@@ -3051,4 +3051,577 @@ mod tests {
             "Clipped axisymmetric P2 hoop integral must be exact: got {face_int:.6}, exact {exact_int:.6} (rel_err={rel_err:.2e})"
         );
     }
+
+    #[test]
+    fn two_d_and_axisymmetric_transient_thermo_elastoplasticity_benchmarks() {
+        use crate::fem::plasticity::{solve_solid_elastoplastic_with_history, PlasticHistory};
+        use crate::fem::transient::solve_transient_cases;
+        use crate::model::{HeatBc, HeatBcKind, TimeStepperKind};
+
+        let cancel = AtomicBool::new(false);
+        let max_finite = |vals: &[f64]| -> f64 {
+            assert!(!vals.is_empty(), "field slice must not be empty");
+            vals.iter().fold(0.0_f64, |acc, &v| {
+                assert!(v.is_finite(), "non-finite value detected in field: {v}");
+                acc.max(v)
+            })
+        };
+        let max_finite_comp = |disp: &[[f64; 3]], axis: usize| -> f64 {
+            assert!(!disp.is_empty(), "displacement slice must not be empty");
+            disp.iter().fold(0.0_f64, |acc, u| {
+                let v = u[axis].abs();
+                assert!(v.is_finite(), "non-finite displacement component: {}", u[axis]);
+                acc.max(v)
+            })
+        };
+        let e = 200.0e9_f64;
+        let alpha = 1.2e-5_f64;
+        let sy = 250.0e6_f64;
+        let h = 20.0e9_f64;
+        let t0 = 300.0_f64;
+        let t_hot = 500.0_f64; // ΔT = 200 K -> E*α*ΔT = 480 MPa > σ_y (250 MPa), elastic unload Δσ = +480 MPa stays < 2*σ_y+H*εp
+        let dt_hot = t_hot - t0;
+
+        // 1. PlaneStress transient thermo-elastoplasticity: constrained heating + history-dependent cooling unload
+        let mut p_ps = make_slab_project(
+            SolidFormulation::PlaneStress,
+            "0.04",
+            "0.02",
+            "0.01",
+            ["0.02", "0.01", "0.005"],
+            vec![
+                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                SolidBc { id: 2, boundary: 2, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                SolidBc { id: 3, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
+            ],
+        );
+        p_ps.physics.kind = PhysicsKind::ThermalStress;
+        p_ps.physics.solid.ref_temperature = "300".into();
+        p_ps.materials[0].thermal_expansion = "1.2e-5".into();
+        p_ps.materials[0].yield_stress = "2.5e8".into();
+        p_ps.materials[0].hardening_modulus = "2.0e10".into();
+        p_ps.materials[0].k = "400".into();
+        p_ps.materials[0].rho = "7850".into();
+        p_ps.materials[0].cp = "450".into();
+        // Uniform volumetric heating Q = rho * cp * ΔT / t_end -> spatially uniform T(t) from 300 K to 500 K over 12 s
+        let q_uniform = 7850.0 * 450.0 * dt_hot / 12.0;
+        p_ps.physics.heat.boundaries.clear();
+        p_ps.physics.heat.domain_sources = vec![crate::model::DomainCondition {
+            domain: 0,
+            expression: format!("{q_uniform:.6}"),
+        }];
+        p_ps.study.initial_temp = "300".into();
+        p_ps.study.time_step = "2.0".into();
+        p_ps.study.time_steps = 6;
+        p_ps.study.time_stepper = TimeStepperKind::Bdf2;
+
+        let params_ps = p_ps.param_map();
+        let feats_ps = resolve_features(&p_ps, &params_ps).unwrap();
+        let mesh_ps = std::sync::Arc::new(generate_mesh(&p_ps, &params_ps).unwrap());
+        let cases_ps = solve_transient_cases(
+            &p_ps, &params_ps, &mesh_ps, &feats_ps, &cancel, |_, _, _| {}, |_, _, _, _, _, _| {},
+        )
+        .expect("PlaneStress transient thermo-elastoplasticity must converge");
+        assert_eq!(cases_ps.len(), 7);
+
+        // t = 0: strictly elastic (eq_p == 0, vm == 0)
+        let ep0 = cases_ps[0].result.plastic_strain.as_deref().unwrap();
+        let max_ep0 = max_finite(ep0);
+        assert!(max_ep0 < 1e-12, "PlaneStress t=0 must be strictly elastic, got {max_ep0:.3e}");
+
+        // Monotonic non-decreasing peak plastic strain across transient heating steps + u_z == 0
+        let mut prev_max_ep = 0.0_f64;
+        for (step_idx, c) in cases_ps.iter().enumerate() {
+            assert!(c.stats.converged, "PlaneStress transient J2 step {step_idx} did not converge");
+            let disp = c.result.displacement.as_deref().unwrap();
+            let max_uz = max_finite_comp(disp, 2);
+            assert!(max_uz < 1e-15, "PlaneStress transient J2 step {step_idx} u_z must be 0, got {max_uz:.3e}");
+            let cur_max_ep = max_finite(c.result.plastic_strain.as_deref().unwrap());
+            assert!(
+                cur_max_ep + 1e-12 >= prev_max_ep,
+                "PlaneStress transient eq_p regressed at step {step_idx}: prev={prev_max_ep:.4e}, cur={cur_max_ep:.4e}"
+            );
+            prev_max_ep = cur_max_ep;
+        }
+
+        // Final step matches analytical 1D constrained PlaneStress thermo-elastoplastic solution
+        let ep_exact = (e * alpha * dt_hot - sy) / (e + h);
+        let vm_exact = sy + h * ep_exact;
+        let last_ps = cases_ps.last().unwrap();
+        let ep_last = last_ps.result.plastic_strain.as_deref().unwrap();
+        let vm_last = last_ps.result.von_mises.as_deref().unwrap();
+        let ep_mean = ep_last.iter().sum::<f64>() / ep_last.len() as f64;
+        let vm_mean = vm_last.iter().sum::<f64>() / vm_last.len() as f64;
+        assert!(
+            (ep_mean - ep_exact).abs() / ep_exact < 0.02,
+            "PlaneStress transient J2 final eq_p={ep_mean:.5e}, exact={ep_exact:.5e}"
+        );
+        assert!(
+            (vm_mean - vm_exact).abs() / vm_exact < 0.02,
+            "PlaneStress transient J2 final vm={vm_mean:.3e}, exact={vm_exact:.3e}"
+        );
+
+        // Path-dependent cooling unload via PlasticHistory: eq_p stays locked and residual tensile stress = E * eq_p
+        let mut hist_ps: Option<PlasticHistory> = None;
+        let t_hot_field = vec![t_hot; mesh_ps.nodes.len()];
+        let t_cool_field = vec![t0; mesh_ps.nodes.len()];
+        let (res_load, st_load, _) = solve_solid_elastoplastic_with_history(
+            &p_ps, &params_ps, &mesh_ps, &feats_ps, Some(&t_hot_field), None, Some(&mut hist_ps), &cancel, &mut |_, _, _| {},
+        ).expect("PlaneStress history load step must succeed");
+        assert!(st_load.converged && hist_ps.is_some());
+        let (res_unload, st_unload, _) = solve_solid_elastoplastic_with_history(
+            &p_ps, &params_ps, &mesh_ps, &feats_ps, Some(&t_cool_field), None, Some(&mut hist_ps), &cancel, &mut |_, _, _| {},
+        ).expect("PlaneStress history unload step must succeed");
+        assert!(st_unload.converged);
+        let ep_load_mean = res_load.plastic_strain.as_deref().unwrap().iter().sum::<f64>() / mesh_ps.nodes.len() as f64;
+        let ep_unload_mean = res_unload.plastic_strain.as_deref().unwrap().iter().sum::<f64>() / mesh_ps.nodes.len() as f64;
+        let vm_unload_mean = res_unload.von_mises.as_deref().unwrap().iter().sum::<f64>() / mesh_ps.nodes.len() as f64;
+        let vm_res_exact = e * ep_exact;
+        assert!(
+            (ep_unload_mean - ep_load_mean).abs() / ep_load_mean < 1e-6,
+            "PlaneStress elastic unload must preserve eq_p: load={ep_load_mean:.5e}, unload={ep_unload_mean:.5e}"
+        );
+        assert!(
+            (vm_unload_mean - vm_res_exact).abs() / vm_res_exact < 0.02,
+            "PlaneStress residual tensile stress after cooling={vm_unload_mean:.3e}, exact={vm_res_exact:.3e}"
+        );
+
+        // 2. PlaneStrain transient thermo-elastoplasticity: triaxial yield-surface & u_z == 0
+        let mut p_pe = p_ps.clone();
+        p_pe.physics.solid.formulation = SolidFormulation::PlaneStrain;
+        let cases_pe = solve_transient_cases(
+            &p_pe, &params_ps, &mesh_ps, &feats_ps, &cancel, |_, _, _| {}, |_, _, _, _, _, _| {},
+        )
+        .expect("PlaneStrain transient thermo-elastoplasticity must converge");
+        assert_eq!(cases_pe.len(), 7);
+        let last_pe = cases_pe.last().unwrap();
+        assert!(last_pe.stats.converged);
+        let max_uz_pe = max_finite_comp(last_pe.result.displacement.as_deref().unwrap(), 2);
+        assert!(max_uz_pe < 1e-15, "PlaneStrain transient J2 u_z must be 0, got {max_uz_pe:.3e}");
+        let ep_pe_last = last_pe.result.plastic_strain.as_deref().unwrap();
+        let vm_pe_last = last_pe.result.von_mises.as_deref().unwrap();
+        let ep_pe_mean = ep_pe_last.iter().sum::<f64>() / ep_pe_last.len() as f64;
+        let vm_pe_mean = vm_pe_last.iter().sum::<f64>() / vm_pe_last.len() as f64;
+        assert!(ep_pe_mean > 5e-4, "PlaneStrain transient J2 must yield significantly, got {ep_pe_mean:.4e}");
+        let vm_pe_yield = sy + h * ep_pe_mean;
+        assert!(
+            (vm_pe_mean - vm_pe_yield).abs() / vm_pe_yield < 0.02,
+            "PlaneStrain transient J2 yield surface mismatch: vm={vm_pe_mean:.3e}, sy+H*ep={vm_pe_yield:.3e}"
+        );
+
+        // 3. Axisymmetric2D transient radial heat conduction + J2 thermo-elastoplasticity + cooling residual stress
+        let mut p_axi = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.02",
+            "0.004",
+            "0.04",
+            ["0.03", "0.002", "0.02"],
+            vec![
+                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+            ],
+        );
+        p_axi.physics.kind = PhysicsKind::ThermalStress;
+        p_axi.physics.solid.ref_temperature = "300".into();
+        p_axi.materials[0].thermal_expansion = "1.2e-5".into();
+        p_axi.materials[0].yield_stress = "2.5e8".into();
+        p_axi.materials[0].hardening_modulus = "2.0e10".into();
+        p_axi.materials[0].k = "80".into();
+        p_axi.materials[0].rho = "7850".into();
+        p_axi.materials[0].cp = "450".into();
+        p_axi.physics.heat.domain_sources.clear();
+        p_axi.physics.heat.boundaries = vec![
+            HeatBc { id: 1, boundary: 1, selection: None, kind: HeatBcKind::Temperature, value: "650".into(), h: "0".into(), t_inf: "300".into() },
+            HeatBc { id: 2, boundary: 2, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into() },
+        ];
+        p_axi.study.initial_temp = "300".into();
+        p_axi.study.time_step = "2.0".into();
+        p_axi.study.time_steps = 6;
+        p_axi.study.time_stepper = TimeStepperKind::Bdf2;
+
+        let pr_axi = p_axi.param_map();
+        let f_axi = resolve_features(&p_axi, &pr_axi).unwrap();
+        let m_axi = std::sync::Arc::new(generate_mesh(&p_axi, &pr_axi).unwrap());
+        let cases_axi = solve_transient_cases(
+            &p_axi, &pr_axi, &m_axi, &f_axi, &cancel, |_, _, _| {}, |_, _, _, _, _, _| {},
+        )
+        .expect("Axisymmetric2D transient thermo-elastoplasticity must converge");
+        assert_eq!(cases_axi.len(), 7);
+
+        let ep_axi0 = max_finite(cases_axi[0].result.plastic_strain.as_deref().unwrap());
+        assert!(ep_axi0 < 1e-12, "Axisymmetric2D t=0 must be strictly elastic, got {ep_axi0:.3e}");
+
+        let mut prev_axi_ep = 0.0_f64;
+        for (step_idx, c) in cases_axi.iter().enumerate() {
+            assert!(c.stats.converged, "Axisymmetric2D transient J2 step {step_idx} did not converge");
+            let max_uy = max_finite_comp(c.result.displacement.as_deref().unwrap(), 1);
+            assert!(max_uy < 1e-15, "Axisymmetric2D transient J2 step {step_idx} u_y must be 0, got {max_uy:.3e}");
+            let cur_ep = max_finite(c.result.plastic_strain.as_deref().unwrap());
+            assert!(
+                cur_ep + 1e-12 >= prev_axi_ep,
+                "Axisymmetric2D transient eq_p regressed at step {step_idx}: prev={prev_axi_ep:.4e}, cur={cur_ep:.4e}"
+            );
+            prev_axi_ep = cur_ep;
+        }
+
+        let last_axi = cases_axi.last().unwrap();
+        let ep_axi_last = last_axi.result.plastic_strain.as_deref().unwrap();
+        let (mut ep_in, mut ep_out) = (Vec::new(), Vec::new());
+        for (i, pt) in m_axi.nodes.iter().enumerate() {
+            if (pt[0] - 0.02).abs() < 1e-6 { ep_in.push(ep_axi_last[i]); }
+            if (pt[0] - 0.04).abs() < 1e-6 { ep_out.push(ep_axi_last[i]); }
+        }
+        assert!(!ep_in.is_empty() && !ep_out.is_empty(), "inner/outer wall nodes must not be empty");
+        let mean_in = ep_in.iter().sum::<f64>() / ep_in.len() as f64;
+        let mean_out = ep_out.iter().sum::<f64>() / ep_out.len() as f64;
+        assert!(mean_in > 5e-4, "Axisymmetric2D inner wall must yield under radial thermal shock, got {mean_in:.4e}");
+        assert!(mean_in > mean_out * 2.0, "Axisymmetric2D plastic strain must concentrate at hot inner wall: in={mean_in:.4e}, out={mean_out:.4e}");
+
+        // Axisymmetric2D path-dependent cooling unload: retains plastic strain and develops residual stress (elastic control -> 0)
+        let last_temp = last_axi.result.temperature.as_deref().unwrap();
+        let mut hist_axi: Option<PlasticHistory> = None;
+        let (res_axi_hot, st_hot, _) = solve_solid_elastoplastic_with_history(
+            &p_axi, &pr_axi, &m_axi, &f_axi, Some(last_temp), None, Some(&mut hist_axi), &cancel, &mut |_, _, _| {},
+        ).expect("Axisymmetric2D history hot step must succeed");
+        assert!(st_hot.converged && hist_axi.is_some());
+        let cool_axi_temp = vec![t0; m_axi.nodes.len()];
+        let (res_axi_cool, st_cool, _) = solve_solid_elastoplastic_with_history(
+            &p_axi, &pr_axi, &m_axi, &f_axi, Some(&cool_axi_temp), None, Some(&mut hist_axi), &cancel, &mut |_, _, _| {},
+        ).expect("Axisymmetric2D history cool unload step must succeed");
+        assert!(st_cool.converged);
+        let max_ep_hot = max_finite(res_axi_hot.plastic_strain.as_deref().unwrap());
+        let max_ep_cool = max_finite(res_axi_cool.plastic_strain.as_deref().unwrap());
+        let max_vm_cool = max_finite(res_axi_cool.von_mises.as_deref().unwrap());
+        assert!(
+            max_ep_cool + 1e-12 >= max_ep_hot,
+            "Axisymmetric2D cooling unload must not lose plastic strain: hot={max_ep_hot:.4e}, cool={max_ep_cool:.4e}"
+        );
+        assert!(
+            max_vm_cool > 2.0e7,
+            "Axisymmetric2D cooling unload must leave significant residual stress (>20 MPa), got {max_vm_cool:.3e} Pa"
+        );
+        // Elastic control at uniform T = T_ref must be stress-free
+        let mut p_axi_el = p_axi.clone();
+        p_axi_el.materials[0].yield_stress = "0".into();
+        let (res_axi_el_cool, st_el_cool, _) = crate::fem::solid::solve_solid_steady_with_history(
+            &p_axi_el, &pr_axi, &m_axi, &f_axi, Some(&cool_axi_temp), None, None, &cancel, &mut |_, _, _| {},
+        ).unwrap();
+        assert!(st_el_cool.converged);
+        let max_vm_el_cool = max_finite(res_axi_el_cool.von_mises.as_deref().unwrap());
+        assert!(max_vm_el_cool < 1e-2, "Elastic control at T_ref must be stress-free, got {max_vm_el_cool:.3e} Pa");
+    }
+
+    #[test]
+    fn two_d_and_axisymmetric_four_studies_quantitative_benchmarks() {
+        use std::f64::consts::{PI, TAU};
+
+        let cancel = AtomicBool::new(false);
+        let e = 200.0e9_f64;
+        let nu = 0.3_f64;
+        let rho = 7850.0_f64;
+
+        // 1. Eigenfrequency quantitative analytical benchmarks
+        // 1a. PlaneStress vs PlaneStrain 1D axial bar (u_x=0 at x=0, u_y=0 at y=0 to isolate axial wave mode)
+        //     f1_ps = (1 / 4L) * sqrt(E / rho),  f1_pe = f1_ps / sqrt(1 - nu^2)
+        let l_bar = 0.20_f64;
+        let make_axial_bar = |form: SolidFormulation| {
+            let mut p = make_slab_project(
+                form,
+                "0.20",
+                "0.02",
+                "0.005",
+                ["0.10", "0.01", "0.0025"],
+                vec![
+                    SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                    SolidBc { id: 2, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
+                    SolidBc { id: 3, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                ],
+            );
+            p.materials[0].rho = "7850".into();
+            p.study.eigen_modes = 1;
+            p
+        };
+        let p_bar_ps = make_axial_bar(SolidFormulation::PlaneStress);
+        let p_bar_pe = make_axial_bar(SolidFormulation::PlaneStrain);
+        let pr_bar = p_bar_ps.param_map();
+        let f_bar = resolve_features(&p_bar_ps, &pr_bar).unwrap();
+        let m_bar = std::sync::Arc::new(generate_mesh(&p_bar_ps, &pr_bar).unwrap());
+
+        let eig_bar_ps = crate::fem::solid::solve_eigenfrequency_cases(&p_bar_ps, &pr_bar, &m_bar, &f_bar, &cancel, |_, _, _| {}).unwrap();
+        let eig_bar_pe = crate::fem::solid::solve_eigenfrequency_cases(&p_bar_pe, &pr_bar, &m_bar, &f_bar, &cancel, |_, _, _| {}).unwrap();
+        let f1_ps = eig_bar_ps[0].param_value.unwrap();
+        let f1_pe = eig_bar_pe[0].param_value.unwrap();
+        let f1_ps_exact = (e / rho).sqrt() / (4.0 * l_bar);
+        let f1_pe_exact = (e / (rho * (1.0 - nu * nu))).sqrt() / (4.0 * l_bar);
+        assert!(
+            (f1_ps - f1_ps_exact).abs() / f1_ps_exact < 0.03,
+            "PlaneStress axial f1={f1_ps:.2} Hz, exact={f1_ps_exact:.2} Hz"
+        );
+        assert!(
+            (f1_pe - f1_pe_exact).abs() / f1_pe_exact < 0.03,
+            "PlaneStrain axial f1={f1_pe:.2} Hz, exact={f1_pe_exact:.2} Hz"
+        );
+
+        // 1b. Axisymmetric2D thin-walled ring radial breathing mode:
+        //     r in [0.098, 0.102] (R=0.10, t=0.004), u_z=0 on z-faces -> f_r = (1 / 2πR) * sqrt(E / (rho*(1-nu^2)))
+        let r_ring = 0.10_f64;
+        let t_ring = 0.004_f64;
+        let mut p_ring = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.004",
+            "0.004",
+            "0.01",
+            ["0.10", "0.002", "0.005"],
+            vec![
+                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+                SolidBc { id: 3, boundary: 1, kind: SolidBcKind::BoundaryLoad, values: ["1.0e6".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+            ],
+        );
+        p_ring.materials[0].rho = "7850".into();
+        p_ring.study.eigen_modes = 1;
+        let pr_ring = p_ring.param_map();
+        let f_ring = resolve_features(&p_ring, &pr_ring).unwrap();
+        let m_ring = std::sync::Arc::new(generate_mesh(&p_ring, &pr_ring).unwrap());
+        let eig_ring = crate::fem::solid::solve_eigenfrequency_cases(&p_ring, &pr_ring, &m_ring, &f_ring, &cancel, |_, _, _| {}).unwrap();
+        let f_ring_got = eig_ring[0].param_value.unwrap();
+        let e_star = e / (1.0 - nu * nu);
+        let f_ring_exact = (e_star / rho).sqrt() / (TAU * r_ring);
+        assert!(
+            (f_ring_got - f_ring_exact).abs() / f_ring_exact < 0.03,
+            "Axisymmetric2D ring breathing mode f={f_ring_got:.2} Hz, exact={f_ring_exact:.2} Hz"
+        );
+
+        // 2. Frequency Domain quantitative dynamic amplification & complex phase benchmarks
+        // 2a. PlaneStress 1D axial bar at f = 0.65 * f1_ps: exact continuum tip displacement u(L) = (σ0 / (E*k)) * tan(k*L)
+        let f_drv_bar = 0.65 * f1_ps_exact;
+        let mut p_bar_fd = p_bar_ps.clone();
+        p_bar_fd.study.freq_start_hz = format!("{f_drv_bar:.6}");
+        p_bar_fd.study.freq_end_hz = format!("{f_drv_bar:.6}");
+        p_bar_fd.study.freq_steps = 1;
+        p_bar_fd.study.damping_alpha = "0".into();
+        p_bar_fd.study.damping_beta = "0".into();
+        let fd_bar = crate::fem::freq::solve_frequency_domain_cases(&p_bar_fd, &pr_bar, &m_bar, &f_bar, &cancel, |_, _, _| {}).unwrap();
+        assert!(fd_bar[0].stats.converged);
+        let disp_bar = fd_bar[0].result.displacement.as_deref().unwrap();
+        let tip_ux: Vec<f64> = m_bar.nodes.iter().enumerate()
+            .filter(|(_, pt)| (pt[0] - l_bar).abs() < 1e-6)
+            .map(|(i, _)| disp_bar[i][0])
+            .collect();
+        assert!(!tip_ux.is_empty(), "tip nodes must not be empty");
+        let tip_ux_mean = tip_ux.iter().sum::<f64>() / tip_ux.len() as f64;
+        let k_wave = (TAU * f_drv_bar) * (rho / e).sqrt();
+        let u_bar_exact = (1.0e7 / (e * k_wave)) * (k_wave * l_bar).tan();
+        let u_bar_static = (1.0e7 / e) * l_bar;
+        assert!(u_bar_exact > u_bar_static * 1.5, "Sanity: driving at 0.65*f1 must give >1.5x dynamic amplification");
+        assert!(
+            (tip_ux_mean - u_bar_exact).abs() / u_bar_exact < 0.04,
+            "PlaneStress dynamic freq tip ux={tip_ux_mean:.5e}, exact={u_bar_exact:.5e} (static={u_bar_static:.5e})"
+        );
+
+        // 2b. Axisymmetric2D thin-walled ring with Rayleigh damping at f = 0.85 * f_ring:
+        //     exact complex SDOF response u_r(ω) = (p0 / t) / (E*/R^2 - ρ ω^2 + i ω (α ρ + β E*/R^2))
+        let f_drv_ring = 0.85 * f_ring_exact;
+        let omega = TAU * f_drv_ring;
+        let alpha_d = 2000.0_f64;
+        let beta_d = 1.0e-6_f64;
+        let mut p_ring_fd = p_ring.clone();
+        p_ring_fd.study.freq_start_hz = format!("{f_drv_ring:.6}");
+        p_ring_fd.study.freq_end_hz = format!("{f_drv_ring:.6}");
+        p_ring_fd.study.freq_steps = 1;
+        p_ring_fd.study.damping_alpha = format!("{alpha_d}");
+        p_ring_fd.study.damping_beta = format!("{beta_d}");
+        let fd_ring = crate::fem::freq::solve_frequency_domain_cases(&p_ring_fd, &pr_ring, &m_ring, &f_ring, &cancel, |_, _, _| {}).unwrap();
+        assert!(fd_ring[0].stats.converged);
+        let ur_re_vec = fd_ring[0].result.displacement.as_deref().unwrap();
+        let ur_im_vec = fd_ring[0].result.displacement_imag.as_deref().expect("Rayleigh damped harmonic must emit displacement_imag");
+        assert_eq!(ur_re_vec.len(), m_ring.nodes.len());
+        assert_eq!(ur_im_vec.len(), m_ring.nodes.len());
+        let ur_re_mean = ur_re_vec.iter().map(|u| u[0]).sum::<f64>() / ur_re_vec.len() as f64;
+        let ur_im_mean = ur_im_vec.iter().map(|u| u[0]).sum::<f64>() / ur_im_vec.len() as f64;
+        let ur_mag_got = ur_re_mean.hypot(ur_im_mean);
+
+        // Inner radius r_i = R - t/2 = 0.098 carries p0 = 1e6 Pa -> equivalent per-unit-volume radial force = (p0 * r_i) / (R * t)
+        let r_i = r_ring - 0.5 * t_ring;
+        let f_eff = 1.0e6 * r_i / (r_ring * t_ring);
+        let k_eff = e_star / (r_ring * r_ring);
+        let denom_re = k_eff - rho * omega * omega;
+        let denom_im = omega * (alpha_d * rho + beta_d * k_eff);
+        let denom_sq = denom_re * denom_re + denom_im * denom_im;
+        let ur_re_exact = f_eff * denom_re / denom_sq;
+        let ur_im_exact = -f_eff * denom_im / denom_sq;
+        let ur_mag_exact = ur_re_exact.hypot(ur_im_exact);
+        assert!(
+            (ur_mag_got - ur_mag_exact).abs() / ur_mag_exact < 0.06,
+            "Axisymmetric2D damped harmonic |u_r|={ur_mag_got:.5e}, exact={ur_mag_exact:.5e}"
+        );
+        assert!(
+            ur_im_mean.signum() == ur_im_exact.signum() && (ur_im_mean - ur_im_exact).abs() / ur_mag_exact < 0.06,
+            "Axisymmetric2D damped harmonic Im(u_r)={ur_im_mean:.5e}, exact={ur_im_exact:.5e}"
+        );
+
+        // 3. Linear Buckling quantitative Euler benchmark (PlaneStress vs PlaneStrain ratio = 1 / (1 - nu^2))
+        let l_col = 0.16_f64;
+        let h_col = 0.032_f64;
+        let p0_col = 1.0e7_f64;
+        let make_col = |form: SolidFormulation| {
+            let mut p = make_slab_project(
+                form,
+                "0.16",
+                "0.032",
+                "0.004",
+                ["0.08", "0.016", "0.002"],
+                vec![
+                    SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+                    SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["-1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                ],
+            );
+            p.mesh.preset = MeshPreset::Finer;
+            p.study.buckling_modes = 1;
+            p
+        };
+        let p_col_ps = make_col(SolidFormulation::PlaneStress);
+        let p_col_pe = make_col(SolidFormulation::PlaneStrain);
+        let pr_col = p_col_ps.param_map();
+        let f_col = resolve_features(&p_col_ps, &pr_col).unwrap();
+        let m_col = std::sync::Arc::new(generate_mesh(&p_col_ps, &pr_col).unwrap());
+
+        let buck_ps = crate::fem::buckling::solve_linear_buckling_cases(&p_col_ps, &pr_col, &m_col, &f_col, &cancel, |_, _, _| {}).unwrap();
+        let buck_pe = crate::fem::buckling::solve_linear_buckling_cases(&p_col_pe, &pr_col, &m_col, &f_col, &cancel, |_, _, _| {}).unwrap();
+        let lam_ps = buck_ps[0].param_value.unwrap();
+        let lam_pe = buck_pe[0].param_value.unwrap();
+        // Cantilever Euler critical stress: σ_cr = π² E H² / (48 L²)
+        let lam_ps_euler = (PI * PI * e * h_col * h_col) / (48.0 * l_col * l_col * p0_col);
+        let expected_ratio = 1.0 / (1.0 - nu * nu);
+        let got_ratio = lam_pe / lam_ps;
+        // P1 tets are slightly stiff in bending; verify reasonable quantitative agreement with Euler & exact PS/PE ratio
+        assert!(
+            lam_ps > lam_ps_euler * 0.95 && lam_ps < lam_ps_euler * 1.18,
+            "PlaneStress Euler buckling λ={lam_ps:.3} vs analytical {lam_ps_euler:.3}"
+        );
+        assert!(
+            (got_ratio - expected_ratio).abs() / expected_ratio < 0.02,
+            "PlaneStrain/PlaneStress buckling ratio={got_ratio:.4}, exact 1/(1-nu^2)={expected_ratio:.4}"
+        );
+
+        // 3b. Axisymmetric2D Linear Buckling: exact 1/p0 load-factor scaling & zero out-of-plane mode component
+        let make_axi_col = |load_z: &str| {
+            let mut p = make_slab_project(
+                SolidFormulation::Axisymmetric2D,
+                "0.012",
+                "0.004",
+                "0.08",
+                ["0.04", "0.002", "0.04"],
+                vec![
+                    SolidBc { id: 1, boundary: 5, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+                    SolidBc { id: 2, boundary: 6, kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "0".into(), load_z.into()], mask: [false, false, true], selection: None },
+                ],
+            );
+            p.study.buckling_modes = 1;
+            p
+        };
+        let p_ab1 = make_axi_col("-1.0e7");
+        let p_ab2 = make_axi_col("-2.0e7");
+        let pr_ab = p_ab1.param_map();
+        let f_ab = resolve_features(&p_ab1, &pr_ab).unwrap();
+        let m_ab = std::sync::Arc::new(generate_mesh(&p_ab1, &pr_ab).unwrap());
+        let b_ab1 = crate::fem::buckling::solve_linear_buckling_cases(&p_ab1, &pr_ab, &m_ab, &f_ab, &cancel, |_, _, _| {}).unwrap();
+        let b_ab2 = crate::fem::buckling::solve_linear_buckling_cases(&p_ab2, &pr_ab, &m_ab, &f_ab, &cancel, |_, _, _| {}).unwrap();
+        let lam_ab1 = b_ab1[0].param_value.unwrap();
+        let lam_ab2 = b_ab2[0].param_value.unwrap();
+        assert!(lam_ab1.is_finite() && lam_ab1 > 0.0 && b_ab1[0].stats.final_rel_residual < 2e-2);
+        assert!(lam_ab2.is_finite() && lam_ab2 > 0.0 && b_ab2[0].stats.final_rel_residual < 2e-2);
+        assert!(
+            ((lam_ab1 / lam_ab2) - 2.0).abs() < 1e-3,
+            "Axisymmetric2D buckling factor must scale strictly as 1/p0: λ(p0)={lam_ab1:.4}, λ(2p0)={lam_ab2:.4}"
+        );
+        let axi_buck_disp = b_ab1[0].result.displacement.as_deref().unwrap();
+        assert_eq!(axi_buck_disp.len(), m_ab.nodes.len());
+        for u in axi_buck_disp {
+            assert!(u[0].is_finite() && u[1].is_finite() && u[2].is_finite());
+            assert!(u[1].abs() < 1e-12, "Axisymmetric2D buckling mode u_y must be zero, got {}", u[1]);
+        }
+
+        // 4. SIMP Topology Optimization quantitative monotonicity & Axisymmetric2D 2πr volume conservation
+        let make_topo = |form: SolidFormulation, vf: &str| {
+            let mut p = make_slab_project(
+                form,
+                "0.08",
+                "0.03",
+                "0.005",
+                ["0.04", "0.015", "0.0025"],
+                vec![
+                    SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+                    SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "-1.0e7".into(), "0".into()], mask: [false, true, false], selection: None },
+                ],
+            );
+            p.study.topo_vol_frac = vf.into();
+            p.study.topo_max_iter = 60;
+            p
+        };
+        let p_t_lo = make_topo(SolidFormulation::PlaneStress, "0.35");
+        let p_t_hi = make_topo(SolidFormulation::PlaneStress, "0.65");
+        let p_t_pe = make_topo(SolidFormulation::PlaneStrain, "0.65");
+        let pr_t = p_t_lo.param_map();
+        let f_t = resolve_features(&p_t_lo, &pr_t).unwrap();
+        let m_t = std::sync::Arc::new(generate_mesh(&p_t_lo, &pr_t).unwrap());
+
+        let c_ps_lo = crate::fem::topology::solve_topology_optimization(&p_t_lo, &pr_t, &m_t, &f_t, &cancel, |_, _, _, _, _| {}).unwrap()[0].param_value.unwrap();
+        let c_ps_hi = crate::fem::topology::solve_topology_optimization(&p_t_hi, &pr_t, &m_t, &f_t, &cancel, |_, _, _, _, _| {}).unwrap()[0].param_value.unwrap();
+        let c_pe_hi = crate::fem::topology::solve_topology_optimization(&p_t_pe, &pr_t, &m_t, &f_t, &cancel, |_, _, _, _, _| {}).unwrap()[0].param_value.unwrap();
+        assert!(
+            c_ps_hi < c_ps_lo * 0.75,
+            "Higher volume fraction must yield significantly lower compliance: C(0.65)={c_ps_hi:.4e} vs C(0.35)={c_ps_lo:.4e}"
+        );
+        assert!(
+            c_pe_hi < c_ps_hi,
+            "PlaneStrain SIMP compliance must be stiffer (lower) than PlaneStress: PE={c_pe_hi:.4e} vs PS={c_ps_hi:.4e}"
+        );
+
+        // Axisymmetric2D SIMP: verify 2πr-weighted cylindrical volume fraction matches target (not unweighted Euclidean volume)
+        let mut p_axi_t = make_slab_project(
+            SolidFormulation::Axisymmetric2D,
+            "0.04",
+            "0.004",
+            "0.06",
+            ["0.025", "0.002", "0.03"], // r in [0.005, 0.045]: 9x radial ratio separates 2πr vs Euclidean weights
+            vec![
+                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+            ],
+        );
+        p_axi_t.study.topo_vol_frac = "0.5".into();
+        p_axi_t.study.topo_max_iter = 60;
+        let pr_at = p_axi_t.param_map();
+        let f_at = resolve_features(&p_axi_t, &pr_at).unwrap();
+        let m_at = std::sync::Arc::new(generate_mesh(&p_axi_t, &pr_at).unwrap());
+        let topo_at = crate::fem::topology::solve_topology_optimization(&p_axi_t, &pr_at, &m_at, &f_at, &cancel, |_, _, _, _, _| {}).unwrap();
+        let rho_node = topo_at[0].result.topology_density.as_deref().unwrap();
+        assert_eq!(rho_node.len(), m_at.nodes.len());
+        let (mut num_cyl, mut den_cyl) = (0.0_f64, 0.0_f64);
+        for &tet in &m_at.tets {
+            let pts = [
+                m_at.node_vec(tet[0]),
+                m_at.node_vec(tet[1]),
+                m_at.node_vec(tet[2]),
+                m_at.node_vec(tet[3]),
+            ];
+            let Some((vol, _)) = crate::fem::tet_shape_grads(pts) else { continue };
+            let r_c = 0.25 * (pts[0].x + pts[1].x + pts[2].x + pts[3].x);
+            let rho_avg = 0.25 * (
+                rho_node[tet[0] as usize]
+                + rho_node[tet[1] as usize]
+                + rho_node[tet[2] as usize]
+                + rho_node[tet[3] as usize]
+            );
+            let w_cyl = TAU * r_c * vol;
+            num_cyl += rho_avg * w_cyl;
+            den_cyl += w_cyl;
+        }
+        let vf_cyl = num_cyl / den_cyl;
+        assert!(
+            (vf_cyl - 0.5).abs() < 0.02,
+            "Axisymmetric2D SIMP must conserve 2πr-weighted cylindrical volume fraction (0.5), got {vf_cyl:.4}"
+        );
+    }
 }
