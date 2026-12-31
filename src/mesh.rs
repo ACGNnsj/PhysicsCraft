@@ -437,7 +437,7 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
         None
     };
     let mut prepared_voxels = if project.geometry_finalization == GeometryFinalization::FormUnion && features.len() > 1 {
-        build_conforming_voxel_states(&features, h_target, &project.mesh, weld_tol)
+        build_conforming_voxel_states(&features, h_target, &project.mesh, weld_tol)?
     } else {
         HashMap::new()
     };
@@ -1072,29 +1072,11 @@ fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
     if active.is_empty() {
         return Err(format!("[{}] {err_hint}", feat.name));
     }
-    if require_connected {
-        let seed = *active.iter().next().unwrap();
-        let mut visited: HashSet<(usize, usize, usize)> = HashSet::with_capacity(active.len());
-        let mut queue = std::collections::VecDeque::new();
-        visited.insert(seed);
-        queue.push_back(seed);
-        while let Some((ci, cj, ck)) = queue.pop_front() {
-            for (di, dj, dk) in [(-1i32, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
-                let (ni, nj, nk) = (ci as i32 + di, cj as i32 + dj, ck as i32 + dk);
-                if ni >= 0 && nj >= 0 && nk >= 0 {
-                    let nb = (ni as usize, nj as usize, nk as usize);
-                    if active.contains(&nb) && visited.insert(nb) {
-                        queue.push_back(nb);
-                    }
-                }
-            }
-        }
-        if visited.len() != active.len() {
-            return Err(format!(
-                "[{}] 网格尺寸过大导致圆环管壁离散断裂，请加密网格或增大管半径 minor_radius",
-                feat.name
-            ));
-        }
+    if require_connected && !is_voxel_set_connected(&active) {
+        return Err(format!(
+            "[{}] 网格尺寸过大导致圆环管壁离散断裂，请加密网格或增大管半径 minor_radius",
+            feat.name
+        ));
     }
     let xs: Vec<f64> = (0..=nx).map(|i| bbox.min.x + cell.x * i as f64).collect();
     let ys: Vec<f64> = (0..=ny).map(|j| bbox.min.y + cell.y * j as f64).collect();
@@ -1156,25 +1138,67 @@ fn match_axis_intervals(a: &[f64], b: &[f64], tol: f64) -> Vec<(usize, usize)> {
     pairs
 }
 
+fn is_voxel_set_connected(active: &HashSet<(usize, usize, usize)>) -> bool {
+    let Some(&seed) = active.iter().next() else {
+        return true;
+    };
+    let mut visited: HashSet<(usize, usize, usize)> = HashSet::with_capacity(active.len());
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(seed);
+    queue.push_back(seed);
+    while let Some((ci, cj, ck)) = queue.pop_front() {
+        for (di, dj, dk) in [(-1i32, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+            let (ni, nj, nk) = (ci as i32 + di, cj as i32 + dj, ck as i32 + dk);
+            if ni >= 0 && nj >= 0 && nk >= 0 {
+                let nb = (ni as usize, nj as usize, nk as usize);
+                if active.contains(&nb) && visited.insert(nb) {
+                    queue.push_back(nb);
+                }
+            }
+        }
+    }
+    visited.len() == active.len()
+}
+
 fn build_conforming_voxel_states(
     features: &[ResolvedFeature],
     h_target: f64,
     mesh_cfg: &crate::model::MeshSettings,
     weld_tol: f64,
-) -> HashMap<usize, PreparedVoxelGrid> {
-    let voxel_indices: Vec<usize> = features
+) -> Result<HashMap<usize, PreparedVoxelGrid>, String> {
+    let all_voxel: Vec<usize> = features
         .iter()
         .enumerate()
         .filter(|(_, f)| is_voxel_meshed_shape(&f.shape))
         .map(|(d, _)| d)
         .collect();
+    if all_voxel.len() < 2 {
+        return Ok(HashMap::new());
+    }
+    // Only enroll voxel-meshed domains that actually touch at least one other voxel-meshed
+    // domain on a shared bbox plane; disjoint multi-body domains keep their standard path.
+    let mut has_touching_partner = vec![false; all_voxel.len()];
+    for ai in 0..all_voxel.len() {
+        for bi in (ai + 1)..all_voxel.len() {
+            if bboxes_touch_on_plane(features[all_voxel[ai]].bbox, features[all_voxel[bi]].bbox, weld_tol).is_some() {
+                has_touching_partner[ai] = true;
+                has_touching_partner[bi] = true;
+            }
+        }
+    }
+    let voxel_indices: Vec<usize> = all_voxel
+        .into_iter()
+        .zip(has_touching_partner)
+        .filter_map(|(d, touches)| if touches { Some(d) } else { None })
+        .collect();
     if voxel_indices.len() < 2 {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
     let mut px = Vec::with_capacity(voxel_indices.len() * 2);
     let mut py = Vec::with_capacity(voxel_indices.len() * 2);
     let mut pz = Vec::with_capacity(voxel_indices.len() * 2);
     let mut h_eff = f64::INFINITY;
+    let mut has_torus = false;
     for &d in &voxel_indices {
         let f = &features[d];
         px.push(f.bbox.min.x);
@@ -1183,21 +1207,27 @@ fn build_conforming_voxel_states(
         py.push(f.bbox.max.y);
         pz.push(f.bbox.min.z);
         pz.push(f.bbox.max.z);
-        let h_dom = h_target * mesh_cfg.domain_factor(d);
+        let mut h_dom = h_target * mesh_cfg.domain_factor(d);
+        if let Shape::Torus { minor_radius, .. } = unwrap_mirrored_shape(&f.shape) {
+            has_torus = true;
+            h_dom = h_dom.min((minor_radius * 0.75).max(1e-9));
+        }
         h_eff = h_eff.min(h_dom);
     }
     if !h_eff.is_finite() || h_eff <= 0.0 {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
+    let max_div = if has_torus { 44 } else { 30 };
+    let max_total = if has_torus { 48_000 } else { 30_000 };
     let grid_tol = (h_eff * 1e-6).max(1e-11);
-    let xs_all = subdivide_planes(px, h_eff, grid_tol, 30);
-    let ys_all = subdivide_planes(py, h_eff, grid_tol, 30);
-    let zs_all = subdivide_planes(pz, h_eff, grid_tol, 30);
+    let xs_all = subdivide_planes(px, h_eff, grid_tol, max_div);
+    let ys_all = subdivide_planes(py, h_eff, grid_tol, max_div);
+    let zs_all = subdivide_planes(pz, h_eff, grid_tol, max_div);
     let total_cells = xs_all.len().saturating_sub(1)
         .saturating_mul(ys_all.len().saturating_sub(1))
         .saturating_mul(zs_all.len().saturating_sub(1));
-    if total_cells == 0 || total_cells > 30_000 {
-        return HashMap::new();
+    if total_cells == 0 || total_cells > max_total {
+        return Ok(HashMap::new());
     }
 
     let mut prepared: HashMap<usize, PreparedVoxelGrid> = HashMap::new();
@@ -1334,7 +1364,20 @@ fn build_conforming_voxel_states(
             break;
         }
     }
-    prepared
+    // Enforce Torus 6-neighbor connectivity after boundary-layer synchronization.
+    for &d in &active_ids {
+        if matches!(unwrap_mirrored_shape(&features[d].shape), Shape::Torus { .. }) {
+            if let Some(g) = prepared.get(&d) {
+                if !is_voxel_set_connected(&g.active) {
+                    return Err(format!(
+                        "[{}] 网格尺寸过大导致圆环管壁离散断裂，请加密网格或增大管半径 minor_radius",
+                        features[d].name
+                    ));
+                }
+            }
+        }
+    }
+    Ok(prepared)
 }
 
 fn emit_voxel_grid(

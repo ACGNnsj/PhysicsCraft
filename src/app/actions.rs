@@ -1293,42 +1293,178 @@ fn tri_clipped_area_in_aabb(p: [[f32; 3]; 3], cmin: glam::DVec3, cmax: glam::DVe
     area
 }
 
-fn cell_intersects_shape(
-    resolved: &crate::geometry::ResolvedFeature,
-    preview_tris: &[crate::geometry::SurfaceTri],
+fn mirror_aabb(
     min: glam::DVec3,
     max: glam::DVec3,
-) -> bool {
-    let center = (min + max) * 0.5;
-    if crate::geometry::shape_contains_point(resolved, center) {
-        return true;
-    }
-    let ext = max - min;
-    let eps = ext * 1e-7;
-    let cmin = min + eps;
-    let cmax = max - eps;
-    let min_area = ext.length_squared() * 1e-16;
-    for tri in preview_tris {
-        if tri_clipped_area_in_aabb(tri.p, cmin, cmax) > min_area {
-            return true;
+    center: glam::DVec3,
+    axis: crate::model::MirrorAxis,
+    offset: f64,
+) -> (glam::DVec3, glam::DVec3) {
+    let a = crate::geometry::mirror_point(min - center, axis, offset);
+    let b = crate::geometry::mirror_point(max - center, axis, offset);
+    (a.min(b), a.max(b))
+}
+
+enum OccupancyNode<'a> {
+    Box(&'a crate::geometry::ResolvedFeature),
+    Mirror {
+        feat: &'a crate::geometry::ResolvedFeature,
+        axis: crate::model::MirrorAxis,
+        offset: f64,
+        source: Box<OccupancyNode<'a>>,
+    },
+    Boolean {
+        op: crate::model::BooleanOp,
+        feat: &'a crate::geometry::ResolvedFeature,
+        a: Box<OccupancyNode<'a>>,
+        b: Box<OccupancyNode<'a>>,
+    },
+    Leaf {
+        feat: &'a crate::geometry::ResolvedFeature,
+        preview_tris: Vec<crate::geometry::SurfaceTri>,
+    },
+}
+
+impl<'a> OccupancyNode<'a> {
+    fn build(feat: &'a crate::geometry::ResolvedFeature) -> Self {
+        match &feat.shape {
+            crate::geometry::Shape::Box { .. } => Self::Box(feat),
+            crate::geometry::Shape::Mirror { source, axis, offset } => Self::Mirror {
+                feat,
+                axis: *axis,
+                offset: *offset,
+                source: Box::new(Self::build(source)),
+            },
+            crate::geometry::Shape::Boolean { op, a, b } => Self::Boolean {
+                op: *op,
+                feat,
+                a: Box::new(Self::build(a)),
+                b: Box::new(Self::build(b)),
+            },
+            _ => Self::Leaf {
+                feat,
+                preview_tris: crate::geometry::build_preview(std::slice::from_ref(feat)).tris,
+            },
         }
     }
-    // For voxelized Boolean previews, fall back to a light 3x3x3 interior probe so sub-voxel features are kept.
-    if matches!(resolved.shape, crate::geometry::Shape::Boolean { .. }) {
-        for ix in 0..3 {
-            let x = min.x + ext.x * ((ix as f64 + 0.5) / 3.0);
-            for iy in 0..3 {
-                let y = min.y + ext.y * ((iy as f64 + 0.5) / 3.0);
-                for iz in 0..3 {
-                    let z = min.z + ext.z * ((iz as f64 + 0.5) / 3.0);
-                    if crate::geometry::shape_contains_point(resolved, glam::DVec3::new(x, y, z)) {
+
+    fn feature(&self) -> &'a crate::geometry::ResolvedFeature {
+        match self {
+            Self::Box(f)
+            | Self::Mirror { feat: f, .. }
+            | Self::Boolean { feat: f, .. }
+            | Self::Leaf { feat: f, .. } => f,
+        }
+    }
+
+    /// Conservative containment check: returns `true` only when `[min, max]` is provably
+    /// completely inside `self`.
+    fn contains_cell(&self, min: glam::DVec3, max: glam::DVec3) -> bool {
+        const EPS: f64 = 1e-12;
+        let bbox = self.feature().bbox;
+        if min.x < bbox.min.x - EPS
+            || max.x > bbox.max.x + EPS
+            || min.y < bbox.min.y - EPS
+            || max.y > bbox.max.y + EPS
+            || min.z < bbox.min.z - EPS
+            || max.z > bbox.max.z + EPS
+        {
+            return false;
+        }
+        match self {
+            Self::Box(_) => true,
+            Self::Mirror { feat, axis, offset, source } => {
+                let (m_min, m_max) = mirror_aabb(min, max, feat.center, *axis, *offset);
+                source.contains_cell(m_min, m_max)
+            }
+            Self::Boolean { op, a, b, .. } => match op {
+                crate::model::BooleanOp::Union => {
+                    a.contains_cell(min, max) || b.contains_cell(min, max)
+                }
+                crate::model::BooleanOp::Intersection => {
+                    a.contains_cell(min, max) && b.contains_cell(min, max)
+                }
+                crate::model::BooleanOp::Difference => {
+                    a.contains_cell(min, max) && !b.intersects_cell(min, max)
+                }
+            },
+            Self::Leaf { feat, .. } => match &feat.shape {
+                // Convex primitives contain an AABB iff all 8 corners lie inside.
+                crate::geometry::Shape::Sphere { .. }
+                | crate::geometry::Shape::Cylinder { .. }
+                | crate::geometry::Shape::Cone { .. } => {
+                    for &x in &[min.x, max.x] {
+                        for &y in &[min.y, max.y] {
+                            for &z in &[min.z, max.z] {
+                                if !crate::geometry::shape_contains_point(feat, glam::DVec3::new(x, y, z)) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    fn intersects_cell(&self, min: glam::DVec3, max: glam::DVec3) -> bool {
+        const EPS: f64 = 1e-12;
+        let bbox = self.feature().bbox;
+        let ov_min = min.max(bbox.min);
+        let ov_max = max.min(bbox.max);
+        if ov_max.x <= ov_min.x + EPS || ov_max.y <= ov_min.y + EPS || ov_max.z <= ov_min.z + EPS {
+            return false;
+        }
+        match self {
+            Self::Box(_) => true,
+            Self::Mirror { feat, axis, offset, source } => {
+                let (m_min, m_max) = mirror_aabb(min, max, feat.center, *axis, *offset);
+                source.intersects_cell(m_min, m_max)
+            }
+            Self::Boolean { op, feat, a, b } => match op {
+                crate::model::BooleanOp::Union => {
+                    a.intersects_cell(min, max) || b.intersects_cell(min, max)
+                }
+                crate::model::BooleanOp::Difference => {
+                    a.intersects_cell(min, max) && !b.contains_cell(min, max)
+                }
+                crate::model::BooleanOp::Intersection => {
+                    if !a.intersects_cell(min, max) || !b.intersects_cell(min, max) {
+                        return false;
+                    }
+                    if a.contains_cell(min, max)
+                        || b.contains_cell(min, max)
+                        || crate::geometry::shape_contains_point(feat, (min + max) * 0.5)
+                    {
+                        return true;
+                    }
+                    let ab_min = min.max(a.feature().bbox.min).max(b.feature().bbox.min);
+                    let ab_max = max.min(a.feature().bbox.max).min(b.feature().bbox.max);
+                    ab_max.x > ab_min.x + EPS
+                        && ab_max.y > ab_min.y + EPS
+                        && ab_max.z > ab_min.z + EPS
+                }
+            },
+            Self::Leaf { feat, preview_tris } => {
+                if crate::geometry::shape_contains_point(feat, (min + max) * 0.5) {
+                    return true;
+                }
+                let ext = max - min;
+                let inset = ext * 1e-7;
+                let cmin = min + inset;
+                let cmax = max - inset;
+                let min_area = ext.length_squared() * 1e-16;
+                for tri in preview_tris {
+                    if tri_clipped_area_in_aabb(tri.p, cmin, cmax) > min_area {
                         return true;
                     }
                 }
+                false
             }
         }
     }
-    false
 }
 
 fn expr_add(a: &str, b: &str) -> String {
@@ -1498,7 +1634,43 @@ fn symbolic_feature_bbox(feat: &GeometryFeature) -> Option<([String; 3], [String
             };
             Some(shift(lmin, lmax))
         }
-        GeometryKind::Revolve2D { .. } => None,
+        GeometryKind::Revolve2D { polygon, angle_deg, plane, fillet_radius, .. } => {
+            if !fillet_radius.trim().is_empty() && fillet_radius.trim() != "0" {
+                return None;
+            }
+            // Only emit symbolic bounds for constant full 360° revolutions so angle parameter
+            // edits never diverge from the analytical swept AABB.
+            let deg = crate::expr::eval(angle_deg, &HashMap::new()).ok()?;
+            if !deg.is_finite() || (deg - 360.0).abs() > 1e-9 {
+                return None;
+            }
+            let mut us = Vec::new();
+            let mut vs = Vec::new();
+            for pair in polygon.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                let mut parts = pair.split(',');
+                let u = parts.next()?.trim();
+                let v = parts.next()?.trim();
+                if u.is_empty() || v.is_empty() || parts.next().is_some() {
+                    return None;
+                }
+                us.push(u.to_owned());
+                vs.push(v.to_owned());
+            }
+            if us.len() < 3 || us.len() > 16 {
+                return None;
+            }
+            let rmax = expr_fold_minmax("max", &us)?;
+            let neg_rmax = format!("-({rmax})");
+            let vmin = expr_fold_minmax("min", &vs)?;
+            let vmax = expr_fold_minmax("max", &vs)?;
+            let (lmin, lmax) = match plane {
+                crate::model::WorkPlane::XY => ([neg_rmax.clone(), vmin, neg_rmax], [rmax.clone(), vmax, rmax]),
+                crate::model::WorkPlane::XZ | crate::model::WorkPlane::YZ => {
+                    ([neg_rmax.clone(), neg_rmax, vmin], [rmax.clone(), rmax, vmax])
+                }
+            };
+            Some(shift(lmin, lmax))
+        }
     }
 }
 
@@ -1617,7 +1789,7 @@ pub(crate) fn split_geometry_feature(
         return Err(format!("分割: 几何图元「{name}」包围盒退化或无效。"));
     }
     let pad = ext * 0.02;
-    let preview = crate::geometry::build_preview(std::slice::from_ref(&resolved));
+    let occupancy = OccupancyNode::build(&resolved);
 
     // Preserve live symbolic clip bounds when the source bbox can be expressed symbolically
     // and agrees with the resolved bbox at current parameter values.
@@ -1655,7 +1827,7 @@ pub(crate) fn split_geometry_feature(
 
                 let cell_min = glam::DVec3::new(x0_exact, y0_exact, z0_exact);
                 let cell_max = glam::DVec3::new(x1_exact, y1_exact, z1_exact);
-                if !cell_intersects_shape(&resolved, &preview.tris, cell_min, cell_max) {
+                if !occupancy.intersects_cell(cell_min, cell_max) {
                     continue;
                 }
 
@@ -2205,5 +2377,137 @@ mod cad_ops_tests {
         let resolved_imp = resolve_features(&proj_imp, &params).unwrap();
         let prev = crate::geometry::build_preview(&resolved_imp);
         assert!(!prev.tris.is_empty());
+    }
+
+    #[test]
+    fn split_boolean_thin_web_empty_slot_revolve_param_and_disjoint_tori() {
+        let params = HashMap::new();
+
+        // 1. Boolean::Union with thin middle web (Y in [0.06, 0.085]) split 3x1x1 must retain all 3 cells.
+        let col_l = GeometryFeature {
+            name: "col_l".into(),
+            kind: GeometryKind::Box { width: "0.2".into(), depth: "1.0".into(), height: "1.0".into() },
+            position: ["0.1".into(), "0.5".into(), "0.5".into()],
+            material: 0,
+        };
+        let col_r = GeometryFeature {
+            name: "col_r".into(),
+            kind: GeometryKind::Box { width: "0.2".into(), depth: "1.0".into(), height: "1.0".into() },
+            position: ["0.9".into(), "0.5".into(), "0.5".into()],
+            material: 0,
+        };
+        let web = GeometryFeature {
+            name: "web".into(),
+            kind: GeometryKind::Box { width: "1.0".into(), depth: "0.025".into(), height: "1.0".into() },
+            position: ["0.5".into(), "0.0725".into(), "0.5".into()],
+            material: 0,
+        };
+        let cols = GeometryFeature {
+            name: "cols".into(),
+            kind: GeometryKind::Boolean { op: BooleanOp::Union, a: Box::new(col_l), b: Box::new(col_r) },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let bridge = GeometryFeature {
+            name: "bridge".into(),
+            kind: GeometryKind::Boolean { op: BooleanOp::Union, a: Box::new(cols), b: Box::new(web) },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let bridge_parts = split_geometry_feature(&bridge, 3, 1, 1, &params).unwrap();
+        assert_eq!(bridge_parts.len(), 3, "thin Boolean::Union web must not be dropped in middle cell");
+
+        // 2. Boolean::Difference with through-slot X in [0.285, 0.715] split 7x1x1 must skip empty slot cells.
+        let cube = GeometryFeature {
+            name: "cube".into(),
+            kind: GeometryKind::Box { width: "1.0".into(), depth: "1.0".into(), height: "1.0".into() },
+            position: ["0.5".into(), "0.5".into(), "0.5".into()],
+            material: 0,
+        };
+        let slot = GeometryFeature {
+            name: "slot".into(),
+            kind: GeometryKind::Box { width: "0.43".into(), depth: "1.2".into(), height: "1.2".into() },
+            position: ["0.5".into(), "0.5".into(), "0.5".into()],
+            material: 0,
+        };
+        let slotted = GeometryFeature {
+            name: "slotted".into(),
+            kind: GeometryKind::Boolean { op: BooleanOp::Difference, a: Box::new(cube), b: Box::new(slot) },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let slot_parts = split_geometry_feature(&slotted, 7, 1, 1, &params).unwrap();
+        assert_eq!(
+            slot_parts.len(),
+            4,
+            "cells [2/7,3/7], [3/7,4/7], [4/7,5/7] inside the through-slot must be skipped"
+        );
+        let mut proj_slot = Project::demo();
+        proj_slot.mesh.preset = crate::model::MeshPreset::Coarser;
+        proj_slot.geometry = slot_parts;
+        let mesh_slot = crate::mesh::generate_mesh(&proj_slot, &params)
+            .expect("slotted split parts must mesh cleanly without empty domains");
+        assert_eq!(mesh_slot.domains.len(), 4);
+
+        // 3. Parameterized 360-deg Revolve2D split scales live when outer radius R doubles.
+        let mut p1 = HashMap::new();
+        p1.insert("R".to_owned(), 0.05);
+        let rev = GeometryFeature {
+            name: "param_rev".into(),
+            kind: GeometryKind::Revolve2D {
+                polygon: "0.02,0; R,0; R,0.04; 0.02,0.04".into(),
+                angle_deg: "360".into(),
+                plane: WorkPlane::XZ,
+                fillet_radius: String::new(),
+                segments: 24,
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let rev_halves = split_geometry_feature(&rev, 2, 1, 1, &p1).unwrap();
+        assert_eq!(rev_halves.len(), 2);
+        let mut p2 = HashMap::new();
+        p2.insert("R".to_owned(), 0.10);
+        let mut proj_rev = Project::demo();
+        proj_rev.geometry = rev_halves;
+        let resolved_rev = resolve_features(&proj_rev, &p2).unwrap();
+        let mut rev_bbox = crate::geometry::Bounds::empty();
+        for f in &resolved_rev {
+            rev_bbox.union(&f.bbox);
+        }
+        assert!(
+            (rev_bbox.min.x - (-0.10)).abs() < 1e-9 && (rev_bbox.max.x - 0.10).abs() < 1e-9,
+            "doubled R=0.10 split Revolve2D must span [-0.10, 0.10], got [{}, {}]",
+            rev_bbox.min.x,
+            rev_bbox.max.x
+        );
+
+        // 4. Two disjoint thin tori under FormUnion + Coarser must NOT bypass torus refinement/connectivity.
+        let mut proj_tori = Project::demo();
+        proj_tori.geometry_finalization = crate::model::GeometryFinalization::FormUnion;
+        proj_tori.mesh.preset = crate::model::MeshPreset::Coarser;
+        proj_tori.geometry = vec![
+            GeometryFeature {
+                name: "torus_a".into(),
+                kind: GeometryKind::Torus { major_radius: "5.5".into(), minor_radius: "0.5".into() },
+                position: ["0".into(), "0".into(), "0".into()],
+                material: 0,
+            },
+            GeometryFeature {
+                name: "torus_b".into(),
+                kind: GeometryKind::Torus { major_radius: "5.5".into(), minor_radius: "0.5".into() },
+                position: ["0".into(), "0".into(), "2.0".into()],
+                material: 0,
+            },
+        ];
+        let tori_mesh = crate::mesh::generate_mesh(&proj_tori, &params)
+            .expect("disjoint tori must use torus-refined connected voxelization");
+        assert_eq!(tori_mesh.domains.len(), 2);
+        // Each torus with minor_radius=0.5 refined to eff_h=0.375 has > 1000 tets (vs broken ~12x12x1 grid).
+        assert!(
+            tori_mesh.tets.len() > 2000,
+            "disjoint tori must not degrade to coarse disconnected grid, got {} tets",
+            tori_mesh.tets.len()
+        );
     }
 }
