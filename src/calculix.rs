@@ -218,10 +218,13 @@ struct Calculix2DMesh {
     col_of_3d_node: Vec<usize>,
     /// Extrusion thickness along the virtual axis (`z_max - z_min` or `y_max - y_min`).
     thickness: f64,
-    /// Midpoint along the virtual axis (for evaluating spatial heat sources `Q(x, y, z)`).
-    w_mid: f64,
+    /// Virtual-axis extrusion bounds `[w_min, w_max]` (for through-thickness source quadrature).
+    w_min: f64,
+    w_max: f64,
     /// Deduplicated 2D lateral boundary edges grouped by `boundary_id`.
     bnd_edges: BTreeMap<u32, Vec<Edge2D>>,
+    /// Boundary IDs that lie exclusively on the front/back extrusion planes (`w == w_min` or `w == w_max`).
+    extrusion_plane_bnds: BTreeSet<u32>,
 }
 
 /// 6-point degree-4 Dunavant quadrature rule on a reference triangle (exact for degree-3 `N_i * r`).
@@ -273,7 +276,11 @@ fn extract_calculix_2d_mesh(mesh: &MeshData, dim_mode: CalculixDimMode) -> Resul
         return Err("2D/轴对称 CalculiX 导出要求沿虚拟拉伸方向具有正厚度".to_owned());
     }
     let eps = (diag * 1e-6).max(1e-11);
-    let w_tol = (thickness * 1e-4).max(eps);
+    let w_scale = w_min.abs().max(w_max.abs()).max(1.0);
+    let w_tol = (thickness * 1e-4).max(1e-14 * w_scale).min(thickness * 0.1);
+    if !(w_tol > 0.0 && w_tol < 0.25 * thickness) {
+        return Err("2D/轴对称 CalculiX 导出无法在虚拟拉伸厚度方向区分前后面，请增大虚拟拉伸厚度".to_owned());
+    }
 
     // Track per-node domain membership & per-domain extrusion bounds.
     let n = mesh.nodes.len();
@@ -327,7 +334,7 @@ fn extract_calculix_2d_mesh(mesh: &MeshData, dim_mode: CalculixDimMode) -> Resul
         let mut found = None;
         'search: for du in -1i64..=1 {
             for dv in -1i64..=1 {
-                if let Some(bucket) = grid.get(&(qu + du, qv + dv)) {
+                if let Some(bucket) = grid.get(&(qu.saturating_add(du), qv.saturating_add(dv))) {
                     for &ci in bucket {
                         if cols[ci].1 == node_doms[i]
                             && (u - cols[ci].0[0]).hypot(v - cols[ci].0[1]) <= eps
@@ -391,7 +398,8 @@ fn extract_calculix_2d_mesh(mesh: &MeshData, dim_mode: CalculixDimMode) -> Resul
         let p1 = nodes_2d[c1 as usize];
         let p2 = nodes_2d[c2 as usize];
         let cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
-        if cross.abs() <= 1e-18 {
+        let area_tol = (eps * eps).min(1e-18);
+        if cross.abs() <= area_tol {
             continue;
         }
         if cross < 0.0 {
@@ -443,8 +451,9 @@ fn extract_calculix_2d_mesh(mesh: &MeshData, dim_mode: CalculixDimMode) -> Resul
         }
     }
 
-    // Extract deduplicated 2D lateral boundary edges, skipping virtual front/back extrusion planes.
+    // Extract deduplicated 2D lateral boundary edges, tracking virtual front/back extrusion planes.
     let mut bnd_edges: BTreeMap<u32, Vec<Edge2D>> = BTreeMap::new();
+    let mut extrusion_plane_bnds: BTreeSet<u32> = BTreeSet::new();
     let mut seen_edges: HashMap<(u32, u32, u32, u32), ()> = HashMap::new();
     for bf in &mesh.boundary_faces {
         let on_front = bf
@@ -456,6 +465,7 @@ fn extract_calculix_2d_mesh(mesh: &MeshData, dim_mode: CalculixDimMode) -> Resul
             .iter()
             .all(|&vi| (mesh.nodes[vi as usize][w_axis] - w_max).abs() <= w_tol);
         if on_front || on_back {
+            extrusion_plane_bnds.insert(bf.boundary_id);
             continue;
         }
         let mut uniq = Vec::with_capacity(3);
@@ -495,14 +505,18 @@ fn extract_calculix_2d_mesh(mesh: &MeshData, dim_mode: CalculixDimMode) -> Resul
         });
     }
 
+    extrusion_plane_bnds.retain(|bid| !bnd_edges.contains_key(bid));
+
     Ok(Calculix2DMesh {
         nodes_2d,
         tris,
         tri_domain,
         col_of_3d_node,
         thickness,
-        w_mid: 0.5 * (w_min + w_max),
+        w_min,
+        w_max,
         bnd_edges,
+        extrusion_plane_bnds,
     })
 }
 
@@ -1227,6 +1241,38 @@ pub fn build_calculix_inp(
 
         for bc in &project.physics.heat.boundaries {
             if !bnd_nodes.contains_key(&bc.boundary) {
+                if matches!(dim_mode, CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain) {
+                    if let Some(ref m2d) = mesh2d {
+                        if m2d.extrusion_plane_bnds.contains(&bc.boundary) {
+                            match bc.kind {
+                                HeatBcKind::Temperature => {
+                                    return Err(format!(
+                                        "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加固定温度边界 (边界 #{})，请在侧边施加或切换为 3D 模式",
+                                        bc.boundary
+                                    ));
+                                }
+                                HeatBcKind::HeatFlux => {
+                                    let q_val = eval_f64(&bc.value, params, &format!("边界 #{} 热通量", bc.boundary))?;
+                                    if q_val.abs() > 1e-12 {
+                                        return Err(format!(
+                                            "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加非零热通量 (边界 #{}, q={q_val:.4e})，请切换为 3D 模式",
+                                            bc.boundary
+                                        ));
+                                    }
+                                }
+                                HeatBcKind::Convection => {
+                                    let h_val = eval_f64(&bc.h, params, &format!("边界 #{} 对流系数 h", bc.boundary))?;
+                                    if h_val.abs() > 1e-12 {
+                                        return Err(format!(
+                                            "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加非零对流换热 (边界 #{}, h={h_val:.4e})，请切换为 3D 模式",
+                                            bc.boundary
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             match bc.kind {
@@ -1264,23 +1310,37 @@ pub fn build_calculix_inp(
                     dflux_lines.push(format!("DOM_{dom}, BF, {q_const:.8e}"));
                 }
             } else {
-                // Spatial expression Q(x, y, z): evaluate at each element centroid.
+                // Spatial expression Q(x, y, z): evaluate at each element centroid
+                // (using 3-point Gauss-Legendre thickness averaging along the removed axis in 2D).
+                const GL3_XI: [f64; 3] = [-0.7745966692414834, 0.0, 0.7745966692414834];
+                const GL3_W: [f64; 3] = [5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0];
                 let mut local_params = params.clone();
                 for &ei in eids {
-                    let (cx, cy, cz) = if let Some(ref m2d) = mesh2d {
+                    let q_e = if let Some(ref m2d) = mesh2d {
                         let t = m2d.tris[ei];
                         let p0 = m2d.nodes_2d[t[0] as usize];
                         let p1 = m2d.nodes_2d[t[1] as usize];
                         let p2 = m2d.nodes_2d[t[2] as usize];
                         let cu = (p0[0] + p1[0] + p2[0]) / 3.0;
                         let cv = (p0[1] + p1[1] + p2[1]) / 3.0;
-                        match dim_mode {
-                            CalculixDimMode::Axisymmetric => (cu, m2d.w_mid, cv),
-                            CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain => {
-                                (cu, cv, m2d.w_mid)
-                            }
-                            CalculixDimMode::Solid3D => unreachable!(),
+                        let w_mid = 0.5 * (m2d.w_min + m2d.w_max);
+                        let w_half = 0.5 * (m2d.w_max - m2d.w_min);
+                        let mut q_avg = 0.0;
+                        for (xi, wq) in GL3_XI.iter().zip(GL3_W.iter()) {
+                            let w_pt = w_mid + w_half * xi;
+                            let (cx, cy, cz) = match dim_mode {
+                                CalculixDimMode::Axisymmetric => (cu, w_pt, cv),
+                                CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain => {
+                                    (cu, cv, w_pt)
+                                }
+                                CalculixDimMode::Solid3D => unreachable!(),
+                            };
+                            local_params.insert("x".to_owned(), cx);
+                            local_params.insert("y".to_owned(), cy);
+                            local_params.insert("z".to_owned(), cz);
+                            q_avg += wq * eval_f64(raw, &local_params, &format!("域 #{} 空间热源", dom + 1))?;
                         }
+                        q_avg
                     } else {
                         let t = oriented_tets[ei];
                         let c = (DVec3::from_array(mesh.nodes[t[0] as usize])
@@ -1288,12 +1348,11 @@ pub fn build_calculix_inp(
                             + DVec3::from_array(mesh.nodes[t[2] as usize])
                             + DVec3::from_array(mesh.nodes[t[3] as usize]))
                             * 0.25;
-                        (c.x, c.y, c.z)
+                        local_params.insert("x".to_owned(), c.x);
+                        local_params.insert("y".to_owned(), c.y);
+                        local_params.insert("z".to_owned(), c.z);
+                        eval_f64(raw, &local_params, &format!("域 #{} 空间热源", dom + 1))?
                     };
-                    local_params.insert("x".to_owned(), cx);
-                    local_params.insert("y".to_owned(), cy);
-                    local_params.insert("z".to_owned(), cz);
-                    let q_e = eval_f64(raw, &local_params, &format!("域 #{} 空间热源", dom + 1))?;
                     if q_e.abs() > 0.0 {
                         dflux_lines.push(format!("{}, BF, {q_e:.8e}", ei + 1));
                     }
@@ -1337,6 +1396,54 @@ pub fn build_calculix_inp(
 
         for bc in &project.physics.solid.boundaries {
             if !bnd_nodes.contains_key(&bc.boundary) {
+                if matches!(dim_mode, CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain) {
+                    if let Some(ref m2d) = mesh2d {
+                        if m2d.extrusion_plane_bnds.contains(&bc.boundary) {
+                            match bc.kind {
+                                SolidBcKind::Roller => {}
+                                SolidBcKind::FixedConstraint => {
+                                    return Err(format!(
+                                        "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加固定约束 (边界 #{})，请在侧边施加约束或切换为 3D 模式",
+                                        bc.boundary
+                                    ));
+                                }
+                                SolidBcKind::PrescribedDisplacement => {
+                                    if bc.mask[comp0] || bc.mask[comp1] {
+                                        return Err(format!(
+                                            "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加面内位移约束 (边界 #{})，请在侧边施加或切换为 3D 模式",
+                                            bc.boundary
+                                        ));
+                                    }
+                                    if bc.mask[out_comp] {
+                                        let v_out = eval_f64(
+                                            &bc.values[out_comp],
+                                            params,
+                                            &format!("边界 #{} 面外位移分量", bc.boundary),
+                                        )?;
+                                        if v_out.abs() > 1e-12 {
+                                            return Err(format!(
+                                                "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加非零面外位移 (边界 #{}, u_z={v_out:.4e})",
+                                                bc.boundary
+                                            ));
+                                        }
+                                    }
+                                }
+                                SolidBcKind::BoundaryLoad if include_loads => {
+                                    let tx = eval_f64(&bc.values[0], params, &format!("边界 #{} 载荷 X", bc.boundary))?;
+                                    let ty = eval_f64(&bc.values[1], params, &format!("边界 #{} 载荷 Y", bc.boundary))?;
+                                    let tz = eval_f64(&bc.values[2], params, &format!("边界 #{} 载荷 Z", bc.boundary))?;
+                                    if tx.abs() > 1e-12 || ty.abs() > 1e-12 || tz.abs() > 1e-12 {
+                                        return Err(format!(
+                                            "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加非零面载荷 (边界 #{})，请改用体积力或切换为 3D 模式",
+                                            bc.boundary
+                                        ));
+                                    }
+                                }
+                                SolidBcKind::BoundaryLoad => {}
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             match bc.kind {
@@ -2918,13 +3025,13 @@ mod tests {
                 mask: [true, true, true],
                 selection: None,
             },
-            // Virtual -Z face BC must be ignored cleanly
+            // -Z Roller (u_z = 0) is already satisfied by 2D plane assumption and ignored cleanly
             SolidBc {
                 id: 3,
                 boundary: b_zmin,
-                kind: SolidBcKind::FixedConstraint,
+                kind: SolidBcKind::Roller,
                 values: ["0".into(), "0".into(), "0".into()],
-                mask: [true, true, true],
+                mask: [false, false, true],
                 selection: None,
             },
         ];
@@ -3081,5 +3188,77 @@ mod tests {
         let params_s = p_sph.param_map();
         let mesh_s = generate_mesh(&p_sph, &params_s).unwrap();
         assert!(build_calculix_inp(&p_sph, &params_s, &mesh_s, &opts).is_err());
+
+        // 4. PlaneStress ±Z FixedConstraint, ±Z nonzero BoundaryLoad, and ±Z nonzero HeatFlux rejected
+        let b_zmin = mesh.boundaries.iter().find(|b| b.name.contains("-Z")).unwrap().id;
+        let b_zmax = mesh.boundaries.iter().find(|b| b.name.contains("+Z")).unwrap().id;
+        p.physics.solid.formulation = SolidFormulation::PlaneStress;
+        p.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: b_zmin,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        }];
+        assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
+
+        p.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: b_zmax,
+            kind: SolidBcKind::BoundaryLoad,
+            values: ["0".into(), "0".into(), "1e5".into()],
+            mask: [true, true, true],
+            selection: None,
+        }];
+        assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
+
+        p.physics.kind = PhysicsKind::ThermalStress;
+        p.physics.solid.boundaries.clear();
+        p.physics.heat.boundaries = vec![crate::model::HeatBc {
+            id: 1,
+            boundary: b_zmax,
+            kind: HeatBcKind::HeatFlux,
+            value: "500".into(),
+            h: "0".into(),
+            t_inf: "293.15".into(),
+            selection: None,
+        }];
+        assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
+
+        // 5. Through-thickness z^2 heat source produces nonzero thickness-averaged BF (not zero at z=0)
+        p.physics.heat.boundaries.clear();
+        p.physics.heat.domain_sources = vec![crate::model::DomainCondition { domain: 0, expression: "1e12*z*z".into() }];
+        let inp_z2 = build_calculix_inp(&p, &params, &mesh, &opts).unwrap();
+        assert!(inp_z2.contains("*DFLUX") && inp_z2.contains(", BF, "), "z^2 source must not vanish at z=0");
+
+        // 6. Ultra-thin slab (thickness 1e-8 << diag 0.1) still distinguishes lateral boundaries
+        let mut p_thin = Project::demo();
+        p_thin.mesh.preset = MeshPreset::Coarser;
+        p_thin.physics.kind = PhysicsKind::SolidMechanics;
+        p_thin.physics.solid.formulation = SolidFormulation::PlaneStress;
+        p_thin.geometry = vec![GeometryFeature {
+            name: "ThinSlab".into(),
+            kind: GeometryKind::Box {
+                width: "0.10".into(),
+                depth: "0.04".into(),
+                height: "1e-8".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        let params_t = p_thin.param_map();
+        let mesh_t = generate_mesh(&p_thin, &params_t).unwrap();
+        let b_xmin_t = mesh_t.boundaries.iter().find(|b| b.name.contains("-X")).unwrap().id;
+        p_thin.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: b_xmin_t,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        }];
+        let inp_thin = build_calculix_inp(&p_thin, &params_t, &mesh_t, &opts).unwrap();
+        assert!(inp_thin.contains(&format!("*NSET, NSET=BND_{b_xmin_t}")));
     }
 }

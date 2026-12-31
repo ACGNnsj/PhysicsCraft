@@ -1487,6 +1487,7 @@ fn e2e_calculix_axisymmetric_lame_heat_and_thermal_stress_benchmarks() {
         p.mesh.preset = MeshPreset::Coarser;
         p.mesh.element_order = order;
         p.physics.kind = phys;
+        p.physics.heat.domain_sources.clear();
         p.materials[0].youngs_modulus = format!("{e_val}");
         p.materials[0].poisson_ratio = format!("{nu}");
         p.materials[0].rho = "7850".into();
@@ -1581,12 +1582,17 @@ fn e2e_calculix_axisymmetric_lame_heat_and_thermal_stress_benchmarks() {
     let d_ts = ccx_ts[0].result.displacement.as_ref().unwrap();
     let vm_ts = ccx_ts[0].result.von_mises.as_ref().unwrap();
     let alpha_dt = 1.2e-5 * 100.0;
+    let z_min = mesh.bbox.min.z as f64;
     let mut max_ur_err = 0.0f64;
+    let mut max_uz_err = 0.0f64;
     for (i, pt) in mesh.nodes.iter().enumerate() {
         let ur_exact = alpha_dt * pt[0];
+        let uz_exact = alpha_dt * (pt[2] - z_min);
         max_ur_err = max_ur_err.max((d_ts[i][0] - ur_exact).abs());
+        max_uz_err = max_uz_err.max((d_ts[i][2] - uz_exact).abs());
     }
     assert!(max_ur_err < 1e-7, "CAX6 free thermal expansion max |u_r - alpha*dT*r| = {max_ur_err:.3e}");
+    assert!(max_uz_err < 1e-7, "CAX6 free thermal expansion max |u_z - alpha*dT*(z-z_min)| = {max_uz_err:.3e}");
     let max_vm_ts = vm_ts.iter().copied().fold(0.0f64, f64::max);
     // CalculiX expands CAX6 into a 2-degree 3D wedge internally, leaving ~0.1% of E*alpha*dT (~240 MPa) chordal residual.
     let thermal_stress_scale = e_val * alpha_dt;
