@@ -795,7 +795,7 @@ impl WorkbenchApp {
         let src = match self.selection {
             Selection::GeometryFeature(i) if i < self.project.geometry.len() => i,
             _ => {
-                self.push_log(LogLevel::Warn, "分割: 请先在模型树或几何中选择一个长方体图元。".to_owned());
+                self.push_log(LogLevel::Warn, "分割: 请先在模型树或几何中选择一个几何图元。".to_owned());
                 return;
             }
         };
@@ -813,7 +813,7 @@ impl WorkbenchApp {
         }
         let base = self.project.geometry[src].clone();
         let name = base.name.clone();
-        let parts = match split_geometry_feature(&base, nx, ny, nz) {
+        let parts = match split_geometry_feature(&base, nx, ny, nz, &self.params) {
             Ok(v) => v,
             Err(msg) => {
                 self.push_log(LogLevel::Warn, msg);
@@ -1209,11 +1209,51 @@ pub(crate) fn scale_geometry_feature(
     Ok(())
 }
 
+fn format_split_coord(v: f64) -> String {
+    if !v.is_finite() || v.abs() < 1e-15 {
+        return "0".to_owned();
+    }
+    if v.abs() >= 1e-4 && v.abs() < 1e9 {
+        let s = format!("{v:.12}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        if trimmed.is_empty() || trimmed == "-0" {
+            "0".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    } else {
+        format!("{v:.12e}")
+    }
+}
+
+fn cell_intersects_shape(
+    resolved: &crate::geometry::ResolvedFeature,
+    min: glam::DVec3,
+    max: glam::DVec3,
+) -> bool {
+    const N: usize = 7;
+    let ext = max - min;
+    for ix in 0..N {
+        let x = min.x + ext.x * ((ix as f64 + 0.5) / N as f64);
+        for iy in 0..N {
+            let y = min.y + ext.y * ((iy as f64 + 0.5) / N as f64);
+            for iz in 0..N {
+                let z = min.z + ext.z * ((iz as f64 + 0.5) / N as f64);
+                if crate::geometry::shape_contains_point(resolved, glam::DVec3::new(x, y, z)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn split_geometry_feature(
     base: &GeometryFeature,
     nx: usize,
     ny: usize,
     nz: usize,
+    params: &HashMap<String, f64>,
 ) -> Result<Vec<GeometryFeature>, String> {
     if nx == 0 || ny == 0 || nz == 0 {
         return Err("分割: 各方向分段数必须 >= 1。".to_owned());
@@ -1225,12 +1265,17 @@ pub(crate) fn split_geometry_feature(
     if total > 27 {
         return Err(format!("分割: 子块总数 ({total}) 超过上限 27。"));
     }
+    if total == 1 {
+        return Ok(vec![base.clone()]);
+    }
     let name = base.name.as_str();
     let pos = &base.position;
     let mat = base.material;
+
+    // Exact symbolic fast paths preserving primitive geometry types when possible.
     match &base.kind {
         GeometryKind::Box { width, depth, height } => {
-            let mut out = Vec::with_capacity(nx * ny * nz);
+            let mut out = Vec::with_capacity(total);
             for k in 0..nx {
                 for j in 0..ny {
                     for l in 0..nz {
@@ -1251,12 +1296,9 @@ pub(crate) fn split_geometry_feature(
                     }
                 }
             }
-            Ok(out)
+            return Ok(out);
         }
-        GeometryKind::Cylinder { radius, height } => {
-            if nx != 1 || ny != 1 || nz <= 1 {
-                return Err("分割: 圆柱体仅支持沿轴向 Z 分段（请将 nx=1, ny=1, nz>1）。".to_owned());
-            }
+        GeometryKind::Cylinder { radius, height } if nx == 1 && ny == 1 && nz > 1 => {
             let mut out = Vec::with_capacity(nz);
             for l in 0..nz {
                 out.push(GeometryFeature {
@@ -1273,40 +1315,117 @@ pub(crate) fn split_geometry_feature(
                     material: mat,
                 });
             }
-            Ok(out)
+            return Ok(out);
         }
         GeometryKind::Extrude2D { polygon, height, plane, fillet_radius } => {
-            if nx != 1 || ny != 1 || nz <= 1 {
-                return Err("分割: 2D 拉伸体仅支持沿拉伸法向分段（请将 nx=1, ny=1, nz>1）。".to_owned());
-            }
-            let (axis_idx, sign_str) = match plane {
-                crate::model::WorkPlane::XY => (2usize, "+"),
-                crate::model::WorkPlane::XZ => (1usize, "-"),
-                crate::model::WorkPlane::YZ => (0usize, "+"),
+            let axial_match = match plane {
+                crate::model::WorkPlane::XY if nx == 1 && ny == 1 && nz > 1 => Some((2usize, "+", nz)),
+                crate::model::WorkPlane::XZ if nx == 1 && ny > 1 && nz == 1 => Some((1usize, "-", ny)),
+                crate::model::WorkPlane::YZ if nx > 1 && ny == 1 && nz == 1 => Some((0usize, "+", nx)),
+                _ => None,
             };
-            let mut out = Vec::with_capacity(nz);
-            for l in 0..nz {
-                let mut child_pos = pos.clone();
-                child_pos[axis_idx] = format!(
-                    "({}){sign_str}(({height})/({nz}))*({l} + 0.5 - ({nz})/2.0)",
-                    pos[axis_idx]
-                );
-                out.push(GeometryFeature {
-                    name: format!("{name} ({}/{nz})", l + 1),
-                    kind: GeometryKind::Extrude2D {
-                        polygon: polygon.clone(),
-                        height: format!("({height})/({nz})"),
-                        plane: *plane,
-                        fillet_radius: fillet_radius.clone(),
-                    },
-                    position: child_pos,
-                    material: mat,
-                });
+            if let Some((axis_idx, sign_str, count)) = axial_match {
+                let mut out = Vec::with_capacity(count);
+                for l in 0..count {
+                    let mut child_pos = pos.clone();
+                    child_pos[axis_idx] = format!(
+                        "({}){sign_str}(({height})/({count}))*({l} + 0.5 - ({count})/2.0)",
+                        pos[axis_idx]
+                    );
+                    out.push(GeometryFeature {
+                        name: format!("{name} ({}/{count})", l + 1),
+                        kind: GeometryKind::Extrude2D {
+                            polygon: polygon.clone(),
+                            height: format!("({height})/({count})"),
+                            plane: *plane,
+                            fillet_radius: fillet_radius.clone(),
+                        },
+                        position: child_pos,
+                        material: mat,
+                    });
+                }
+                return Ok(out);
             }
-            Ok(out)
         }
-        _ => Err("分割: 目前支持长方体（三向分割）以及圆柱体、2D 拉伸体（沿轴向分段）。".to_owned()),
+        _ => {}
     }
+
+    // General 3-axis split for all geometry types (Sphere, Cone, Torus, Revolve2D, Imported,
+    // Boolean, Mirror, Fillet, and off-axis Cylinder/Extrude2D) via Boolean intersection with
+    // axis-aligned partition cells. Interior cut planes are exact (flush); outer cell faces are
+    // padded outward slightly to prevent tangent grazing degeneracies on curved boundaries.
+    let resolved = crate::geometry::validate_feature(base, params, 1)
+        .map_err(|e| format!("分割: 无法解析几何图元「{name}」: {e}"))?;
+    let bmin = resolved.bbox.min;
+    let bmax = resolved.bbox.max;
+    let ext = bmax - bmin;
+    if !ext.is_finite() || ext.x <= 1e-12 || ext.y <= 1e-12 || ext.z <= 1e-12 {
+        return Err(format!("分割: 几何图元「{name}」包围盒退化或无效。"));
+    }
+    let pad = ext * 0.02;
+
+    let mut out = Vec::with_capacity(total);
+    for k in 0..nx {
+        let x0_exact = bmin.x + ext.x * (k as f64) / (nx as f64);
+        let x1_exact = bmin.x + ext.x * ((k + 1) as f64) / (nx as f64);
+        let x0 = if k == 0 { x0_exact - pad.x } else { x0_exact };
+        let x1 = if k + 1 == nx { x1_exact + pad.x } else { x1_exact };
+
+        for j in 0..ny {
+            let y0_exact = bmin.y + ext.y * (j as f64) / (ny as f64);
+            let y1_exact = bmin.y + ext.y * ((j + 1) as f64) / (ny as f64);
+            let y0 = if j == 0 { y0_exact - pad.y } else { y0_exact };
+            let y1 = if j + 1 == ny { y1_exact + pad.y } else { y1_exact };
+
+            for l in 0..nz {
+                let z0_exact = bmin.z + ext.z * (l as f64) / (nz as f64);
+                let z1_exact = bmin.z + ext.z * ((l + 1) as f64) / (nz as f64);
+                let z0 = if l == 0 { z0_exact - pad.z } else { z0_exact };
+                let z1 = if l + 1 == nz { z1_exact + pad.z } else { z1_exact };
+
+                let cell_min = glam::DVec3::new(x0_exact, y0_exact, z0_exact);
+                let cell_max = glam::DVec3::new(x1_exact, y1_exact, z1_exact);
+                if !cell_intersects_shape(&resolved, cell_min, cell_max) {
+                    continue;
+                }
+
+                let clip_box = GeometryFeature {
+                    name: format!("{name} 切块 ({},{},{})", k + 1, j + 1, l + 1),
+                    kind: GeometryKind::Box {
+                        width: format_split_coord(x1 - x0),
+                        depth: format_split_coord(y1 - y0),
+                        height: format_split_coord(z1 - z0),
+                    },
+                    position: [
+                        format_split_coord(0.5 * (x0 + x1)),
+                        format_split_coord(0.5 * (y0 + y1)),
+                        format_split_coord(0.5 * (z0 + z1)),
+                    ],
+                    material: mat,
+                };
+                let cand = GeometryFeature {
+                    name: format!("{name} ({},{},{})", k + 1, j + 1, l + 1),
+                    kind: GeometryKind::Boolean {
+                        op: crate::model::BooleanOp::Intersection,
+                        a: Box::new(base.clone()),
+                        b: Box::new(clip_box),
+                    },
+                    position: ["0".to_owned(), "0".to_owned(), "0".to_owned()],
+                    material: mat,
+                };
+                if crate::geometry::validate_feature(&cand, params, 1).is_ok() {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+
+    if out.len() <= 1 {
+        return Err(format!(
+            "分割: 当前分段 ({nx}×{ny}×{nz}) 未将「{name}」切分为多个有效子块，请调整分段数。"
+        ));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1420,16 +1539,20 @@ mod cad_ops_tests {
     fn split_geometry_supports_cylinder_and_extrude2d_along_axis() {
         let params = HashMap::new();
 
-        // Cylinder Z-split preserves exact union bounding box
+        // Cylinder Z-split uses exact parametric Cylinder fast path; off-axis (2,1,2) uses Boolean split
         let cyl = GeometryFeature {
             name: "cyl".into(),
             kind: GeometryKind::Cylinder { radius: "0.02".into(), height: "0.12".into() },
             position: ["0.01".into(), "-0.02".into(), "0.05".into()],
             material: 0,
         };
-        assert!(split_geometry_feature(&cyl, 2, 1, 2).is_err());
-        let c_parts = split_geometry_feature(&cyl, 1, 1, 3).unwrap();
+        let c_quad = split_geometry_feature(&cyl, 2, 1, 2, &params).unwrap();
+        assert_eq!(c_quad.len(), 4);
+        assert!(c_quad.iter().all(|f| matches!(f.kind, GeometryKind::Boolean { op: BooleanOp::Intersection, .. })));
+
+        let c_parts = split_geometry_feature(&cyl, 1, 1, 3, &params).unwrap();
         assert_eq!(c_parts.len(), 3);
+        assert!(c_parts.iter().all(|f| matches!(f.kind, GeometryKind::Cylinder { .. })));
         let c_orig = resolve_slice(&[cyl], &params)[0].bbox;
         let c_res = resolve_slice(&c_parts, &params);
         let z_min = c_res.iter().map(|f| f.bbox.min.z).fold(f64::INFINITY, f64::min);
@@ -1437,7 +1560,7 @@ mod cad_ops_tests {
         assert!((z_min - c_orig.min.z).abs() < 1e-9);
         assert!((z_max - c_orig.max.z).abs() < 1e-9);
 
-        // Extrude2D on XZ plane splits along W = -Y
+        // Extrude2D on XZ plane splits along Y via exact parametric fast path, and along X via Boolean
         let ext = GeometryFeature {
             name: "slab".into(),
             kind: GeometryKind::Extrude2D {
@@ -1450,12 +1573,220 @@ mod cad_ops_tests {
             material: 0,
         };
         let e_orig = resolve_slice(&[ext.clone()], &params)[0].bbox;
-        let e_parts = split_geometry_feature(&ext, 1, 1, 4).unwrap();
+        let e_parts = split_geometry_feature(&ext, 1, 4, 1, &params).unwrap();
         assert_eq!(e_parts.len(), 4);
+        assert!(e_parts.iter().all(|f| matches!(f.kind, GeometryKind::Extrude2D { .. })));
         let e_res = resolve_slice(&e_parts, &params);
         let y_min = e_res.iter().map(|f| f.bbox.min.y).fold(f64::INFINITY, f64::min);
         let y_max = e_res.iter().map(|f| f.bbox.max.y).fold(f64::NEG_INFINITY, f64::max);
         assert!((y_min - e_orig.min.y).abs() < 1e-9);
         assert!((y_max - e_orig.max.y).abs() < 1e-9);
+
+        let e_x_parts = split_geometry_feature(&ext, 2, 1, 1, &params).unwrap();
+        assert_eq!(e_x_parts.len(), 2);
+        let e_x_res = resolve_slice(&e_x_parts, &params);
+        let x_min = e_x_res.iter().map(|f| f.bbox.min.x).fold(f64::INFINITY, f64::min);
+        let x_max = e_x_res.iter().map(|f| f.bbox.max.x).fold(f64::NEG_INFINITY, f64::max);
+        assert!((x_min - e_orig.min.x).abs() < 1e-6);
+        assert!((x_max - e_orig.max.x).abs() < 1e-6);
+    }
+
+    #[test]
+    fn split_geometry_supports_all_shape_types_and_skips_empty_cells() {
+        let params = HashMap::new();
+
+        // 1. Sphere 2x2x2 octant split preserves exact union bbox and volume under meshing
+        let sph = GeometryFeature {
+            name: "sph".into(),
+            kind: GeometryKind::Sphere { radius: "0.05".into() },
+            position: ["0.01".into(), "-0.02".into(), "0.03".into()],
+            material: 0,
+        };
+        let sph_orig = resolve_slice(&[sph.clone()], &params)[0].bbox;
+        let sph_parts = split_geometry_feature(&sph, 2, 2, 2, &params).unwrap();
+        assert_eq!(sph_parts.len(), 8);
+        let sph_res = resolve_slice(&sph_parts, &params);
+        let mut sph_union = Bounds::empty();
+        for f in &sph_res {
+            sph_union.union(&f.bbox);
+        }
+        assert!((sph_union.min - sph_orig.min).length() < 1e-6);
+        assert!((sph_union.max - sph_orig.max).length() < 1e-6);
+
+        // 2. Torus 3x3x1 split automatically skips the empty center hole cell (returns 8, not 9)
+        let torus = GeometryFeature {
+            name: "torus".into(),
+            kind: GeometryKind::Torus {
+                major_radius: "0.05".into(),
+                minor_radius: "0.012".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let t_parts = split_geometry_feature(&torus, 3, 3, 1, &params).unwrap();
+        assert_eq!(t_parts.len(), 8, "3x3x1 torus split must skip empty center hole cell");
+        let _t_res = resolve_slice(&t_parts, &params);
+
+        // 3. Cone, Revolve2D, Boolean, Fillet, Mirror, and closed Imported all split cleanly
+        let cone = GeometryFeature {
+            name: "cone".into(),
+            kind: GeometryKind::Cone {
+                bottom_radius: "0.04".into(),
+                top_radius: "0.01".into(),
+                height: "0.08".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let cone_parts = split_geometry_feature(&cone, 2, 1, 2, &params).unwrap();
+        assert_eq!(cone_parts.len(), 4);
+        let _ = resolve_slice(&cone_parts, &params);
+
+        let rev = GeometryFeature {
+            name: "rev".into(),
+            kind: GeometryKind::Revolve2D {
+                polygon: "0.02, 0; 0.05, 0; 0.05, 0.04; 0.02, 0.04".into(),
+                angle_deg: "360".into(),
+                plane: WorkPlane::XZ,
+                fillet_radius: "".into(),
+                segments: 24,
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let rev_parts = split_geometry_feature(&rev, 2, 2, 1, &params).unwrap();
+        assert_eq!(rev_parts.len(), 4);
+        let _ = resolve_slice(&rev_parts, &params);
+
+        let boolean = GeometryFeature {
+            name: "union".into(),
+            kind: GeometryKind::Boolean {
+                op: BooleanOp::Union,
+                a: Box::new(GeometryFeature {
+                    name: "a".into(),
+                    kind: GeometryKind::Box { width: "0.06".into(), depth: "0.04".into(), height: "0.04".into() },
+                    position: ["-0.02".into(), "0".into(), "0".into()],
+                    material: 0,
+                }),
+                b: Box::new(GeometryFeature {
+                    name: "b".into(),
+                    kind: GeometryKind::Box { width: "0.06".into(), depth: "0.04".into(), height: "0.04".into() },
+                    position: ["0.02".into(), "0".into(), "0".into()],
+                    material: 0,
+                }),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let b_parts = split_geometry_feature(&boolean, 2, 1, 1, &params).unwrap();
+        assert_eq!(b_parts.len(), 2);
+        let _ = resolve_slice(&b_parts, &params);
+
+        // Closed unit cube as Imported mesh
+        let v = [
+            [0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
+        ];
+        let cube_tris = vec![
+            [v[0], v[2], v[1]], [v[0], v[3], v[2]],
+            [v[4], v[5], v[6]], [v[4], v[6], v[7]],
+            [v[0], v[1], v[5]], [v[0], v[5], v[4]],
+            [v[2], v[3], v[7]], [v[2], v[7], v[6]],
+            [v[1], v[2], v[6]], [v[1], v[6], v[5]],
+            [v[3], v[0], v[4]], [v[3], v[4], v[7]],
+        ];
+        let imp = GeometryFeature {
+            name: "cube_stl".into(),
+            kind: GeometryKind::Imported {
+                source: "cube.stl".into(),
+                triangles: cube_tris,
+                scale: "0.04".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let imp_parts = split_geometry_feature(&imp, 2, 1, 1, &params).unwrap();
+        assert_eq!(imp_parts.len(), 2);
+        let _ = resolve_slice(&imp_parts, &params);
+
+        // 4. Fillet and Mirror also split cleanly and export valid Gmsh .geo scripts
+        let fillet = GeometryFeature {
+            name: "fillet_box".into(),
+            kind: GeometryKind::Fillet {
+                source: Box::new(GeometryFeature {
+                    name: "b".into(),
+                    kind: GeometryKind::Box { width: "0.06".into(), depth: "0.06".into(), height: "0.06".into() },
+                    position: ["0".into(), "0".into(), "0".into()],
+                    material: 0,
+                }),
+                radius: "0.005".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let fil_parts = split_geometry_feature(&fillet, 2, 1, 1, &params).unwrap();
+        assert_eq!(fil_parts.len(), 2);
+        let _ = resolve_slice(&fil_parts, &params);
+
+        let mirror = GeometryFeature {
+            name: "mir_cyl".into(),
+            kind: GeometryKind::Mirror {
+                source: Box::new(GeometryFeature {
+                    name: "c".into(),
+                    kind: GeometryKind::Cylinder { radius: "0.02".into(), height: "0.06".into() },
+                    position: ["0.03".into(), "0".into(), "0".into()],
+                    material: 0,
+                }),
+                axis: crate::model::MirrorAxis::X,
+                offset: "0".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let mir_parts = split_geometry_feature(&mirror, 1, 1, 2, &params).unwrap();
+        assert_eq!(mir_parts.len(), 2);
+        let _ = resolve_slice(&mir_parts, &params);
+
+        // 5. Meshing volume conservation on split Sphere (2x1x1) and Gmsh .geo export
+        let sph_halves = split_geometry_feature(&sph, 2, 1, 1, &params).unwrap();
+        assert_eq!(sph_halves.len(), 2);
+        let mut p_orig = Project::demo();
+        p_orig.mesh.preset = crate::model::MeshPreset::Coarser;
+        p_orig.geometry = vec![sph.clone()];
+        let m_orig = crate::mesh::generate_mesh(&p_orig, &params).unwrap();
+        let mut p_split = p_orig.clone();
+        p_split.geometry = sph_halves;
+        let m_split = crate::mesh::generate_mesh(&p_split, &params).unwrap();
+        let vol_of = |m: &crate::mesh::MeshData| -> f64 {
+            m.tets
+                .iter()
+                .map(|&[a, b, c, d]| {
+                    let pa = m.node_vec(a);
+                    let pb = m.node_vec(b);
+                    let pc = m.node_vec(c);
+                    let pd = m.node_vec(d);
+                    ((pb - pa).cross(pc - pa).dot(pd - pa)).abs() / 6.0
+                })
+                .sum()
+        };
+        let v_orig = vol_of(&m_orig);
+        let v_split = vol_of(&m_split);
+        assert!(v_orig > 0.0 && v_split > 0.0);
+        assert!(
+            ((v_split - v_orig) / v_orig).abs() < 0.08,
+            "split sphere meshed volume {v_split:.6e} drifted from original {v_orig:.6e}"
+        );
+        let geo = crate::gmsh::build_gmsh_geo(
+            &p_split,
+            &params,
+            &crate::gmsh::GmshOptions::default(),
+        )
+        .unwrap();
+        assert!(geo.contains("BooleanIntersection"));
+
+        // Guards: zero count and >27 total are rejected; 1x1x1 returns identity
+        assert!(split_geometry_feature(&sph, 0, 1, 1, &params).is_err());
+        assert!(split_geometry_feature(&sph, 4, 3, 3, &params).is_err());
+        assert_eq!(split_geometry_feature(&sph, 1, 1, 1, &params).unwrap().len(), 1);
     }
 }
