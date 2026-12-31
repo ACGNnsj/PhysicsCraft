@@ -36,6 +36,10 @@ pub struct GmshOptions {
     /// Feature angle [deg] for boundary face grouping when importing the generated `.msh`.
     pub feature_angle_deg: f64,
     pub gmsh_bin_override: String,
+    /// Emit binary `.msh` (`Mesh.Binary = 1;`) instead of ASCII (`Mesh.Binary = 0;`).
+    pub binary_msh: bool,
+    /// Gmsh element order (`1` = linear Tet4/Tri3, `2` = quadratic Tet10/Tri6).
+    pub element_order: u8,
 }
 
 impl Default for GmshOptions {
@@ -45,6 +49,8 @@ impl Default for GmshOptions {
             target_size: None,
             feature_angle_deg: 35.0,
             gmsh_bin_override: String::new(),
+            binary_msh: false,
+            element_order: 1,
         }
     }
 }
@@ -487,6 +493,13 @@ pub fn build_gmsh_geo(
     params: &HashMap<String, f64>,
     options: &GmshOptions,
 ) -> Result<String, String> {
+    if options.element_order != 1 && options.element_order != 2 {
+        return Err(format!(
+            "Gmsh 单元阶次仅支持 1（一阶 Tet4）或 2（二阶 Tet10），收到 {}",
+            options.element_order
+        ));
+    }
+    let binary_flag: u8 = if options.binary_msh { 1 } else { 0 };
     if let Some(ts) = options.target_size {
         if !ts.is_finite() || ts <= 0.0 {
             return Err(format!("Gmsh 目标网格尺寸必须为正数 ({ts})"));
@@ -523,7 +536,11 @@ pub fn build_gmsh_geo(
                 let _ = writeln!(buf, "Mesh.MeshSizeFromCurvature = {};", (1.0 / frac).round() as u32);
                 let _ = writeln!(buf, "Mesh.MeshSizeFactor = {:.4};", frac * 6.0);
             }
-            buf.push_str("Mesh.ElementOrder = 1;\nMesh.MshFileVersion = 4.1;\nMesh.Binary = 0;\n");
+            let _ = writeln!(
+                buf,
+                "Mesh.ElementOrder = {};\nMesh.MshFileVersion = 4.1;\nMesh.Binary = {};",
+                options.element_order, binary_flag
+            );
             Ok(buf)
         }
         GmshSource::ParametricGeometry => {
@@ -676,7 +693,11 @@ pub fn build_gmsh_geo(
                 }
             }
 
-            gb.buf.push_str("Mesh.ElementOrder = 1;\nMesh.MshFileVersion = 4.1;\nMesh.Binary = 0;\n");
+            let _ = writeln!(
+                gb.buf,
+                "Mesh.ElementOrder = {};\nMesh.MshFileVersion = 4.1;\nMesh.Binary = {};",
+                options.element_order, binary_flag
+            );
             Ok(gb.buf)
         }
     }
@@ -1356,5 +1377,41 @@ mod tests {
         };
         let err_quote = build_gmsh_geo(&p, &params, &opts_quote).unwrap_err();
         assert!(err_quote.contains("双引号"), "expected double-quote rejection, got: {err_quote}");
+    }
+
+    #[test]
+    fn gmsh_options_binary_and_second_order_geo_generation() {
+        let p = Project::demo();
+        let params = p.param_map();
+
+        let opts_p2_bin = GmshOptions {
+            binary_msh: true,
+            element_order: 2,
+            ..GmshOptions::default()
+        };
+        let geo = build_gmsh_geo(&p, &params, &opts_p2_bin).unwrap();
+        assert!(geo.contains("Mesh.ElementOrder = 2;"));
+        assert!(geo.contains("Mesh.Binary = 1;"));
+
+        let opts_cad = GmshOptions {
+            source: GmshSource::CadFile(std::path::PathBuf::from("part.step")),
+            binary_msh: true,
+            element_order: 2,
+            ..GmshOptions::default()
+        };
+        let geo_cad = build_gmsh_geo(&p, &params, &opts_cad).unwrap();
+        assert!(geo_cad.contains("Mesh.ElementOrder = 2;"));
+        assert!(geo_cad.contains("Mesh.Binary = 1;"));
+
+        for bad_order in [0u8, 3u8] {
+            let opts_bad = GmshOptions {
+                element_order: bad_order,
+                ..GmshOptions::default()
+            };
+            assert!(
+                build_gmsh_geo(&p, &params, &opts_bad).is_err(),
+                "element_order={bad_order} must be rejected"
+            );
+        }
     }
 }

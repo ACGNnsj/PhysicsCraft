@@ -1480,9 +1480,6 @@ pub(super) fn build_sif_with_plan(
     options: &ElmerExportOptions,
     resolved: ResolvedElmerPhysics,
 ) -> Result<String, String> {
-    if project.mesh.element_order == crate::model::ElementOrder::QuadraticP2 && resolved.uses_solid() {
-        return Err("Elmer 外部导出当前仅支持一阶 P1 四面体（504 单元）；请先将网格单元阶次切换为「一阶 P1」或改用内置求解器计算二阶 P2。".to_owned());
-    }
     let (init_temp_clause, init_pot_clause) =
         build_sif_initial_clauses(project, params, options, resolved)?;
 

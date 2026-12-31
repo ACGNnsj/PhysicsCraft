@@ -1329,9 +1329,9 @@ fn elmer_export_laminar_flow_conjugate_heat_and_frequency_domain() {
     assert!(build_sif(&p, &params, mesh.as_ref()).is_err(), "negative damping should error");
     p.study.damping_alpha = "0.5".into();
 
-    // 4. QuadraticP2 solid export rejected
+    // 4. QuadraticP2 solid export is supported (emits 510/306 native mesh)
     p.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
-    assert!(build_sif(&p, &params, mesh.as_ref()).is_err(), "QuadraticP2 should error on Elmer export");
+    assert!(build_sif(&p, &params, mesh.as_ref()).is_ok(), "QuadraticP2 should succeed on Elmer export");
 }
 
 #[test]
@@ -2060,4 +2060,142 @@ fn elmer_heat_conductivity_table_preserves_floor_crossing_kink() {
         build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).is_err(),
         "unrepresentably steep ak=1e18 must be rejected instead of silently falling back to constant k"
     );
+}
+
+#[test]
+fn elmer_p2_510_306_mesh_export_and_vtu_corner_projection() {
+    let mut p = Project::demo_cantilever_frf();
+    p.physics.kind = PhysicsKind::SolidMechanics;
+    p.study.kind = crate::model::StudyKind::Stationary;
+    p.mesh.preset = crate::model::MeshPreset::Coarser;
+    p.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+    let params = crate::model::evaluate_project_parameters(&p).0;
+    let mesh = crate::mesh::generate_mesh(&p, &params).unwrap();
+
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(|v| std::env::current_dir().unwrap().join(v))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+        .join("unit_tmp");
+    let dir = base.join(format!("elmer_p2_510_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let sif_path = write_elmer_case_with_options(
+        &p,
+        &params,
+        &mesh,
+        &dir,
+        &ElmerExportOptions::default(),
+    )
+    .expect("P2 Elmer case export must succeed");
+    assert!(sif_path.exists());
+
+    let p2_nodes = elmer_p2_node_count(&mesh);
+    assert!(p2_nodes > mesh.nodes.len(), "P2 mesh must add mid-edge nodes");
+
+    let header = std::fs::read_to_string(dir.join("mesh").join("mesh.header")).unwrap();
+    assert!(
+        header.starts_with(&format!("{p2_nodes} {} {}", mesh.tets.len(), mesh.boundary_faces.len())),
+        "unexpected mesh.header: {header}"
+    );
+    assert!(header.contains(&format!("510 {}", mesh.tets.len())));
+    assert!(header.contains(&format!("306 {}", mesh.boundary_faces.len())));
+
+    let nodes_txt = std::fs::read_to_string(dir.join("mesh").join("mesh.nodes")).unwrap();
+    assert_eq!(nodes_txt.lines().count(), p2_nodes);
+
+    let elems_txt = std::fs::read_to_string(dir.join("mesh").join("mesh.elements")).unwrap();
+    assert_eq!(elems_txt.lines().count(), mesh.tets.len());
+    for line in elems_txt.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(toks.len(), 13, "510 element line must have 13 tokens: {line}");
+        assert_eq!(toks[2], "510");
+        for nid_s in &toks[3..] {
+            let nid: usize = nid_s.parse().unwrap();
+            assert!((1..=p2_nodes).contains(&nid));
+        }
+    }
+
+    let bnd_txt = std::fs::read_to_string(dir.join("mesh").join("mesh.boundary")).unwrap();
+    assert_eq!(bnd_txt.lines().count(), mesh.boundary_faces.len());
+    for line in bnd_txt.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(toks.len(), 11, "306 boundary line must have 11 tokens: {line}");
+        assert_eq!(toks[4], "306");
+        for nid_s in &toks[5..] {
+            let nid: usize = nid_s.parse().unwrap();
+            assert!((1..=p2_nodes).contains(&nid));
+        }
+    }
+
+    // resolve_elmer_vtu_node_count must detect P2 node count from mesh.header
+    assert_eq!(
+        resolve_elmer_vtu_node_count(&dir, &mesh).unwrap(),
+        p2_nodes
+    );
+
+    // Synthesize a P2 VTU with p2_nodes displacement & vonmises values and verify corner projection
+    let corner_n = mesh.nodes.len();
+    let mut disp_vals = Vec::with_capacity(p2_nodes * 3);
+    let mut vm_vals = Vec::with_capacity(p2_nodes);
+    for i in 0..p2_nodes {
+        disp_vals.push(format!("{:.6e} {:.6e} {:.6e}", (i + 1) as f64 * 1e-6, 0.0, 0.0));
+        vm_vals.push(format!("{:.6e}", (i + 1) as f64 * 1e3));
+    }
+    let vtu_ok = dir.join("case_t0001.vtu");
+    std::fs::write(
+        &vtu_ok,
+        format!(
+            "<VTKFile><UnstructuredGrid><Piece NumberOfPoints=\"{p2_nodes}\"><PointData>\
+<DataArray type=\"Float64\" Name=\"displacement\" NumberOfComponents=\"3\" format=\"ascii\">{}</DataArray>\
+<DataArray type=\"Float64\" Name=\"vonmises\" NumberOfComponents=\"1\" format=\"ascii\">{}</DataArray>\
+</PointData></Piece></UnstructuredGrid></VTKFile>",
+            disp_vals.join(" "),
+            vm_vals.join(" ")
+        ),
+    )
+    .unwrap();
+    let res = load_elmer_vtu_result_with_vtu_nodes(
+        &vtu_ok,
+        "displacement",
+        p2_nodes,
+        corner_n,
+        ResolvedElmerPhysics::SolidMechanics,
+        PhysicsKind::SolidMechanics,
+    )
+    .expect("P2 VTU projection must succeed");
+    assert_eq!(res.values.len(), corner_n);
+    assert_eq!(res.displacement.as_ref().unwrap().len(), corner_n);
+    assert_eq!(res.von_mises.as_ref().unwrap().len(), corner_n);
+    assert!((res.values[0] - 1e-6).abs() < 1e-12);
+    assert!((res.values[corner_n - 1] - (corner_n as f64) * 1e-6).abs() < 1e-12);
+
+    // Non-finite value in a mid-edge node (beyond corner_n) must still be rejected!
+    let mut disp_nan = disp_vals.clone();
+    disp_nan[p2_nodes - 1] = "NaN 0.0 0.0".to_owned();
+    let vtu_nan = dir.join("case_nan.vtu");
+    std::fs::write(
+        &vtu_nan,
+        format!(
+            "<VTKFile><UnstructuredGrid><Piece NumberOfPoints=\"{p2_nodes}\"><PointData>\
+<DataArray type=\"Float64\" Name=\"displacement\" NumberOfComponents=\"3\" format=\"ascii\">{}</DataArray>\
+</PointData></Piece></UnstructuredGrid></VTKFile>",
+            disp_nan.join(" ")
+        ),
+    )
+    .unwrap();
+    assert!(
+        load_elmer_vtu_result_with_vtu_nodes(
+            &vtu_nan,
+            "displacement",
+            p2_nodes,
+            corner_n,
+            ResolvedElmerPhysics::SolidMechanics,
+            PhysicsKind::SolidMechanics,
+        )
+        .is_err(),
+        "NaN in mid-edge node must be rejected"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
