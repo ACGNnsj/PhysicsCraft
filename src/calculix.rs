@@ -223,7 +223,7 @@ struct Calculix2DMesh {
     w_max: f64,
     /// Deduplicated 2D lateral boundary edges grouped by `boundary_id`.
     bnd_edges: BTreeMap<u32, Vec<Edge2D>>,
-    /// Boundary IDs that lie exclusively on the front/back extrusion planes (`w == w_min` or `w == w_max`).
+    /// Boundary IDs that contain at least one face on the front/back extrusion planes (`w == w_min` or `w == w_max`).
     extrusion_plane_bnds: BTreeSet<u32>,
 }
 
@@ -504,8 +504,6 @@ fn extract_calculix_2d_mesh(mesh: &MeshData, dim_mode: CalculixDimMode) -> Resul
             stag,
         });
     }
-
-    extrusion_plane_bnds.retain(|bid| !bnd_edges.contains_key(bid));
 
     Ok(Calculix2DMesh {
         nodes_2d,
@@ -1240,39 +1238,39 @@ pub fn build_calculix_inp(
         let mut film_lines = Vec::new();
 
         for bc in &project.physics.heat.boundaries {
-            if !bnd_nodes.contains_key(&bc.boundary) {
-                if matches!(dim_mode, CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain) {
-                    if let Some(ref m2d) = mesh2d {
-                        if m2d.extrusion_plane_bnds.contains(&bc.boundary) {
-                            match bc.kind {
-                                HeatBcKind::Temperature => {
+            if matches!(dim_mode, CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain) {
+                if let Some(ref m2d) = mesh2d {
+                    if m2d.extrusion_plane_bnds.contains(&bc.boundary) {
+                        match bc.kind {
+                            HeatBcKind::Temperature => {
+                                return Err(format!(
+                                    "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加固定温度 (边界 #{})，请在纯侧边施加或切换为 3D 模式",
+                                    bc.boundary
+                                ));
+                            }
+                            HeatBcKind::HeatFlux => {
+                                let q_val = eval_f64(&bc.value, params, &format!("边界 #{} 热通量", bc.boundary))?;
+                                if q_val.abs() > 1e-12 {
                                     return Err(format!(
-                                        "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加固定温度边界 (边界 #{})，请在侧边施加或切换为 3D 模式",
+                                        "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加非零热通量 (边界 #{}, q={q_val:.4e})，请切换为 3D 模式",
                                         bc.boundary
                                     ));
                                 }
-                                HeatBcKind::HeatFlux => {
-                                    let q_val = eval_f64(&bc.value, params, &format!("边界 #{} 热通量", bc.boundary))?;
-                                    if q_val.abs() > 1e-12 {
-                                        return Err(format!(
-                                            "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加非零热通量 (边界 #{}, q={q_val:.4e})，请切换为 3D 模式",
-                                            bc.boundary
-                                        ));
-                                    }
-                                }
-                                HeatBcKind::Convection => {
-                                    let h_val = eval_f64(&bc.h, params, &format!("边界 #{} 对流系数 h", bc.boundary))?;
-                                    if h_val.abs() > 1e-12 {
-                                        return Err(format!(
-                                            "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加非零对流换热 (边界 #{}, h={h_val:.4e})，请切换为 3D 模式",
-                                            bc.boundary
-                                        ));
-                                    }
+                            }
+                            HeatBcKind::Convection => {
+                                let h_val = eval_f64(&bc.h, params, &format!("边界 #{} 对流系数 h", bc.boundary))?;
+                                if h_val.abs() > 1e-12 {
+                                    return Err(format!(
+                                        "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加非零对流换热 (边界 #{}, h={h_val:.4e})，请切换为 3D 模式",
+                                        bc.boundary
+                                    ));
                                 }
                             }
                         }
                     }
                 }
+            }
+            if !bnd_nodes.contains_key(&bc.boundary) {
                 continue;
             }
             match bc.kind {
@@ -1395,55 +1393,55 @@ pub fn build_calculix_inp(
         };
 
         for bc in &project.physics.solid.boundaries {
-            if !bnd_nodes.contains_key(&bc.boundary) {
-                if matches!(dim_mode, CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain) {
-                    if let Some(ref m2d) = mesh2d {
-                        if m2d.extrusion_plane_bnds.contains(&bc.boundary) {
-                            match bc.kind {
-                                SolidBcKind::Roller => {}
-                                SolidBcKind::FixedConstraint => {
+            if matches!(dim_mode, CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain) {
+                if let Some(ref m2d) = mesh2d {
+                    if m2d.extrusion_plane_bnds.contains(&bc.boundary) {
+                        match bc.kind {
+                            SolidBcKind::Roller => {}
+                            SolidBcKind::FixedConstraint => {
+                                return Err(format!(
+                                    "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加固定约束 (边界 #{})，请在纯侧边施加约束或切换为 3D 模式",
+                                    bc.boundary
+                                ));
+                            }
+                            SolidBcKind::PrescribedDisplacement => {
+                                if bc.mask[comp0] || bc.mask[comp1] {
                                     return Err(format!(
-                                        "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加固定约束 (边界 #{})，请在侧边施加约束或切换为 3D 模式",
+                                        "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加面内位移约束 (边界 #{})，请在纯侧边施加或切换为 3D 模式",
                                         bc.boundary
                                     ));
                                 }
-                                SolidBcKind::PrescribedDisplacement => {
-                                    if bc.mask[comp0] || bc.mask[comp1] {
+                                if bc.mask[out_comp] {
+                                    let v_out = eval_f64(
+                                        &bc.values[out_comp],
+                                        params,
+                                        &format!("边界 #{} 面外位移分量", bc.boundary),
+                                    )?;
+                                    if v_out.abs() > 1e-12 {
                                         return Err(format!(
-                                            "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加面内位移约束 (边界 #{})，请在侧边施加或切换为 3D 模式",
-                                            bc.boundary
-                                        ));
-                                    }
-                                    if bc.mask[out_comp] {
-                                        let v_out = eval_f64(
-                                            &bc.values[out_comp],
-                                            params,
-                                            &format!("边界 #{} 面外位移分量", bc.boundary),
-                                        )?;
-                                        if v_out.abs() > 1e-12 {
-                                            return Err(format!(
-                                                "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加非零面外位移 (边界 #{}, u_z={v_out:.4e})",
-                                                bc.boundary
-                                            ));
-                                        }
-                                    }
-                                }
-                                SolidBcKind::BoundaryLoad if include_loads => {
-                                    let tx = eval_f64(&bc.values[0], params, &format!("边界 #{} 载荷 X", bc.boundary))?;
-                                    let ty = eval_f64(&bc.values[1], params, &format!("边界 #{} 载荷 Y", bc.boundary))?;
-                                    let tz = eval_f64(&bc.values[2], params, &format!("边界 #{} 载荷 Z", bc.boundary))?;
-                                    if tx.abs() > 1e-12 || ty.abs() > 1e-12 || tz.abs() > 1e-12 {
-                                        return Err(format!(
-                                            "2D 平面应力/应变 CalculiX 导出不支持在 ±Z 拉伸平面施加非零面载荷 (边界 #{})，请改用体积力或切换为 3D 模式",
+                                            "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加非零面外位移 (边界 #{}, u_z={v_out:.4e})",
                                             bc.boundary
                                         ));
                                     }
                                 }
-                                SolidBcKind::BoundaryLoad => {}
                             }
+                            SolidBcKind::BoundaryLoad if include_loads => {
+                                let tx = eval_f64(&bc.values[0], params, &format!("边界 #{} 载荷 X", bc.boundary))?;
+                                let ty = eval_f64(&bc.values[1], params, &format!("边界 #{} 载荷 Y", bc.boundary))?;
+                                let tz = eval_f64(&bc.values[2], params, &format!("边界 #{} 载荷 Z", bc.boundary))?;
+                                if tx.abs() > 1e-12 || ty.abs() > 1e-12 || tz.abs() > 1e-12 {
+                                    return Err(format!(
+                                        "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加非零面载荷 (边界 #{})，请改用体积力或切换为 3D 模式",
+                                        bc.boundary
+                                    ));
+                                }
+                            }
+                            SolidBcKind::BoundaryLoad => {}
                         }
                     }
                 }
+            }
+            if !bnd_nodes.contains_key(&bc.boundary) {
                 continue;
             }
             match bc.kind {
@@ -3260,5 +3258,38 @@ mod tests {
         }];
         let inp_thin = build_calculix_inp(&p_thin, &params_t, &mesh_t, &opts).unwrap();
         assert!(inp_thin.contains(&format!("*NSET, NSET=BND_{b_xmin_t}")));
+
+        // 7. Mixed boundary group spanning both +Z extrusion face and +X lateral face must still be rejected
+        let mut mixed_mesh = (*mesh).clone();
+        for bf in &mut mixed_mesh.boundary_faces {
+            if bf.boundary_id == b_zmax {
+                bf.boundary_id = b_xmax;
+            }
+        }
+        p.physics.kind = PhysicsKind::ThermalStress;
+        p.physics.solid.formulation = SolidFormulation::PlaneStress;
+        p.physics.heat.domain_sources.clear();
+        p.physics.solid.boundaries.clear();
+        p.physics.heat.boundaries = vec![crate::model::HeatBc {
+            id: 1,
+            boundary: b_xmax,
+            kind: HeatBcKind::HeatFlux,
+            value: "500".into(),
+            h: "0".into(),
+            t_inf: "293.15".into(),
+            selection: None,
+        }];
+        assert!(build_calculix_inp(&p, &params, &mixed_mesh, &opts).is_err());
+
+        p.physics.heat.boundaries.clear();
+        p.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: b_xmax,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        }];
+        assert!(build_calculix_inp(&p, &params, &mixed_mesh, &opts).is_err());
     }
 }
