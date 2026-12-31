@@ -10,4 +10,4 @@ Uses the five default canonical triage labels (`needs-triage`, `needs-info`, `re
 
 ### Domain docs
 
-Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root, created lazily). See `docs/agents/domain.md`.
+Single-context layout (root glossary and ADR folder, created lazily). See `docs/agents/domain.md`.
