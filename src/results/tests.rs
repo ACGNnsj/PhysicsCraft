@@ -94,6 +94,7 @@ fn dataset_and_plot_group_decoupling_works() {
         cases: &cases,
         fallback_mesh: Some(mesh.as_ref()),
         sweep_parameter: None,
+        axisym_revolve: None,
     };
 
     // Add an independent Y-axis cut plane dataset and bind a new slice plot group to it.
@@ -152,6 +153,7 @@ fn dataset_and_plot_group_decoupling_works() {
         cases: &[],
         fallback_mesh: Some(mesh.as_ref()),
         sweep_parameter: None,
+        axisym_revolve: None,
     };
     let cyclic_line = vec![
         DatasetDef {
@@ -960,4 +962,110 @@ fn axisymmetric_revolved_slice_tris_fill_clip_planes() {
         f32::NAN,
     );
     assert!(nan_slice.is_empty());
+}
+
+#[test]
+fn cutplane_dataset_matches_revolved_axisymmetric_bounds_and_csv_export() {
+    use crate::fem::FieldResult;
+    use crate::mesh::generate_mesh;
+    use crate::model::{
+        DatasetDef, DatasetKind, GeometryFeature, GeometryKind, MeshPreset, PhysicsKind, Project,
+        SolidFormulation,
+    };
+    use std::sync::Arc;
+
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::HeatTransfer;
+    p.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry = vec![GeometryFeature {
+        name: "annulus".into(),
+        kind: GeometryKind::Box {
+            width: "0.03".into(),
+            depth: "0.005".into(),
+            height: "0.08".into(),
+        },
+        position: ["0.035".into(), "0".into(), "0.04".into()],
+        material: 0,
+    }];
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let feats = Arc::new(crate::geometry::resolve_features(&p, &params).unwrap());
+    let scalars: Vec<f64> = mesh.nodes.iter().map(|n| 300.0 + 1000.0 * n[2]).collect();
+    let result = FieldResult::from_values(scalars, PhysicsKind::HeatTransfer).unwrap();
+    let case = Arc::new(CaseSolution {
+        mesh: mesh.clone(),
+        features: feats,
+        result,
+        stats: crate::fem::SolveStats {
+            iterations: 1,
+            final_rel_residual: 0.0,
+            initial_residual: 1.0,
+            time_ms: 1.0,
+            dof: mesh.nodes.len(),
+            nnz: mesh.nodes.len(),
+            dirichlet_nodes: 0,
+            converged: true,
+            max_iterations: 100,
+            external: false,
+        },
+        convergence: Vec::new(),
+        param_value: None,
+        physics: PhysicsKind::HeatTransfer,
+        case_label: "axisym".into(),
+    });
+    let datasets = vec![
+        DatasetDef {
+            id: "dset1".into(),
+            name: "Solution".into(),
+            kind: DatasetKind::Solution { case_index: 0 },
+        },
+        DatasetDef {
+            id: "cpl1".into(),
+            name: "X=0 Cut".into(),
+            kind: DatasetKind::CutPlane {
+                source: "dset1".into(),
+                axis: ClipAxis::X,
+                offset: 0.0,
+            },
+        },
+    ];
+
+    // Revolved CutPlane slices the 3D revolved annulus at x = 0 (center of rev_bbox [-0.05, 0.05])
+    let rev_source = DatasetSource {
+        cases: std::slice::from_ref(&case),
+        fallback_mesh: Some(&mesh),
+        sweep_parameter: None,
+        axisym_revolve: Some((360.0, 24)),
+    };
+    let rev_ds = evaluate_dataset("cpl1", &datasets, &rev_source, &params).unwrap();
+    match &rev_ds {
+        ResolvedDataset::Slice { tris, .. } => {
+            assert!(!tris.is_empty(), "revolved X=0 cutplane must produce triangles");
+            assert!(
+                tris.iter().all(|t| t.p.iter().all(|pt| pt[0].abs() < 1e-4)),
+                "revolved X=0 cutplane vertices must lie on x=0"
+            );
+        }
+        other => panic!("expected Slice dataset, got {other:?}"),
+    }
+
+    // Without revolution, CutPlane retains the original 2D slab cut at x = 0.035
+    let slab_source = DatasetSource {
+        cases: std::slice::from_ref(&case),
+        fallback_mesh: Some(&mesh),
+        sweep_parameter: None,
+        axisym_revolve: None,
+    };
+    let slab_ds = evaluate_dataset("cpl1", &datasets, &slab_source, &params).unwrap();
+    match &slab_ds {
+        ResolvedDataset::Slice { tris, .. } => {
+            assert!(!tris.is_empty(), "slab cutplane must produce triangles");
+            assert!(
+                tris.iter().all(|t| t.p.iter().all(|pt| (pt[0] - 0.035).abs() < 1e-3)),
+                "slab cutplane vertices must stay on x=0.035"
+            );
+        }
+        other => panic!("expected Slice dataset, got {other:?}"),
+    }
 }

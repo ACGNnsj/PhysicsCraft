@@ -1271,10 +1271,21 @@ impl WorkbenchApp {
             .solution
             .as_ref()
             .and_then(|s| s.sweep_parameter.as_deref());
+        let axisym_revolve = if self.project.physics.is_axisymmetric_active()
+            && self.project.results.axisym_revolve_3d
+        {
+            Some((
+                self.project.results.axisym_revolve_angle_deg,
+                self.project.results.axisym_revolve_segments,
+            ))
+        } else {
+            None
+        };
         DatasetSource {
             cases,
             fallback_mesh: self.mesh.as_deref(),
             sweep_parameter,
+            axisym_revolve,
         }
     }
 
@@ -1639,10 +1650,14 @@ impl WorkbenchApp {
                             offset,
                         )
                     };
-                    if let Some((s_axis, s_offset, _)) = precomputed_slice {
+                    if let Some((s_axis, s_offset, slice_tris)) = precomputed_slice {
                         clip_active = true;
                         clip_plane = Some((s_axis, s_offset, rev_bbox));
-                        tris.extend(make_rev_slice(s_axis, s_offset));
+                        if custom_qty_applied || deform_active {
+                            tris.extend(make_rev_slice(s_axis, s_offset));
+                        } else {
+                            tris.extend(slice_tris);
+                        }
                     } else {
                         clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
                         if clip_active {

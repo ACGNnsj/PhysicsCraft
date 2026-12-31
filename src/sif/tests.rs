@@ -1939,3 +1939,67 @@ fn elmer_export_sanitizes_untrusted_names_in_sif_and_mesh_names() {
     assert!(seen_names.contains("alpha") && seen_names.contains("alpha_2"), "expected disambiguated alpha/alpha_2 in {seen_names:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn elmer_heat_conductivity_table_preserves_floor_crossing_kink() {
+    use crate::model::MaterialDef;
+
+    let parse_k_table = |sif: &str| -> Vec<(f64, f64)> {
+        let mut lines = sif.lines();
+        while let Some(line) = lines.next() {
+            if line.trim() == "Heat Conductivity = Variable Temperature" {
+                assert_eq!(lines.next().unwrap().trim(), "Real");
+                let mut pts = Vec::new();
+                for row in lines.by_ref() {
+                    let t = row.trim();
+                    if t == "End" {
+                        break;
+                    }
+                    let mut it = t.split_whitespace();
+                    let temp: f64 = it.next().unwrap().parse().unwrap();
+                    let kval: f64 = it.next().unwrap().parse().unwrap();
+                    pts.push((temp, kval));
+                }
+                return pts;
+            }
+        }
+        panic!("missing Heat Conductivity table in SIF:\n{sif}");
+    };
+    let interp = |pts: &[(f64, f64)], temp: f64| -> f64 {
+        if temp <= pts[0].0 {
+            return pts[0].1;
+        }
+        for w in pts.windows(2) {
+            if temp <= w[1].0 {
+                let frac = (temp - w[0].0) / (w[1].0 - w[0].0);
+                return w[0].1 + frac * (w[1].1 - w[0].1);
+            }
+        }
+        pts.last().unwrap().1
+    };
+
+    let (mut p, params, mesh) = demo_case();
+    let mat_idx = p.geometry[0].material;
+    p.physics.kind = PhysicsKind::ThermalStress;
+    p.study.kind = crate::model::StudyKind::FrequencyDomain;
+    p.study.freq_start_hz = "50.0".into();
+    p.study.freq_steps = 1;
+    p.materials[mat_idx].k = "1e-9".into();
+    p.materials[mat_idx].ref_temp = "293.15".into();
+
+    for ak in [0.01_f64, -0.01_f64] {
+        p.materials[mat_idx].k_temp_coeff = format!("{ak}");
+        let sif = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+        let pts = parse_k_table(&sif);
+        assert_eq!(pts.len(), 4, "expected 4-point table for ak={ak}");
+        assert!(pts.windows(2).all(|w| w[0].0 < w[1].0), "temperatures must be strictly increasing: {pts:?}");
+        for &temp in &[150.0, 250.0, 293.15, 350.0, 500.0, 3000.0] {
+            let expected = MaterialDef::eval_k(1e-9, ak, temp, 293.15);
+            let got = interp(&pts, temp);
+            assert!(
+                (got - expected).abs() / expected < 1e-6,
+                "ak={ak} T={temp}: table gave {got:.6e}, eval_k gave {expected:.6e} (pts={pts:?})"
+            );
+        }
+    }
+}

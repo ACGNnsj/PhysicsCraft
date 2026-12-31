@@ -775,37 +775,57 @@ pub(super) fn emit_sif_materials(
             let mut emitted_k_table = false;
             if ak.abs() > 0.0 {
                 // Exact clamped piecewise-linear table matching MaterialDef::eval_k over all T,
-                // with flat outer segments so Elmer's linear extrapolation stays constant at clamps.
+                // including any internal floor crossing at k_raw(T) = 1e-9, with flat outer
+                // segments so Elmer's linear extrapolation stays constant at clamps.
                 let t_ref_nl = resolve_t_ref()?;
+                let k_floor = 1e-9_f64;
                 let t_a = t_ref_nl + (0.05 - 1.0) / ak;
                 let t_b = t_ref_nl + (20.0 - 1.0) / ak;
                 if t_a.is_finite() && t_b.is_finite() && (t_b - t_a).is_finite() {
-                    let (t_lo, k_lo, t_hi, k_hi) = if t_a <= t_b {
-                        (t_a, (0.05 * k).max(1e-9), t_b, (20.0 * k).max(1e-9))
+                    let (mut t_lo, mut k_lo, mut t_hi, mut k_hi) = if t_a <= t_b {
+                        (t_a, (0.05 * k).max(k_floor), t_b, (20.0 * k).max(k_floor))
                     } else {
-                        (t_b, (20.0 * k).max(1e-9), t_a, (0.05 * k).max(1e-9))
+                        (t_b, (20.0 * k).max(k_floor), t_a, (0.05 * k).max(k_floor))
                     };
+                    if 0.05 * k < k_floor && 20.0 * k > k_floor && k > 0.0 {
+                        let t_floor = t_ref_nl + (k_floor / k - 1.0) / ak;
+                        if t_floor.is_finite() && t_floor > t_lo && t_floor < t_hi {
+                            if ak > 0.0 {
+                                t_lo = t_floor;
+                                k_lo = k_floor;
+                            } else {
+                                t_hi = t_floor;
+                                k_hi = k_floor;
+                            }
+                        }
+                    }
                     let pad = (t_hi - t_lo).max(1.0);
                     let t_pad_lo = t_lo - pad;
                     let t_pad_hi = t_hi + pad;
                     if t_pad_lo.is_finite() && t_pad_hi.is_finite() {
-                        s.push_str(&format!(
-                            "  Heat Conductivity = Variable Temperature\n    Real\n      {} {}\n      {} {}\n      {} {}\n      {} {}\n    End\n",
-                            fmt_sif(t_pad_lo),
-                            fmt_sif(k_lo),
-                            fmt_sif(t_lo),
-                            fmt_sif(k_lo),
-                            fmt_sif(t_hi),
-                            fmt_sif(k_hi),
-                            fmt_sif(t_pad_hi),
-                            fmt_sif(k_hi)
-                        ));
-                        emitted_k_table = true;
+                        let s_pad_lo = fmt_sif(t_pad_lo);
+                        let s_lo = fmt_sif(t_lo);
+                        let s_hi = fmt_sif(t_hi);
+                        let s_pad_hi = fmt_sif(t_pad_hi);
+                        if s_pad_lo != s_lo && s_lo != s_hi && s_hi != s_pad_hi {
+                            s.push_str(&format!(
+                                "  Heat Conductivity = Variable Temperature\n    Real\n      {} {}\n      {} {}\n      {} {}\n      {} {}\n    End\n",
+                                s_pad_lo,
+                                fmt_sif(k_lo),
+                                s_lo,
+                                fmt_sif(k_lo),
+                                s_hi,
+                                fmt_sif(k_hi),
+                                s_pad_hi,
+                                fmt_sif(k_hi)
+                            ));
+                            emitted_k_table = true;
+                        }
                     }
                 }
             }
             if !emitted_k_table {
-                s.push_str(&format!("  Heat Conductivity = Real {}\n", fmt_sif(k)));
+                s.push_str(&format!("  Heat Conductivity = Real {}\n", fmt_sif(k.max(1e-9))));
             }
             s.push_str(&format!(
                 "  Density = Real {}\n  Specific Heat = Real {}\n",
