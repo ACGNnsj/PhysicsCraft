@@ -532,6 +532,39 @@ fn e2e_elmer_heat_matches_internal_if_installed() {
     );
 }
 
+fn max_scalar_diff_strict(a: &[f64], b: &[f64], expected_len: usize, label: &str) -> f64 {
+    assert!(expected_len > 0, "{label}: expected_len must be > 0");
+    assert_eq!(a.len(), expected_len, "{label}: lhs len mismatch");
+    assert_eq!(b.len(), expected_len, "{label}: rhs len mismatch");
+    let mut max_diff = 0.0_f64;
+    for (i, (&va, &vb)) in a.iter().zip(b.iter()).enumerate() {
+        assert!(va.is_finite() && vb.is_finite(), "{label}: non-finite value at node {i}: lhs={va}, rhs={vb}");
+        let d = (va - vb).abs();
+        if d > max_diff {
+            max_diff = d;
+        }
+    }
+    max_diff
+}
+
+fn max_vec3_diff_strict(a: &[[f64; 3]], b: &[[f64; 3]], expected_len: usize, label: &str) -> f64 {
+    assert!(expected_len > 0, "{label}: expected_len must be > 0");
+    assert_eq!(a.len(), expected_len, "{label}: lhs len mismatch");
+    assert_eq!(b.len(), expected_len, "{label}: rhs len mismatch");
+    let mut max_diff = 0.0_f64;
+    for (i, (va, vb)) in a.iter().zip(b.iter()).enumerate() {
+        assert!(
+            va.iter().all(|x| x.is_finite()) && vb.iter().all(|x| x.is_finite()),
+            "{label}: non-finite vector at node {i}: lhs={va:?}, rhs={vb:?}"
+        );
+        let d = ((va[0] - vb[0]).powi(2) + (va[1] - vb[1]).powi(2) + (va[2] - vb[2]).powi(2)).sqrt();
+        if d > max_diff {
+            max_diff = d;
+        }
+    }
+    max_diff
+}
+
 #[test]
 fn e2e_calculix_oblique_roller_transform_and_nonlinear_k_matches_internal() {
     let Ok(ccx_bin) = find_calculix_solver("") else {
@@ -588,6 +621,7 @@ fn e2e_calculix_oblique_roller_transform_and_nonlinear_k_matches_internal() {
     let inp_text = std::fs::read_to_string(obl_dir.join("case.inp")).unwrap();
     assert!(inp_text.contains("*TRANSFORM"), "expected *TRANSFORM in oblique roller case.inp");
     let disp_ccx = ccx_obl[0].result.displacement.as_ref().expect("ccx oblique displacement missing");
+    assert_eq!(disp_ccx.len(), mesh_o.nodes.len(), "ccx oblique displacement len mismatch");
     // Verify zero normal displacement u · n ≈ 0 on every node of the oblique roller face
     let mut oblique_nodes = std::collections::HashSet::new();
     for bf in mesh_o.boundary_faces.iter().filter(|f| f.boundary_id == b_oblique) {
@@ -595,10 +629,15 @@ fn e2e_calculix_oblique_roller_transform_and_nonlinear_k_matches_internal() {
             oblique_nodes.insert(ni as usize);
         }
     }
-    let max_u_mag = disp_ccx
-        .iter()
-        .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
-        .fold(0.0f64, f64::max);
+    assert!(!oblique_nodes.is_empty(), "oblique roller boundary must contain at least one node");
+    let mut max_u_mag = 0.0_f64;
+    for (i, u) in disp_ccx.iter().enumerate() {
+        assert!(u.iter().all(|c| c.is_finite()), "ccx oblique displacement non-finite at node {i}: {u:?}");
+        let mag = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+        if mag > max_u_mag {
+            max_u_mag = mag;
+        }
+    }
     assert!(max_u_mag > 1e-9, "oblique roller tangential load should produce nonzero displacement");
     for &ni in &oblique_nodes {
         let u = glam::DVec3::from_array(disp_ccx[ni]);
@@ -611,13 +650,7 @@ fn e2e_calculix_oblique_roller_transform_and_nonlinear_k_matches_internal() {
     // Cross-check against internal FEM solver on the exact same rotated mesh
     let (int_obl, _, _) = solve_case(&p_obl, &params_o, &mesh_o, &features_o, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
     let int_disp = int_obl.displacement.as_ref().expect("internal oblique displacement missing");
-    let max_disp_diff = disp_ccx
-        .iter()
-        .zip(int_disp.iter())
-        .map(|(a, b)| {
-            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
-        })
-        .fold(0.0f64, f64::max);
+    let max_disp_diff = max_vec3_diff_strict(disp_ccx, int_disp, mesh_o.nodes.len(), "ccx_oblique_disp");
     assert!(
         max_disp_diff <= 0.05 * max_u_mag,
         "CalculiX *TRANSFORM + local *CLOAD vs internal FEM max displacement diff={max_disp_diff:.3e} vs max|u|={max_u_mag:.3e}"
@@ -647,11 +680,7 @@ fn e2e_calculix_oblique_roller_transform_and_nonlinear_k_matches_internal() {
     let ccx_temp = ccx_nl[0].result.temperature.as_ref().expect("ccx thermal stress temperature missing");
     let (int_res, _, _) = solve_case(&p_nl, &params_nl, &mesh_nl, &features_nl, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
     let int_temp = int_res.temperature.as_ref().expect("internal thermal stress temperature missing");
-    let max_t_diff = ccx_temp
-        .iter()
-        .zip(int_temp.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f64, f64::max);
+    let max_t_diff = max_scalar_diff_strict(ccx_temp, int_temp, mesh_nl.nodes.len(), "ccx_nl_temp");
     assert!(
         max_t_diff < 1.5,
         "CalculiX nonlinear *CONDUCTIVITY max temp diff vs internal FEM = {max_t_diff:.3} K"
@@ -686,16 +715,11 @@ fn e2e_elmer_nonlinear_k_matc_joule_and_coupled_harmonic() {
     spawn_elmer_solver(&elmer_bin, &dir_k, mesh_k.clone(), features_k.clone(), p_k.physics.kind, p_k.study.kind, opts, tx, Arc::new(AtomicBool::new(false))).unwrap();
     let elmer_k = collect_cases(rx).expect("Elmer nonlinear k(T) failed");
     let (int_k, _, _) = solve_case(&p_k, &params_k, &mesh_k, &features_k, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
-    let max_k_diff = elmer_k[0]
-        .result
-        .values
-        .iter()
-        .zip(int_k.values.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f64, f64::max);
+    let max_k_diff = max_scalar_diff_strict(&elmer_k[0].result.values, &int_k.values, mesh_k.nodes.len(), "elmer_nl_k");
     assert!(max_k_diff < 0.5, "Elmer 4-point k(T) vs internal FEM max diff = {max_k_diff:.4} K");
 
-    // 2. MATC sigma(T) in JouleHeating
+    // 2. MATC sigma(T) in JouleHeating — high enough voltage (0.25 V) that nonlinear sigma(T)
+    //    shifts peak temperature by >10 K relative to a constant-sigma control.
     let mut p_jh = box_project("0.10", "0.04", "0.04", PhysicsKind::JouleHeating, MeshPreset::Coarser);
     p_jh.physics.heat.domain_sources.clear();
     p_jh.materials[0].k = "100.0".into();
@@ -711,22 +735,33 @@ fn e2e_elmer_nonlinear_k_matc_joule_and_coupled_harmonic() {
     ];
     p_jh.physics.current.boundaries = vec![
         crate::model::CurrentBc { id: 1, boundary: bnd_by_tag(&mesh_jh, "-X"), kind: crate::model::CurrentBcKind::Ground, value: "0".into(), selection: None },
-        crate::model::CurrentBc { id: 2, boundary: bnd_by_tag(&mesh_jh, "+X"), kind: crate::model::CurrentBcKind::Potential, value: "0.05".into(), selection: None },
+        crate::model::CurrentBc { id: 2, boundary: bnd_by_tag(&mesh_jh, "+X"), kind: crate::model::CurrentBcKind::Potential, value: "0.25".into(), selection: None },
     ];
     let dir_jh = tmp.0.join("matc_jh");
     write_elmer_case_with_options(&p_jh, &params_jh, &mesh_jh, &dir_jh, &opts).unwrap();
+    let jh_sif = std::fs::read_to_string(dir_jh.join("case.sif")).unwrap();
+    assert!(
+        jh_sif.contains("Electric Conductivity = Variable Temperature") && jh_sif.contains("MATC"),
+        "expected MATC Electric Conductivity expression in JouleHeating case.sif"
+    );
     let (tx, rx) = std::sync::mpsc::channel();
     spawn_elmer_solver(&elmer_bin, &dir_jh, mesh_jh.clone(), features_jh.clone(), p_jh.physics.kind, p_jh.study.kind, opts, tx, Arc::new(AtomicBool::new(false))).unwrap();
     let elmer_jh = collect_cases(rx).expect("Elmer MATC sigma(T) JouleHeating failed");
     let (int_jh, _, _) = solve_case(&p_jh, &params_jh, &mesh_jh, &features_jh, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
-    let max_jh_diff = elmer_jh[0]
-        .result
-        .values
-        .iter()
-        .zip(int_jh.values.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f64, f64::max);
-    assert!(max_jh_diff < 1.0, "Elmer MATC sigma(T) JouleHeating max temp diff = {max_jh_diff:.4} K");
+    let max_jh_diff = max_scalar_diff_strict(&elmer_jh[0].result.values, &int_jh.values, mesh_jh.nodes.len(), "elmer_matc_jh");
+    // Constant-sigma control proves Elmer actually evaluated the nonlinear MATC sigma(T) law
+    let mut p_jh_const = p_jh.clone();
+    p_jh_const.materials[0].sigma_temp_coeff = "0.0".into();
+    let (int_jh_const, _, _) = solve_case(&p_jh_const, &params_jh, &mesh_jh, &features_jh, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
+    let nl_vs_const_shift = max_scalar_diff_strict(&elmer_jh[0].result.values, &int_jh_const.values, mesh_jh.nodes.len(), "elmer_jh_vs_const");
+    assert!(
+        nl_vs_const_shift > 10.0,
+        "MATC sigma(T) must shift temperature well above tolerance vs constant-sigma control: shift={nl_vs_const_shift:.3} K"
+    );
+    assert!(
+        max_jh_diff < 1.5,
+        "Elmer MATC sigma(T) JouleHeating max temp diff vs internal FEM = {max_jh_diff:.4} K (nonlinear shift={nl_vs_const_shift:.3} K)"
+    );
 
     // 3. Coupled ThermalStress single-point FrequencyDomain harmonic export & VTU readback
     let mut p_hf = box_project("0.10", "0.04", "0.04", PhysicsKind::ThermalStress, MeshPreset::Coarser);
@@ -759,10 +794,19 @@ fn e2e_elmer_nonlinear_k_matc_joule_and_coupled_harmonic() {
     let elmer_hf = collect_cases(rx).expect("Elmer coupled ThermalStress FrequencyDomain failed");
     assert_eq!(elmer_hf.len(), 1);
     let r_hf = &elmer_hf[0].result;
-    assert!(r_hf.displacement.is_some(), "coupled harmonic must read back real displacement");
+    let disp_re = r_hf.displacement.as_ref().expect("coupled harmonic must read back real displacement");
+    assert_eq!(disp_re.len(), mesh_hf.nodes.len(), "coupled harmonic real displacement len mismatch");
+    assert!(disp_re.iter().flatten().all(|v| v.is_finite()), "coupled harmonic real displacement contains non-finite value");
+    let disp_im = r_hf.displacement_imag.as_ref().expect("coupled harmonic must read back imaginary displacement");
+    assert_eq!(disp_im.len(), mesh_hf.nodes.len(), "coupled harmonic imaginary displacement len mismatch");
+    assert!(disp_im.iter().flatten().all(|v| v.is_finite()), "coupled harmonic imaginary displacement contains non-finite value");
+    assert!(disp_im.iter().flatten().any(|&v| v.abs() > 0.0), "damped harmonic response must have nonzero imaginary displacement");
+    assert_eq!(r_hf.values.len(), mesh_hf.nodes.len(), "coupled harmonic values len mismatch");
+    assert!(r_hf.values.iter().all(|v| v.is_finite()), "coupled harmonic values contain non-finite value");
     assert!(r_hf.values.iter().any(|&v| v > 0.0), "coupled harmonic displacement must be nonzero");
     let t_hf = r_hf.temperature.as_ref().expect("coupled harmonic must read back steady temperature");
-    assert_eq!(t_hf.len(), mesh_hf.nodes.len());
+    assert_eq!(t_hf.len(), mesh_hf.nodes.len(), "coupled harmonic temperature len mismatch");
+    assert!(t_hf.iter().all(|v| v.is_finite()), "coupled harmonic temperature contains non-finite value");
     let t_min = t_hf.iter().copied().fold(f64::INFINITY, f64::min);
     let t_max = t_hf.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     assert!((t_min - 300.0).abs() < 1.0 && (t_max - 350.0).abs() < 1.0, "expected steady T in [300, 350], got [{t_min}, {t_max}]");
