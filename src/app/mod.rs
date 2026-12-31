@@ -33,7 +33,9 @@ use crate::model::{
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
-    build_axisymmetric_revolved_slice_tris, build_axisymmetric_revolved_tris,
+    build_axisymmetric_revolved_isosurface_tris, build_axisymmetric_revolved_slice_tris,
+    build_axisymmetric_revolved_streamline_segments, build_axisymmetric_revolved_tris,
+    build_axisymmetric_revolved_vector_arrows,
     build_deformed_slice_tris, build_deformed_surface_tris,
     build_deformed_wire_segments, deformed_bbox, build_isosurface_tris,
     build_slice_tris, build_streamline_segments, build_vector_arrows, compute_auto_iso_levels,
@@ -1588,14 +1590,47 @@ impl WorkbenchApp {
                 } else {
                     0.0
                 };
-                let mut revolve_3d_active = false;
-                if results.isosurface_enabled {
+                let revolve_3d_active = self.project.physics.is_axisymmetric_active()
+                    && results.axisym_revolve_3d;
+                let disp_pair = if deform_active {
+                    disp_ref.map(|d| (d, eff_deform_scale))
+                } else {
+                    None
+                };
+                if results.isosurface_enabled && revolve_3d_active {
                     let levels = compute_auto_iso_levels(&active_values, results.isosurface_levels);
-                    let disp_pair = if deform_active {
-                        disp_ref.map(|d| (d, eff_deform_scale))
-                    } else {
-                        None
-                    };
+                    let (iso_tris, rev_bbox) = build_axisymmetric_revolved_isosurface_tris(
+                        mesh,
+                        &active_values,
+                        &levels,
+                        disp_pair,
+                        results.axisym_revolve_angle_deg,
+                        results.axisym_revolve_segments,
+                    );
+                    if self.project.mesh.show_wireframe {
+                        let (rev_wire_tris, _) = build_axisymmetric_revolved_tris(
+                            mesh,
+                            features,
+                            &active_values,
+                            disp_pair,
+                            results.axisym_revolve_angle_deg,
+                            results.axisym_revolve_segments,
+                        );
+                        wire.reserve(rev_wire_tris.len() * 3);
+                        for t in &rev_wire_tris {
+                            wire.push((t.p[0], t.p[1]));
+                            wire.push((t.p[1], t.p[2]));
+                            wire.push((t.p[2], t.p[0]));
+                        }
+                    }
+                    tris = iso_tris;
+                    display_bbox = Some(rev_bbox);
+                    clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
+                    if clip_active {
+                        clip_plane = Some((results.clip_axis, results.clip_offset, rev_bbox));
+                    }
+                } else if results.isosurface_enabled {
+                    let levels = compute_auto_iso_levels(&active_values, results.isosurface_levels);
                     tris = build_isosurface_tris(mesh, &active_values, &levels, disp_pair);
                     wire = if deform_active {
                         build_deformed_wire_segments(mesh, disp_ref.unwrap(), eff_deform_scale)
@@ -1611,15 +1646,7 @@ impl WorkbenchApp {
                     if clip_active {
                         clip_plane = Some((results.clip_axis, results.clip_offset, active_bbox));
                     }
-                } else if self.project.physics.is_axisymmetric_active()
-                    && results.axisym_revolve_3d
-                {
-                    revolve_3d_active = true;
-                    let disp_pair = if deform_active {
-                        disp_ref.map(|d| (d, eff_deform_scale))
-                    } else {
-                        None
-                    };
+                } else if revolve_3d_active {
                     let (rev_tris, rev_bbox) = build_axisymmetric_revolved_tris(
                         mesh,
                         features,
@@ -1726,28 +1753,59 @@ impl WorkbenchApp {
                         }
                     }
                 }
-                if !anim_only && !revolve_3d_active {
+                let refresh_revolved_deformed = anim_only && deform_active && revolve_3d_active;
+                if !anim_only || refresh_revolved_deformed {
                     if results.vector_overlay {
-                        match build_vector_arrows(
-                            &case,
-                            &self.project,
-                            &eff_params,
-                            results.arrow_scale,
-                            results.arrow_max_count,
-                        ) {
+                        let arrow_res = if revolve_3d_active {
+                            build_axisymmetric_revolved_vector_arrows(
+                                &case,
+                                &self.project,
+                                &eff_params,
+                                disp_pair,
+                                results.axisym_revolve_angle_deg,
+                                results.arrow_scale,
+                                results.arrow_max_count,
+                            )
+                        } else {
+                            build_vector_arrows(
+                                &case,
+                                &self.project,
+                                &eff_params,
+                                results.arrow_scale,
+                                results.arrow_max_count,
+                            )
+                        };
+                        match arrow_res {
                             Ok(segs) => arrows = segs,
                             Err(e) => self.plot_eval_error = Some(e),
                         }
                     }
                     if results.streamline_enabled {
-                        match build_streamline_segments(
-                            &case,
-                            &self.project,
-                            &eff_params,
-                            results.colormap,
-                            results.streamline_count,
-                            results.streamline_max_steps,
-                        ) {
+                        if refresh_revolved_deformed {
+                            colored_lines.clear();
+                        }
+                        let stream_res = if revolve_3d_active {
+                            build_axisymmetric_revolved_streamline_segments(
+                                &case,
+                                &self.project,
+                                &eff_params,
+                                disp_pair,
+                                results.colormap,
+                                results.axisym_revolve_angle_deg,
+                                results.streamline_count,
+                                results.streamline_max_steps,
+                            )
+                        } else {
+                            build_streamline_segments(
+                                &case,
+                                &self.project,
+                                &eff_params,
+                                results.colormap,
+                                results.streamline_count,
+                                results.streamline_max_steps,
+                            )
+                        };
+                        match stream_res {
                             Ok(segs) => colored_lines.extend(segs),
                             Err(e) => self.plot_eval_error = Some(e),
                         }

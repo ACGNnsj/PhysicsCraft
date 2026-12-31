@@ -940,7 +940,9 @@ pub use derived::{
 };
 #[allow(unused_imports)]
 pub use fields::{
-    build_axisymmetric_revolved_slice_tris, build_axisymmetric_revolved_tris,
+    build_axisymmetric_revolved_isosurface_tris, build_axisymmetric_revolved_slice_tris,
+    build_axisymmetric_revolved_streamline_segments, build_axisymmetric_revolved_tris,
+    build_axisymmetric_revolved_vector_arrows,
     build_deformed_slice_tris, build_deformed_surface_tris,
     build_deformed_wire_segments,
     build_isosurface_tris, build_streamline_segments, build_vector_arrows,
