@@ -318,38 +318,21 @@ pub fn read_vtu_vector3(
     Ok(out)
 }
 
-fn read_vtu_scalar_projected(
-    vtu_path: &Path,
+fn read_vtu_scalar_pd_projected(
+    point_data: &str,
+    point_data_lower: &str,
     field_name: &str,
     vtu_nodes: usize,
     corner_nodes: usize,
-) -> Result<Vec<f64>, String> {
+) -> Result<Vec<f64>, VtuArrayError> {
     if corner_nodes > vtu_nodes {
-        return Err(format!(
+        return Err(VtuArrayError::Invalid(format!(
             "VTU 节点投影参数非法: corner_nodes ({corner_nodes}) > vtu_nodes ({vtu_nodes})"
-        ));
+        )));
     }
-    let mut vals = read_vtu_data_array(vtu_path, field_name, vtu_nodes)?;
-    vals.truncate(corner_nodes);
-    Ok(vals)
-}
-
-fn read_vtu_vector3_projected(
-    vtu_path: &Path,
-    field_name: &str,
-    vtu_nodes: usize,
-    corner_nodes: usize,
-) -> Result<Vec<[f64; 3]>, String> {
-    if corner_nodes > vtu_nodes {
-        return Err(format!(
-            "VTU 节点投影参数非法: corner_nodes ({corner_nodes}) > vtu_nodes ({vtu_nodes})"
-        ));
-    }
-    let flat = read_vtu_data_array(vtu_path, field_name, vtu_nodes * 3)?;
-    let mut out = Vec::with_capacity(corner_nodes);
-    for chunk in flat[..corner_nodes * 3].chunks_exact(3) {
-        out.push([chunk[0], chunk[1], chunk[2]]);
-    }
+    let mut out =
+        read_vtu_data_array_from_point_data(point_data, point_data_lower, field_name, vtu_nodes)?;
+    out.truncate(corner_nodes);
     Ok(out)
 }
 
@@ -514,34 +497,71 @@ pub(super) fn load_elmer_vtu_result_with_vtu_nodes(
     resolved: ResolvedElmerPhysics,
     display_physics: PhysicsKind,
 ) -> Result<FieldResult, String> {
+    let text = std::fs::read_to_string(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
+    let (pd, pd_lower) = extract_vtu_point_data(&text).map_err(VtuArrayError::into_string)?;
+    let is_p2 = vtu_nodes > corner_nodes;
+
     if resolved.uses_solid() {
-        let disp = read_vtu_vector3_projected(vtu, vtu_field, vtu_nodes, corner_nodes)?;
+        let disp = read_vtu_vector3_pd_projected(pd, &pd_lower, vtu_field, vtu_nodes, corner_nodes)
+            .map_err(VtuArrayError::into_string)?;
         let mag: Vec<f64> = disp
             .iter()
             .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
             .collect();
         let mut r = FieldResult::from_values(mag, display_physics)?;
+        r.is_p2 = is_p2;
         r.displacement = Some(Arc::new(disp));
-        if let Ok(vm) = read_vtu_scalar_projected(vtu, "vonmises", vtu_nodes, corner_nodes) {
+        if let Some(vm) = read_optional_vtu_scalar_pd_projected(
+            pd,
+            &pd_lower,
+            "vonmises",
+            vtu_nodes,
+            corner_nodes,
+        )? {
             r.von_mises = Some(Arc::new(vm));
         }
         if resolved.uses_heat() {
-            if let Ok(t) = read_vtu_scalar_projected(vtu, "temperature", vtu_nodes, corner_nodes) {
+            if let Some(t) = read_optional_vtu_scalar_pd_projected(
+                pd,
+                &pd_lower,
+                "temperature",
+                vtu_nodes,
+                corner_nodes,
+            )? {
                 r.temperature = Some(Arc::new(t));
             }
         }
         if resolved.uses_current() {
-            if let Ok(v) = read_vtu_scalar_projected(vtu, "potential", vtu_nodes, corner_nodes) {
+            if let Some(v) = read_optional_vtu_scalar_pd_projected(
+                pd,
+                &pd_lower,
+                "potential",
+                vtu_nodes,
+                corner_nodes,
+            )? {
                 r.secondary_values = Some(Arc::new(v));
             }
         }
         return Ok(r);
     }
     if resolved.uses_fluid() {
-        let vel = read_vtu_vector3_projected(vtu, "velocity", vtu_nodes, corner_nodes).ok();
-        let pres = read_vtu_scalar_projected(vtu, "pressure", vtu_nodes, corner_nodes).ok();
+        let vel = read_optional_vtu_vector3_pd_projected(
+            pd,
+            &pd_lower,
+            "velocity",
+            vtu_nodes,
+            corner_nodes,
+        )?;
+        let pres = read_optional_vtu_scalar_pd_projected(
+            pd,
+            &pd_lower,
+            "pressure",
+            vtu_nodes,
+            corner_nodes,
+        )?;
         let primary = if resolved == ResolvedElmerPhysics::ConjugateHeatTransfer {
-            read_vtu_scalar_projected(vtu, "temperature", vtu_nodes, corner_nodes)?
+            read_vtu_scalar_pd_projected(pd, &pd_lower, "temperature", vtu_nodes, corner_nodes)
+                .map_err(VtuArrayError::into_string)?
         } else {
             let v = vel
                 .as_ref()
@@ -551,6 +571,7 @@ pub(super) fn load_elmer_vtu_result_with_vtu_nodes(
                 .collect()
         };
         let mut r = FieldResult::from_values(primary, display_physics)?;
+        r.is_p2 = is_p2;
         if let Some(v) = vel {
             r.velocity = Some(Arc::new(v));
         }
@@ -559,8 +580,11 @@ pub(super) fn load_elmer_vtu_result_with_vtu_nodes(
         }
         return Ok(r);
     }
-    let values = read_vtu_scalar_projected(vtu, vtu_field, vtu_nodes, corner_nodes)?;
-    FieldResult::from_values(values, display_physics)
+    let values = read_vtu_scalar_pd_projected(pd, &pd_lower, vtu_field, vtu_nodes, corner_nodes)
+        .map_err(VtuArrayError::into_string)?;
+    let mut r = FieldResult::from_values(values, display_physics)?;
+    r.is_p2 = is_p2;
+    Ok(r)
 }
 
 /// Load a single harmonic (frequency-domain) Elmer VTU result.
@@ -653,6 +677,7 @@ pub(super) fn load_elmer_harmonic_vtu_result_with_vtu_nodes(
             .collect()
     };
     let mut r = FieldResult::from_values(mag, display_physics)?;
+    r.is_p2 = vtu_nodes > corner_nodes;
     r.displacement = Some(Arc::new(disp_re));
     if let Some(im) = disp_im {
         r.displacement_imag = Some(Arc::new(im));
@@ -782,6 +807,7 @@ pub(super) fn load_elmer_eigen_vtu_results_with_vtu_nodes(
             .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
             .collect();
         let mut r = FieldResult::from_values(mag, display_physics)?;
+        r.is_p2 = vtu_nodes > corner_nodes;
         r.displacement = Some(Arc::new(disp));
         let vm_compact = format!("vonmises eigenmode{mode_num}");
         let vm_spaced = format!("vonmises eigenmode {mode_num}");

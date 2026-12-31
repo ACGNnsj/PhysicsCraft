@@ -1361,6 +1361,7 @@ fn e2e_elmer_p2_510_solid_tension_matches_analytical() {
     let cases = collect_cases(rx).expect("ElmerSolver P2 solid tension failed");
     assert_eq!(cases.len(), 1);
     let sol = &cases[0];
+    assert!(sol.result.is_p2, "Elmer P2 (510) result must preserve is_p2 = true");
     let disp = sol.result.displacement.as_ref().expect("displacement missing");
     assert_eq!(disp.len(), mesh.nodes.len());
     assert!(disp.iter().all(|u| u.iter().all(|v| v.is_finite())));

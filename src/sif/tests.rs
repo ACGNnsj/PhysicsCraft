@@ -2164,9 +2164,155 @@ fn elmer_p2_510_306_mesh_export_and_vtu_corner_projection() {
         PhysicsKind::SolidMechanics,
     )
     .expect("P2 VTU projection must succeed");
+    assert!(res.is_p2, "P2 steady VTU result must preserve is_p2 = true");
     assert_eq!(res.values.len(), corner_n);
     assert_eq!(res.displacement.as_ref().unwrap().len(), corner_n);
     assert_eq!(res.von_mises.as_ref().unwrap().len(), corner_n);
+
+    // P1 loader must retain is_p2 = false
+    let mut p1_disp = Vec::with_capacity(corner_n);
+    for i in 0..corner_n {
+        p1_disp.push(format!("{:.6e} 0.0 0.0", (i + 1) as f64 * 1e-6));
+    }
+    let vtu_p1 = dir.join("case_p1.vtu");
+    std::fs::write(
+        &vtu_p1,
+        format!(
+            "<VTKFile><UnstructuredGrid><Piece NumberOfPoints=\"{corner_n}\"><PointData>\
+<DataArray type=\"Float64\" Name=\"displacement\" NumberOfComponents=\"3\" format=\"ascii\">{}</DataArray>\
+</PointData></Piece></UnstructuredGrid></VTKFile>",
+            p1_disp.join(" ")
+        ),
+    )
+    .unwrap();
+    let res_p1 = load_elmer_vtu_result(
+        &vtu_p1,
+        "displacement",
+        corner_n,
+        ResolvedElmerPhysics::SolidMechanics,
+        PhysicsKind::SolidMechanics,
+    )
+    .unwrap();
+    assert!(!res_p1.is_p2, "P1 VTU result must retain is_p2 = false");
+
+    // Harmonic and eigenmode P2 loaders must also set is_p2 = true
+    let res_harm = load_elmer_harmonic_vtu_result_with_vtu_nodes(
+        &vtu_ok,
+        p2_nodes,
+        corner_n,
+        PhysicsKind::SolidMechanics,
+    )
+    .unwrap();
+    assert!(res_harm.is_p2, "P2 harmonic VTU result must preserve is_p2 = true");
+    let eig_modes = load_elmer_eigen_vtu_results_with_vtu_nodes(
+        &[(1, vtu_ok.clone())],
+        p2_nodes,
+        corner_n,
+        PhysicsKind::SolidMechanics,
+    )
+    .unwrap();
+    assert!(eig_modes[0].1.is_p2, "P2 eigen VTU result must preserve is_p2 = true");
+
+    // NaN in optional vonmises mid-edge node must propagate Err (never silently drop to None)
+    let mut vm_nan = vm_vals.clone();
+    vm_nan[p2_nodes - 1] = "NaN".to_owned();
+    let vtu_vm_nan = dir.join("case_vm_nan.vtu");
+    std::fs::write(
+        &vtu_vm_nan,
+        format!(
+            "<VTKFile><UnstructuredGrid><Piece NumberOfPoints=\"{p2_nodes}\"><PointData>\
+<DataArray type=\"Float64\" Name=\"displacement\" NumberOfComponents=\"3\" format=\"ascii\">{}</DataArray>\
+<DataArray type=\"Float64\" Name=\"vonmises\" NumberOfComponents=\"1\" format=\"ascii\">{}</DataArray>\
+</PointData></Piece></UnstructuredGrid></VTKFile>",
+            disp_vals.join(" "),
+            vm_nan.join(" ")
+        ),
+    )
+    .unwrap();
+    assert!(
+        load_elmer_vtu_result_with_vtu_nodes(
+            &vtu_vm_nan,
+            "displacement",
+            p2_nodes,
+            corner_n,
+            ResolvedElmerPhysics::SolidMechanics,
+            PhysicsKind::SolidMechanics,
+        )
+        .is_err(),
+        "NaN in optional vonmises mid-edge node must return Err"
+    );
+
+    // Non-structural (heat-only) export must remain P1 (504/303) even when project.mesh.element_order == QuadraticP2
+    let mut p_heat = Project::demo();
+    p_heat.physics.kind = PhysicsKind::HeatTransfer;
+    p_heat.mesh.preset = crate::model::MeshPreset::Coarser;
+    p_heat.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+    let params_h = crate::model::evaluate_project_parameters(&p_heat).0;
+    let mesh_h = crate::mesh::generate_mesh(&p_heat, &params_h).unwrap();
+    let dir_h = dir.join("heat_only");
+    write_elmer_case_with_options(&p_heat, &params_h, &mesh_h, &dir_h, &ElmerExportOptions::default()).unwrap();
+    let hdr_h = std::fs::read_to_string(dir_h.join("mesh").join("mesh.header")).unwrap();
+    assert!(hdr_h.contains("504 ") && !hdr_h.contains("510 "), "heat-only export must stay P1 504: {hdr_h}");
+
+    // Conflicting P2 shared edge midpoint displacement constraints on adjacent boundaries must be rejected
+    let mut p_conflict = Project::demo_cantilever_frf();
+    p_conflict.physics.kind = PhysicsKind::SolidMechanics;
+    p_conflict.study.kind = crate::model::StudyKind::Stationary;
+    p_conflict.mesh.preset = crate::model::MeshPreset::Coarser;
+    p_conflict.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
+    let params_c = crate::model::evaluate_project_parameters(&p_conflict).0;
+    let mesh_c = crate::mesh::generate_mesh(&p_conflict, &params_c).unwrap();
+    // Pick two adjacent boundaries (-X and -Y) that share edges along x = x_min, y = y_min
+    let b_xmin = mesh_c.boundaries.iter().find(|b| b.name.contains("-X")).unwrap().id;
+    let b_ymin = mesh_c.boundaries.iter().find(|b| b.name.contains("-Y")).unwrap().id;
+    // Find a shared edge along (b_xmin, b_ymin) and build a quadratic expression zero at both endpoints of one edge
+    // Actually even simpler: on the shared edge y=y_min, z varies across [z_min, z_max]; pick a shared edge's exact z endpoints
+    let mut xmin_edges: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+    for f in mesh_c.boundary_faces.iter().filter(|f| f.boundary_id == b_xmin) {
+        for (a, b) in [(f.tri[0], f.tri[1]), (f.tri[1], f.tri[2]), (f.tri[2], f.tri[0])] {
+            xmin_edges.insert(if a < b { (a, b) } else { (b, a) });
+        }
+    }
+    let shared_edge = mesh_c
+        .boundary_faces
+        .iter()
+        .filter(|f| f.boundary_id == b_ymin)
+        .flat_map(|f| [(f.tri[0], f.tri[1]), (f.tri[1], f.tri[2]), (f.tri[2], f.tri[0])])
+        .map(|(a, b)| if a < b { (a, b) } else { (b, a) })
+        .find(|e| xmin_edges.contains(e))
+        .expect("adjacent -X and -Y boundaries must share an edge");
+    let za = mesh_c.nodes[shared_edge.0 as usize][2];
+    let zb = mesh_c.nodes[shared_edge.1 as usize][2];
+    // (z - za)*(z - zb) is 0 at both edge corners, nonzero at the P2 midpoint!
+    // Use a single-element check or ensure every shared corner is covered:
+    // Actually any z-varying expression that is 0 at all shared corners? Wait: if there are >2 corners along z,
+    // use sin(pi * (z - z_min) / dz_step) or simply test on a 1-cell-thick edge: even simpler, test sin(pi * (z - za) / (zb - za))!
+    // Since structured box mesh has uniform spacing dz = |zb - za|, sin(pi * (z - za) / dz) is 0 at EVERY corner node along the edge and +-1 at EVERY P2 midpoint!
+    let dz = (zb - za).abs();
+    assert!(dz > 1e-12);
+    p_conflict.physics.solid.boundaries = vec![
+        crate::model::SolidBc {
+            id: 1,
+            boundary: b_xmin,
+            kind: crate::model::SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        },
+        crate::model::SolidBc {
+            id: 2,
+            boundary: b_ymin,
+            kind: crate::model::SolidBcKind::PrescribedDisplacement,
+            values: [format!("0.01*sin(pi*(z-({za:.15e}))/{dz:.15e})"), "0".into(), "0".into()],
+            mask: [true, false, false],
+            selection: None,
+        },
+    ];
+    let err_conflict = build_sif(&p_conflict, &params_c, &mesh_c).unwrap_err();
+    assert!(
+        err_conflict.contains("位移约束冲突"),
+        "P2 midpoint conflict must be rejected, got: {err_conflict}"
+    );
     assert!((res.values[0] - 1e-6).abs() < 1e-12);
     assert!((res.values[corner_n - 1] - (corner_n as f64) * 1e-6).abs() < 1e-12);
 

@@ -547,7 +547,7 @@ pub fn write_elmer_case_with_options(
     let mortar_plan = plan_elmer_mortar(project, mesh, resolved)?;
     let sif = build_sif_with_plan(project, params, mesh, &mortar_plan, options, resolved)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("无法创建导出目录: {e}"))?;
-    let use_p2 = project.mesh.element_order == crate::model::ElementOrder::QuadraticP2;
+    let use_p2 = resolved.uses_solid() && project.mesh.element_order == crate::model::ElementOrder::QuadraticP2;
     write_elmer_mesh(mesh, &mortar_plan, dir, use_p2)?;
     let sif_path = dir.join("case.sif");
     std::fs::write(&sif_path, sif).map_err(|e| format!("写入 case.sif 失败: {e}"))?;
