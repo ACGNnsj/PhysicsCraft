@@ -897,6 +897,50 @@ pub(super) fn collect_streamline_seeds(
     seeds
 }
 
+/// Collect 2D `(r, z)` streamline seeds on the axisymmetric slab mid-plane (`y = mid_y`),
+/// distributing `count` evenly across the full radial-axial cross-section without duplicating
+/// virtual-Y layers or starving outer radial bands.
+fn collect_axisymmetric_streamline_seeds(
+    mesh: &MeshData,
+    field: &[[f64; 3]],
+    count: usize,
+    min_mag: f64,
+) -> Vec<(DVec3, f64)> {
+    let target = count.clamp(4, 150);
+    let bmin = mesh.bbox.min;
+    let ext = mesh.bbox.extents();
+    let aspect = if ext.z > 1e-12 && ext.x > 1e-12 {
+        (ext.x / ext.z).clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let nr = ((target as f64 * aspect).sqrt().ceil() as usize).max(2);
+    let nz = (target.div_ceil(nr)).max(2);
+    let y_mid = bmin.y + 0.5 * ext.y;
+    let total_cells = nr * nz;
+    let step = if total_cells > target {
+        coprime_subsample_stride(total_cells)
+    } else {
+        1
+    };
+    let mut seeds = Vec::with_capacity(target);
+    for k in 0..total_cells {
+        if seeds.len() >= target {
+            break;
+        }
+        let cell = (k.wrapping_mul(step)) % total_cells;
+        let ir = cell % nr;
+        let iz = cell / nr;
+        let fr = (ir as f64 + 0.5) / nr as f64;
+        let fz = (iz as f64 + 0.5) / nz as f64;
+        let p = DVec3::new(bmin.x + ext.x * fr, y_mid, bmin.z + ext.z * fz);
+        if let Some((_, mag)) = sample_unit_dir(mesh, field, p, min_mag) {
+            seeds.push((p, mag));
+        }
+    }
+    seeds
+}
+
 /// Trace bidirectional RK4 streamline polylines through a nodal vector field.
 /// Returns `(polylines, max_mag, bbox_diag)`.
 fn trace_streamline_polylines_from_field(
@@ -904,6 +948,7 @@ fn trace_streamline_polylines_from_field(
     field: &[[f64; 3]],
     count: usize,
     max_steps: usize,
+    axisymmetric_2d: bool,
 ) -> (Vec<Vec<(DVec3, f64)>>, f64, f64) {
     let max_mag = field
         .iter()
@@ -922,7 +967,11 @@ fn trace_streamline_polylines_from_field(
         .fold(diag, f64::min);
     let step_len = (diag * 0.015).min(min_dim * 0.25).max(diag * 1e-4);
     let half_steps = max_steps.clamp(20, 400);
-    let seeds = collect_streamline_seeds(mesh, field, count, min_mag);
+    let seeds = if axisymmetric_2d {
+        collect_axisymmetric_streamline_seeds(mesh, field, count, min_mag)
+    } else {
+        collect_streamline_seeds(mesh, field, count, min_mag)
+    };
 
     let mut polylines = Vec::with_capacity(seeds.len());
     for (seed, seed_mag) in seeds {
@@ -956,7 +1005,7 @@ pub fn build_streamline_segments(
     }
     let field = compute_nodal_vector_field(case, project, params)?;
     let (polylines, max_mag, diag) =
-        trace_streamline_polylines_from_field(mesh, &field, count, max_steps);
+        trace_streamline_polylines_from_field(mesh, &field, count, max_steps, false);
     if polylines.is_empty() {
         return Ok(Vec::new());
     }
@@ -1054,25 +1103,14 @@ pub fn build_axisymmetric_revolved_tris(
     };
 
     let disp_valid = displacement.and_then(|(d, s)| {
-        if d.len() == mesh.nodes.len() {
+        if d.len() == mesh.nodes.len() && s.is_finite() {
             Some((d, s as f64))
         } else {
             None
         }
     });
 
-    // Helper: deformed (or undeformed) (r, z) coordinate of node `idx`.
-    let node_rz = |idx: u32| -> (f64, f64) {
-        let p = mesh.nodes[idx as usize];
-        let (raw_r, z) = if let Some((d, s)) = disp_valid {
-            let u = d[idx as usize];
-            (p[0] + s * u[0], p[2] + s * u[2])
-        } else {
-            (p[0], p[2])
-        };
-        let r = if raw_r.is_finite() { raw_r.max(0.0) } else { f64::NAN };
-        (r, z)
-    };
+    let node_rz = |idx: u32| -> (f64, f64) { axisym_node_rz(mesh, disp_valid, idx) };
 
     let sec_tris = collect_axisymmetric_section_tris(mesh, features, &node_rz);
     if sec_tris.is_empty() {
@@ -1231,8 +1269,32 @@ pub fn build_axisymmetric_revolved_tris(
 }
 
 
+/// Compute the `(r, z)` coordinate of node `idx` for 2D axisymmetric revolution, clamping finite
+/// negative radii to `0.0` while preserving non-finite radii as `NaN` so downstream checks reject
+/// corrupt vertices cleanly.
+fn axisym_node_rz(
+    mesh: &MeshData,
+    disp_valid: Option<(&[[f64; 3]], f64)>,
+    idx: u32,
+) -> (f64, f64) {
+    let p = mesh.nodes[idx as usize];
+    let (raw_r, z) = if let Some((d, s)) = disp_valid {
+        let u = d[idx as usize];
+        (p[0] + s * u[0], p[2] + s * u[2])
+    } else {
+        (p[0], p[2])
+    };
+    let r = if raw_r.is_finite() {
+        raw_r.max(0.0)
+    } else {
+        f64::NAN
+    };
+    (r, z)
+}
+
 /// Collect the 2D `(r, z)` cross-section triangles on the `+Y` (or `-Y`) face of a thin
-/// axisymmetric slab, oriented counter-clockwise in `(r, z)`.
+/// axisymmetric slab, oriented counter-clockwise in `(r, z)` and skipping any triangle
+/// containing non-finite `(r, z)` coordinates.
 fn collect_axisymmetric_section_tris<F>(
     mesh: &MeshData,
     features: &[ResolvedFeature],
@@ -1257,6 +1319,15 @@ where
                 let (ra, za) = node_rz(ia);
                 let (rb, zb) = node_rz(ib);
                 let (rc, zc) = node_rz(ic);
+                if !ra.is_finite()
+                    || !za.is_finite()
+                    || !rb.is_finite()
+                    || !zb.is_finite()
+                    || !rc.is_finite()
+                    || !zc.is_finite()
+                {
+                    continue;
+                }
                 let area2 = (rb - ra) * (zc - za) - (zb - za) * (rc - ra);
                 let (t0, t1, t2) = if area2 < 0.0 { (ia, ic, ib) } else { (ia, ib, ic) };
                 let color = features
@@ -1404,15 +1475,7 @@ pub fn build_axisymmetric_revolved_slice_tris(
             None
         }
     });
-    let node_rz = |idx: u32| -> (f64, f64) {
-        let p = mesh.nodes[idx as usize];
-        if let Some((d, s)) = disp_valid {
-            let u = d[idx as usize];
-            ((p[0] + s * u[0]).max(0.0), p[2] + s * u[2])
-        } else {
-            (p[0].max(0.0), p[2])
-        }
-    };
+    let node_rz = |idx: u32| -> (f64, f64) { axisym_node_rz(mesh, disp_valid, idx) };
     let sec_tris = collect_axisymmetric_section_tris(mesh, &[], &node_rz);
     if sec_tris.is_empty() {
         return Vec::new();
@@ -1674,13 +1737,15 @@ pub fn build_axisymmetric_revolved_vector_arrows(
 }
 
 /// Build colormap-colored 3D revolved streamline segments (with in-meridian directional chevrons)
-/// for a 2D axisymmetric `(r, z)` solution by tracing RK4 streamlines in the `(r, z)` plane
-/// (zeroing virtual out-of-plane `v_y`) and revolving them onto evenly spaced meridian planes.
+/// for a 2D axisymmetric `(r, z)` solution by tracing RK4 streamlines on the 2D `(r, z)`
+/// cross-section (zeroing virtual out-of-plane `v_y`), applying optional deformation displacement,
+/// and revolving them onto evenly spaced meridian planes.
 #[allow(clippy::too_many_arguments)]
 pub fn build_axisymmetric_revolved_streamline_segments(
     case: &CaseSolution,
     project: &Project,
     params: &HashMap<String, f64>,
+    displacement: Option<(&[[f64; 3]], f32)>,
     colormap: ColormapKind,
     angle_deg: f32,
     count: usize,
@@ -1695,10 +1760,47 @@ pub fn build_axisymmetric_revolved_streamline_segments(
         v[1] = 0.0;
     }
     let (polylines, max_mag, diag) =
-        trace_streamline_polylines_from_field(mesh, &field, count.clamp(1, 80), max_steps);
+        trace_streamline_polylines_from_field(mesh, &field, count, max_steps, true);
     if polylines.is_empty() {
         return Ok(Vec::new());
     }
+    let disp_valid = displacement.and_then(|(d, s)| {
+        if d.len() == mesh.nodes.len() && s.is_finite() {
+            Some((d, s as f64))
+        } else {
+            None
+        }
+    });
+
+    // Map each traced polyline once into deformed (or undeformed) `(r, z, mag)` coordinates.
+    let mut mapped_polys: Vec<Vec<(f64, f64, f64)>> = Vec::with_capacity(polylines.len());
+    for poly in &polylines {
+        let mut mapped = Vec::with_capacity(poly.len());
+        for &(p, mag) in poly {
+            let (raw_r, z) = if let Some((disp, s)) = disp_valid {
+                let u = mesh.interpolate_vec3(disp, p).unwrap_or(DVec3::ZERO);
+                (p.x + s * u.x, p.z + s * u.z)
+            } else {
+                (p.x, p.z)
+            };
+            if !raw_r.is_finite() || !z.is_finite() || !mag.is_finite() {
+                if mapped.len() >= 2 {
+                    mapped_polys.push(std::mem::take(&mut mapped));
+                } else {
+                    mapped.clear();
+                }
+                continue;
+            }
+            mapped.push((raw_r.max(0.0), z, mag));
+        }
+        if mapped.len() >= 2 {
+            mapped_polys.push(mapped);
+        }
+    }
+    if mapped_polys.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let meridians = revolve_meridian_angles(angle_deg, 6);
     let chevron_len = (diag * 0.018) as f32;
 
@@ -1706,14 +1808,12 @@ pub fn build_axisymmetric_revolved_streamline_segments(
     for &theta in &meridians {
         let (c, s) = (theta.cos(), theta.sin());
         let e_theta = glam::Vec3::new((-s) as f32, c as f32, 0.0);
-        for poly in &polylines {
+        for poly in &mapped_polys {
             for i in 0..(poly.len() - 1) {
-                let (p0, m0) = poly[i];
-                let (p1, m1) = poly[i + 1];
-                let r0 = p0.x.max(0.0);
-                let r1 = p1.x.max(0.0);
-                let a = [(r0 * c) as f32, (r0 * s) as f32, p0.z as f32];
-                let b = [(r1 * c) as f32, (r1 * s) as f32, p1.z as f32];
+                let (r0, z0, m0) = poly[i];
+                let (r1, z1, m1) = poly[i + 1];
+                let a = [(r0 * c) as f32, (r0 * s) as f32, z0 as f32];
+                let b = [(r1 * c) as f32, (r1 * s) as f32, z1 as f32];
                 let t = ((0.5 * (m0 + m1)) / max_mag).clamp(0.0, 1.0) as f32;
                 let rgb = colormap_rgb(colormap, t);
                 let col = [rgb[0], rgb[1], rgb[2], 0.95];
@@ -1760,15 +1860,7 @@ pub fn build_axisymmetric_revolved_isosurface_tris(
             None
         }
     });
-    let node_rz = |idx: u32| -> (f64, f64) {
-        let p = mesh.nodes[idx as usize];
-        if let Some((d, s)) = disp_valid {
-            let u = d[idx as usize];
-            ((p[0] + s * u[0]).max(0.0), p[2] + s * u[2])
-        } else {
-            (p[0].max(0.0), p[2])
-        }
-    };
+    let node_rz = |idx: u32| -> (f64, f64) { axisym_node_rz(mesh, disp_valid, idx) };
     let sec_tris = collect_axisymmetric_section_tris(mesh, &[], &node_rz);
     if sec_tris.is_empty() {
         return (Vec::new(), mesh.bbox);
@@ -1784,8 +1876,10 @@ pub fn build_axisymmetric_revolved_isosurface_tris(
         }
     }
 
-    // Compute the full revolved body bounding box so clip planes and camera framing remain
-    // consistent with the revolved surface view even when isosurfaces occupy a sub-volume.
+    // Compute the full revolved body bounding box from the section's actual radial extrema
+    // `[r_min, r_max]` so clip planes and camera framing match `build_axisymmetric_revolved_tris`
+    // for both hollow and solid cross-sections (including cutaway angles < 90°).
+    let mut r_min = f64::INFINITY;
     let mut r_max = 0.0f64;
     let mut z_min = f64::INFINITY;
     let mut z_max = f64::NEG_INFINITY;
@@ -1793,6 +1887,7 @@ pub fn build_axisymmetric_revolved_isosurface_tris(
         for idx in [a, b, c] {
             let (r, z) = node_rz(idx);
             if r.is_finite() && z.is_finite() {
+                r_min = r_min.min(r);
                 r_max = r_max.max(r);
                 z_min = z_min.min(z);
                 z_max = z_max.max(z);
@@ -1800,13 +1895,13 @@ pub fn build_axisymmetric_revolved_isosurface_tris(
         }
     }
     let mut rev_bbox = Bounds::empty();
-    if r_max.is_finite() && z_min.is_finite() && z_max.is_finite() {
+    if r_min.is_finite() && r_max.is_finite() && z_min.is_finite() && z_max.is_finite() {
         for &(c, s) in &trig {
             for z in [z_min, z_max] {
-                let v0 = DVec3::new(0.0, 0.0, z);
-                let v1 = DVec3::new(r_max * c, r_max * s, z);
-                rev_bbox.min = rev_bbox.min.min(v0).min(v1);
-                rev_bbox.max = rev_bbox.max.max(v0).max(v1);
+                let v_in = DVec3::new(r_min * c, r_min * s, z);
+                let v_out = DVec3::new(r_max * c, r_max * s, z);
+                rev_bbox.min = rev_bbox.min.min(v_in).min(v_out);
+                rev_bbox.max = rev_bbox.max.max(v_in).max(v_out);
             }
         }
     }

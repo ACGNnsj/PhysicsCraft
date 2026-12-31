@@ -1307,6 +1307,7 @@ fn axisymmetric_revolved_streamlines_follow_meridians_and_respect_cutaway() {
         &case,
         &p,
         &params,
+        None,
         ColormapKind::Rainbow,
         270.0,
         16,
@@ -1338,6 +1339,7 @@ fn axisymmetric_revolved_streamlines_follow_meridians_and_respect_cutaway() {
         &case,
         &p,
         &params,
+        None,
         ColormapKind::Viridis,
         360.0,
         16,
@@ -1353,6 +1355,90 @@ fn axisymmetric_revolved_streamlines_follow_meridians_and_respect_cutaway() {
         if a[0] > 1e-4 && a[1] < -1e-4 { quad[3] = true; }
     }
     assert!(quad.iter().all(|&q| q), "360-deg streamlines must span all 4 quadrants: {quad:?}");
+
+    // 3. 2D (r, z) seeding covers outer radial band (r > 0.04) even for purely axial flux at count=16,
+    // and count=100 honors the full UI slider range above 80.
+    let axial_scalars: Vec<f64> = case.mesh.nodes.iter().map(|n| 300.0 + 1000.0 * n[2]).collect();
+    let axial_case = CaseSolution {
+        result: FieldResult::from_values(axial_scalars, PhysicsKind::HeatTransfer).unwrap(),
+        ..case.clone()
+    };
+    let segs_axial_16 = build_axisymmetric_revolved_streamline_segments(
+        &axial_case,
+        &p,
+        &params,
+        None,
+        ColormapKind::Rainbow,
+        360.0,
+        16,
+        120,
+    )
+    .unwrap();
+    let max_r_16 = segs_axial_16
+        .iter()
+        .map(|&(a, _, _)| a[0].hypot(a[1]))
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_r_16 > 0.04,
+        "2D (r,z) seeding at count=16 must cover outer radial band (>0.04), got max_r={max_r_16}"
+    );
+    let segs_80 = build_axisymmetric_revolved_streamline_segments(
+        &axial_case,
+        &p,
+        &params,
+        None,
+        ColormapKind::Rainbow,
+        360.0,
+        80,
+        80,
+    )
+    .unwrap();
+    let segs_100 = build_axisymmetric_revolved_streamline_segments(
+        &axial_case,
+        &p,
+        &params,
+        None,
+        ColormapKind::Rainbow,
+        360.0,
+        100,
+        80,
+    )
+    .unwrap();
+    assert!(
+        segs_100.len() > segs_80.len(),
+        "count=100 must honor UI slider beyond 80 (got {} vs {})",
+        segs_100.len(),
+        segs_80.len()
+    );
+
+    // 4. Deformed revolved streamlines shift radially with active displacement
+    let disp = vec![[0.01, 0.0, 0.0]; axial_case.mesh.nodes.len()];
+    let segs_def = build_axisymmetric_revolved_streamline_segments(
+        &axial_case,
+        &p,
+        &params,
+        Some((&disp, 1.0)),
+        ColormapKind::Rainbow,
+        360.0,
+        16,
+        120,
+    )
+    .unwrap();
+    assert!(!segs_def.is_empty());
+    let mut def_min_r = f32::INFINITY;
+    let mut def_max_r = 0.0f32;
+    for &(a, b, _) in &segs_def {
+        for pt in [a, b] {
+            assert!(pt.iter().all(|v| v.is_finite()));
+            let r = pt[0].hypot(pt[1]);
+            def_min_r = def_min_r.min(r);
+            def_max_r = def_max_r.max(r);
+        }
+    }
+    assert!(
+        def_min_r >= 0.028 && def_max_r > 0.05,
+        "deformed streamlines expected in r∈[0.03, 0.06], got [{def_min_r}, {def_max_r}]"
+    );
 }
 
 #[test]
@@ -1455,4 +1541,74 @@ fn axisymmetric_revolved_isosurfaces_match_analytical_cylinder_plane_and_deform(
     );
     assert!(nan_tris.is_empty());
     assert!(!nan_bbox.is_empty());
+
+    // 5. Hollow 60-deg cutaway isosurface rev_bbox matches revolved surface rev_bbox (min.x ~ 0.01, not 0.0)
+    let feats = crate::geometry::resolve_features(&p, &params).unwrap();
+    let (_surf_60, surf_bbox_60) =
+        build_axisymmetric_revolved_tris(&mesh, &feats, &s_radial, None, 60.0, 24);
+    let (_iso_60, iso_bbox_60) = build_axisymmetric_revolved_isosurface_tris(
+        &mesh,
+        &s_radial,
+        &[0.035],
+        None,
+        60.0,
+        24,
+    );
+    assert!(
+        (iso_bbox_60.min.x - surf_bbox_60.min.x).abs() < 1e-4
+            && (iso_bbox_60.min.x - 0.01).abs() < 1e-3,
+        "60-deg hollow cutaway iso rev_bbox.min.x must match surface (~0.01), got iso={} vs surf={}",
+        iso_bbox_60.min.x,
+        surf_bbox_60.min.x
+    );
+
+    // 6. NaN radial displacement is rejected cleanly across surface, slice, and isosurface builders
+    // without silently clamping to r=0 or emitting NaN vertices.
+    let mut nan_disp = vec![[0.0, 0.0, 0.0]; mesh.nodes.len()];
+    nan_disp[0][0] = f64::NAN;
+    let (surf_nan_d, _) = build_axisymmetric_revolved_tris(
+        &mesh,
+        &feats,
+        &s_radial,
+        Some((&nan_disp, 1.0)),
+        270.0,
+        16,
+    );
+    let (iso_nan_d, _) = build_axisymmetric_revolved_isosurface_tris(
+        &mesh,
+        &s_radial,
+        &[0.035],
+        Some((&nan_disp, 1.0)),
+        270.0,
+        16,
+    );
+    let slice_nan_d = build_axisymmetric_revolved_slice_tris(
+        &mesh,
+        &s_radial,
+        Some((&nan_disp, 1.0)),
+        270.0,
+        16,
+        bbox_360,
+        ClipAxis::Z,
+        0.0,
+    );
+    for (label, tris) in [
+        ("surface", &surf_nan_d),
+        ("isosurface", &iso_nan_d),
+        ("slice", &slice_nan_d),
+    ] {
+        for t in tris {
+            for pt in &t.p {
+                assert!(
+                    pt.iter().all(|v| v.is_finite()),
+                    "{label} emitted non-finite vertex under NaN radial displacement: {pt:?}"
+                );
+                let r = pt[0].hypot(pt[1]);
+                assert!(
+                    r >= 0.015,
+                    "{label} clamped NaN radial displacement onto axis r={r}: {pt:?}"
+                );
+            }
+        }
+    }
 }

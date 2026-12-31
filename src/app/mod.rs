@@ -1753,7 +1753,8 @@ impl WorkbenchApp {
                         }
                     }
                 }
-                if !anim_only {
+                let refresh_revolved_deformed = anim_only && deform_active && revolve_3d_active;
+                if !anim_only || refresh_revolved_deformed {
                     if results.vector_overlay {
                         let arrow_res = if revolve_3d_active {
                             build_axisymmetric_revolved_vector_arrows(
@@ -1780,11 +1781,15 @@ impl WorkbenchApp {
                         }
                     }
                     if results.streamline_enabled {
+                        if refresh_revolved_deformed {
+                            colored_lines.clear();
+                        }
                         let stream_res = if revolve_3d_active {
                             build_axisymmetric_revolved_streamline_segments(
                                 &case,
                                 &self.project,
                                 &eff_params,
+                                disp_pair,
                                 results.colormap,
                                 results.axisym_revolve_angle_deg,
                                 results.streamline_count,
