@@ -569,6 +569,9 @@ pub struct DatasetSource<'a> {
     pub cases: &'a [Arc<CaseSolution>],
     pub fallback_mesh: Option<&'a MeshData>,
     pub sweep_parameter: Option<&'a str>,
+    /// Optional 2D axisymmetric 3D revolution settings `(angle_deg, segments)` so
+    /// `DatasetKind::CutPlane` plots and CSV exports share the exact revolved cross-section.
+    pub axisym_revolve: Option<(f32, usize)>,
 }
 
 /// Concrete evaluated payload produced by a [`DatasetDef`].
@@ -714,7 +717,28 @@ fn evaluate_dataset_body<'a>(
                     )))
                 }
             };
-            let tris = build_slice_tris(&mesh, &result.values, *axis, *offset);
+            let tris = if let Some((angle_deg, segments)) = source.axisym_revolve {
+                let (_, rev_bbox) = build_axisymmetric_revolved_tris(
+                    &mesh,
+                    &features,
+                    &result.values,
+                    None,
+                    angle_deg,
+                    segments,
+                );
+                build_axisymmetric_revolved_slice_tris(
+                    &mesh,
+                    &result.values,
+                    None,
+                    angle_deg,
+                    segments,
+                    rev_bbox,
+                    *axis,
+                    *offset,
+                )
+            } else {
+                build_slice_tris(&mesh, &result.values, *axis, *offset)
+            };
             Ok(EvalOutput {
                 resolved: ResolvedDataset::Slice {
                     case,
@@ -916,7 +940,8 @@ pub use derived::{
 };
 #[allow(unused_imports)]
 pub use fields::{
-    build_axisymmetric_revolved_tris, build_deformed_slice_tris, build_deformed_surface_tris,
+    build_axisymmetric_revolved_slice_tris, build_axisymmetric_revolved_tris,
+    build_deformed_slice_tris, build_deformed_surface_tris,
     build_deformed_wire_segments,
     build_isosurface_tris, build_streamline_segments, build_vector_arrows,
     compute_auto_deform_scale, compute_auto_iso_levels, compute_nodal_vector_field,

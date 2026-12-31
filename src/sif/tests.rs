@@ -1748,25 +1748,133 @@ fn elmer_export_supports_temperature_dependent_nonlinear_materials() {
 }
 
 #[test]
-fn elmer_export_rejects_coupled_thermal_frequency_domain() {
+fn elmer_export_supports_coupled_thermal_frequency_domain() {
     let (mut p, params, mesh) = demo_case();
     p.study.kind = crate::model::StudyKind::FrequencyDomain;
     p.study.freq_start_hz = "50.0".into();
     p.study.freq_steps = 1;
 
+    // 1. ThermalStress: steady HeatSolver + harmonic StressSolver + complex ResultOutputSolver
     p.physics.kind = PhysicsKind::ThermalStress;
-    let err_ts = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap_err();
-    assert!(err_ts.contains("频域谐响应") || err_ts.contains("纯固体力学"), "unexpected err: {err_ts}");
+    let sif_ts = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    assert!(sif_ts.contains("Active Solvers(2) = 1 2"), "ThermalStress must activate solvers 1 & 2:\n{sif_ts}");
+    assert!(sif_ts.contains("\"HeatSolver\""), "ThermalStress must emit HeatSolver:\n{sif_ts}");
+    assert!(sif_ts.contains("\"StressSolver\""), "ThermalStress must emit StressSolver:\n{sif_ts}");
+    assert!(sif_ts.contains("Harmonic Analysis = Logical True"), "StressSolver must enable Harmonic Analysis:\n{sif_ts}");
+    assert!(sif_ts.contains("Frequency = Real 50"), "StressSolver must emit Frequency = Real 50:\n{sif_ts}");
+    assert!(sif_ts.contains("Reference Temperature = Real"), "ThermalStress must emit Reference Temperature:\n{sif_ts}");
+    assert!(sif_ts.contains("Eigen Vector Component = String \"complex\""), "ResultOutputSolver must output complex harmonic fields:\n{sif_ts}");
 
+    // 2. ElectroThermalStress: steady StatCurrentSolver + HeatSolver + harmonic StressSolver
     p.physics.kind = PhysicsKind::ElectroThermalStress;
-    let err_ets = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap_err();
-    assert!(err_ets.contains("频域谐响应") || err_ets.contains("纯固体力学"), "unexpected err: {err_ets}");
+    let sif_ets = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    assert!(sif_ets.contains("Active Solvers(3) = 1 2 3"), "ElectroThermalStress must activate solvers 1 2 3:\n{sif_ets}");
+    assert!(sif_ets.contains("\"StatCurrentSolver\""), "ElectroThermalStress must emit StatCurrentSolver:\n{sif_ets}");
+    assert!(sif_ets.contains("\"HeatSolver\""), "ElectroThermalStress must emit HeatSolver:\n{sif_ets}");
+    assert!(sif_ets.contains("Harmonic Analysis = Logical True"));
+    assert!(sif_ets.contains("Eigen Vector Component = String \"complex\""));
 
-    // Pure SolidMechanics FrequencyDomain remains supported
+    // Multi-frequency sweep remains explicitly rejected for single-point Elmer export
+    p.study.freq_steps = 5;
+    assert!(build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).is_err());
+    p.study.freq_steps = 1;
+
+    // 3. Pure SolidMechanics FrequencyDomain remains supported
     p.physics.kind = PhysicsKind::SolidMechanics;
     assert!(build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).is_ok());
+
+    // 4. Harmonic VTU readback preserves coupled temperature and potential fields when present
+    let base_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("target"));
+    let vtu_path = base_dir.join(format!("pc_coupled_harmonic_{}.vtu", std::process::id()));
+    let vtu = r#"<VTKFile type="UnstructuredGrid"><UnstructuredGrid><Piece NumberOfPoints="2" NumberOfCells="0">
+<PointData>
+  <DataArray type="Float64" Name="displacement HarmonicMode1" NumberOfComponents="3" format="ascii">
+    3.0 0.0 0.0  0.0 0.0 0.0
+  </DataArray>
+  <DataArray type="Float64" Name="displacement Im HarmonicMode1" NumberOfComponents="3" format="ascii">
+    4.0 0.0 0.0  0.0 0.0 0.0
+  </DataArray>
+  <DataArray type="Float64" Name="temperature" NumberOfComponents="1" format="ascii">
+    310.5 345.0
+  </DataArray>
+  <DataArray type="Float64" Name="potential" NumberOfComponents="1" format="ascii">
+    0.0 5.0
+  </DataArray>
+</PointData>
+</Piece></UnstructuredGrid></VTKFile>"#;
+    std::fs::create_dir_all(&base_dir).unwrap();
+    std::fs::write(&vtu_path, vtu).unwrap();
+    let res = super::runner::load_elmer_harmonic_vtu_result(
+        &vtu_path,
+        2,
+        PhysicsKind::ElectroThermalStress,
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&vtu_path);
+    assert!((res.values[0] - 5.0).abs() < 1e-9, "complex displacement magnitude expected 5.0");
+    assert_eq!(res.temperature.as_deref().map(Vec::as_slice), Some(&[310.5, 345.0][..]));
+    assert_eq!(res.secondary_values.as_deref().map(Vec::as_slice), Some(&[0.0, 5.0][..]));
 }
 
+#[test]
+fn elmer_matc_low_sigma_and_mu_emit_floor_wrapper() {
+    let (mut p, params, mesh) = demo_case();
+    let mat_idx = p.geometry[0].material;
+
+    let matc_after = |sif: &str, header: &str| -> String {
+        let mut lines = sif.lines();
+        while let Some(line) = lines.next() {
+            if line.trim_start().starts_with(header) {
+                return lines.next().unwrap_or("").to_owned();
+            }
+        }
+        panic!("missing header '{header}' in SIF:\n{sif}");
+    };
+
+    // 1. Extreme low electric conductivity (sigma / 50.0 < 1e-18) triggers outer 1e-18 floor wrapper
+    p.physics.kind = PhysicsKind::JouleHeating;
+    p.materials[mat_idx].sigma = "1e-17".into();
+    p.materials[mat_idx].sigma_temp_coeff = "0.004".into();
+    p.materials[mat_idx].ref_temp = "293.15".into();
+    let sif_jh = build_sif(&p, &params, &mesh).unwrap();
+    let sig_matc = matc_after(&sif_jh, "Electric Conductivity = Variable Temperature");
+    assert!(
+        sig_matc.contains("0.5*((") && sig_matc.contains("+1e-18+abs(") && sig_matc.contains("-1e-18))"),
+        "expected outer 1e-18 MATC floor wrapper when sigma/50 < 1e-18, got: {sig_matc}"
+    );
+
+    // Normal conductivity (sigma / 50.0 >= 1e-18) omits the redundant outer 1e-18 wrapper
+    p.materials[mat_idx].sigma = "1e6".into();
+    let sif_jh_hi = build_sif(&p, &params, &mesh).unwrap();
+    let sig_matc_hi = matc_after(&sif_jh_hi, "Electric Conductivity = Variable Temperature");
+    assert!(
+        !sig_matc_hi.contains("+1e-18+abs("),
+        "normal sigma should not wrap in outer 1e-18 floor: {sig_matc_hi}"
+    );
+
+    // 2. Extreme low viscosity (mu * exp(-3.0) < 1e-9) triggers outer 1e-9 floor wrapper
+    p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
+    p.materials[mat_idx].mu = "1e-8".into();
+    p.materials[mat_idx].mu_temp_coeff = "0.02".into();
+    p.materials[mat_idx].ref_temp = "293.15".into();
+    let sif_cht = build_sif(&p, &params, &mesh).unwrap();
+    let mu_matc = matc_after(&sif_cht, "Viscosity = Variable Temperature");
+    assert!(
+        mu_matc.contains("0.5*((") && mu_matc.contains("+1e-9+abs(") && mu_matc.contains("-1e-9))"),
+        "expected outer 1e-9 MATC floor wrapper when mu*exp(-3) < 1e-9, got: {mu_matc}"
+    );
+
+    // Normal viscosity (mu * exp(-3.0) >= 1e-9) omits the redundant outer 1e-9 wrapper
+    p.materials[mat_idx].mu = "1e-3".into();
+    let sif_cht_hi = build_sif(&p, &params, &mesh).unwrap();
+    let mu_matc_hi = matc_after(&sif_cht_hi, "Viscosity = Variable Temperature");
+    assert!(
+        !mu_matc_hi.contains("+1e-9+abs("),
+        "normal mu should not wrap in outer 1e-9 floor: {mu_matc_hi}"
+    );
+}
 
 #[test]
 fn elmer_export_sanitizes_untrusted_names_in_sif_and_mesh_names() {
@@ -1830,4 +1938,124 @@ fn elmer_export_sanitizes_untrusted_names_in_sif_and_mesh_names() {
     }
     assert!(seen_names.contains("alpha") && seen_names.contains("alpha_2"), "expected disambiguated alpha/alpha_2 in {seen_names:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn elmer_heat_conductivity_table_preserves_floor_crossing_kink() {
+    use crate::model::MaterialDef;
+
+    let parse_k_table = |sif: &str| -> Vec<(f64, f64)> {
+        let mut lines = sif.lines();
+        while let Some(line) = lines.next() {
+            if line.trim() == "Heat Conductivity = Variable Temperature" {
+                assert_eq!(lines.next().unwrap().trim(), "Real");
+                let mut pts = Vec::new();
+                for row in lines.by_ref() {
+                    let t = row.trim();
+                    if t == "End" {
+                        break;
+                    }
+                    let mut it = t.split_whitespace();
+                    let temp: f64 = it.next().unwrap().parse().unwrap();
+                    let kval: f64 = it.next().unwrap().parse().unwrap();
+                    pts.push((temp, kval));
+                }
+                return pts;
+            }
+        }
+        panic!("missing Heat Conductivity table in SIF:\n{sif}");
+    };
+    let interp = |pts: &[(f64, f64)], temp: f64| -> f64 {
+        if temp <= pts[0].0 {
+            return pts[0].1;
+        }
+        for w in pts.windows(2) {
+            if temp <= w[1].0 {
+                let frac = (temp - w[0].0) / (w[1].0 - w[0].0);
+                return w[0].1 + frac * (w[1].1 - w[0].1);
+            }
+        }
+        pts.last().unwrap().1
+    };
+
+    let (mut p, params, mesh) = demo_case();
+    let mat_idx = p.geometry[0].material;
+    p.physics.kind = PhysicsKind::ThermalStress;
+    p.study.kind = crate::model::StudyKind::FrequencyDomain;
+    p.study.freq_start_hz = "50.0".into();
+    p.study.freq_steps = 1;
+    p.materials[mat_idx].k = "1e-9".into();
+    p.materials[mat_idx].ref_temp = "293.15".into();
+
+    for ak in [0.01_f64, -0.01_f64] {
+        p.materials[mat_idx].k_temp_coeff = format!("{ak}");
+        let sif = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+        let pts = parse_k_table(&sif);
+        assert_eq!(pts.len(), 4, "expected 4-point table for ak={ak}");
+        assert!(pts.windows(2).all(|w| w[0].0 < w[1].0), "temperatures must be strictly increasing: {pts:?}");
+        for &temp in &[150.0, 250.0, 293.15, 350.0, 500.0, 3000.0] {
+            let expected = MaterialDef::eval_k(1e-9, ak, temp, 293.15);
+            let got = interp(&pts, temp);
+            assert!(
+                (got - expected).abs() / expected < 1e-6,
+                "ak={ak} T={temp}: table gave {got:.6e}, eval_k gave {expected:.6e} (pts={pts:?})"
+            );
+        }
+    }
+
+    // Constant low-k material (ak == 0) must preserve raw positive k without 1e-9 clamping
+    p.materials[mat_idx].k = "1e-10".into();
+    p.materials[mat_idx].k_temp_coeff = "".into();
+    let sif_const = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    let k_const_line = sif_const
+        .lines()
+        .find(|l| l.trim_start().starts_with("Heat Conductivity = Real "))
+        .expect("expected scalar Heat Conductivity for constant material");
+    let k_const_val: f64 = k_const_line
+        .trim_start()
+        .strip_prefix("Heat Conductivity = Real ")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        (k_const_val - 1e-10).abs() < 1e-18,
+        "constant k=1e-10 must not be clamped to 1e-9, got {k_const_val:.3e}"
+    );
+
+    // Steep ak=1e10 stays ordered under fmt_sif but distorts k(300K) to 0.05 unless upgraded to {:.16e}
+    p.materials[mat_idx].k = "1.0".into();
+    p.materials[mat_idx].ref_temp = "300.0".into();
+    p.materials[mat_idx].k_temp_coeff = "1e10".into();
+    let sif_1e10 = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    let pts_1e10 = parse_k_table(&sif_1e10);
+    assert_eq!(pts_1e10.len(), 4);
+    assert!(pts_1e10.windows(2).all(|w| w[0].0 < w[1].0));
+    let k_at_300 = interp(&pts_1e10, 300.0);
+    assert!(
+        (k_at_300 - 1.0).abs() < 1e-3,
+        "ak=1e10 table at T_ref=300 must preserve k≈1.0 instead of 0.05, got {k_at_300} (pts={pts_1e10:?})"
+    );
+
+    // Steep ak=1e11 collides under standard fmt_sif and upgrades to lossless 17-digit scientific table
+    p.materials[mat_idx].k_temp_coeff = "1e11".into();
+    let sif_steep = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    let steep_pts = parse_k_table(&sif_steep);
+    assert_eq!(steep_pts.len(), 4);
+    assert!(
+        steep_pts.windows(2).all(|w| w[0].0 < w[1].0),
+        "high-precision steep k(T) table must stay strictly monotonic: {steep_pts:?}"
+    );
+    let k_at_300_1e11 = interp(&steep_pts, 300.0);
+    assert!(
+        (k_at_300_1e11 - 1.0).abs() < 1e-2,
+        "ak=1e11 table at T_ref=300 must preserve k≈1.0, got {k_at_300_1e11} (pts={steep_pts:?})"
+    );
+
+    // Unrepresentably steep ak=1e18 must return an error rather than silently dropping temperature dependence
+    p.materials[mat_idx].k_temp_coeff = "1e18".into();
+    assert!(
+        build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).is_err(),
+        "unrepresentably steep ak=1e18 must be rejected instead of silently falling back to constant k"
+    );
 }

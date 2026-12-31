@@ -94,6 +94,7 @@ fn dataset_and_plot_group_decoupling_works() {
         cases: &cases,
         fallback_mesh: Some(mesh.as_ref()),
         sweep_parameter: None,
+        axisym_revolve: None,
     };
 
     // Add an independent Y-axis cut plane dataset and bind a new slice plot group to it.
@@ -152,6 +153,7 @@ fn dataset_and_plot_group_decoupling_works() {
         cases: &[],
         fallback_mesh: Some(mesh.as_ref()),
         sweep_parameter: None,
+        axisym_revolve: None,
     };
     let cyclic_line = vec![
         DatasetDef {
@@ -831,4 +833,239 @@ fn axisymmetric_revolved_3d_view_generates_cutaway_and_full_revolution_meshes() 
     let disp = vec![[0.01, 0.0, 0.0]; mesh.nodes.len()];
     let (_tris_def, bbox_def) = build_axisymmetric_revolved_tris(&mesh, &feats, &scalars, Some((&disp, 1.0)), 360.0, 36);
     assert!((bbox_def.max.x - 0.06).abs() < 1e-3, "deformed outer radius expected 0.06, got {}", bbox_def.max.x);
+}
+
+#[test]
+fn axisymmetric_revolved_slice_tris_fill_clip_planes() {
+    use crate::mesh::generate_mesh;
+    use crate::model::{GeometryFeature, GeometryKind, MeshPreset, PhysicsKind, Project, SolidFormulation};
+
+    // Annular cylinder cross-section: r in [0.02, 0.05], z in [0.0, 0.08], thin slab in Y.
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::HeatTransfer;
+    p.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry = vec![GeometryFeature {
+        name: "annulus".into(),
+        kind: GeometryKind::Box {
+            width: "0.03".into(),
+            depth: "0.005".into(),
+            height: "0.08".into(),
+        },
+        position: ["0.035".into(), "0".into(), "0.04".into()],
+        material: 0,
+    }];
+
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let feats = crate::geometry::resolve_features(&p, &params).unwrap();
+    // Linear field T(r, z) = 300 + 1000 * z so mid-plane z = 0.04 interpolates to ~340.
+    let scalars: Vec<f64> = mesh.nodes.iter().map(|n| 300.0 + 1000.0 * n[2]).collect();
+
+    let (_tris_360, bbox_360) =
+        build_axisymmetric_revolved_tris(&mesh, &feats, &scalars, None, 360.0, 24);
+
+    // 1. Z mid-plane (offset 0.0 -> z = 0.04) across 360° annulus
+    let z_slice = build_axisymmetric_revolved_slice_tris(
+        &mesh,
+        &scalars,
+        None,
+        360.0,
+        24,
+        bbox_360,
+        ClipAxis::Z,
+        0.0,
+    );
+    assert!(!z_slice.is_empty(), "Z mid-plane must produce filled slice triangles");
+    let mut total_area = 0.0f64;
+    for tri in &z_slice {
+        assert_eq!(tri.boundary_id, 0, "slice triangles must use boundary_id 0");
+        let a = glam::DVec3::new(tri.p[0][0] as f64, tri.p[0][1] as f64, tri.p[0][2] as f64);
+        let b = glam::DVec3::new(tri.p[1][0] as f64, tri.p[1][1] as f64, tri.p[1][2] as f64);
+        let c = glam::DVec3::new(tri.p[2][0] as f64, tri.p[2][1] as f64, tri.p[2][2] as f64);
+        total_area += 0.5 * (b - a).cross(c - a).length();
+        for pt in &tri.p {
+            assert!((pt[2] - 0.04).abs() < 1e-4, "slice vertex must lie on z=0.04, got {}", pt[2]);
+            let r = (pt[0] * pt[0] + pt[1] * pt[1]).sqrt();
+            assert!((0.019..=0.051).contains(&r), "annulus radius out of range: {r}");
+        }
+        for &s in &tri.scalar {
+            assert!((s - 340.0).abs() < 0.5, "linear field on z=0.04 expected ~340, got {s}");
+        }
+    }
+    let expected_area = 0.5
+        * 24.0
+        * (std::f64::consts::TAU / 24.0).sin()
+        * (0.05_f64 * 0.05 - 0.02_f64 * 0.02);
+    assert!(
+        (total_area - expected_area).abs() / expected_area < 1e-3,
+        "Z-slice filled area {total_area:.6e} must match 24-gon annulus {expected_area:.6e}"
+    );
+
+    // 2. X and Y clip planes also produce non-empty slices on the exact plane
+    let x_slice = build_axisymmetric_revolved_slice_tris(
+        &mesh,
+        &scalars,
+        None,
+        270.0,
+        24,
+        bbox_360,
+        ClipAxis::X,
+        0.0,
+    );
+    assert!(!x_slice.is_empty(), "X=0 clip plane must produce filled slice triangles");
+    assert!(x_slice.iter().all(|t| t.boundary_id == 0 && t.p.iter().all(|pt| pt[0].abs() < 1e-4)));
+
+    let y_slice = build_axisymmetric_revolved_slice_tris(
+        &mesh,
+        &scalars,
+        None,
+        270.0,
+        24,
+        bbox_360,
+        ClipAxis::Y,
+        0.0,
+    );
+    assert!(!y_slice.is_empty(), "Y=0 clip plane must produce filled slice triangles");
+    assert!(y_slice.iter().all(|t| t.boundary_id == 0 && t.p.iter().all(|pt| pt[1].abs() < 1e-4)));
+
+    // 3. Deformed radial expansion (+0.01 m) shifts outer slice radius to ~0.06 m
+    let disp = vec![[0.01, 0.0, 0.0]; mesh.nodes.len()];
+    let (_tris_def, bbox_def) =
+        build_axisymmetric_revolved_tris(&mesh, &feats, &scalars, Some((&disp, 1.0)), 360.0, 24);
+    let def_slice = build_axisymmetric_revolved_slice_tris(
+        &mesh,
+        &scalars,
+        Some((&disp, 1.0)),
+        360.0,
+        24,
+        bbox_def,
+        ClipAxis::Z,
+        0.0,
+    );
+    let max_r = def_slice
+        .iter()
+        .flat_map(|t| t.p.iter())
+        .map(|pt| (pt[0] * pt[0] + pt[1] * pt[1]).sqrt())
+        .fold(0.0f32, f32::max);
+    assert!((max_r - 0.06).abs() < 2e-3, "deformed slice outer radius expected ~0.06, got {max_r}");
+
+    // 4. Non-finite offset safely returns empty
+    let nan_slice = build_axisymmetric_revolved_slice_tris(
+        &mesh,
+        &scalars,
+        None,
+        360.0,
+        24,
+        bbox_360,
+        ClipAxis::Z,
+        f32::NAN,
+    );
+    assert!(nan_slice.is_empty());
+}
+
+#[test]
+fn cutplane_dataset_matches_revolved_axisymmetric_bounds_and_csv_export() {
+    use crate::fem::FieldResult;
+    use crate::mesh::generate_mesh;
+    use crate::model::{
+        DatasetDef, DatasetKind, GeometryFeature, GeometryKind, MeshPreset, PhysicsKind, Project,
+        SolidFormulation,
+    };
+    use std::sync::Arc;
+
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::HeatTransfer;
+    p.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry = vec![GeometryFeature {
+        name: "annulus".into(),
+        kind: GeometryKind::Box {
+            width: "0.03".into(),
+            depth: "0.005".into(),
+            height: "0.08".into(),
+        },
+        position: ["0.035".into(), "0".into(), "0.04".into()],
+        material: 0,
+    }];
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let feats = Arc::new(crate::geometry::resolve_features(&p, &params).unwrap());
+    let scalars: Vec<f64> = mesh.nodes.iter().map(|n| 300.0 + 1000.0 * n[2]).collect();
+    let result = FieldResult::from_values(scalars, PhysicsKind::HeatTransfer).unwrap();
+    let case = Arc::new(CaseSolution {
+        mesh: mesh.clone(),
+        features: feats,
+        result,
+        stats: crate::fem::SolveStats {
+            iterations: 1,
+            final_rel_residual: 0.0,
+            initial_residual: 1.0,
+            time_ms: 1.0,
+            dof: mesh.nodes.len(),
+            nnz: mesh.nodes.len(),
+            dirichlet_nodes: 0,
+            converged: true,
+            max_iterations: 100,
+            external: false,
+        },
+        convergence: Vec::new(),
+        param_value: None,
+        physics: PhysicsKind::HeatTransfer,
+        case_label: "axisym".into(),
+    });
+    let datasets = vec![
+        DatasetDef {
+            id: "dset1".into(),
+            name: "Solution".into(),
+            kind: DatasetKind::Solution { case_index: 0 },
+        },
+        DatasetDef {
+            id: "cpl1".into(),
+            name: "X=0 Cut".into(),
+            kind: DatasetKind::CutPlane {
+                source: "dset1".into(),
+                axis: ClipAxis::X,
+                offset: 0.0,
+            },
+        },
+    ];
+
+    // Revolved CutPlane slices the 3D revolved annulus at x = 0 (center of rev_bbox [-0.05, 0.05])
+    let rev_source = DatasetSource {
+        cases: std::slice::from_ref(&case),
+        fallback_mesh: Some(&mesh),
+        sweep_parameter: None,
+        axisym_revolve: Some((360.0, 24)),
+    };
+    let rev_ds = evaluate_dataset("cpl1", &datasets, &rev_source, &params).unwrap();
+    match &rev_ds {
+        ResolvedDataset::Slice { tris, .. } => {
+            assert!(!tris.is_empty(), "revolved X=0 cutplane must produce triangles");
+            assert!(
+                tris.iter().all(|t| t.p.iter().all(|pt| pt[0].abs() < 1e-4)),
+                "revolved X=0 cutplane vertices must lie on x=0"
+            );
+        }
+        other => panic!("expected Slice dataset, got {other:?}"),
+    }
+
+    // Without revolution, CutPlane retains the original 2D slab cut at x = 0.035
+    let slab_source = DatasetSource {
+        cases: std::slice::from_ref(&case),
+        fallback_mesh: Some(&mesh),
+        sweep_parameter: None,
+        axisym_revolve: None,
+    };
+    let slab_ds = evaluate_dataset("cpl1", &datasets, &slab_source, &params).unwrap();
+    match &slab_ds {
+        ResolvedDataset::Slice { tris, .. } => {
+            assert!(!tris.is_empty(), "slab cutplane must produce triangles");
+            assert!(
+                tris.iter().all(|t| t.p.iter().all(|pt| (pt[0] - 0.035).abs() < 1e-3)),
+                "slab cutplane vertices must stay on x=0.035"
+            );
+        }
+        other => panic!("expected Slice dataset, got {other:?}"),
+    }
 }

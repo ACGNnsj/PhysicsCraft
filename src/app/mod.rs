@@ -33,7 +33,8 @@ use crate::model::{
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
-    build_axisymmetric_revolved_tris, build_deformed_slice_tris, build_deformed_surface_tris,
+    build_axisymmetric_revolved_slice_tris, build_axisymmetric_revolved_tris,
+    build_deformed_slice_tris, build_deformed_surface_tris,
     build_deformed_wire_segments, deformed_bbox, build_isosurface_tris,
     build_slice_tris, build_streamline_segments, build_vector_arrows, compute_auto_iso_levels,
     compute_cut_line, compute_plot_nodal_values, evaluate_plot_group, evaluate_probes,
@@ -1270,10 +1271,21 @@ impl WorkbenchApp {
             .solution
             .as_ref()
             .and_then(|s| s.sweep_parameter.as_deref());
+        let axisym_revolve = if self.project.physics.is_axisymmetric_active()
+            && self.project.results.axisym_revolve_3d
+        {
+            Some((
+                self.project.results.axisym_revolve_angle_deg,
+                self.project.results.axisym_revolve_segments,
+            ))
+        } else {
+            None
+        };
         DatasetSource {
             cases,
             fallback_mesh: self.mesh.as_deref(),
             sweep_parameter,
+            axisym_revolve,
         }
     }
 
@@ -1601,7 +1613,6 @@ impl WorkbenchApp {
                     }
                 } else if self.project.physics.is_axisymmetric_active()
                     && results.axisym_revolve_3d
-                    && mode != DisplayMode::SliceContour
                 {
                     revolve_3d_active = true;
                     let disp_pair = if deform_active {
@@ -1627,9 +1638,34 @@ impl WorkbenchApp {
                     }
                     tris = rev_tris;
                     display_bbox = Some(rev_bbox);
-                    clip_active = results.clip_enabled;
-                    if clip_active {
-                        clip_plane = Some((results.clip_axis, results.clip_offset, rev_bbox));
+                    let make_rev_slice = |axis: ClipAxis, offset: f32| {
+                        build_axisymmetric_revolved_slice_tris(
+                            mesh,
+                            &active_values,
+                            disp_pair,
+                            results.axisym_revolve_angle_deg,
+                            results.axisym_revolve_segments,
+                            rev_bbox,
+                            axis,
+                            offset,
+                        )
+                    };
+                    if let Some((s_axis, s_offset, slice_tris)) = precomputed_slice {
+                        clip_active = true;
+                        clip_plane = Some((s_axis, s_offset, rev_bbox));
+                        if custom_qty_applied || deform_active {
+                            tris.extend(make_rev_slice(s_axis, s_offset));
+                        } else {
+                            tris.extend(slice_tris);
+                        }
+                    } else {
+                        clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
+                        if clip_active {
+                            clip_plane = Some((results.clip_axis, results.clip_offset, rev_bbox));
+                        }
+                        if clip_active && (results.clip_show_slice || mode == DisplayMode::SliceContour) {
+                            tris.extend(make_rev_slice(results.clip_axis, results.clip_offset));
+                        }
                     }
                 } else {
                     if deform_active {

@@ -775,37 +775,90 @@ pub(super) fn emit_sif_materials(
             let mut emitted_k_table = false;
             if ak.abs() > 0.0 {
                 // Exact clamped piecewise-linear table matching MaterialDef::eval_k over all T,
-                // with flat outer segments so Elmer's linear extrapolation stays constant at clamps.
+                // including any internal floor crossing at k_raw(T) = 1e-9, with flat outer
+                // segments so Elmer's linear extrapolation stays constant at clamps.
                 let t_ref_nl = resolve_t_ref()?;
+                let k_floor = 1e-9_f64;
                 let t_a = t_ref_nl + (0.05 - 1.0) / ak;
                 let t_b = t_ref_nl + (20.0 - 1.0) / ak;
                 if t_a.is_finite() && t_b.is_finite() && (t_b - t_a).is_finite() {
-                    let (t_lo, k_lo, t_hi, k_hi) = if t_a <= t_b {
-                        (t_a, (0.05 * k).max(1e-9), t_b, (20.0 * k).max(1e-9))
+                    let (mut t_lo, mut k_lo, mut t_hi, mut k_hi) = if t_a <= t_b {
+                        (t_a, (0.05 * k).max(k_floor), t_b, (20.0 * k).max(k_floor))
                     } else {
-                        (t_b, (20.0 * k).max(1e-9), t_a, (0.05 * k).max(1e-9))
+                        (t_b, (20.0 * k).max(k_floor), t_a, (0.05 * k).max(k_floor))
                     };
-                    let pad = (t_hi - t_lo).max(1.0);
-                    let t_pad_lo = t_lo - pad;
-                    let t_pad_hi = t_hi + pad;
-                    if t_pad_lo.is_finite() && t_pad_hi.is_finite() {
-                        s.push_str(&format!(
-                            "  Heat Conductivity = Variable Temperature\n    Real\n      {} {}\n      {} {}\n      {} {}\n      {} {}\n    End\n",
-                            fmt_sif(t_pad_lo),
-                            fmt_sif(k_lo),
-                            fmt_sif(t_lo),
-                            fmt_sif(k_lo),
-                            fmt_sif(t_hi),
-                            fmt_sif(k_hi),
-                            fmt_sif(t_pad_hi),
-                            fmt_sif(k_hi)
-                        ));
-                        emitted_k_table = true;
+                    if 0.05 * k < k_floor && 20.0 * k > k_floor && k > 0.0 {
+                        let t_floor = t_ref_nl + (k_floor / k - 1.0) / ak;
+                        if t_floor.is_finite() && t_floor > t_lo && t_floor < t_hi {
+                            if ak > 0.0 {
+                                t_lo = t_floor;
+                                k_lo = k_floor;
+                            } else {
+                                t_hi = t_floor;
+                                k_hi = k_floor;
+                            }
+                        }
+                    }
+                    if (k_hi - k_lo).abs() > 0.0 {
+                        let pad = (t_hi - t_lo).max(1.0);
+                        let t_pad_lo = t_lo - pad;
+                        let t_pad_hi = t_hi + pad;
+                        if t_pad_lo.is_finite() && t_pad_hi.is_finite() {
+                            let format_strict_knots =
+                                |vals: [f64; 4], hi_prec: bool| -> Option<[String; 4]> {
+                                    let strs: [String; 4] = if hi_prec {
+                                        vals.map(|v| format!("{v:.16e}"))
+                                    } else {
+                                        vals.map(fmt_sif)
+                                    };
+                                    let parsed: [f64; 4] = [
+                                        strs[0].parse().ok()?,
+                                        strs[1].parse().ok()?,
+                                        strs[2].parse().ok()?,
+                                        strs[3].parse().ok()?,
+                                    ];
+                                    let span = vals[2] - vals[1];
+                                    let err = (parsed[1] - vals[1]).abs()
+                                        + (parsed[2] - vals[2]).abs();
+                                    if parsed[0] < parsed[1]
+                                        && parsed[1] < parsed[2]
+                                        && parsed[2] < parsed[3]
+                                        && span > 0.0
+                                        && err <= 1e-4 * span
+                                    {
+                                        Some(strs)
+                                    } else {
+                                        None
+                                    }
+                                };
+                            let knots = [t_pad_lo, t_lo, t_hi, t_pad_hi];
+                            let [s_pad_lo, s_lo, s_hi, s_pad_hi] =
+                                format_strict_knots(knots, false)
+                                    .or_else(|| format_strict_knots(knots, true))
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "材料「{name}」的导热温度系数 α_k ({ak:.3e}) 过于陡峭，无法在 Elmer 分段线性表中区分温度节点；请减小 |α_k| 或改用内置求解器"
+                                        )
+                                    })?;
+                            s.push_str(&format!(
+                                "  Heat Conductivity = Variable Temperature\n    Real\n      {} {}\n      {} {}\n      {} {}\n      {} {}\n    End\n",
+                                s_pad_lo,
+                                fmt_sif(k_lo),
+                                s_lo,
+                                fmt_sif(k_lo),
+                                s_hi,
+                                fmt_sif(k_hi),
+                                s_pad_hi,
+                                fmt_sif(k_hi)
+                            ));
+                            emitted_k_table = true;
+                        }
                     }
                 }
             }
             if !emitted_k_table {
-                s.push_str(&format!("  Heat Conductivity = Real {}\n", fmt_sif(k)));
+                let k_scalar = if ak.abs() > 0.0 { k.max(1e-9) } else { k };
+                s.push_str(&format!("  Heat Conductivity = Real {}\n", fmt_sif(k_scalar)));
             }
             s.push_str(&format!(
                 "  Density = Real {}\n  Specific Heat = Real {}\n",
