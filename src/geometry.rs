@@ -6,6 +6,7 @@ use crate::model::{BooleanOp, GeometryFeature, GeometryKind, MirrorAxis, Project
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Boundary bin normals in the order -X, +X, -Y, +Y, -Z, +Z.
 pub const BIN_NORMALS: [[f64; 3]; 6] = [
@@ -124,8 +125,11 @@ pub enum Shape {
         axis: MirrorAxis,
         offset: f64,
     },
-    /// World-space triangles (position offset already applied).
-    Imported { triangles: Vec<[[f32; 3]; 3]> },
+    /// World-space triangles (position offset already applied) with optional YZ ray grid.
+    Imported {
+        triangles: Vec<[[f32; 3]; 3]>,
+        ray_grid: Option<Arc<ImportedRayGrid>>,
+    },
     /// Constructive solid geometry (CSG) boolean combination of two resolved features.
     Boolean {
         op: BooleanOp,
@@ -791,7 +795,8 @@ fn resolve_single_feature(
                 }
                 world.push(t);
             }
-            (Shape::Imported { triangles: world }, bbox)
+            let ray_grid = ImportedRayGrid::build(&world, bbox).map(Arc::new);
+            (Shape::Imported { triangles: world, ray_grid }, bbox)
         }
         GeometryKind::Boolean { op, a, b } => {
             let ra = resolve_single_feature(a, idx, center, params, material_count)?;
@@ -1057,7 +1062,10 @@ pub fn shape_contains_point(feat: &ResolvedFeature, p: DVec3) -> bool {
         Shape::Mirror { source, axis, offset } => {
             shape_contains_point(source, mirror_point(p - feat.center, *axis, *offset))
         }
-        Shape::Imported { triangles } => point_in_closed_mesh(p, triangles),
+        Shape::Imported { triangles, ray_grid } => match ray_grid {
+            Some(grid) => grid.contains(p, triangles),
+            None => point_in_closed_mesh(p, triangles),
+        },
         Shape::Boolean { op, a, b } => match op {
             BooleanOp::Union => shape_contains_point(a, p) || shape_contains_point(b, p),
             BooleanOp::Difference => shape_contains_point(a, p) && !shape_contains_point(b, p),
@@ -1138,7 +1146,7 @@ fn push_feature_signature(sig: &mut Vec<u64>, f: &ResolvedFeature) {
             sig.push(offset.to_bits());
             push_feature_signature(sig, source);
         }
-        Shape::Imported { triangles } => {
+        Shape::Imported { triangles, .. } => {
             sig.push(4);
             sig.push(triangles.len() as u64);
             for t in triangles {
@@ -1214,7 +1222,7 @@ pub fn build_preview(features: &[ResolvedFeature]) -> PreviewScene {
             Shape::Mirror { source, axis, offset } => {
                 preview_mirror(feat, source, *axis, *offset, &mut tris, &mut wire)
             }
-            Shape::Imported { triangles } => preview_imported(feat, triangles, &mut tris, &mut wire),
+            Shape::Imported { triangles, .. } => preview_imported(feat, triangles, &mut tris, &mut wire),
             Shape::Boolean { .. } => preview_boolean(feat, &mut tris, &mut wire),
         }
     }
@@ -1683,35 +1691,138 @@ fn preview_boolean(
     }
 }
 
+/// 2D YZ-plane spatial grid accelerating `+X` ray-parity point-in-mesh queries for large imported meshes.
+#[derive(Clone, Debug)]
+pub struct ImportedRayGrid {
+    res: usize,
+    min_y: f64,
+    min_z: f64,
+    max_y: f64,
+    max_z: f64,
+    inv_dy: f64,
+    inv_dz: f64,
+    cells: Vec<Vec<u32>>,
+}
+
+impl ImportedRayGrid {
+    fn build(triangles: &[[[f32; 3]; 3]], bbox: Bounds) -> Option<Self> {
+        if triangles.len() < 64 {
+            return None;
+        }
+        let ext_y = bbox.max.y - bbox.min.y;
+        let ext_z = bbox.max.z - bbox.min.z;
+        if !ext_y.is_finite() || !ext_z.is_finite() || ext_y <= 1e-12 || ext_z <= 1e-12 {
+            return None;
+        }
+        let res = 64usize;
+        let pad_y = (ext_y * 1e-4).max(1e-5);
+        let pad_z = (ext_z * 1e-4).max(1e-5);
+        let min_y = bbox.min.y - pad_y;
+        let max_y = bbox.max.y + pad_y;
+        let min_z = bbox.min.z - pad_z;
+        let max_z = bbox.max.z + pad_z;
+        let inv_dy = res as f64 / (max_y - min_y);
+        let inv_dz = res as f64 / (max_z - min_z);
+        let mut cells = vec![Vec::new(); res * res];
+        for (ti, t) in triangles.iter().enumerate() {
+            let y0 = (t[0][1].min(t[1][1]).min(t[2][1]) as f64) - 1e-6;
+            let y1 = (t[0][1].max(t[1][1]).max(t[2][1]) as f64) + 1e-6;
+            let z0 = (t[0][2].min(t[1][2]).min(t[2][2]) as f64) - 1e-6;
+            let z1 = (t[0][2].max(t[1][2]).max(t[2][2]) as f64) + 1e-6;
+            let iy0 = (((y0 - min_y) * inv_dy).floor() as isize).clamp(0, (res - 1) as isize) as usize;
+            let iy1 = (((y1 - min_y) * inv_dy).floor() as isize).clamp(0, (res - 1) as isize) as usize;
+            let iz0 = (((z0 - min_z) * inv_dz).floor() as isize).clamp(0, (res - 1) as isize) as usize;
+            let iz1 = (((z1 - min_z) * inv_dz).floor() as isize).clamp(0, (res - 1) as isize) as usize;
+            for iz in iz0..=iz1 {
+                let row = iz * res;
+                for iy in iy0..=iy1 {
+                    cells[row + iy].push(ti as u32);
+                }
+            }
+        }
+        Some(Self {
+            res,
+            min_y,
+            min_z,
+            max_y,
+            max_z,
+            inv_dy,
+            inv_dz,
+            cells,
+        })
+    }
+
+    pub fn contains(&self, p: DVec3, triangles: &[[[f32; 3]; 3]]) -> bool {
+        let origin = DVec3::new(p.x, p.y + 1.234_567e-7, p.z + 2.345_678e-7);
+        if origin.y < self.min_y || origin.y > self.max_y || origin.z < self.min_z || origin.z > self.max_z {
+            return false;
+        }
+        let iy = (((origin.y - self.min_y) * self.inv_dy).floor() as isize)
+            .clamp(0, (self.res - 1) as isize) as usize;
+        let iz = (((origin.z - self.min_z) * self.inv_dz).floor() as isize)
+            .clamp(0, (self.res - 1) as isize) as usize;
+        let mut crossings = 0usize;
+        for &ti in &self.cells[iz * self.res + iy] {
+            if ray_x_hits_triangle(origin, &triangles[ti as usize]) {
+                crossings += 1;
+            }
+        }
+        crossings % 2 == 1
+    }
+}
+
+#[inline]
+fn ray_x_hits_triangle(origin: DVec3, t: &[[f32; 3]; 3]) -> bool {
+    let ax = t[0][0] as f64;
+    let bx = t[1][0] as f64;
+    let cx = t[2][0] as f64;
+    if ax.max(bx).max(cx) < origin.x - 1e-9 {
+        return false;
+    }
+    let ay = t[0][1] as f64;
+    let by = t[1][1] as f64;
+    let cy = t[2][1] as f64;
+    if ay.max(by).max(cy) < origin.y - 1e-9 || ay.min(by).min(cy) > origin.y + 1e-9 {
+        return false;
+    }
+    let az = t[0][2] as f64;
+    let bz = t[1][2] as f64;
+    let cz = t[2][2] as f64;
+    if az.max(bz).max(cz) < origin.z - 1e-9 || az.min(bz).min(cz) > origin.z + 1e-9 {
+        return false;
+    }
+    let a = DVec3::new(ax, ay, az);
+    let b = DVec3::new(bx, by, bz);
+    let c = DVec3::new(cx, cy, cz);
+    let dir = DVec3::X;
+    let e1 = b - a;
+    let e2 = c - a;
+    let h = dir.cross(e2);
+    let det = e1.dot(h);
+    if det.abs() < 1e-14 {
+        return false;
+    }
+    let inv = 1.0 / det;
+    let s = origin - a;
+    let u = inv * s.dot(h);
+    if !(-1e-9..=1.0 + 1e-9).contains(&u) {
+        return false;
+    }
+    let q = s.cross(e1);
+    let v = inv * dir.dot(q);
+    if v < -1e-9 || u + v > 1.0 + 1e-9 {
+        return false;
+    }
+    let tt = inv * e2.dot(q);
+    tt > 1e-9
+}
+
 pub fn point_in_closed_mesh(p: DVec3, triangles: &[[[f32; 3]; 3]]) -> bool {
     let mut crossings = 0usize;
     // Tiny offsets avoid exact edge/vertex hits for axis-aligned meshes.
     let origin = DVec3::new(p.x, p.y + 1.234_567e-7, p.z + 2.345_678e-7);
-    let dir = DVec3::X;
     for t in triangles {
-        let a = DVec3::new(t[0][0] as f64, t[0][1] as f64, t[0][2] as f64);
-        let b = DVec3::new(t[1][0] as f64, t[1][1] as f64, t[1][2] as f64);
-        let c = DVec3::new(t[2][0] as f64, t[2][1] as f64, t[2][2] as f64);
-        let e1 = b - a;
-        let e2 = c - a;
-        let h = dir.cross(e2);
-        let det = e1.dot(h);
-        if det.abs() < 1e-14 {
-            continue;
-        }
-        let inv = 1.0 / det;
-        let s = origin - a;
-        let u = inv * s.dot(h);
-        if !(-1e-9..=1.0 + 1e-9).contains(&u) {
-            continue;
-        }
-        let q = s.cross(e1);
-        let v = inv * dir.dot(q);
-        if v < -1e-9 || u + v > 1.0 + 1e-9 {
-            continue;
-        }
-        let tt = inv * e2.dot(q);
-        if tt > 1e-9 {
+        if ray_x_hits_triangle(origin, t) {
             crossings += 1;
         }
     }

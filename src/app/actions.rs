@@ -1226,26 +1226,280 @@ fn format_split_coord(v: f64) -> String {
     }
 }
 
+fn clip_poly_plane(poly: &[glam::DVec3], axis: usize, limit: f64, keep_ge: bool) -> Vec<glam::DVec3> {
+    let n = poly.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let coord = |p: glam::DVec3| match axis {
+        0 => p.x,
+        1 => p.y,
+        _ => p.z,
+    };
+    let inside = |p: glam::DVec3| {
+        let v = coord(p);
+        if keep_ge { v >= limit } else { v <= limit }
+    };
+    let mut out = Vec::with_capacity(n + 1);
+    let mut prev = poly[n - 1];
+    let mut prev_in = inside(prev);
+    for &curr in poly {
+        let curr_in = inside(curr);
+        if curr_in != prev_in {
+            let d0 = coord(prev) - limit;
+            let d1 = coord(curr) - limit;
+            let denom = d0 - d1;
+            if denom.abs() > 1e-30 {
+                let t = (d0 / denom).clamp(0.0, 1.0);
+                out.push(prev.lerp(curr, t));
+            }
+        }
+        if curr_in {
+            out.push(curr);
+        }
+        prev = curr;
+        prev_in = curr_in;
+    }
+    out
+}
+
+fn tri_clipped_area_in_aabb(p: [[f32; 3]; 3], cmin: glam::DVec3, cmax: glam::DVec3) -> f64 {
+    let v0 = glam::DVec3::new(p[0][0] as f64, p[0][1] as f64, p[0][2] as f64);
+    let v1 = glam::DVec3::new(p[1][0] as f64, p[1][1] as f64, p[1][2] as f64);
+    let v2 = glam::DVec3::new(p[2][0] as f64, p[2][1] as f64, p[2][2] as f64);
+    let tmin = v0.min(v1).min(v2);
+    let tmax = v0.max(v1).max(v2);
+    if tmax.x < cmin.x || tmin.x > cmax.x || tmax.y < cmin.y || tmin.y > cmax.y || tmax.z < cmin.z || tmin.z > cmax.z {
+        return 0.0;
+    }
+    let mut poly = vec![v0, v1, v2];
+    for &(axis, limit, keep_ge) in &[
+        (0usize, cmin.x, true),
+        (0, cmax.x, false),
+        (1, cmin.y, true),
+        (1, cmax.y, false),
+        (2, cmin.z, true),
+        (2, cmax.z, false),
+    ] {
+        poly = clip_poly_plane(&poly, axis, limit, keep_ge);
+        if poly.len() < 3 {
+            return 0.0;
+        }
+    }
+    let mut area = 0.0;
+    for i in 1..(poly.len() - 1) {
+        area += 0.5 * (poly[i] - poly[0]).cross(poly[i + 1] - poly[0]).length();
+    }
+    area
+}
+
 fn cell_intersects_shape(
     resolved: &crate::geometry::ResolvedFeature,
+    preview_tris: &[crate::geometry::SurfaceTri],
     min: glam::DVec3,
     max: glam::DVec3,
 ) -> bool {
-    const N: usize = 7;
+    let center = (min + max) * 0.5;
+    if crate::geometry::shape_contains_point(resolved, center) {
+        return true;
+    }
     let ext = max - min;
-    for ix in 0..N {
-        let x = min.x + ext.x * ((ix as f64 + 0.5) / N as f64);
-        for iy in 0..N {
-            let y = min.y + ext.y * ((iy as f64 + 0.5) / N as f64);
-            for iz in 0..N {
-                let z = min.z + ext.z * ((iz as f64 + 0.5) / N as f64);
-                if crate::geometry::shape_contains_point(resolved, glam::DVec3::new(x, y, z)) {
-                    return true;
+    let eps = ext * 1e-7;
+    let cmin = min + eps;
+    let cmax = max - eps;
+    let min_area = ext.length_squared() * 1e-16;
+    for tri in preview_tris {
+        if tri_clipped_area_in_aabb(tri.p, cmin, cmax) > min_area {
+            return true;
+        }
+    }
+    // For voxelized Boolean previews, fall back to a light 3x3x3 interior probe so sub-voxel features are kept.
+    if matches!(resolved.shape, crate::geometry::Shape::Boolean { .. }) {
+        for ix in 0..3 {
+            let x = min.x + ext.x * ((ix as f64 + 0.5) / 3.0);
+            for iy in 0..3 {
+                let y = min.y + ext.y * ((iy as f64 + 0.5) / 3.0);
+                for iz in 0..3 {
+                    let z = min.z + ext.z * ((iz as f64 + 0.5) / 3.0);
+                    if crate::geometry::shape_contains_point(resolved, glam::DVec3::new(x, y, z)) {
+                        return true;
+                    }
                 }
             }
         }
     }
     false
+}
+
+fn expr_add(a: &str, b: &str) -> String {
+    let at = a.trim();
+    let bt = b.trim();
+    if at == "0" || at.is_empty() {
+        bt.to_owned()
+    } else if bt == "0" || bt.is_empty() {
+        at.to_owned()
+    } else {
+        format!("(({at})+({bt}))")
+    }
+}
+
+fn expr_sub(a: &str, b: &str) -> String {
+    let at = a.trim();
+    let bt = b.trim();
+    if bt == "0" || bt.is_empty() {
+        at.to_owned()
+    } else if at == "0" || at.is_empty() {
+        format!("-({bt})")
+    } else {
+        format!("(({at})-({bt}))")
+    }
+}
+
+fn expr_fold_minmax(op: &str, items: &[String]) -> Option<String> {
+    let mut iter = items.iter();
+    let mut acc = iter.next()?.trim().to_owned();
+    for item in iter {
+        acc = format!("{op}(({acc}),({}))", item.trim());
+    }
+    Some(acc)
+}
+
+fn symbolic_feature_bbox(feat: &GeometryFeature) -> Option<([String; 3], [String; 3])> {
+    let p = &feat.position;
+    let shift = |mut bmin: [String; 3], mut bmax: [String; 3]| -> ([String; 3], [String; 3]) {
+        for i in 0..3 {
+            bmin[i] = expr_add(&p[i], &bmin[i]);
+            bmax[i] = expr_add(&p[i], &bmax[i]);
+        }
+        (bmin, bmax)
+    };
+    match &feat.kind {
+        GeometryKind::Box { width, depth, height } => {
+            let hx = format!("0.5*({width})");
+            let hy = format!("0.5*({depth})");
+            let hz = format!("0.5*({height})");
+            Some((
+                [expr_sub(&p[0], &hx), expr_sub(&p[1], &hy), expr_sub(&p[2], &hz)],
+                [expr_add(&p[0], &hx), expr_add(&p[1], &hy), expr_add(&p[2], &hz)],
+            ))
+        }
+        GeometryKind::Cylinder { radius, height } => {
+            let hz = format!("0.5*({height})");
+            Some((
+                [expr_sub(&p[0], radius), expr_sub(&p[1], radius), expr_sub(&p[2], &hz)],
+                [expr_add(&p[0], radius), expr_add(&p[1], radius), expr_add(&p[2], &hz)],
+            ))
+        }
+        GeometryKind::Sphere { radius } => Some((
+            [expr_sub(&p[0], radius), expr_sub(&p[1], radius), expr_sub(&p[2], radius)],
+            [expr_add(&p[0], radius), expr_add(&p[1], radius), expr_add(&p[2], radius)],
+        )),
+        GeometryKind::Cone { bottom_radius, top_radius, height } => {
+            let rmax = format!("max(({bottom_radius}),({top_radius}))");
+            let hz = format!("0.5*({height})");
+            Some((
+                [expr_sub(&p[0], &rmax), expr_sub(&p[1], &rmax), expr_sub(&p[2], &hz)],
+                [expr_add(&p[0], &rmax), expr_add(&p[1], &rmax), expr_add(&p[2], &hz)],
+            ))
+        }
+        GeometryKind::Torus { major_radius, minor_radius } => {
+            let ro = expr_add(major_radius, minor_radius);
+            Some((
+                [expr_sub(&p[0], &ro), expr_sub(&p[1], &ro), expr_sub(&p[2], minor_radius)],
+                [expr_add(&p[0], &ro), expr_add(&p[1], &ro), expr_add(&p[2], minor_radius)],
+            ))
+        }
+        GeometryKind::Imported { triangles, scale, .. } => {
+            if triangles.is_empty() {
+                return None;
+            }
+            let mut rmin = [f64::INFINITY; 3];
+            let mut rmax = [f64::NEG_INFINITY; 3];
+            for tri in triangles {
+                for v in tri {
+                    for ax in 0..3 {
+                        let val = v[ax] as f64;
+                        if !val.is_finite() {
+                            return None;
+                        }
+                        rmin[ax] = rmin[ax].min(val);
+                        rmax[ax] = rmax[ax].max(val);
+                    }
+                }
+            }
+            let sc = if scale.trim().is_empty() { "1" } else { scale.trim() };
+            let bmin = [0, 1, 2].map(|ax| format!("({})*({sc})", format_split_coord(rmin[ax])));
+            let bmax = [0, 1, 2].map(|ax| format!("({})*({sc})", format_split_coord(rmax[ax])));
+            Some(shift(bmin, bmax))
+        }
+        GeometryKind::Extrude2D { polygon, height, plane, fillet_radius } => {
+            if !fillet_radius.trim().is_empty() && fillet_radius.trim() != "0" {
+                return None;
+            }
+            let mut us = Vec::new();
+            let mut vs = Vec::new();
+            for pair in polygon.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                let mut parts = pair.split(',');
+                let u = parts.next()?.trim();
+                let v = parts.next()?.trim();
+                if u.is_empty() || v.is_empty() || parts.next().is_some() {
+                    return None;
+                }
+                us.push(u.to_owned());
+                vs.push(v.to_owned());
+            }
+            if us.len() < 3 || us.len() > 16 {
+                return None;
+            }
+            let umin = expr_fold_minmax("min", &us)?;
+            let umax = expr_fold_minmax("max", &us)?;
+            let vmin = expr_fold_minmax("min", &vs)?;
+            let vmax = expr_fold_minmax("max", &vs)?;
+            let wmin = format!("-0.5*({height})");
+            let wmax = format!("0.5*({height})");
+            let (lmin, lmax) = match plane {
+                crate::model::WorkPlane::XY => ([umin, vmin, wmin], [umax, vmax, wmax]),
+                crate::model::WorkPlane::XZ => ([umin, wmin, vmin], [umax, wmax, vmax]),
+                crate::model::WorkPlane::YZ => ([wmin, umin, vmin], [wmax, umax, vmax]),
+            };
+            Some(shift(lmin, lmax))
+        }
+        GeometryKind::Fillet { source, .. } => {
+            let (smin, smax) = symbolic_feature_bbox(source)?;
+            Some(shift(smin, smax))
+        }
+        GeometryKind::Mirror { source, axis, offset } => {
+            let (mut smin, mut smax) = symbolic_feature_bbox(source)?;
+            let ax = match axis {
+                crate::model::MirrorAxis::X => 0,
+                crate::model::MirrorAxis::Y => 1,
+                crate::model::MirrorAxis::Z => 2,
+            };
+            let two_off = format!("2*({offset})");
+            let new_min = expr_sub(&two_off, &smax[ax]);
+            let new_max = expr_sub(&two_off, &smin[ax]);
+            smin[ax] = new_min;
+            smax[ax] = new_max;
+            Some(shift(smin, smax))
+        }
+        GeometryKind::Boolean { op, a, b } => {
+            let (amin, amax) = symbolic_feature_bbox(a)?;
+            let (bmin, bmax) = symbolic_feature_bbox(b)?;
+            let (lmin, lmax) = match op {
+                crate::model::BooleanOp::Union => (
+                    [0, 1, 2].map(|i| format!("min(({}),({}))", amin[i], bmin[i])),
+                    [0, 1, 2].map(|i| format!("max(({}),({}))", amax[i], bmax[i])),
+                ),
+                crate::model::BooleanOp::Difference => (amin, amax),
+                crate::model::BooleanOp::Intersection => (
+                    [0, 1, 2].map(|i| format!("max(({}),({}))", amin[i], bmin[i])),
+                    [0, 1, 2].map(|i| format!("min(({}),({}))", amax[i], bmax[i])),
+                ),
+            };
+            Some(shift(lmin, lmax))
+        }
+        GeometryKind::Revolve2D { .. } => None,
+    }
 }
 
 pub(crate) fn split_geometry_feature(
@@ -1363,6 +1617,22 @@ pub(crate) fn split_geometry_feature(
         return Err(format!("分割: 几何图元「{name}」包围盒退化或无效。"));
     }
     let pad = ext * 0.02;
+    let preview = crate::geometry::build_preview(std::slice::from_ref(&resolved));
+
+    // Preserve live symbolic clip bounds when the source bbox can be expressed symbolically
+    // and agrees with the resolved bbox at current parameter values.
+    let sym_tol = ext.max_element().max(1.0) * 1e-6;
+    let sym_bbox = symbolic_feature_bbox(base).filter(|(smin, smax)| {
+        let bmin_arr = [bmin.x, bmin.y, bmin.z];
+        let bmax_arr = [bmax.x, bmax.y, bmax.z];
+        (0..3).all(|ax| {
+            crate::expr::eval(&smin[ax], params).is_ok_and(|v| (v - bmin_arr[ax]).abs() <= sym_tol)
+                && crate::expr::eval(&smax[ax], params).is_ok_and(|v| (v - bmax_arr[ax]).abs() <= sym_tol)
+        })
+    });
+    let sym_ext = sym_bbox
+        .as_ref()
+        .map(|(smin, smax)| [0, 1, 2].map(|ax| expr_sub(&smax[ax], &smin[ax])));
 
     let mut out = Vec::with_capacity(total);
     for k in 0..nx {
@@ -1385,22 +1655,46 @@ pub(crate) fn split_geometry_feature(
 
                 let cell_min = glam::DVec3::new(x0_exact, y0_exact, z0_exact);
                 let cell_max = glam::DVec3::new(x1_exact, y1_exact, z1_exact);
-                if !cell_intersects_shape(&resolved, cell_min, cell_max) {
+                if !cell_intersects_shape(&resolved, &preview.tris, cell_min, cell_max) {
                     continue;
                 }
+
+                let (width_expr, depth_expr, height_expr, pos_exprs) =
+                    if let (Some((smin, _)), Some(sext)) = (&sym_bbox, &sym_ext) {
+                        let axis_exprs = |ax: usize, idx: usize, count: usize| -> (String, String) {
+                            let lo_f = if idx == 0 { -0.02 } else { idx as f64 / count as f64 };
+                            let hi_f = if idx + 1 == count { 1.02 } else { (idx + 1) as f64 / count as f64 };
+                            let w_f = hi_f - lo_f;
+                            let m_f = 0.5 * (lo_f + hi_f);
+                            let size_e = format!("({})*({})", sext[ax], format_split_coord(w_f));
+                            let pos_e = expr_add(&smin[ax], &format!("({})*({})", sext[ax], format_split_coord(m_f)));
+                            (size_e, pos_e)
+                        };
+                        let (wx, px) = axis_exprs(0, k, nx);
+                        let (wy, py) = axis_exprs(1, j, ny);
+                        let (wz, pz) = axis_exprs(2, l, nz);
+                        (wx, wy, wz, [px, py, pz])
+                    } else {
+                        (
+                            format_split_coord(x1 - x0),
+                            format_split_coord(y1 - y0),
+                            format_split_coord(z1 - z0),
+                            [
+                                format_split_coord(0.5 * (x0 + x1)),
+                                format_split_coord(0.5 * (y0 + y1)),
+                                format_split_coord(0.5 * (z0 + z1)),
+                            ],
+                        )
+                    };
 
                 let clip_box = GeometryFeature {
                     name: format!("{name} 切块 ({},{},{})", k + 1, j + 1, l + 1),
                     kind: GeometryKind::Box {
-                        width: format_split_coord(x1 - x0),
-                        depth: format_split_coord(y1 - y0),
-                        height: format_split_coord(z1 - z0),
+                        width: width_expr,
+                        depth: depth_expr,
+                        height: height_expr,
                     },
-                    position: [
-                        format_split_coord(0.5 * (x0 + x1)),
-                        format_split_coord(0.5 * (y0 + y1)),
-                        format_split_coord(0.5 * (z0 + z1)),
-                    ],
+                    position: pos_exprs,
                     material: mat,
                 };
                 let cand = GeometryFeature {
@@ -1788,5 +2082,128 @@ mod cad_ops_tests {
         assert!(split_geometry_feature(&sph, 0, 1, 1, &params).is_err());
         assert!(split_geometry_feature(&sph, 4, 3, 3, &params).is_err());
         assert_eq!(split_geometry_feature(&sph, 1, 1, 1, &params).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn split_preserves_thin_flange_and_meshes_curved_3x1x1_form_union() {
+        let params = HashMap::new();
+
+        // 1. Thin-walled L-bracket Extrude2D (3 mm flange in 100 mm span) split 2x2x1 must keep
+        // all 3 occupied quadrants (lower-left, upper-left, lower-right) and drop only the empty upper-right.
+        let l_bracket = GeometryFeature {
+            name: "l_bracket".into(),
+            kind: GeometryKind::Extrude2D {
+                polygon: "0,0; 0.1,0; 0.1,0.003; 0.003,0.003; 0.003,0.1; 0,0.1".into(),
+                height: "0.02".into(),
+                plane: WorkPlane::XY,
+                fillet_radius: String::new(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let parts = split_geometry_feature(&l_bracket, 2, 2, 1, &params).unwrap();
+        assert_eq!(
+            parts.len(),
+            3,
+            "thin 3mm flange quadrant must not be silently dropped by split"
+        );
+
+        // 2. Curved 3x1x1 Sphere split must mesh cleanly under default FormUnion (off-center cut planes).
+        let sph = GeometryFeature {
+            name: "sph3".into(),
+            kind: GeometryKind::Sphere { radius: "0.05".into() },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let sph3 = split_geometry_feature(&sph, 3, 1, 1, &params).unwrap();
+        assert_eq!(sph3.len(), 3);
+        let mut proj = Project::demo();
+        proj.geometry_finalization = crate::model::GeometryFinalization::FormUnion;
+        proj.mesh.preset = crate::model::MeshPreset::Coarser;
+        proj.geometry = sph3;
+        let mesh = crate::mesh::generate_mesh(&proj, &params)
+            .expect("3x1x1 split sphere must mesh cleanly under default FormUnion");
+        assert_eq!(mesh.domains.len(), 3);
+        assert!(!mesh.tets.is_empty());
+
+        // 3. Parameterized Sphere split stays live-parametric when R doubles (no fixed-bbox truncation).
+        let mut p1 = HashMap::new();
+        p1.insert("R".to_owned(), 0.05);
+        let param_sph = GeometryFeature {
+            name: "param_sph".into(),
+            kind: GeometryKind::Sphere { radius: "R".into() },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let param_halves = split_geometry_feature(&param_sph, 2, 1, 1, &p1).unwrap();
+        assert_eq!(param_halves.len(), 2);
+        let mut p2 = HashMap::new();
+        p2.insert("R".to_owned(), 0.10);
+        let mut proj_p = Project::demo();
+        proj_p.geometry = param_halves;
+        let resolved_p2 = resolve_features(&proj_p, &p2).unwrap();
+        assert_eq!(resolved_p2.len(), 2);
+        let mut union_bbox = crate::geometry::Bounds::empty();
+        for f in &resolved_p2 {
+            union_bbox.union(&f.bbox);
+        }
+        assert!(
+            (union_bbox.min.x - (-0.10)).abs() < 1e-9 && (union_bbox.max.x - 0.10).abs() < 1e-9,
+            "doubled R=0.10 split sphere should span [-0.10, 0.10] without truncation, got [{}, {}]",
+            union_bbox.min.x,
+            union_bbox.max.x
+        );
+        assert!(
+            (resolved_p2[0].bbox.max.x - 0.0).abs() < 1e-9 && (resolved_p2[1].bbox.min.x - 0.0).abs() < 1e-9,
+            "cut plane must remain flush at x = 0 after parameter update"
+        );
+
+        // 4. Multi-thousand-triangle closed Imported mesh splits and previews rapidly via ImportedRayGrid.
+        let mut big_tris: Vec<[[f32; 3]; 3]> = Vec::with_capacity(12 * 16 * 16);
+        let n_sub = 16usize;
+        let push_grid_face = |tris: &mut Vec<[[f32; 3]; 3]>, origin: [f32; 3], u: [f32; 3], v: [f32; 3]| {
+            for iu in 0..n_sub {
+                let s0 = iu as f32 / n_sub as f32;
+                let s1 = (iu + 1) as f32 / n_sub as f32;
+                for iv in 0..n_sub {
+                    let t0 = iv as f32 / n_sub as f32;
+                    let t1 = (iv + 1) as f32 / n_sub as f32;
+                    let pt = |s: f32, t: f32| [
+                        origin[0] + u[0] * s + v[0] * t,
+                        origin[1] + u[1] * s + v[1] * t,
+                        origin[2] + u[2] * s + v[2] * t,
+                    ];
+                    let p00 = pt(s0, t0);
+                    let p10 = pt(s1, t0);
+                    let p11 = pt(s1, t1);
+                    let p01 = pt(s0, t1);
+                    tris.push([p00, p10, p11]);
+                    tris.push([p00, p11, p01]);
+                }
+            }
+        };
+        push_grid_face(&mut big_tris, [0.0, 0.0, 0.0], [0.0, 0.06, 0.0], [0.06, 0.0, 0.0]);
+        push_grid_face(&mut big_tris, [0.0, 0.0, 0.06], [0.06, 0.0, 0.0], [0.0, 0.06, 0.0]);
+        push_grid_face(&mut big_tris, [0.0, 0.0, 0.0], [0.06, 0.0, 0.0], [0.0, 0.0, 0.06]);
+        push_grid_face(&mut big_tris, [0.0, 0.06, 0.0], [0.0, 0.0, 0.06], [0.06, 0.0, 0.0]);
+        push_grid_face(&mut big_tris, [0.0, 0.0, 0.0], [0.0, 0.0, 0.06], [0.0, 0.06, 0.0]);
+        push_grid_face(&mut big_tris, [0.06, 0.0, 0.0], [0.0, 0.06, 0.0], [0.0, 0.0, 0.06]);
+        let big_imp = GeometryFeature {
+            name: "dense_imported".into(),
+            kind: GeometryKind::Imported {
+                source: "dense.stl".into(),
+                triangles: big_tris,
+                scale: "1".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let imp_parts = split_geometry_feature(&big_imp, 2, 2, 1, &params).unwrap();
+        assert_eq!(imp_parts.len(), 4);
+        let mut proj_imp = Project::demo();
+        proj_imp.geometry = imp_parts;
+        let resolved_imp = resolve_features(&proj_imp, &params).unwrap();
+        let prev = crate::geometry::build_preview(&resolved_imp);
+        assert!(!prev.tris.is_empty());
     }
 }

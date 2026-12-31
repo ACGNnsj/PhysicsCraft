@@ -722,7 +722,7 @@ impl WorkbenchApp {
                 let total = self.split_nx.max(1) * self.split_ny.max(1) * self.split_nz.max(1);
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new(format!("将分成 {total} 个子块（{}）", if total > 27 { "超过上限 27" } else { "替换原图元" }))
+                    RichText::new(format!("最多分成 {total} 个子块（{}）", if total > 27 { "超过上限 27" } else { "自动跳过空切块，替换原图元" }))
                         .size(11.5)
                         .color(if total > 27 { pal.error } else { pal.text_muted }),
                 );
