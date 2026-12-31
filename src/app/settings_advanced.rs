@@ -367,7 +367,7 @@ impl WorkbenchApp {
             .show(ctx, |ui| {
                 ui.label(RichText::new("CalculiX (ccx) 结构与热-力耦合求解器").size(15.0).strong().color(pal.text));
                 ui.label(
-                    RichText::new("写出 Abaqus 兼容 case.inp（支持 P1 C3D4 / P2 C3D10、J2 弹塑性、NLGEOM 大变形、模态、频响、特征值屈曲、热应力与 *TIE/*CONTACT PAIR），并可直接回读 .frd / .dat 结果。")
+                    RichText::new("写出 Abaqus 兼容 case.inp（支持 3D C3D4/C3D10、2D CPS/CPE 与轴对称 CAX 单元、J2 弹塑性、NLGEOM 大变形、模态、频响、特征值屈曲、热应力与 *TIE/*CONTACT PAIR），并可直接回读 .frd / .dat 结果。")
                         .size(11.5)
                         .color(pal.text_muted),
                 );

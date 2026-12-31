@@ -1385,3 +1385,219 @@ fn e2e_elmer_p2_510_solid_tension_matches_analytical() {
         "Elmer P2 (510) uniaxial tension tip u_x={avg_ux:.4e} vs analytical={analytical_ux:.4e} (rel_err={rel_err:.4})"
     );
 }
+
+#[test]
+fn e2e_calculix_2d_plane_stress_and_plane_strain_benchmarks() {
+    use crate::fem::solve_case;
+    use crate::model::SolidFormulation;
+
+    let Some(ccx_bin) = resolve_solver_or_skip("ccx", find_calculix_solver("")) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("ccx_2d_plane");
+
+    let (l, h, e_val, nu, sigma) = (0.10f64, 0.04f64, 200e9f64, 0.30f64, 100e6f64);
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // 1. PlaneStress (CPS6) uniaxial tension vs analytical & internal solver
+    let mut p_ps = steel_solid_box("0.10", "0.04", "0.005", ElementOrder::QuadraticP2, e_val, nu);
+    p_ps.physics.solid.formulation = SolidFormulation::PlaneStress;
+    let params = evaluate_project_parameters(&p_ps).0;
+    let features = Arc::new(resolve_features(&p_ps, &params).unwrap());
+    let mesh = generate_mesh(&p_ps, &params).unwrap();
+    p_ps.physics.solid.boundaries = vec![
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+        SolidBc { id: 2, boundary: bnd_by_tag(&mesh, "-Y"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
+        SolidBc { id: 3, boundary: bnd_by_tag(&mesh, "+X"), kind: SolidBcKind::BoundaryLoad, values: [format!("{sigma}"), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+    ];
+
+    let ccx_ps = run_calculix_e2e(&ccx_bin, &tmp.0.join("plane_stress"), &p_ps, &params, &mesh, features.clone(), "CPS6");
+    let int_ps = solve_case(&p_ps, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+    let d_ccx = ccx_ps[0].result.displacement.as_ref().unwrap();
+    let d_int = int_ps.0.displacement.as_ref().unwrap();
+    assert_eq!(d_ccx.len(), mesh.nodes.len());
+    assert!(d_ccx.iter().all(|u| u[2].abs() < 1e-15));
+
+    let (mut ux_c, mut ux_i, mut n_x) = (0.0, 0.0, 0usize);
+    let (mut uy_c, mut n_y) = (0.0, 0usize);
+    for (i, pt) in mesh.nodes.iter().enumerate() {
+        if (pt[0] - 0.5 * l).abs() < 1e-6 {
+            ux_c += d_ccx[i][0];
+            ux_i += d_int[i][0];
+            n_x += 1;
+        }
+        if (pt[1] - 0.5 * h).abs() < 1e-6 {
+            uy_c += d_ccx[i][1];
+            n_y += 1;
+        }
+    }
+    let ux_ccx = ux_c / n_x as f64;
+    let ux_int = ux_i / n_x as f64;
+    let uy_ccx = uy_c / n_y as f64;
+    let ux_exact_ps = sigma * l / e_val;
+    let uy_exact_ps = -nu * (sigma / e_val) * h;
+    assert!(((ux_ccx - ux_exact_ps) / ux_exact_ps).abs() < 0.005, "CPS6 ux={ux_ccx:.6e} vs exact={ux_exact_ps:.6e}");
+    assert!(((uy_ccx - uy_exact_ps) / uy_exact_ps).abs() < 0.005, "CPS6 uy={uy_ccx:.6e} vs exact={uy_exact_ps:.6e}");
+    assert!(((ux_ccx - ux_int) / ux_int).abs() < 0.005, "CPS6 ccx={ux_ccx:.6e} vs internal={ux_int:.6e}");
+    let vm_ps = ccx_ps[0].result.von_mises.as_ref().unwrap();
+    let vm_ps_avg = vm_ps.iter().sum::<f64>() / vm_ps.len() as f64;
+    assert!(((vm_ps_avg - sigma) / sigma).abs() < 0.005, "CPS6 vm={vm_ps_avg:.4e} vs exact={sigma:.4e}");
+
+    // 2. PlaneStrain (CPE6) uniaxial tension vs analytical & internal solver
+    let mut p_pe = p_ps.clone();
+    p_pe.physics.solid.formulation = SolidFormulation::PlaneStrain;
+    let ccx_pe = run_calculix_e2e(&ccx_bin, &tmp.0.join("plane_strain"), &p_pe, &params, &mesh, features.clone(), "CPE6");
+    let int_pe = solve_case(&p_pe, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+    let d_ccx_pe = ccx_pe[0].result.displacement.as_ref().unwrap();
+    let d_int_pe = int_pe.0.displacement.as_ref().unwrap();
+    let (mut ux_c2, mut ux_i2, mut n_x2) = (0.0, 0.0, 0usize);
+    for (i, pt) in mesh.nodes.iter().enumerate() {
+        if (pt[0] - 0.5 * l).abs() < 1e-6 {
+            ux_c2 += d_ccx_pe[i][0];
+            ux_i2 += d_int_pe[i][0];
+            n_x2 += 1;
+        }
+    }
+    let ux_ccx_pe = ux_c2 / n_x2 as f64;
+    let ux_int_pe = ux_i2 / n_x2 as f64;
+    let ux_exact_pe = (1.0 - nu * nu) * sigma * l / e_val;
+    assert!(((ux_ccx_pe - ux_exact_pe) / ux_exact_pe).abs() < 0.005, "CPE6 ux={ux_ccx_pe:.6e} vs exact={ux_exact_pe:.6e}");
+    assert!(((ux_ccx_pe - ux_int_pe) / ux_int_pe).abs() < 0.005, "CPE6 ccx={ux_ccx_pe:.6e} vs internal={ux_int_pe:.6e}");
+    let vm_pe = ccx_pe[0].result.von_mises.as_ref().unwrap();
+    let vm_pe_avg = vm_pe.iter().sum::<f64>() / vm_pe.len() as f64;
+    let vm_exact_pe = sigma * (1.0 - nu + nu * nu).sqrt();
+    assert!(((vm_pe_avg - vm_exact_pe) / vm_exact_pe).abs() < 0.005, "CPE6 vm={vm_pe_avg:.4e} vs exact={vm_exact_pe:.4e}");
+}
+
+#[test]
+fn e2e_calculix_axisymmetric_lame_heat_and_thermal_stress_benchmarks() {
+    use crate::fem::solve_case;
+    use crate::model::{GeometryFeature, GeometryKind, HeatBc, HeatBcKind, SolidFormulation};
+
+    let Some(ccx_bin) = resolve_solver_or_skip("ccx", find_calculix_solver("")) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("ccx_axi");
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // Hollow cylinder meridian: r in [a=0.05, b=0.10], z in [-0.02, +0.02], virtual y in [-0.0025, +0.0025]
+    let (a, b, e_val, nu, p_i) = (0.05f64, 0.10f64, 200e9f64, 0.30f64, 100e6f64);
+    let make_axi_ring = |phys: PhysicsKind, order: ElementOrder| {
+        let mut p = Project::demo();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.mesh.element_order = order;
+        p.physics.kind = phys;
+        p.physics.heat.domain_sources.clear();
+        p.materials[0].youngs_modulus = format!("{e_val}");
+        p.materials[0].poisson_ratio = format!("{nu}");
+        p.materials[0].rho = "7850".into();
+        p.materials[0].k = "50".into();
+        p.materials[0].thermal_expansion = "1.2e-5".into();
+        p.geometry = vec![GeometryFeature {
+            name: "AxiRing".into(),
+            kind: GeometryKind::Box {
+                width: "0.05".into(),
+                depth: "0.005".into(),
+                height: "0.04".into(),
+            },
+            position: ["0.075".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        p
+    };
+
+    // 1. Axisymmetric Lamé thick-walled cylinder (CAX6) vs analytical & internal solver
+    let mut p_lame = make_axi_ring(PhysicsKind::SolidMechanics, ElementOrder::QuadraticP2);
+    p_lame.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+    let params = evaluate_project_parameters(&p_lame).0;
+    let features = Arc::new(resolve_features(&p_lame, &params).unwrap());
+    let mesh = generate_mesh(&p_lame, &params).unwrap();
+    p_lame.physics.solid.boundaries = vec![
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh, "-Z"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+        SolidBc { id: 2, boundary: bnd_by_tag(&mesh, "-X"), kind: SolidBcKind::BoundaryLoad, values: [format!("{p_i}"), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+    ];
+
+    let ccx_lame = run_calculix_e2e(&ccx_bin, &tmp.0.join("axi_lame"), &p_lame, &params, &mesh, features.clone(), "CAX6 Lame");
+    let int_lame = solve_case(&p_lame, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+    let d_ccx = ccx_lame[0].result.displacement.as_ref().unwrap();
+    let d_int = int_lame.0.displacement.as_ref().unwrap();
+    assert_eq!(d_ccx.len(), mesh.nodes.len());
+    assert!(d_ccx.iter().all(|u| u[1].abs() < 1e-15), "Axisymmetric u_y must be 0");
+
+    let (mut ur_a_c, mut ur_a_i, mut na) = (0.0, 0.0, 0usize);
+    let (mut ur_b_c, mut nb) = (0.0, 0usize);
+    for (i, pt) in mesh.nodes.iter().enumerate() {
+        if (pt[0] - a).abs() < 1e-6 {
+            ur_a_c += d_ccx[i][0];
+            ur_a_i += d_int[i][0];
+            na += 1;
+        }
+        if (pt[0] - b).abs() < 1e-6 {
+            ur_b_c += d_ccx[i][0];
+            nb += 1;
+        }
+    }
+    let ur_a_ccx = ur_a_c / na as f64;
+    let ur_a_int = ur_a_i / na as f64;
+    let ur_b_ccx = ur_b_c / nb as f64;
+    // Open-ended (σ_zz = 0) Lamé analytical radial displacement:
+    // u_r(r) = (p_i * a^2) / (E * (b^2 - a^2)) * ((1 - nu) * r + (1 + nu) * b^2 / r)
+    let lame_ur = |r: f64| (p_i * a * a) / (e_val * (b * b - a * a)) * ((1.0 - nu) * r + (1.0 + nu) * b * b / r);
+    let exact_ur_a = lame_ur(a);
+    let exact_ur_b = lame_ur(b);
+    assert!(((ur_a_ccx - exact_ur_a) / exact_ur_a).abs() < 0.01, "CAX6 Lame u_r(a)={ur_a_ccx:.6e} vs exact={exact_ur_a:.6e}");
+    assert!(((ur_b_ccx - exact_ur_b) / exact_ur_b).abs() < 0.01, "CAX6 Lame u_r(b)={ur_b_ccx:.6e} vs exact={exact_ur_b:.6e}");
+    assert!(((ur_a_ccx - ur_a_int) / ur_a_int).abs() < 0.015, "CAX6 Lame ccx={ur_a_ccx:.6e} vs internal={ur_a_int:.6e}");
+
+    // 2. Axisymmetric radial heat conduction (CAX3) vs analytical T(r) = Ta + (Tb - Ta) ln(r/a)/ln(b/a)
+    let mut p_heat = make_axi_ring(PhysicsKind::HeatTransfer, ElementOrder::LinearP1);
+    p_heat.physics.heat.axisymmetric = true;
+    p_heat.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
+        HeatBc { id: 2, boundary: bnd_by_tag(&mesh, "+X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
+    ];
+    let ccx_heat = run_calculix_e2e(&ccx_bin, &tmp.0.join("axi_heat"), &p_heat, &params, &mesh, features.clone(), "CAX3 Heat");
+    let t_ccx = ccx_heat[0].result.temperature.as_ref().unwrap();
+    assert_eq!(t_ccx.len(), mesh.nodes.len());
+    let mut max_t_err = 0.0f64;
+    for (i, pt) in mesh.nodes.iter().enumerate() {
+        let r = pt[0];
+        let t_exact = 400.0 + (300.0 - 400.0) * (r / a).ln() / (b / a).ln();
+        max_t_err = max_t_err.max((t_ccx[i] - t_exact).abs());
+    }
+    assert!(max_t_err < 1.5, "CAX3 radial heat max |T - T_exact| = {max_t_err:.3} K");
+
+    // 3. Axisymmetric free thermal expansion (CAX6 ThermalStress): u_r = alpha * dT * r, von Mises ~ 0
+    let mut p_ts = make_axi_ring(PhysicsKind::ThermalStress, ElementOrder::QuadraticP2);
+    p_ts.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+    p_ts.physics.solid.ref_temperature = "293.15".into();
+    p_ts.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: HeatBcKind::Temperature, value: "393.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
+        HeatBc { id: 2, boundary: bnd_by_tag(&mesh, "+X"), kind: HeatBcKind::Temperature, value: "393.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
+    ];
+    p_ts.physics.solid.boundaries = vec![
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh, "-Z"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+    ];
+    let ccx_ts = run_calculix_e2e(&ccx_bin, &tmp.0.join("axi_ts"), &p_ts, &params, &mesh, features, "CAX6 ThermalStress");
+    let d_ts = ccx_ts[0].result.displacement.as_ref().unwrap();
+    let vm_ts = ccx_ts[0].result.von_mises.as_ref().unwrap();
+    let alpha_dt = 1.2e-5 * 100.0;
+    let z_min = mesh.bbox.min.z as f64;
+    let mut max_ur_err = 0.0f64;
+    let mut max_uz_err = 0.0f64;
+    for (i, pt) in mesh.nodes.iter().enumerate() {
+        let ur_exact = alpha_dt * pt[0];
+        let uz_exact = alpha_dt * (pt[2] - z_min);
+        max_ur_err = max_ur_err.max((d_ts[i][0] - ur_exact).abs());
+        max_uz_err = max_uz_err.max((d_ts[i][2] - uz_exact).abs());
+    }
+    assert!(max_ur_err < 1e-7, "CAX6 free thermal expansion max |u_r - alpha*dT*r| = {max_ur_err:.3e}");
+    assert!(max_uz_err < 1e-7, "CAX6 free thermal expansion max |u_z - alpha*dT*(z-z_min)| = {max_uz_err:.3e}");
+    let max_vm_ts = vm_ts.iter().copied().fold(0.0f64, f64::max);
+    // CalculiX expands CAX6 into a 2-degree 3D wedge internally, leaving ~0.1% of E*alpha*dT (~240 MPa) chordal residual.
+    let thermal_stress_scale = e_val * alpha_dt;
+    assert!(
+        max_vm_ts < 0.005 * thermal_stress_scale,
+        "CAX6 free thermal expansion von Mises should be << E*alpha*dT ({thermal_stress_scale:.3e} Pa), got {max_vm_ts:.3e} Pa"
+    );
+}

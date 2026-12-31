@@ -1,6 +1,7 @@
 //! CalculiX (`ccx`) external structural & thermomechanical FEM backend.
 //!
-//! Exports Abaqus/CalculiX `.inp` input decks (P1 `C3D4` and P2 `C3D10`,
+//! Exports Abaqus/CalculiX `.inp` input decks (3D `C3D4`/`C3D10`, 2D `CPS3`/`CPS6` &
+//! `CPE3`/`CPE6`, and Axisymmetric `CAX3`/`CAX6`,
 //! steady/transient heat transfer, linear/nonlinear solid mechanics with J2
 //! plasticity, coupled thermal-stress, modal `*FREQUENCY`, harmonic
 //! `*STEADY STATE DYNAMICS`, linear `*BUCKLE`, and FormAssembly `*TIE` /
@@ -12,9 +13,10 @@ use crate::fem::{CaseSolution, ConvergencePoint, FieldResult, SolveStats, Solver
 use crate::geometry::ResolvedFeature;
 use crate::mesh::MeshData;
 use crate::model::{
-    ElementOrder, HeatBcKind, MaterialDef, PhysicsKind, Project, SolidBcKind, StudyKind,
-    TimeStepperKind,
+    ElementOrder, HeatBcKind, MaterialDef, PhysicsKind, Project, SolidBcKind, SolidFormulation,
+    StudyKind, TimeStepperKind,
 };
+use std::f64::consts::TAU;
 use glam::DVec3;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -84,13 +86,31 @@ pub fn find_calculix_solver(override_path: &str) -> Result<String, String> {
     Err("未在系统 PATH 中找到 CalculiX (ccx)，请安装 CalculiX 或在下方手动指定 ccx 可执行文件路径。".to_owned())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CalculixDimMode {
+    Solid3D,
+    PlaneStress,
+    PlaneStrain,
+    Axisymmetric,
+}
+
+fn calculix_dim_mode(project: &Project) -> CalculixDimMode {
+    if project.physics.kind.is_structural() {
+        match project.physics.solid.formulation {
+            SolidFormulation::Full3D => CalculixDimMode::Solid3D,
+            SolidFormulation::PlaneStress => CalculixDimMode::PlaneStress,
+            SolidFormulation::PlaneStrain => CalculixDimMode::PlaneStrain,
+            SolidFormulation::Axisymmetric2D => CalculixDimMode::Axisymmetric,
+        }
+    } else if project.physics.is_axisymmetric_active() {
+        CalculixDimMode::Axisymmetric
+    } else {
+        CalculixDimMode::Solid3D
+    }
+}
+
 /// Validate that the project's physics and study type are supported by CalculiX.
 pub fn validate_calculix_project(project: &Project) -> Result<(), String> {
-    if (project.physics.kind.is_structural() && project.physics.solid.formulation.is_2d())
-        || project.physics.is_axisymmetric_active()
-    {
-        return Err("CalculiX 外部导出当前仅支持 3D 实体模型；2D 平面应力/应变/轴对称模型请使用内置求解器求解".to_owned());
-    }
     match project.physics.kind {
         PhysicsKind::HeatTransfer | PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress => {}
         other => {
@@ -177,6 +197,383 @@ fn write_id_list(buf: &mut String, ids: &[usize]) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Edge2D {
+    n0: u32,
+    n1: u32,
+    elem_1based: usize,
+    stag: &'static str,
+}
+
+struct Calculix2DMesh {
+    /// 2D corner node coordinates `(u, v)` in CalculiX XY plane:
+    /// - `PlaneStress` / `PlaneStrain`: `(x, y)`
+    /// - `Axisymmetric`: `(r = x, z)`
+    nodes_2d: Vec<[f64; 2]>,
+    /// CCW-oriented 2D triangles referencing `0..nodes_2d.len()`.
+    tris: Vec<[u32; 3]>,
+    /// Domain index per 2D triangle.
+    tri_domain: Vec<u32>,
+    /// Mapping from 3D `mesh.nodes` index -> 2D column index (`0..nodes_2d.len()`).
+    col_of_3d_node: Vec<usize>,
+    /// Extrusion thickness along the virtual axis (`z_max - z_min` or `y_max - y_min`).
+    thickness: f64,
+    /// Virtual-axis extrusion bounds `[w_min, w_max]` (for through-thickness source quadrature).
+    w_min: f64,
+    w_max: f64,
+    /// Deduplicated 2D lateral boundary edges grouped by `boundary_id`.
+    bnd_edges: BTreeMap<u32, Vec<Edge2D>>,
+    /// Boundary IDs that contain at least one face on the front/back extrusion planes (`w == w_min` or `w == w_max`).
+    extrusion_plane_bnds: BTreeSet<u32>,
+}
+
+/// 6-point degree-4 Dunavant quadrature rule on a reference triangle (exact for degree-3 `N_i * r`).
+const TRI_DUNAVANT6: [([f64; 3], f64); 6] = [
+    ([0.816847572980459, 0.091576213509771, 0.091576213509771], 0.109951743655322),
+    ([0.091576213509771, 0.816847572980459, 0.091576213509771], 0.109951743655322),
+    ([0.091576213509771, 0.091576213509771, 0.816847572980459], 0.109951743655322),
+    ([0.108103018168070, 0.445948490915965, 0.445948490915965], 0.223381589678011),
+    ([0.445948490915965, 0.108103018168070, 0.445948490915965], 0.223381589678011),
+    ([0.445948490915965, 0.445948490915965, 0.108103018168070], 0.223381589678011),
+];
+
+fn extract_calculix_2d_mesh(mesh: &MeshData, dim_mode: CalculixDimMode) -> Result<Calculix2DMesh, String> {
+    if mesh.nodes.is_empty() || mesh.tets.is_empty() {
+        return Err("网格为空，无法提取 2D/轴对称 CalculiX 网格".to_owned());
+    }
+    let w_axis = match dim_mode {
+        CalculixDimMode::Axisymmetric => 1usize,
+        CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain => 2usize,
+        CalculixDimMode::Solid3D => unreachable!(),
+    };
+
+    let mut min_p = [f64::INFINITY; 3];
+    let mut max_p = [f64::NEG_INFINITY; 3];
+    for p in &mesh.nodes {
+        for k in 0..3 {
+            if !p[k].is_finite() {
+                return Err(format!("网格包含非有限坐标值: {:?}", p));
+            }
+            min_p[k] = min_p[k].min(p[k]);
+            max_p[k] = max_p[k].max(p[k]);
+        }
+        if dim_mode == CalculixDimMode::Axisymmetric && p[0] < -1e-7 {
+            return Err(format!(
+                "2D 轴对称 CalculiX 导出要求径向坐标 r = X >= 0（检测到 X = {:.4e} m）",
+                p[0]
+            ));
+        }
+    }
+
+    let w_min = min_p[w_axis];
+    let w_max = max_p[w_axis];
+    let thickness = w_max - w_min;
+    let diag = ((max_p[0] - min_p[0]).powi(2)
+        + (max_p[1] - min_p[1]).powi(2)
+        + (max_p[2] - min_p[2]).powi(2))
+    .sqrt();
+    if !(thickness > 1e-12 && diag > 1e-12) {
+        return Err("2D/轴对称 CalculiX 导出要求沿虚拟拉伸方向具有正厚度".to_owned());
+    }
+    let eps = (diag * 1e-6).max(1e-11);
+    let w_scale = w_min.abs().max(w_max.abs()).max(1.0);
+    let w_tol = (thickness * 1e-4).max(1e-14 * w_scale).min(thickness * 0.1);
+    if !(w_tol > 0.0 && w_tol < 0.25 * thickness) {
+        return Err("2D/轴对称 CalculiX 导出无法在虚拟拉伸厚度方向区分前后面，请增大虚拟拉伸厚度".to_owned());
+    }
+
+    // Track per-node domain membership & per-domain extrusion bounds.
+    let n = mesh.nodes.len();
+    let mut node_doms: Vec<Vec<u32>> = vec![Vec::new(); n];
+    let mut dom_w_bounds: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
+    let mut vol_3d = 0.0f64;
+    for (ti, &tet) in mesh.tets.iter().enumerate() {
+        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0);
+        let bnd = dom_w_bounds.entry(dom).or_insert((f64::INFINITY, f64::NEG_INFINITY));
+        let p0 = DVec3::from_array(mesh.nodes[tet[0] as usize]);
+        let p1 = DVec3::from_array(mesh.nodes[tet[1] as usize]);
+        let p2 = DVec3::from_array(mesh.nodes[tet[2] as usize]);
+        let p3 = DVec3::from_array(mesh.nodes[tet[3] as usize]);
+        vol_3d += ((p1 - p0).dot((p2 - p0).cross(p3 - p0))).abs() / 6.0;
+        for &ni in &tet {
+            let list = &mut node_doms[ni as usize];
+            if !list.contains(&dom) {
+                list.push(dom);
+            }
+            let w = mesh.nodes[ni as usize][w_axis];
+            bnd.0 = bnd.0.min(w);
+            bnd.1 = bnd.1.max(w);
+        }
+    }
+    for (&dom, &(dw_min, dw_max)) in &dom_w_bounds {
+        if (dw_min - w_min).abs() > w_tol || (dw_max - w_max).abs() > w_tol {
+            return Err(format!(
+                "2D/轴对称 CalculiX 导出要求所有域沿虚拟拉伸方向共享相同厚度区间 [{w_min:.4e}, {w_max:.4e}]（域 #{} 为 [{dw_min:.4e}, {dw_max:.4e}]）",
+                dom + 1
+            ));
+        }
+    }
+    for list in &mut node_doms {
+        list.sort_unstable();
+    }
+
+    // Group 3D nodes into 2D extrusion columns keyed by (in-plane coords, domain membership).
+    let mut cols: Vec<([f64; 2], Vec<u32>)> = Vec::with_capacity(n / 2 + 1);
+    let mut col_counts: Vec<usize> = Vec::with_capacity(n / 2 + 1);
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut col_of_3d_node = vec![0usize; n];
+
+    for (i, pos) in mesh.nodes.iter().enumerate() {
+        let (u, v) = match dim_mode {
+            CalculixDimMode::Axisymmetric => (pos[0].max(0.0), pos[2]),
+            CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain => (pos[0], pos[1]),
+            CalculixDimMode::Solid3D => unreachable!(),
+        };
+        let qu = (u / eps).floor() as i64;
+        let qv = (v / eps).floor() as i64;
+        let mut found = None;
+        'search: for du in -1i64..=1 {
+            for dv in -1i64..=1 {
+                if let Some(bucket) = grid.get(&(qu.saturating_add(du), qv.saturating_add(dv))) {
+                    for &ci in bucket {
+                        if cols[ci].1 == node_doms[i]
+                            && (u - cols[ci].0[0]).hypot(v - cols[ci].0[1]) <= eps
+                        {
+                            found = Some(ci);
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        let ci = if let Some(ci) = found {
+            col_counts[ci] += 1;
+            ci
+        } else {
+            let ci = cols.len();
+            cols.push(([u, v], std::mem::take(&mut node_doms[i])));
+            col_counts.push(1);
+            grid.entry((qu, qv)).or_default().push(ci);
+            ci
+        };
+        col_of_3d_node[i] = ci;
+    }
+
+    let unmatched = col_counts.iter().filter(|&&c| c < 2).count();
+    if cols.len() >= n || unmatched > 0 {
+        return Err(format!(
+            "2D/轴对称 CalculiX 导出要求网格沿虚拟拉伸方向逐层节点成对对齐（检测到 {unmatched} 个未配对节点；非拉伸 3D 网格请切换为 3D 实体模式）"
+        ));
+    }
+
+    let nodes_2d: Vec<[f64; 2]> = cols.into_iter().map(|(xy, _)| xy).collect();
+    let n_cols = nodes_2d.len();
+
+    // Extract CCW 2D triangles from boundary faces lying on the front extrusion plane (w == w_min).
+    let mut tris: Vec<[u32; 3]> = Vec::new();
+    let mut tri_domain: Vec<u32> = Vec::new();
+    let mut seen_tris: HashMap<(u32, [u32; 3]), ()> = HashMap::new();
+    let mut col_used = vec![false; n_cols];
+    let mut area_2d = 0.0f64;
+
+    for bf in &mesh.boundary_faces {
+        let on_front = bf
+            .tri
+            .iter()
+            .all(|&vi| (mesh.nodes[vi as usize][w_axis] - w_min).abs() <= w_tol);
+        if !on_front {
+            continue;
+        }
+        let c0 = col_of_3d_node[bf.tri[0] as usize] as u32;
+        let mut c1 = col_of_3d_node[bf.tri[1] as usize] as u32;
+        let mut c2 = col_of_3d_node[bf.tri[2] as usize] as u32;
+        if c0 == c1 || c1 == c2 || c2 == c0 {
+            continue;
+        }
+        let key = (bf.domain, sorted3(c0, c1, c2));
+        if seen_tris.contains_key(&key) {
+            continue;
+        }
+        let p0 = nodes_2d[c0 as usize];
+        let p1 = nodes_2d[c1 as usize];
+        let p2 = nodes_2d[c2 as usize];
+        let cross = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+        let area_tol = (eps * eps).min(1e-18);
+        if cross.abs() <= area_tol {
+            continue;
+        }
+        if cross < 0.0 {
+            std::mem::swap(&mut c1, &mut c2);
+        }
+        seen_tris.insert(key, ());
+        area_2d += 0.5 * cross.abs();
+        col_used[c0 as usize] = true;
+        col_used[c1 as usize] = true;
+        col_used[c2 as usize] = true;
+        tris.push([c0, c1, c2]);
+        tri_domain.push(bf.domain);
+    }
+
+    if tris.is_empty() {
+        return Err("2D/轴对称 CalculiX 导出未在前拉伸平面找到有效三角形单元（请使用结构化拉伸 2D 网格）".to_owned());
+    }
+    if col_used.iter().any(|&u| !u) {
+        return Err(
+            "2D/轴对称 CalculiX 导出检测到未落入前拉伸平面三角形的孤立节点列（请使用结构化拉伸 2D 网格或切换为 3D 模式）"
+                .to_owned(),
+        );
+    }
+    for &dom in dom_w_bounds.keys() {
+        if !tri_domain.contains(&dom) {
+            return Err(format!(
+                "2D/轴对称 CalculiX 导出未在前拉伸平面找到域 #{} 的有效单元",
+                dom + 1
+            ));
+        }
+    }
+    let vol_prism = area_2d * thickness;
+    if vol_3d <= 0.0 || (vol_prism - vol_3d).abs() > 1e-3 * vol_3d {
+        return Err(format!(
+            "2D/轴对称 CalculiX 导出要求棱柱拉伸网格（二维截面积×厚度={vol_prism:.4e} 与三维体积={vol_3d:.4e} 不一致）"
+        ));
+    }
+
+    // CalculiX 2D triangle edge numbering (verified with ccx):
+    // S1/F1 = (n1, n2), S2/F2 = (n2, n3), S3/F3 = (n3, n1)
+    let mut edge_owner: HashMap<(u32, u32, u32), (usize, &'static str)> =
+        HashMap::with_capacity(tris.len() * 3);
+    for (ei, &t) in tris.iter().enumerate() {
+        let dom = tri_domain[ei];
+        let eid = ei + 1;
+        for (a, b, stag) in [(t[0], t[1], "S1"), (t[1], t[2], "S2"), (t[2], t[0], "S3")] {
+            let (u, v) = if a < b { (a, b) } else { (b, a) };
+            edge_owner.insert((dom, u, v), (eid, stag));
+        }
+    }
+
+    // Extract deduplicated 2D lateral boundary edges, tracking virtual front/back extrusion planes.
+    let mut bnd_edges: BTreeMap<u32, Vec<Edge2D>> = BTreeMap::new();
+    let mut extrusion_plane_bnds: BTreeSet<u32> = BTreeSet::new();
+    let mut seen_edges: HashMap<(u32, u32, u32, u32), ()> = HashMap::new();
+    for bf in &mesh.boundary_faces {
+        let on_front = bf
+            .tri
+            .iter()
+            .all(|&vi| (mesh.nodes[vi as usize][w_axis] - w_min).abs() <= w_tol);
+        let on_back = bf
+            .tri
+            .iter()
+            .all(|&vi| (mesh.nodes[vi as usize][w_axis] - w_max).abs() <= w_tol);
+        if on_front || on_back {
+            extrusion_plane_bnds.insert(bf.boundary_id);
+            continue;
+        }
+        let mut uniq = Vec::with_capacity(3);
+        for &vi in &bf.tri {
+            let c = col_of_3d_node[vi as usize] as u32;
+            if !uniq.contains(&c) {
+                uniq.push(c);
+            }
+        }
+        if uniq.len() != 2 {
+            return Err(format!(
+                "2D/轴对称 CalculiX 导出检测到沿虚拟厚度方向倾斜的边界面 (边界 #{})，请使用结构化拉伸 2D 网格",
+                bf.boundary_id
+            ));
+        }
+        let (ca, cb) = if uniq[0] < uniq[1] {
+            (uniq[0], uniq[1])
+        } else {
+            (uniq[1], uniq[0])
+        };
+        let ekey = (bf.boundary_id, bf.domain, ca, cb);
+        if seen_edges.contains_key(&ekey) {
+            continue;
+        }
+        let &(elem_1based, stag) = edge_owner.get(&(bf.domain, ca, cb)).ok_or_else(|| {
+            format!(
+                "2D/轴对称 CalculiX 导出无法将侧边界面 (边界 #{}) 映射到前平面二维单元边",
+                bf.boundary_id
+            )
+        })?;
+        seen_edges.insert(ekey, ());
+        bnd_edges.entry(bf.boundary_id).or_default().push(Edge2D {
+            n0: ca,
+            n1: cb,
+            elem_1based,
+            stag,
+        });
+    }
+
+    Ok(Calculix2DMesh {
+        nodes_2d,
+        tris,
+        tri_domain,
+        col_of_3d_node,
+        thickness,
+        w_min,
+        w_max,
+        bnd_edges,
+        extrusion_plane_bnds,
+    })
+}
+
+fn detect_calculix_inp_dim_mode(inp_path: &Path) -> CalculixDimMode {
+    let Ok(text) = std::fs::read_to_string(inp_path) else {
+        return CalculixDimMode::Solid3D;
+    };
+    for line in text.lines() {
+        let up = line.trim().to_ascii_uppercase();
+        if up.starts_with("*ELEMENT") {
+            if up.contains("TYPE=CPS3") || up.contains("TYPE=CPS6") {
+                return CalculixDimMode::PlaneStress;
+            }
+            if up.contains("TYPE=CPE3") || up.contains("TYPE=CPE6") {
+                return CalculixDimMode::PlaneStrain;
+            }
+            if up.contains("TYPE=CAX3") || up.contains("TYPE=CAX6") {
+                return CalculixDimMode::Axisymmetric;
+            }
+        }
+    }
+    CalculixDimMode::Solid3D
+}
+
+fn lift_frd_steps_2d_to_3d(
+    steps: Vec<FrdStepData>,
+    col_of_3d_node: &[usize],
+    dim_mode: CalculixDimMode,
+) -> Vec<FrdStepData> {
+    let lift_vec = |v2d: &[[f64; 3]]| -> Vec<[f64; 3]> {
+        col_of_3d_node
+            .iter()
+            .map(|&col| {
+                let u = v2d[col];
+                match dim_mode {
+                    CalculixDimMode::Axisymmetric => [u[0], 0.0, u[1]],
+                    CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain => [u[0], u[1], 0.0],
+                    CalculixDimMode::Solid3D => u,
+                }
+            })
+            .collect()
+    };
+    let lift_scalar = |s2d: &[f64]| -> Vec<f64> {
+        col_of_3d_node.iter().map(|&col| s2d[col]).collect()
+    };
+    steps
+        .into_iter()
+        .map(|st| FrdStepData {
+            step_index: st.step_index,
+            step_value: st.step_value,
+            displacement: st.displacement.as_deref().map(lift_vec),
+            displacement_imag: st.displacement_imag.as_deref().map(lift_vec),
+            temperature: st.temperature.as_deref().map(lift_scalar),
+            von_mises: st.von_mises.as_deref().map(lift_scalar),
+            plastic_strain: st.plastic_strain.as_deref().map(lift_scalar),
+        })
+        .collect()
+}
+
 /// Build the complete CalculiX `.inp` input deck string for the project and mesh.
 pub fn build_calculix_inp(
     project: &Project,
@@ -194,102 +591,172 @@ pub fn build_calculix_inp(
     let use_p2 = project.mesh.element_order == ElementOrder::QuadraticP2;
     let phys = project.physics.kind;
     let study = project.study.kind;
+    let dim_mode = calculix_dim_mode(project);
 
-    // 1. Orient tetrahedra positively & optionally generate P2 edge midpoints (C3D10).
-    let mut nodes: Vec<[f64; 3]> = mesh.nodes.clone();
-    let mut oriented_tets: Vec<[u32; 4]> = Vec::with_capacity(n_tets);
-    for &tet in &mesh.tets {
-        let p0 = DVec3::from_array(mesh.nodes[tet[0] as usize]);
-        let p1 = DVec3::from_array(mesh.nodes[tet[1] as usize]);
-        let p2 = DVec3::from_array(mesh.nodes[tet[2] as usize]);
-        let p3 = DVec3::from_array(mesh.nodes[tet[3] as usize]);
-        let vol6 = (p1 - p0).dot((p2 - p0).cross(p3 - p0));
-        if vol6 < 0.0 {
-            oriented_tets.push([tet[0], tet[2], tet[1], tet[3]]);
-        } else {
-            oriented_tets.push(tet);
-        }
-    }
-
-    let mut edge_mid: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut get_mid = |a: u32, b: u32, nodes: &mut Vec<[f64; 3]>| -> u32 {
-        let key = if a < b { (a, b) } else { (b, a) };
-        if let Some(&id) = edge_mid.get(&key) {
-            return id;
-        }
-        let pa = nodes[a as usize];
-        let pb = nodes[b as usize];
-        let id = nodes.len() as u32;
-        nodes.push([
-            0.5 * (pa[0] + pb[0]),
-            0.5 * (pa[1] + pb[1]),
-            0.5 * (pa[2] + pb[2]),
-        ]);
-        edge_mid.insert(key, id);
-        id
-    };
-
-    // Abaqus/CalculiX C3D10 node ordering:
-    // corners: 1=n0, 2=n1, 3=n2, 4=n3
-    // mids:    5=mid(0,1), 6=mid(1,2), 7=mid(2,0), 8=mid(0,3), 9=mid(1,3), 10=mid(2,3)
+    let mut nodes: Vec<[f64; 3]>;
+    let mut oriented_tets: Vec<[u32; 4]> = Vec::new();
     let mut c3d10_tets: Vec<[u32; 10]> = Vec::new();
-    if use_p2 {
-        c3d10_tets.reserve(n_tets);
-        for &t in &oriented_tets {
-            let m01 = get_mid(t[0], t[1], &mut nodes);
-            let m12 = get_mid(t[1], t[2], &mut nodes);
-            let m20 = get_mid(t[2], t[0], &mut nodes);
-            let m03 = get_mid(t[0], t[3], &mut nodes);
-            let m13 = get_mid(t[1], t[3], &mut nodes);
-            let m23 = get_mid(t[2], t[3], &mut nodes);
-            c3d10_tets.push([t[0], t[1], t[2], t[3], m01, m12, m20, m03, m13, m23]);
-        }
-    }
-
-    // Map sorted corner face -> (1-based elem_id, Abaqus face tag S1..S4)
-    // CalculiX C3D4 / C3D10 face numbering:
-    // S1: (1,2,3) -> (0,1,2)
-    // S2: (1,2,4) -> (0,1,3)
-    // S3: (2,3,4) -> (1,2,3)
-    // S4: (1,3,4) -> (0,2,3)
-    let mut face_owner: HashMap<(usize, [u32; 3]), (usize, &'static str)> =
-        HashMap::with_capacity(n_tets * 4);
-    for (ei, &t) in oriented_tets.iter().enumerate() {
-        let dom = mesh.tet_domain.get(ei).copied().unwrap_or(0) as usize;
-        let eid = ei + 1;
-        face_owner.insert((dom, sorted3(t[0], t[1], t[2])), (eid, "S1"));
-        face_owner.insert((dom, sorted3(t[0], t[1], t[3])), (eid, "S2"));
-        face_owner.insert((dom, sorted3(t[1], t[2], t[3])), (eid, "S3"));
-        face_owner.insert((dom, sorted3(t[0], t[2], t[3])), (eid, "S4"));
-    }
-
-    // Group boundary nodes and element faces per boundary_id
+    let mut tri6_elems: Vec<[u32; 6]> = Vec::new();
+    let mut edge_mid: HashMap<(u32, u32), u32> = HashMap::new();
     let mut bnd_nodes: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
     let mut bnd_surf_faces: BTreeMap<u32, Vec<(usize, &'static str)>> = BTreeMap::new();
-    for bf in &mesh.boundary_faces {
-        let entry = bnd_nodes.entry(bf.boundary_id).or_default();
-        for &ni in &bf.tri {
-            entry.insert(ni as usize + 1);
+    let mut dom_elems: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    let mut mesh2d: Option<Calculix2DMesh> = None;
+    let mut axi_axis_nodes: BTreeSet<usize> = BTreeSet::new();
+
+    if dim_mode == CalculixDimMode::Solid3D {
+        // 1. Orient tetrahedra positively & optionally generate P2 edge midpoints (C3D10).
+        nodes = mesh.nodes.clone();
+        oriented_tets.reserve(n_tets);
+        for &tet in &mesh.tets {
+            let p0 = DVec3::from_array(mesh.nodes[tet[0] as usize]);
+            let p1 = DVec3::from_array(mesh.nodes[tet[1] as usize]);
+            let p2 = DVec3::from_array(mesh.nodes[tet[2] as usize]);
+            let p3 = DVec3::from_array(mesh.nodes[tet[3] as usize]);
+            let vol6 = (p1 - p0).dot((p2 - p0).cross(p3 - p0));
+            if vol6 < 0.0 {
+                oriented_tets.push([tet[0], tet[2], tet[1], tet[3]]);
+            } else {
+                oriented_tets.push(tet);
+            }
         }
+
+        let mut get_mid = |a: u32, b: u32, nodes: &mut Vec<[f64; 3]>| -> u32 {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if let Some(&id) = edge_mid.get(&key) {
+                return id;
+            }
+            let pa = nodes[a as usize];
+            let pb = nodes[b as usize];
+            let id = nodes.len() as u32;
+            nodes.push([
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ]);
+            edge_mid.insert(key, id);
+            id
+        };
+
+        // Abaqus/CalculiX C3D10 node ordering:
+        // corners: 1=n0, 2=n1, 3=n2, 4=n3
+        // mids:    5=mid(0,1), 6=mid(1,2), 7=mid(2,0), 8=mid(0,3), 9=mid(1,3), 10=mid(2,3)
         if use_p2 {
-            for (u, v) in [
-                (bf.tri[0], bf.tri[1]),
-                (bf.tri[1], bf.tri[2]),
-                (bf.tri[2], bf.tri[0]),
-            ] {
-                let key = if u < v { (u, v) } else { (v, u) };
-                if let Some(&mid) = edge_mid.get(&key) {
-                    entry.insert(mid as usize + 1);
+            c3d10_tets.reserve(n_tets);
+            for &t in &oriented_tets {
+                let m01 = get_mid(t[0], t[1], &mut nodes);
+                let m12 = get_mid(t[1], t[2], &mut nodes);
+                let m20 = get_mid(t[2], t[0], &mut nodes);
+                let m03 = get_mid(t[0], t[3], &mut nodes);
+                let m13 = get_mid(t[1], t[3], &mut nodes);
+                let m23 = get_mid(t[2], t[3], &mut nodes);
+                c3d10_tets.push([t[0], t[1], t[2], t[3], m01, m12, m20, m03, m13, m23]);
+            }
+        }
+
+        // Map sorted corner face -> (1-based elem_id, Abaqus face tag S1..S4)
+        // CalculiX C3D4 / C3D10 face numbering:
+        // S1: (1,2,3) -> (0,1,2), S2: (1,2,4) -> (0,1,3), S3: (2,3,4) -> (1,2,3), S4: (1,3,4) -> (0,2,3)
+        let mut face_owner: HashMap<(usize, [u32; 3]), (usize, &'static str)> =
+            HashMap::with_capacity(n_tets * 4);
+        for (ei, &t) in oriented_tets.iter().enumerate() {
+            let dom = mesh.tet_domain.get(ei).copied().unwrap_or(0) as usize;
+            let eid = ei + 1;
+            face_owner.insert((dom, sorted3(t[0], t[1], t[2])), (eid, "S1"));
+            face_owner.insert((dom, sorted3(t[0], t[1], t[3])), (eid, "S2"));
+            face_owner.insert((dom, sorted3(t[1], t[2], t[3])), (eid, "S3"));
+            face_owner.insert((dom, sorted3(t[0], t[2], t[3])), (eid, "S4"));
+        }
+
+        for bf in &mesh.boundary_faces {
+            let entry = bnd_nodes.entry(bf.boundary_id).or_default();
+            for &ni in &bf.tri {
+                entry.insert(ni as usize + 1);
+            }
+            if use_p2 {
+                for (u, v) in [
+                    (bf.tri[0], bf.tri[1]),
+                    (bf.tri[1], bf.tri[2]),
+                    (bf.tri[2], bf.tri[0]),
+                ] {
+                    let key = if u < v { (u, v) } else { (v, u) };
+                    if let Some(&mid) = edge_mid.get(&key) {
+                        entry.insert(mid as usize + 1);
+                    }
+                }
+            }
+            let fkey = (bf.domain as usize, sorted3(bf.tri[0], bf.tri[1], bf.tri[2]));
+            if let Some(&owner) = face_owner.get(&fkey) {
+                bnd_surf_faces.entry(bf.boundary_id).or_default().push(owner);
+            }
+        }
+
+        for (ei, &dom) in mesh.tet_domain.iter().enumerate() {
+            dom_elems.entry(dom as usize).or_default().push(ei);
+        }
+    } else {
+        // 2D PlaneStress / PlaneStrain / Axisymmetric extruded slab reduction.
+        let m2d = extract_calculix_2d_mesh(mesh, dim_mode)?;
+        nodes = m2d.nodes_2d.iter().map(|&[u, v]| [u, v, 0.0]).collect();
+
+        let mut get_mid = |a: u32, b: u32, nodes: &mut Vec<[f64; 3]>| -> u32 {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if let Some(&id) = edge_mid.get(&key) {
+                return id;
+            }
+            let pa = nodes[a as usize];
+            let pb = nodes[b as usize];
+            let id = nodes.len() as u32;
+            nodes.push([0.5 * (pa[0] + pb[0]), 0.5 * (pa[1] + pb[1]), 0.0]);
+            edge_mid.insert(key, id);
+            id
+        };
+
+        // CalculiX CPS6 / CPE6 / CAX6 node ordering:
+        // corners: 1=n0, 2=n1, 3=n2; mids: 4=mid(0,1), 5=mid(1,2), 6=mid(2,0)
+        if use_p2 {
+            tri6_elems.reserve(m2d.tris.len());
+            for &t in &m2d.tris {
+                let m01 = get_mid(t[0], t[1], &mut nodes);
+                let m12 = get_mid(t[1], t[2], &mut nodes);
+                let m20 = get_mid(t[2], t[0], &mut nodes);
+                tri6_elems.push([t[0], t[1], t[2], m01, m12, m20]);
+            }
+        }
+
+        for (&bid, edges) in &m2d.bnd_edges {
+            let nset = bnd_nodes.entry(bid).or_default();
+            let sfaces = bnd_surf_faces.entry(bid).or_default();
+            for e in edges {
+                nset.insert(e.n0 as usize + 1);
+                nset.insert(e.n1 as usize + 1);
+                if use_p2 {
+                    let key = if e.n0 < e.n1 { (e.n0, e.n1) } else { (e.n1, e.n0) };
+                    if let Some(&mid) = edge_mid.get(&key) {
+                        nset.insert(mid as usize + 1);
+                    }
+                }
+                sfaces.push((e.elem_1based, e.stag));
+            }
+        }
+
+        for (ei, &dom) in m2d.tri_domain.iter().enumerate() {
+            dom_elems.entry(dom as usize).or_default().push(ei);
+        }
+
+        if dim_mode == CalculixDimMode::Axisymmetric && phys.is_structural() {
+            for (i, p) in nodes.iter().enumerate() {
+                if p[0] <= 1e-7 {
+                    axi_axis_nodes.insert(i + 1);
                 }
             }
         }
-        let fkey = (bf.domain as usize, sorted3(bf.tri[0], bf.tri[1], bf.tri[2]));
-        if let Some(&owner) = face_owner.get(&fkey) {
-            bnd_surf_faces.entry(bf.boundary_id).or_default().push(owner);
-        }
+
+        mesh2d = Some(m2d);
     }
 
-    let mut inp = String::with_capacity(nodes.len() * 48 + n_tets * 48);
+    let n_elems_out = mesh2d.as_ref().map_or(n_tets, |m| m.tris.len());
+    let mut inp = String::with_capacity(nodes.len() * 48 + n_elems_out * 48);
     let _ = writeln!(inp, "** Generated by PhysicsCraft (CalculiX ccx input deck)");
     let _ = writeln!(inp, "** Physics: {}, Study: {}", phys.label(), study.label());
     let _ = writeln!(inp, "*HEADING");
@@ -302,14 +769,41 @@ pub fn build_calculix_inp(
     }
 
     // Elements grouped by domain
-    let mut dom_elems: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (ei, &dom) in mesh.tet_domain.iter().enumerate() {
-        dom_elems.entry(dom as usize).or_default().push(ei);
-    }
-    let elem_type = if use_p2 { "C3D10" } else { "C3D4" };
+    let elem_type = match (dim_mode, use_p2) {
+        (CalculixDimMode::Solid3D, false) => "C3D4",
+        (CalculixDimMode::Solid3D, true) => "C3D10",
+        (CalculixDimMode::PlaneStress, false) => "CPS3",
+        (CalculixDimMode::PlaneStress, true) => "CPS6",
+        (CalculixDimMode::PlaneStrain, false) => "CPE3",
+        (CalculixDimMode::PlaneStrain, true) => "CPE6",
+        (CalculixDimMode::Axisymmetric, false) => "CAX3",
+        (CalculixDimMode::Axisymmetric, true) => "CAX6",
+    };
     for (&dom, eids) in &dom_elems {
         let _ = writeln!(inp, "*ELEMENT, TYPE={elem_type}, ELSET=DOM_{dom}");
-        if use_p2 {
+        if let Some(ref m2d) = mesh2d {
+            if use_p2 {
+                for &ei in eids {
+                    let t = tri6_elems[ei];
+                    let _ = writeln!(
+                        inp,
+                        "{}, {}, {}, {}, {}, {}, {}",
+                        ei + 1,
+                        t[0] + 1,
+                        t[1] + 1,
+                        t[2] + 1,
+                        t[3] + 1,
+                        t[4] + 1,
+                        t[5] + 1
+                    );
+                }
+            } else {
+                for &ei in eids {
+                    let t = m2d.tris[ei];
+                    let _ = writeln!(inp, "{}, {}, {}, {}", ei + 1, t[0] + 1, t[1] + 1, t[2] + 1);
+                }
+            }
+        } else if use_p2 {
             for &ei in eids {
                 let t = c3d10_tets[ei];
                 let _ = writeln!(
@@ -348,6 +842,11 @@ pub fn build_calculix_inp(
     for (&bid, nset) in &bnd_nodes {
         let _ = writeln!(inp, "*NSET, NSET=BND_{bid}");
         let ids: Vec<usize> = nset.iter().copied().collect();
+        write_id_list(&mut inp, &ids);
+    }
+    if !axi_axis_nodes.is_empty() {
+        let _ = writeln!(inp, "*NSET, NSET=AXI_AXIS");
+        let ids: Vec<usize> = axi_axis_nodes.iter().copied().collect();
         write_id_list(&mut inp, &ids);
     }
     for (&bid, faces) in &bnd_surf_faces {
@@ -462,6 +961,11 @@ pub fn build_calculix_inp(
             let _ = writeln!(inp, "{alpha:.8e}");
         }
         let _ = writeln!(inp, "*SOLID SECTION, ELSET=DOM_{dom}, MATERIAL=MAT_{dom}");
+        if matches!(dim_mode, CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain) {
+            if let Some(ref m2d) = mesh2d {
+                let _ = writeln!(inp, "{:.8e}", m2d.thickness);
+            }
+        }
     }
 
     // FormAssembly Identity Pairs -> *TIE or *CONTACT PAIR
@@ -558,70 +1062,139 @@ pub fn build_calculix_inp(
     let mut oblique_nodes: HashMap<usize, u32> = HashMap::new();
     if matches!(phys, PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress) {
         for bc in &project.physics.solid.boundaries {
-            if bc.kind != SolidBcKind::Roller {
+            if bc.kind != SolidBcKind::Roller || !bnd_nodes.contains_key(&bc.boundary) {
                 continue;
             }
-            let mut n_ref: Option<DVec3> = None;
-            let mut face_count = 0usize;
-            let mut all_x = true;
-            let mut all_y = true;
-            let mut all_z = true;
-            for bf in mesh.boundary_faces.iter().filter(|f| f.boundary_id == bc.boundary) {
-                let pa = DVec3::from_array(mesh.nodes[bf.tri[0] as usize]);
-                let pb = DVec3::from_array(mesh.nodes[bf.tri[1] as usize]);
-                let pc = DVec3::from_array(mesh.nodes[bf.tri[2] as usize]);
-                let n = (pb - pa).cross(pc - pa);
-                let len = n.length();
-                if len <= 1e-18 {
+            if let Some(ref m2d) = mesh2d {
+                let Some(edges) = m2d.bnd_edges.get(&bc.boundary) else {
                     continue;
-                }
-                face_count += 1;
-                let unit = n / len;
-                let u = unit.abs();
-                all_x &= u.x >= 1.0 - 1e-3 && u.y <= 1e-3 && u.z <= 1e-3;
-                all_y &= u.y >= 1.0 - 1e-3 && u.x <= 1e-3 && u.z <= 1e-3;
-                all_z &= u.z >= 1.0 - 1e-3 && u.x <= 1e-3 && u.y <= 1e-3;
-                match n_ref {
-                    None => n_ref = Some(unit),
-                    Some(prev) => {
-                        if prev.dot(unit).abs() < 1.0 - 1e-6 {
-                            return Err(format!(
-                                "CalculiX 导出暂不支持曲面或多法向辊支承边界 (边界 #{})，请改用平面辊支承或内置求解器。",
-                                bc.boundary
-                            ));
-                        }
+                };
+                let mut n_ref: Option<DVec3> = None;
+                let mut edge_count = 0usize;
+                let mut all_1 = true;
+                let mut all_2 = true;
+                for e in edges {
+                    let pa = m2d.nodes_2d[e.n0 as usize];
+                    let pb = m2d.nodes_2d[e.n1 as usize];
+                    let dx = pb[0] - pa[0];
+                    let dy = pb[1] - pa[1];
+                    let len = dx.hypot(dy);
+                    if len <= 1e-18 {
+                        continue;
                     }
-                }
-            }
-            let unit = n_ref.ok_or_else(|| {
-                format!(
-                    "CalculiX 导出失败: 辊支承边界 #{} 无有效面片 (face_count={face_count})。",
-                    bc.boundary
-                )
-            })?;
-            if all_x {
-                roller_axis_dof.insert(bc.boundary, 1);
-            } else if all_y {
-                roller_axis_dof.insert(bc.boundary, 2);
-            } else if all_z {
-                roller_axis_dof.insert(bc.boundary, 3);
-            } else {
-                let ref_axis = if unit.z.abs() < 0.9 { DVec3::Z } else { DVec3::X };
-                let t1 = unit.cross(ref_axis).normalize();
-                if let Some(nodes_on_bnd) = bnd_nodes.get(&bc.boundary) {
-                    for &nid in nodes_on_bnd {
-                        if let Some(&prev_bnd) = oblique_nodes.get(&nid) {
-                            if prev_bnd != bc.boundary {
+                    edge_count += 1;
+                    let unit = DVec3::new(-dy / len, dx / len, 0.0);
+                    let u = unit.abs();
+                    all_1 &= u.x >= 1.0 - 1e-3 && u.y <= 1e-3;
+                    all_2 &= u.y >= 1.0 - 1e-3 && u.x <= 1e-3;
+                    match n_ref {
+                        None => n_ref = Some(unit),
+                        Some(prev) => {
+                            if prev.dot(unit).abs() < 1.0 - 1e-6 {
                                 return Err(format!(
-                                    "CalculiX 导出暂不支持共享节点的多个倾斜辊支承边界 (边界 #{prev_bnd} 与 #{})，请改用内置求解器。",
+                                    "CalculiX 导出暂不支持曲面或多法向辊支承边界 (边界 #{})，请改用平面辊支承或内置求解器。",
                                     bc.boundary
                                 ));
                             }
                         }
-                        oblique_nodes.insert(nid, bc.boundary);
                     }
                 }
-                oblique_roller_transforms.insert(bc.boundary, (unit, t1));
+                let unit = n_ref.ok_or_else(|| {
+                    format!(
+                        "CalculiX 导出失败: 辊支承边界 #{} 无有效边界边 (edge_count={edge_count})。",
+                        bc.boundary
+                    )
+                })?;
+                if all_1 {
+                    roller_axis_dof.insert(bc.boundary, 1);
+                } else if all_2 {
+                    roller_axis_dof.insert(bc.boundary, 2);
+                } else {
+                    let t1 = DVec3::new(-unit.y, unit.x, 0.0);
+                    if let Some(nodes_on_bnd) = bnd_nodes.get(&bc.boundary) {
+                        for &nid in nodes_on_bnd {
+                            if axi_axis_nodes.contains(&nid) {
+                                return Err(format!(
+                                    "CalculiX 导出暂不支持与轴对称中心轴 (r=0) 共享节点的倾斜辊支承边界 #{}，请改用内置求解器。",
+                                    bc.boundary
+                                ));
+                            }
+                            if let Some(&prev_bnd) = oblique_nodes.get(&nid) {
+                                if prev_bnd != bc.boundary {
+                                    return Err(format!(
+                                        "CalculiX 导出暂不支持共享节点的多个倾斜辊支承边界 (边界 #{prev_bnd} 与 #{})，请改用内置求解器。",
+                                        bc.boundary
+                                    ));
+                                }
+                            }
+                            oblique_nodes.insert(nid, bc.boundary);
+                        }
+                    }
+                    oblique_roller_transforms.insert(bc.boundary, (unit, t1));
+                }
+            } else {
+                let mut n_ref: Option<DVec3> = None;
+                let mut face_count = 0usize;
+                let mut all_x = true;
+                let mut all_y = true;
+                let mut all_z = true;
+                for bf in mesh.boundary_faces.iter().filter(|f| f.boundary_id == bc.boundary) {
+                    let pa = DVec3::from_array(mesh.nodes[bf.tri[0] as usize]);
+                    let pb = DVec3::from_array(mesh.nodes[bf.tri[1] as usize]);
+                    let pc = DVec3::from_array(mesh.nodes[bf.tri[2] as usize]);
+                    let n = (pb - pa).cross(pc - pa);
+                    let len = n.length();
+                    if len <= 1e-18 {
+                        continue;
+                    }
+                    face_count += 1;
+                    let unit = n / len;
+                    let u = unit.abs();
+                    all_x &= u.x >= 1.0 - 1e-3 && u.y <= 1e-3 && u.z <= 1e-3;
+                    all_y &= u.y >= 1.0 - 1e-3 && u.x <= 1e-3 && u.z <= 1e-3;
+                    all_z &= u.z >= 1.0 - 1e-3 && u.x <= 1e-3 && u.y <= 1e-3;
+                    match n_ref {
+                        None => n_ref = Some(unit),
+                        Some(prev) => {
+                            if prev.dot(unit).abs() < 1.0 - 1e-6 {
+                                return Err(format!(
+                                    "CalculiX 导出暂不支持曲面或多法向辊支承边界 (边界 #{})，请改用平面辊支承或内置求解器。",
+                                    bc.boundary
+                                ));
+                            }
+                        }
+                    }
+                }
+                let unit = n_ref.ok_or_else(|| {
+                    format!(
+                        "CalculiX 导出失败: 辊支承边界 #{} 无有效面片 (face_count={face_count})。",
+                        bc.boundary
+                    )
+                })?;
+                if all_x {
+                    roller_axis_dof.insert(bc.boundary, 1);
+                } else if all_y {
+                    roller_axis_dof.insert(bc.boundary, 2);
+                } else if all_z {
+                    roller_axis_dof.insert(bc.boundary, 3);
+                } else {
+                    let ref_axis = if unit.z.abs() < 0.9 { DVec3::Z } else { DVec3::X };
+                    let t1 = unit.cross(ref_axis).normalize();
+                    if let Some(nodes_on_bnd) = bnd_nodes.get(&bc.boundary) {
+                        for &nid in nodes_on_bnd {
+                            if let Some(&prev_bnd) = oblique_nodes.get(&nid) {
+                                if prev_bnd != bc.boundary {
+                                    return Err(format!(
+                                        "CalculiX 导出暂不支持共享节点的多个倾斜辊支承边界 (边界 #{prev_bnd} 与 #{})，请改用内置求解器。",
+                                        bc.boundary
+                                    ));
+                                }
+                            }
+                            oblique_nodes.insert(nid, bc.boundary);
+                        }
+                    }
+                    oblique_roller_transforms.insert(bc.boundary, (unit, t1));
+                }
             }
         }
         // Reject nodes shared between an oblique *TRANSFORM roller and any global single-DOF/prescribed BC.
@@ -665,6 +1238,38 @@ pub fn build_calculix_inp(
         let mut film_lines = Vec::new();
 
         for bc in &project.physics.heat.boundaries {
+            if matches!(dim_mode, CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain) {
+                if let Some(ref m2d) = mesh2d {
+                    if m2d.extrusion_plane_bnds.contains(&bc.boundary) {
+                        match bc.kind {
+                            HeatBcKind::Temperature => {
+                                return Err(format!(
+                                    "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加固定温度 (边界 #{})，请在纯侧边施加或切换为 3D 模式",
+                                    bc.boundary
+                                ));
+                            }
+                            HeatBcKind::HeatFlux => {
+                                let q_val = eval_f64(&bc.value, params, &format!("边界 #{} 热通量", bc.boundary))?;
+                                if q_val.abs() > 1e-12 {
+                                    return Err(format!(
+                                        "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加非零热通量 (边界 #{}, q={q_val:.4e})，请切换为 3D 模式",
+                                        bc.boundary
+                                    ));
+                                }
+                            }
+                            HeatBcKind::Convection => {
+                                let h_val = eval_f64(&bc.h, params, &format!("边界 #{} 对流系数 h", bc.boundary))?;
+                                if h_val.abs() > 1e-12 {
+                                    return Err(format!(
+                                        "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加非零对流换热 (边界 #{}, h={h_val:.4e})，请切换为 3D 模式",
+                                        bc.boundary
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if !bnd_nodes.contains_key(&bc.boundary) {
                 continue;
             }
@@ -703,19 +1308,49 @@ pub fn build_calculix_inp(
                     dflux_lines.push(format!("DOM_{dom}, BF, {q_const:.8e}"));
                 }
             } else {
-                // Spatial expression Q(x, y, z): evaluate at each tetrahedron centroid.
+                // Spatial expression Q(x, y, z): evaluate at each element centroid
+                // (using 3-point Gauss-Legendre thickness averaging along the removed axis in 2D).
+                const GL3_XI: [f64; 3] = [-0.7745966692414834, 0.0, 0.7745966692414834];
+                const GL3_W: [f64; 3] = [5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0];
                 let mut local_params = params.clone();
                 for &ei in eids {
-                    let t = oriented_tets[ei];
-                    let c = (DVec3::from_array(mesh.nodes[t[0] as usize])
-                        + DVec3::from_array(mesh.nodes[t[1] as usize])
-                        + DVec3::from_array(mesh.nodes[t[2] as usize])
-                        + DVec3::from_array(mesh.nodes[t[3] as usize]))
-                        * 0.25;
-                    local_params.insert("x".to_owned(), c.x);
-                    local_params.insert("y".to_owned(), c.y);
-                    local_params.insert("z".to_owned(), c.z);
-                    let q_e = eval_f64(raw, &local_params, &format!("域 #{} 空间热源", dom + 1))?;
+                    let q_e = if let Some(ref m2d) = mesh2d {
+                        let t = m2d.tris[ei];
+                        let p0 = m2d.nodes_2d[t[0] as usize];
+                        let p1 = m2d.nodes_2d[t[1] as usize];
+                        let p2 = m2d.nodes_2d[t[2] as usize];
+                        let cu = (p0[0] + p1[0] + p2[0]) / 3.0;
+                        let cv = (p0[1] + p1[1] + p2[1]) / 3.0;
+                        let w_mid = 0.5 * (m2d.w_min + m2d.w_max);
+                        let w_half = 0.5 * (m2d.w_max - m2d.w_min);
+                        let mut q_avg = 0.0;
+                        for (xi, wq) in GL3_XI.iter().zip(GL3_W.iter()) {
+                            let w_pt = w_mid + w_half * xi;
+                            let (cx, cy, cz) = match dim_mode {
+                                CalculixDimMode::Axisymmetric => (cu, w_pt, cv),
+                                CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain => {
+                                    (cu, cv, w_pt)
+                                }
+                                CalculixDimMode::Solid3D => unreachable!(),
+                            };
+                            local_params.insert("x".to_owned(), cx);
+                            local_params.insert("y".to_owned(), cy);
+                            local_params.insert("z".to_owned(), cz);
+                            q_avg += wq * eval_f64(raw, &local_params, &format!("域 #{} 空间热源", dom + 1))?;
+                        }
+                        q_avg
+                    } else {
+                        let t = oriented_tets[ei];
+                        let c = (DVec3::from_array(mesh.nodes[t[0] as usize])
+                            + DVec3::from_array(mesh.nodes[t[1] as usize])
+                            + DVec3::from_array(mesh.nodes[t[2] as usize])
+                            + DVec3::from_array(mesh.nodes[t[3] as usize]))
+                            * 0.25;
+                        local_params.insert("x".to_owned(), c.x);
+                        local_params.insert("y".to_owned(), c.y);
+                        local_params.insert("z".to_owned(), c.z);
+                        eval_f64(raw, &local_params, &format!("域 #{} 空间热源", dom + 1))?
+                    };
                     if q_e.abs() > 0.0 {
                         dflux_lines.push(format!("{}, BF, {q_e:.8e}", ei + 1));
                     }
@@ -747,20 +1382,125 @@ pub fn build_calculix_inp(
         let mut bc_lines = Vec::new();
         let mut nodal_forces: BTreeMap<usize, [f64; 3]> = BTreeMap::new();
 
+        if !axi_axis_nodes.is_empty() {
+            bc_lines.push("AXI_AXIS, 1, 1, 0.0".to_owned());
+        }
+
+        let (comp0, comp1, out_comp) = match dim_mode {
+            CalculixDimMode::Axisymmetric => (0usize, 2usize, 1usize),
+            CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain => (0usize, 1usize, 2usize),
+            CalculixDimMode::Solid3D => (0usize, 1usize, 2usize),
+        };
+
         for bc in &project.physics.solid.boundaries {
+            if matches!(dim_mode, CalculixDimMode::PlaneStress | CalculixDimMode::PlaneStrain) {
+                if let Some(ref m2d) = mesh2d {
+                    if m2d.extrusion_plane_bnds.contains(&bc.boundary) {
+                        match bc.kind {
+                            SolidBcKind::Roller => {}
+                            SolidBcKind::FixedConstraint => {
+                                return Err(format!(
+                                    "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加固定约束 (边界 #{})，请在纯侧边施加约束或切换为 3D 模式",
+                                    bc.boundary
+                                ));
+                            }
+                            SolidBcKind::PrescribedDisplacement => {
+                                if bc.mask[comp0] || bc.mask[comp1] {
+                                    return Err(format!(
+                                        "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加面内位移约束 (边界 #{})，请在纯侧边施加或切换为 3D 模式",
+                                        bc.boundary
+                                    ));
+                                }
+                                if bc.mask[out_comp] {
+                                    let v_out = eval_f64(
+                                        &bc.values[out_comp],
+                                        params,
+                                        &format!("边界 #{} 面外位移分量", bc.boundary),
+                                    )?;
+                                    if v_out.abs() > 1e-12 {
+                                        return Err(format!(
+                                            "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加非零面外位移 (边界 #{}, u_z={v_out:.4e})",
+                                            bc.boundary
+                                        ));
+                                    }
+                                }
+                            }
+                            SolidBcKind::BoundaryLoad if include_loads => {
+                                let tx = eval_f64(&bc.values[0], params, &format!("边界 #{} 载荷 X", bc.boundary))?;
+                                let ty = eval_f64(&bc.values[1], params, &format!("边界 #{} 载荷 Y", bc.boundary))?;
+                                let tz = eval_f64(&bc.values[2], params, &format!("边界 #{} 载荷 Z", bc.boundary))?;
+                                if tx.abs() > 1e-12 || ty.abs() > 1e-12 || tz.abs() > 1e-12 {
+                                    return Err(format!(
+                                        "2D 平面应力/应变 CalculiX 导出不支持在包含 ±Z 拉伸平面的边界施加非零面载荷 (边界 #{})，请改用体积力或切换为 3D 模式",
+                                        bc.boundary
+                                    ));
+                                }
+                            }
+                            SolidBcKind::BoundaryLoad => {}
+                        }
+                    }
+                }
+            }
             if !bnd_nodes.contains_key(&bc.boundary) {
                 continue;
             }
             match bc.kind {
                 SolidBcKind::FixedConstraint => {
-                    bc_lines.push(format!("BND_{}, 1, 3, 0.0", bc.boundary));
+                    if mesh2d.is_some() {
+                        bc_lines.push(format!("BND_{}, 1, 2, 0.0", bc.boundary));
+                    } else {
+                        bc_lines.push(format!("BND_{}, 1, 3, 0.0", bc.boundary));
+                    }
                 }
                 SolidBcKind::PrescribedDisplacement => {
-                    for (axis, (&enabled, expr_s)) in bc.mask.iter().zip(bc.values.iter()).enumerate() {
-                        if enabled {
-                            let v = eval_f64(expr_s, params, &format!("边界 #{} 位移分量 {}", bc.boundary, axis + 1))?;
-                            let dof = axis + 1;
-                            bc_lines.push(format!("BND_{}, {dof}, {dof}, {v:.8e}", bc.boundary));
+                    if mesh2d.is_some() {
+                        if bc.mask[out_comp] {
+                            let v_out = eval_f64(
+                                &bc.values[out_comp],
+                                params,
+                                &format!("边界 #{} 面外位移分量", bc.boundary),
+                            )?;
+                            if v_out.abs() > 1e-12 {
+                                return Err(format!(
+                                    "2D/轴对称 CalculiX 导出不支持非零面外指定位移 (边界 #{}, 值={v_out:.4e})",
+                                    bc.boundary
+                                ));
+                            }
+                        }
+                        if bc.mask[comp0] {
+                            let v0 = eval_f64(
+                                &bc.values[comp0],
+                                params,
+                                &format!("边界 #{} 面内位移分量 1", bc.boundary),
+                            )?;
+                            if dim_mode == CalculixDimMode::Axisymmetric
+                                && v0.abs() > 1e-12
+                                && bnd_nodes
+                                    .get(&bc.boundary)
+                                    .is_some_and(|ns| ns.iter().any(|nid| axi_axis_nodes.contains(nid)))
+                            {
+                                return Err(format!(
+                                    "2D 轴对称 CalculiX 导出不允许在对称轴 (r=0) 上施加非零径向位移 (边界 #{}, u_r={v0:.4e})",
+                                    bc.boundary
+                                ));
+                            }
+                            bc_lines.push(format!("BND_{}, 1, 1, {v0:.8e}", bc.boundary));
+                        }
+                        if bc.mask[comp1] {
+                            let v1 = eval_f64(
+                                &bc.values[comp1],
+                                params,
+                                &format!("边界 #{} 面内位移分量 2", bc.boundary),
+                            )?;
+                            bc_lines.push(format!("BND_{}, 2, 2, {v1:.8e}", bc.boundary));
+                        }
+                    } else {
+                        for (axis, (&enabled, expr_s)) in bc.mask.iter().zip(bc.values.iter()).enumerate() {
+                            if enabled {
+                                let v = eval_f64(expr_s, params, &format!("边界 #{} 位移分量 {}", bc.boundary, axis + 1))?;
+                                let dof = axis + 1;
+                                bc_lines.push(format!("BND_{}, {dof}, {dof}, {v:.8e}", bc.boundary));
+                            }
                         }
                     }
                 }
@@ -781,7 +1521,63 @@ pub fn build_calculix_inp(
                     let tx = eval_f64(&bc.values[0], params, &format!("边界 #{} 载荷 X", bc.boundary))?;
                     let ty = eval_f64(&bc.values[1], params, &format!("边界 #{} 载荷 Y", bc.boundary))?;
                     let tz = eval_f64(&bc.values[2], params, &format!("边界 #{} 载荷 Z", bc.boundary))?;
-                    if tx != 0.0 || ty != 0.0 || tz != 0.0 {
+                    let t_vec = [tx, ty, tz];
+                    if let Some(ref m2d) = mesh2d {
+                        if t_vec[out_comp].abs() > 1e-12 {
+                            return Err(format!(
+                                "2D/轴对称 CalculiX 导出不支持非零面外边界载荷 (边界 #{}, 值={:.4e})",
+                                bc.boundary, t_vec[out_comp]
+                            ));
+                        }
+                        let (t1, t2) = (t_vec[comp0], t_vec[comp1]);
+                        if t1 != 0.0 || t2 != 0.0 {
+                            if let Some(edges) = m2d.bnd_edges.get(&bc.boundary) {
+                                for e in edges {
+                                    let pa = m2d.nodes_2d[e.n0 as usize];
+                                    let pb = m2d.nodes_2d[e.n1 as usize];
+                                    let len = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+                                    if use_p2 {
+                                        let key = if e.n0 < e.n1 { (e.n0, e.n1) } else { (e.n1, e.n0) };
+                                        let Some(&mid) = edge_mid.get(&key) else {
+                                            continue;
+                                        };
+                                        let (w0, w1, wm) = if dim_mode == CalculixDimMode::Axisymmetric {
+                                            let (r0, r1) = (pa[0], pb[0]);
+                                            (
+                                                TAU * len * r0 / 6.0,
+                                                TAU * len * r1 / 6.0,
+                                                TAU * len * (r0 + r1) / 3.0,
+                                            )
+                                        } else {
+                                            let lt = len * m2d.thickness;
+                                            (lt / 6.0, lt / 6.0, 2.0 * lt / 3.0)
+                                        };
+                                        for (ni, w) in [(e.n0, w0), (e.n1, w1), (mid, wm)] {
+                                            let ent = nodal_forces.entry(ni as usize + 1).or_insert([0.0; 3]);
+                                            ent[0] += t1 * w;
+                                            ent[1] += t2 * w;
+                                        }
+                                    } else {
+                                        let (w0, w1) = if dim_mode == CalculixDimMode::Axisymmetric {
+                                            let (r0, r1) = (pa[0], pb[0]);
+                                            (
+                                                TAU * len * (2.0 * r0 + r1) / 6.0,
+                                                TAU * len * (r0 + 2.0 * r1) / 6.0,
+                                            )
+                                        } else {
+                                            let half = 0.5 * len * m2d.thickness;
+                                            (half, half)
+                                        };
+                                        for (ni, w) in [(e.n0, w0), (e.n1, w1)] {
+                                            let ent = nodal_forces.entry(ni as usize + 1).or_insert([0.0; 3]);
+                                            ent[0] += t1 * w;
+                                            ent[1] += t2 * w;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if tx != 0.0 || ty != 0.0 || tz != 0.0 {
                         for bf in mesh.boundary_faces.iter().filter(|f| f.boundary_id == bc.boundary) {
                             let pa = DVec3::from_array(mesh.nodes[bf.tri[0] as usize]);
                             let pb = DVec3::from_array(mesh.nodes[bf.tri[1] as usize]);
@@ -823,7 +1619,71 @@ pub fn build_calculix_inp(
             for &dom in dom_elems.keys() {
                 let raw = project.domain_condition_expr(PhysicsKind::SolidMechanics, dom);
                 let fv = eval_vec3_expr(raw, params, &format!("域 #{} 体积力", dom + 1))?;
-                if fv[0] != 0.0 || fv[1] != 0.0 || fv[2] != 0.0 {
+                if let Some(ref m2d) = mesh2d {
+                    if fv[out_comp].abs() > 1e-12 {
+                        return Err(format!(
+                            "2D/轴对称 CalculiX 导出不支持非零面外体积力 (域 #{}, 值={:.4e})",
+                            dom + 1, fv[out_comp]
+                        ));
+                    }
+                    let (f1, f2) = (fv[comp0], fv[comp1]);
+                    if f1 != 0.0 || f2 != 0.0 {
+                        for &ei in &dom_elems[&dom] {
+                            let t = m2d.tris[ei];
+                            let p0 = m2d.nodes_2d[t[0] as usize];
+                            let p1 = m2d.nodes_2d[t[1] as usize];
+                            let p2 = m2d.nodes_2d[t[2] as usize];
+                            let area = 0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])).abs();
+                            if use_p2 {
+                                let t6 = tri6_elems[ei];
+                                if dim_mode == CalculixDimMode::Axisymmetric {
+                                    let (r0, r1, r2) = (p0[0], p1[0], p2[0]);
+                                    for &(l, wq) in &TRI_DUNAVANT6 {
+                                        let r_q = l[0] * r0 + l[1] * r1 + l[2] * r2;
+                                        let wt = wq * area * TAU * r_q;
+                                        let shapes = [
+                                            l[0] * (2.0 * l[0] - 1.0),
+                                            l[1] * (2.0 * l[1] - 1.0),
+                                            l[2] * (2.0 * l[2] - 1.0),
+                                            4.0 * l[0] * l[1],
+                                            4.0 * l[1] * l[2],
+                                            4.0 * l[2] * l[0],
+                                        ];
+                                        for (k, &nk) in shapes.iter().enumerate() {
+                                            let w = wt * nk;
+                                            let ent = nodal_forces.entry(t6[k] as usize + 1).or_insert([0.0; 3]);
+                                            ent[0] += f1 * w;
+                                            ent[1] += f2 * w;
+                                        }
+                                    }
+                                } else {
+                                    let w = area * m2d.thickness / 3.0;
+                                    for &ni in &t6[3..6] {
+                                        let ent = nodal_forces.entry(ni as usize + 1).or_insert([0.0; 3]);
+                                        ent[0] += f1 * w;
+                                        ent[1] += f2 * w;
+                                    }
+                                }
+                            } else if dim_mode == CalculixDimMode::Axisymmetric {
+                                let (r0, r1, r2) = (p0[0], p1[0], p2[0]);
+                                let r_sum = r0 + r1 + r2;
+                                for (k, &ri) in [r0, r1, r2].iter().enumerate() {
+                                    let w = TAU * area * (r_sum + ri) / 12.0;
+                                    let ent = nodal_forces.entry(t[k] as usize + 1).or_insert([0.0; 3]);
+                                    ent[0] += f1 * w;
+                                    ent[1] += f2 * w;
+                                }
+                            } else {
+                                let w = area * m2d.thickness / 3.0;
+                                for &ni in &t {
+                                    let ent = nodal_forces.entry(ni as usize + 1).or_insert([0.0; 3]);
+                                    ent[0] += f1 * w;
+                                    ent[1] += f2 * w;
+                                }
+                            }
+                        }
+                    }
+                } else if fv[0] != 0.0 || fv[1] != 0.0 || fv[2] != 0.0 {
                     for &ei in &dom_elems[&dom] {
                         let t = oriented_tets[ei];
                         let p0 = DVec3::from_array(mesh.nodes[t[0] as usize]);
@@ -870,6 +1730,7 @@ pub fn build_calculix_inp(
         }
         if !nodal_forces.is_empty() {
             let _ = writeln!(buf, "*CLOAD");
+            let max_dof = if mesh2d.is_some() { 2 } else { 3 };
             for (nid, f) in nodal_forces {
                 let f_out = if let Some(&ob_bid) = oblique_nodes.get(&nid) {
                     let (n_dir, t1_dir) = oblique_roller_transforms[&ob_bid];
@@ -879,7 +1740,7 @@ pub fn build_calculix_inp(
                 } else {
                     f
                 };
-                for (dof_i, &val) in f_out.iter().enumerate() {
+                for (dof_i, &val) in f_out.iter().take(max_dof).enumerate() {
                     if val.abs() > 1e-20 {
                         let _ = writeln!(buf, "{nid}, {}, {val:.8e}", dof_i + 1);
                     }
@@ -928,21 +1789,16 @@ pub fn build_calculix_inp(
                     );
                     let _ = writeln!(inp, "{}", time_line.as_deref().unwrap_or("1.0, 1.0"));
                     emit_thermal_bcs(&mut inp)?;
-                    let _ = writeln!(inp, "*NODE FILE
-NT");
+                    let _ = writeln!(inp, "*NODE FILE\nNT");
                 }
                 PhysicsKind::SolidMechanics => {
                     if let Some(ref tl) = time_line {
-                        let _ = writeln!(inp, "*DYNAMIC, DIRECT
-{tl}");
+                        let _ = writeln!(inp, "*DYNAMIC, DIRECT\n{tl}");
                     } else {
                         let _ = writeln!(inp, "*STATIC");
                     }
                     emit_solid_bcs_and_loads(&mut inp, true)?;
-                    let _ = writeln!(inp, "*NODE FILE
-U
-*EL FILE
-{el_stress_vars}");
+                    let _ = writeln!(inp, "*NODE FILE\nU\n*EL FILE\n{el_stress_vars}");
                 }
                 PhysicsKind::ThermalStress => {
                     let _ = writeln!(
@@ -957,10 +1813,7 @@ U
                     let _ = writeln!(inp, "{}", time_line.as_deref().unwrap_or("1.0, 1.0"));
                     emit_thermal_bcs(&mut inp)?;
                     emit_solid_bcs_and_loads(&mut inp, true)?;
-                    let _ = writeln!(inp, "*NODE FILE
-U, NT
-*EL FILE
-{el_stress_vars}");
+                    let _ = writeln!(inp, "*NODE FILE\nU, NT\n*EL FILE\n{el_stress_vars}");
                 }
                 _ => unreachable!(),
             }
@@ -1558,11 +2411,29 @@ pub fn spawn_calculix_solver(
 
             let frd_path = dir.join("case.frd");
             let dat_path = dir.join("case.dat");
-            let steps = match read_calculix_frd(&frd_path, mesh.nodes.len()) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.send(SolverMsg::Failed { message: e });
-                    return;
+            let dim_mode = detect_calculix_inp_dim_mode(&dir.join("case.inp"));
+            let steps = if dim_mode == CalculixDimMode::Solid3D {
+                match read_calculix_frd(&frd_path, mesh.nodes.len()) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx.send(SolverMsg::Failed { message: e });
+                        return;
+                    }
+                }
+            } else {
+                let m2d = match extract_calculix_2d_mesh(&mesh, dim_mode) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = tx.send(SolverMsg::Failed { message: e });
+                        return;
+                    }
+                };
+                match read_calculix_frd(&frd_path, m2d.nodes_2d.len()) {
+                    Ok(s) => lift_frd_steps_2d_to_3d(s, &m2d.col_of_3d_node, dim_mode),
+                    Err(e) => {
+                        let _ = tx.send(SolverMsg::Failed { message: e });
+                        return;
+                    }
                 }
             };
             let (eigen_hz, buckling_factors) = std::fs::read_to_string(&dat_path)
@@ -2104,5 +2975,321 @@ mod tests {
         p.study.time_steps = 10_000;
         let err = build_calculix_inp(&p, &params, &mesh, &CalculixOptions::default()).unwrap_err();
         assert!(err.contains("溢出"), "transient t_end overflow must be rejected, got: {err}");
+    }
+
+    #[test]
+    fn calculix_export_2d_plane_stress_strain_and_axisymmetric_decks() {
+        use crate::model::{GeometryFeature, GeometryKind, HeatBc};
+
+        let make_slab = |w: &str, d: &str, h: &str, ox: &str, oy: &str, oz: &str| {
+            let mut p = Project::demo();
+            p.mesh.preset = MeshPreset::Coarser;
+            p.geometry = vec![GeometryFeature {
+                name: "Slab".into(),
+                kind: GeometryKind::Box {
+                    width: w.into(),
+                    depth: d.into(),
+                    height: h.into(),
+                },
+                position: [ox.into(), oy.into(), oz.into()],
+                material: 0,
+            }];
+            p
+        };
+
+        // 1. PlaneStress P1 (CPS3) and P2 (CPS6)
+        let mut p_ps = make_slab("0.10", "0.04", "0.005", "0", "0", "0");
+        p_ps.physics.kind = PhysicsKind::SolidMechanics;
+        p_ps.physics.solid.formulation = SolidFormulation::PlaneStress;
+        let params = p_ps.param_map();
+        let mesh_ps = generate_mesh(&p_ps, &params).unwrap();
+        let b_xmin = mesh_ps.boundaries.iter().find(|b| b.name.contains("-X")).unwrap().id;
+        let b_xmax = mesh_ps.boundaries.iter().find(|b| b.name.contains("+X")).unwrap().id;
+        let b_zmin = mesh_ps.boundaries.iter().find(|b| b.name.contains("-Z")).unwrap().id;
+        p_ps.physics.solid.boundaries = vec![
+            SolidBc {
+                id: 1,
+                boundary: b_xmin,
+                kind: SolidBcKind::FixedConstraint,
+                values: ["0".into(), "0".into(), "0".into()],
+                mask: [true, true, true],
+                selection: None,
+            },
+            SolidBc {
+                id: 2,
+                boundary: b_xmax,
+                kind: SolidBcKind::BoundaryLoad,
+                values: ["1e7".into(), "0".into(), "0".into()],
+                mask: [true, true, true],
+                selection: None,
+            },
+            // -Z Roller (u_z = 0) is already satisfied by 2D plane assumption and ignored cleanly
+            SolidBc {
+                id: 3,
+                boundary: b_zmin,
+                kind: SolidBcKind::Roller,
+                values: ["0".into(), "0".into(), "0".into()],
+                mask: [false, false, true],
+                selection: None,
+            },
+        ];
+        let opts = CalculixOptions::default();
+        let inp_cps3 = build_calculix_inp(&p_ps, &params, &mesh_ps, &opts).unwrap();
+        assert!(inp_cps3.contains("*ELEMENT, TYPE=CPS3, ELSET=DOM_0"));
+        assert!(inp_cps3.contains("*SOLID SECTION, ELSET=DOM_0, MATERIAL=MAT_0\n5.00000000e-3\n"));
+        assert!(inp_cps3.contains(&format!("BND_{b_xmin}, 1, 2, 0.0")));
+        assert!(!inp_cps3.contains(&format!("BND_{b_zmin}")));
+
+        p_ps.mesh.element_order = ElementOrder::QuadraticP2;
+        let inp_cps6 = build_calculix_inp(&p_ps, &params, &mesh_ps, &opts).unwrap();
+        assert!(inp_cps6.contains("*ELEMENT, TYPE=CPS6, ELSET=DOM_0"));
+
+        // 2. PlaneStrain P1 (CPE3) and P2 (CPE6)
+        p_ps.physics.solid.formulation = SolidFormulation::PlaneStrain;
+        p_ps.mesh.element_order = ElementOrder::LinearP1;
+        let inp_cpe3 = build_calculix_inp(&p_ps, &params, &mesh_ps, &opts).unwrap();
+        assert!(inp_cpe3.contains("*ELEMENT, TYPE=CPE3, ELSET=DOM_0"));
+        p_ps.mesh.element_order = ElementOrder::QuadraticP2;
+        let inp_cpe6 = build_calculix_inp(&p_ps, &params, &mesh_ps, &opts).unwrap();
+        assert!(inp_cpe6.contains("*ELEMENT, TYPE=CPE6, ELSET=DOM_0"));
+
+        // 3. Axisymmetric Solid (CAX3) touching r = 0 emits AXI_AXIS u_r = 0 and omits thickness line
+        let mut p_axi = make_slab("0.05", "0.005", "0.04", "0.025", "0", "0");
+        p_axi.physics.kind = PhysicsKind::SolidMechanics;
+        p_axi.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+        let params_axi = p_axi.param_map();
+        let mesh_axi = generate_mesh(&p_axi, &params_axi).unwrap();
+        let b_zmin_axi = mesh_axi.boundaries.iter().find(|b| b.name.contains("-Z")).unwrap().id;
+        let b_xmax_axi = mesh_axi.boundaries.iter().find(|b| b.name.contains("+X")).unwrap().id;
+        p_axi.physics.solid.boundaries = vec![
+            SolidBc {
+                id: 1,
+                boundary: b_zmin_axi,
+                kind: SolidBcKind::Roller,
+                values: ["0".into(), "0".into(), "0".into()],
+                mask: [false, false, true],
+                selection: None,
+            },
+            SolidBc {
+                id: 2,
+                boundary: b_xmax_axi,
+                kind: SolidBcKind::BoundaryLoad,
+                values: ["1e6".into(), "0".into(), "0".into()],
+                mask: [true, true, true],
+                selection: None,
+            },
+        ];
+        let inp_cax3 = build_calculix_inp(&p_axi, &params_axi, &mesh_axi, &opts).unwrap();
+        assert!(inp_cax3.contains("*ELEMENT, TYPE=CAX3, ELSET=DOM_0"));
+        assert!(inp_cax3.contains("*NSET, NSET=AXI_AXIS"));
+        assert!(inp_cax3.contains("AXI_AXIS, 1, 1, 0.0"));
+        assert!(!inp_cax3.contains("*SOLID SECTION, ELSET=DOM_0, MATERIAL=MAT_0\n5.00000000e-3"));
+
+        // 4. Axisymmetric HeatTransfer (CAX3) uses S1..S3 and F1..F3 (never S4/F4)
+        let mut p_heat = make_slab("0.05", "0.005", "0.04", "0.075", "0", "0");
+        p_heat.physics.kind = PhysicsKind::HeatTransfer;
+        p_heat.physics.heat.axisymmetric = true;
+        let params_h = p_heat.param_map();
+        let mesh_h = generate_mesh(&p_heat, &params_h).unwrap();
+        let b_xmin_h = mesh_h.boundaries.iter().find(|b| b.name.contains("-X")).unwrap().id;
+        let b_xmax_h = mesh_h.boundaries.iter().find(|b| b.name.contains("+X")).unwrap().id;
+        let b_zmax_h = mesh_h.boundaries.iter().find(|b| b.name.contains("+Z")).unwrap().id;
+        p_heat.physics.heat.boundaries = vec![
+            HeatBc {
+                id: 1,
+                boundary: b_xmin_h,
+                kind: HeatBcKind::Temperature,
+                value: "400".into(),
+                h: "0".into(),
+                t_inf: "293.15".into(),
+                selection: None,
+            },
+            HeatBc {
+                id: 2,
+                boundary: b_xmax_h,
+                kind: HeatBcKind::Convection,
+                value: "0".into(),
+                h: "25".into(),
+                t_inf: "300".into(),
+                selection: None,
+            },
+            HeatBc {
+                id: 3,
+                boundary: b_zmax_h,
+                kind: HeatBcKind::HeatFlux,
+                value: "500".into(),
+                h: "0".into(),
+                t_inf: "293.15".into(),
+                selection: None,
+            },
+        ];
+        let inp_heat = build_calculix_inp(&p_heat, &params_h, &mesh_h, &opts).unwrap();
+        assert!(inp_heat.contains("*ELEMENT, TYPE=CAX3, ELSET=DOM_0"));
+        assert!(inp_heat.contains("*HEAT TRANSFER, STEADY STATE"));
+        assert!(inp_heat.contains("*FILM"));
+        assert!(inp_heat.contains("*DFLUX"));
+        assert!(!inp_heat.contains(", S4") && !inp_heat.contains(", F4"));
+    }
+
+    #[test]
+    fn calculix_2d_rejects_out_of_plane_bcs_negative_radius_and_non_extruded_mesh() {
+        use crate::model::{GeometryFeature, GeometryKind};
+
+        // 1. Out-of-plane prescribed displacement and load rejected in PlaneStress
+        let mut p = Project::demo();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.physics.kind = PhysicsKind::SolidMechanics;
+        p.physics.solid.formulation = SolidFormulation::PlaneStress;
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let b_xmax = mesh.boundaries.iter().find(|b| b.name.contains("+X")).unwrap().id;
+        let opts = CalculixOptions::default();
+
+        p.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: b_xmax,
+            kind: SolidBcKind::PrescribedDisplacement,
+            values: ["0".into(), "0".into(), "1e-4".into()],
+            mask: [false, false, true],
+            selection: None,
+        }];
+        assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
+
+        p.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: b_xmax,
+            kind: SolidBcKind::BoundaryLoad,
+            values: ["0".into(), "0".into(), "1e5".into()],
+            mask: [true, true, true],
+            selection: None,
+        }];
+        assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
+
+        // 2. Negative radius rejected in Axisymmetric
+        p.physics.solid.boundaries.clear();
+        p.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+        assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
+
+        // 3. Non-extruded 3D sphere mesh rejected in PlaneStress
+        let mut p_sph = Project::demo();
+        p_sph.mesh.preset = MeshPreset::Coarser;
+        p_sph.physics.kind = PhysicsKind::SolidMechanics;
+        p_sph.physics.solid.formulation = SolidFormulation::PlaneStress;
+        p_sph.geometry = vec![GeometryFeature {
+            name: "Sphere".into(),
+            kind: GeometryKind::Sphere {
+                radius: "0.05".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        let params_s = p_sph.param_map();
+        let mesh_s = generate_mesh(&p_sph, &params_s).unwrap();
+        assert!(build_calculix_inp(&p_sph, &params_s, &mesh_s, &opts).is_err());
+
+        // 4. PlaneStress ±Z FixedConstraint, ±Z nonzero BoundaryLoad, and ±Z nonzero HeatFlux rejected
+        let b_zmin = mesh.boundaries.iter().find(|b| b.name.contains("-Z")).unwrap().id;
+        let b_zmax = mesh.boundaries.iter().find(|b| b.name.contains("+Z")).unwrap().id;
+        p.physics.solid.formulation = SolidFormulation::PlaneStress;
+        p.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: b_zmin,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        }];
+        assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
+
+        p.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: b_zmax,
+            kind: SolidBcKind::BoundaryLoad,
+            values: ["0".into(), "0".into(), "1e5".into()],
+            mask: [true, true, true],
+            selection: None,
+        }];
+        assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
+
+        p.physics.kind = PhysicsKind::ThermalStress;
+        p.physics.solid.boundaries.clear();
+        p.physics.heat.boundaries = vec![crate::model::HeatBc {
+            id: 1,
+            boundary: b_zmax,
+            kind: HeatBcKind::HeatFlux,
+            value: "500".into(),
+            h: "0".into(),
+            t_inf: "293.15".into(),
+            selection: None,
+        }];
+        assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
+
+        // 5. Through-thickness z^2 heat source produces nonzero thickness-averaged BF (not zero at z=0)
+        p.physics.heat.boundaries.clear();
+        p.physics.heat.domain_sources = vec![crate::model::DomainCondition { domain: 0, expression: "1e12*z*z".into() }];
+        let inp_z2 = build_calculix_inp(&p, &params, &mesh, &opts).unwrap();
+        assert!(inp_z2.contains("*DFLUX") && inp_z2.contains(", BF, "), "z^2 source must not vanish at z=0");
+
+        // 6. Ultra-thin slab (thickness 1e-8 << diag 0.1) still distinguishes lateral boundaries
+        let mut p_thin = Project::demo();
+        p_thin.mesh.preset = MeshPreset::Coarser;
+        p_thin.physics.kind = PhysicsKind::SolidMechanics;
+        p_thin.physics.solid.formulation = SolidFormulation::PlaneStress;
+        p_thin.geometry = vec![GeometryFeature {
+            name: "ThinSlab".into(),
+            kind: GeometryKind::Box {
+                width: "0.10".into(),
+                depth: "0.04".into(),
+                height: "1e-8".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        let params_t = p_thin.param_map();
+        let mesh_t = generate_mesh(&p_thin, &params_t).unwrap();
+        let b_xmin_t = mesh_t.boundaries.iter().find(|b| b.name.contains("-X")).unwrap().id;
+        p_thin.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: b_xmin_t,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        }];
+        let inp_thin = build_calculix_inp(&p_thin, &params_t, &mesh_t, &opts).unwrap();
+        assert!(inp_thin.contains(&format!("*NSET, NSET=BND_{b_xmin_t}")));
+
+        // 7. Mixed boundary group spanning both +Z extrusion face and +X lateral face must still be rejected
+        let mut mixed_mesh = (*mesh).clone();
+        for bf in &mut mixed_mesh.boundary_faces {
+            if bf.boundary_id == b_zmax {
+                bf.boundary_id = b_xmax;
+            }
+        }
+        p.physics.kind = PhysicsKind::ThermalStress;
+        p.physics.solid.formulation = SolidFormulation::PlaneStress;
+        p.physics.heat.domain_sources.clear();
+        p.physics.solid.boundaries.clear();
+        p.physics.heat.boundaries = vec![crate::model::HeatBc {
+            id: 1,
+            boundary: b_xmax,
+            kind: HeatBcKind::HeatFlux,
+            value: "500".into(),
+            h: "0".into(),
+            t_inf: "293.15".into(),
+            selection: None,
+        }];
+        assert!(build_calculix_inp(&p, &params, &mixed_mesh, &opts).is_err());
+
+        p.physics.heat.boundaries.clear();
+        p.physics.solid.boundaries = vec![SolidBc {
+            id: 1,
+            boundary: b_xmax,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        }];
+        assert!(build_calculix_inp(&p, &params, &mixed_mesh, &opts).is_err());
     }
 }

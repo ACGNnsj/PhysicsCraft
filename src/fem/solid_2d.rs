@@ -897,11 +897,11 @@ mod tests {
         }
         p.materials[0].yield_stress = "0".into();
 
-        // CalculiX must reject active axisymmetric HeatTransfer
+        // CalculiX supports active axisymmetric HeatTransfer (CAX3/CAX6)
         let mut p_axi_heat = Project::demo();
         p_axi_heat.physics.kind = PhysicsKind::HeatTransfer;
         p_axi_heat.physics.heat.axisymmetric = true;
-        assert!(crate::calculix::validate_calculix_project(&p_axi_heat).is_err());
+        assert!(crate::calculix::validate_calculix_project(&p_axi_heat).is_ok());
 
         // Nonzero prescribed out-of-plane displacement (u_y != 0 in Axisymmetric2D) must error
         p.physics.solid.boundaries.push(SolidBc {
