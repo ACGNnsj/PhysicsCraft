@@ -435,7 +435,7 @@ impl WorkbenchApp {
                 });
                 group(ui, pal, "建模操作", |ui| {
                     btn(ui, Icon::Cube, "阵列", true, false, false, "将当前几何图元复制成 X / Y / Z 方向阵列", RibbonAction::Array);
-                    btn(ui, Icon::Layout, "分割", true, false, false, "把选中的长方体沿 X / Y / Z 等分成多个子块", RibbonAction::Split);
+                    btn(ui, Icon::Layout, "分割", true, false, false, "把选中的几何图元沿 X / Y / Z 等分成多个子块", RibbonAction::Split);
                     btn(ui, Icon::Layout, "镜像", true, false, false, "把选中的几何图元关于 X / Y / Z = 0 平面镜像", RibbonAction::Mirror);
                     btn(ui, Icon::Layout, "缩放", true, false, false, "把选中的几何图元按缩放因子关于原点缩放", RibbonAction::Scale);
                 });

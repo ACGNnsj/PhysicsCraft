@@ -104,7 +104,7 @@ pub fn write_job_file(
                     shape.insert("offset".into(), json!(offset));
                     shape.insert("source".into(), json!(source.name));
                 }
-                crate::geometry::Shape::Imported { triangles } => {
+                crate::geometry::Shape::Imported { triangles, .. } => {
                     shape.insert("type".into(), json!("imported"));
                     shape.insert("triangle_count".into(), json!(triangles.len()));
                 }
