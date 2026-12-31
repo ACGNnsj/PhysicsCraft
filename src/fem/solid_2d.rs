@@ -3183,7 +3183,24 @@ mod tests {
         );
         assert!(
             (vm_unload_mean - vm_res_exact).abs() / vm_res_exact < 0.02,
-            "PlaneStress residual tensile stress after cooling={vm_unload_mean:.3e}, exact={vm_res_exact:.3e}"
+            "PlaneStress residual von Mises after cooling={vm_unload_mean:.3e}, exact={vm_res_exact:.3e}"
+        );
+        let voigt_unload = res_unload
+            .element_stress_voigt
+            .as_deref()
+            .expect("PlaneStress unload must expose signed element_stress_voigt");
+        assert!(!voigt_unload.is_empty(), "element_stress_voigt must not be empty");
+        let sxx_unload_mean = voigt_unload
+            .iter()
+            .map(|st| {
+                assert!(st[0].is_finite(), "non-finite σ_xx in element_stress_voigt: {}", st[0]);
+                st[0]
+            })
+            .sum::<f64>()
+            / voigt_unload.len() as f64;
+        assert!(
+            (sxx_unload_mean - vm_res_exact).abs() / vm_res_exact < 0.02,
+            "PlaneStress residual tensile σ_xx after cooling={sxx_unload_mean:.3e}, exact=+{vm_res_exact:.3e}"
         );
 
         // 2. PlaneStrain transient thermo-elastoplasticity: triaxial yield-surface & u_z == 0
@@ -3456,7 +3473,9 @@ mod tests {
             "Axisymmetric2D damped harmonic |u_r|={ur_mag_got:.5e}, exact={ur_mag_exact:.5e}"
         );
         assert!(
-            ur_im_mean.signum() == ur_im_exact.signum() && (ur_im_mean - ur_im_exact).abs() / ur_mag_exact < 0.06,
+            ur_im_mean.is_finite()
+                && ur_im_mean.signum() == ur_im_exact.signum()
+                && (ur_im_mean - ur_im_exact).abs() / ur_im_exact.abs() < 0.06,
             "Axisymmetric2D damped harmonic Im(u_r)={ur_im_mean:.5e}, exact={ur_im_exact:.5e}"
         );
 
