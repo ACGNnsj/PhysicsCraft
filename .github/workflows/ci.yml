@@ -60,8 +60,9 @@ jobs:
         run: cargo check --release
 
   external-solvers-e2e:
-    name: External Solvers E2E (ubuntu-latest)
-    runs-on: ubuntu-latest
+    name: External Solvers E2E (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -70,7 +71,21 @@ jobs:
       - name: Install Linux GUI/X11 system libraries & external solvers
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends             software-properties-common             pkg-config             libx11-dev             libxcursor-dev             libxrandr-dev             libxi-dev             libxkbcommon-dev             libwayland-dev             libgtk-3-dev             libasound2-dev             libgl1-mesa-dev             calculix-ccx             gmsh             openfoam
+          sudo apt-get install -y --no-install-recommends \
+            software-properties-common \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgtk-3-dev \
+            libasound2-dev \
+            libgl1-mesa-dev \
+            calculix-ccx \
+            gmsh \
+            openfoam
           sudo add-apt-repository -y ppa:elmer-csc-ubuntu/elmer-csc-ppa
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends elmerfem-csc
