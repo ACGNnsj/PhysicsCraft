@@ -2509,5 +2509,27 @@ mod cad_ops_tests {
             "disjoint tori must not degrade to coarse disconnected grid, got {} tets",
             tori_mesh.tets.len()
         );
+
+        // 5. Split thin torus (2x1x1) under FormUnion + Coarser must also inherit minor_radius refinement.
+        let thin_torus = GeometryFeature {
+            name: "thin_torus".into(),
+            kind: GeometryKind::Torus { major_radius: "5.5".into(), minor_radius: "0.5".into() },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        };
+        let torus_halves = split_geometry_feature(&thin_torus, 2, 1, 1, &params).unwrap();
+        assert_eq!(torus_halves.len(), 2);
+        let mut proj_split_torus = Project::demo();
+        proj_split_torus.geometry_finalization = crate::model::GeometryFinalization::FormUnion;
+        proj_split_torus.mesh.preset = crate::model::MeshPreset::Coarser;
+        proj_split_torus.geometry = torus_halves;
+        let split_torus_mesh = crate::mesh::generate_mesh(&proj_split_torus, &params)
+            .expect("2x1x1 split thin torus must mesh conformally under FormUnion");
+        assert_eq!(split_torus_mesh.domains.len(), 2);
+        assert!(
+            split_torus_mesh.tets.len() > 1000,
+            "split thin torus must preserve minor_radius refinement, got {} tets",
+            split_torus_mesh.tets.len()
+        );
     }
 }

@@ -1033,14 +1033,10 @@ fn mesh_voxel_predicate<F: Fn(DVec3) -> bool>(
 ) -> Result<(), String> {
     let bbox = feat.bbox;
     let ext = bbox.extents().max(DVec3::splat(1e-9));
-    let (eff_h, max_div, max_cells, require_connected) = match unwrap_mirrored_shape(&feat.shape) {
-        Shape::Torus { minor_radius, .. } => (
-            h.min((minor_radius * 0.75).max(1e-9)),
-            44usize,
-            16_000usize,
-            true,
-        ),
-        _ => (h, 28usize, 6000usize, false),
+    let require_connected = matches!(unwrap_mirrored_shape(&feat.shape), Shape::Torus { .. });
+    let (eff_h, max_div, max_cells) = match min_torus_minor_radius(&feat.shape) {
+        Some(minor_radius) => (h.min((minor_radius * 0.75).max(1e-9)), 44usize, 16_000usize),
+        None => (h, 28usize, 6000usize),
     };
     let mut nx = divisions(ext.x, eff_h, max_div);
     let mut ny = divisions(ext.y, eff_h, max_div);
@@ -1090,6 +1086,22 @@ struct PreparedVoxelGrid {
     ys: Vec<f64>,
     zs: Vec<f64>,
     active: HashSet<(usize, usize, usize)>,
+}
+
+fn min_torus_minor_radius(shape: &Shape) -> Option<f64> {
+    match shape {
+        Shape::Torus { minor_radius, .. } => Some(*minor_radius),
+        Shape::Mirror { source, .. } | Shape::Fillet { source, .. } => min_torus_minor_radius(&source.shape),
+        Shape::Boolean { a, b, .. } => match (
+            min_torus_minor_radius(&a.shape),
+            min_torus_minor_radius(&b.shape),
+        ) {
+            (Some(ra), Some(rb)) => Some(ra.min(rb)),
+            (Some(r), None) | (None, Some(r)) => Some(r),
+            (None, None) => None,
+        },
+        _ => None,
+    }
 }
 
 fn is_voxel_meshed_shape(shape: &Shape) -> bool {
@@ -1208,7 +1220,7 @@ fn build_conforming_voxel_states(
         pz.push(f.bbox.min.z);
         pz.push(f.bbox.max.z);
         let mut h_dom = h_target * mesh_cfg.domain_factor(d);
-        if let Shape::Torus { minor_radius, .. } = unwrap_mirrored_shape(&f.shape) {
+        if let Some(minor_radius) = min_torus_minor_radius(&f.shape) {
             has_torus = true;
             h_dom = h_dom.min((minor_radius * 0.75).max(1e-9));
         }
