@@ -897,6 +897,49 @@ pub(super) fn collect_streamline_seeds(
     seeds
 }
 
+/// Trace bidirectional RK4 streamline polylines through a nodal vector field.
+/// Returns `(polylines, max_mag, bbox_diag)`.
+fn trace_streamline_polylines_from_field(
+    mesh: &MeshData,
+    field: &[[f64; 3]],
+    count: usize,
+    max_steps: usize,
+) -> (Vec<Vec<(DVec3, f64)>>, f64, f64) {
+    let max_mag = field
+        .iter()
+        .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+        .filter(|m| m.is_finite())
+        .fold(0.0f64, f64::max);
+    let diag = mesh.bbox.extents().length();
+    if max_mag <= 1e-30 || !diag.is_finite() || diag <= 1e-12 {
+        return (Vec::new(), 0.0, 0.0);
+    }
+    let min_mag = max_mag * 1e-5;
+    let ext = mesh.bbox.extents();
+    let min_dim = [ext.x, ext.y, ext.z]
+        .into_iter()
+        .filter(|&v| v > 1e-12 && v.is_finite())
+        .fold(diag, f64::min);
+    let step_len = (diag * 0.015).min(min_dim * 0.25).max(diag * 1e-4);
+    let half_steps = max_steps.clamp(20, 400);
+    let seeds = collect_streamline_seeds(mesh, field, count, min_mag);
+
+    let mut polylines = Vec::with_capacity(seeds.len());
+    for (seed, seed_mag) in seeds {
+        let mut back = trace_streamline_half(mesh, field, seed, -step_len, half_steps, min_mag);
+        back.reverse();
+        let fwd = trace_streamline_half(mesh, field, seed, step_len, half_steps, min_mag);
+        let mut poly: Vec<(DVec3, f64)> = Vec::with_capacity(back.len() + 1 + fwd.len());
+        poly.extend(back);
+        poly.push((seed, seed_mag));
+        poly.extend(fwd);
+        if poly.len() >= 2 {
+            polylines.push(poly);
+        }
+    }
+    (polylines, max_mag, diag)
+}
+
 /// Build colormap-colored 3D streamline line segments (with directional chevrons)
 /// using bidirectional RK4 integration through the continuous nodal vector field.
 pub fn build_streamline_segments(
@@ -912,38 +955,15 @@ pub fn build_streamline_segments(
         return Ok(Vec::new());
     }
     let field = compute_nodal_vector_field(case, project, params)?;
-    let max_mag = field
-        .iter()
-        .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
-        .filter(|m| m.is_finite())
-        .fold(0.0f64, f64::max);
-    let diag = mesh.bbox.extents().length();
-    if max_mag <= 1e-30 || !diag.is_finite() || diag <= 1e-12 {
+    let (polylines, max_mag, diag) =
+        trace_streamline_polylines_from_field(mesh, &field, count, max_steps);
+    if polylines.is_empty() {
         return Ok(Vec::new());
     }
-    let min_mag = max_mag * 1e-5;
-    let ext = mesh.bbox.extents();
-    let min_dim = [ext.x, ext.y, ext.z]
-        .into_iter()
-        .filter(|&v| v > 1e-12 && v.is_finite())
-        .fold(diag, f64::min);
-    let step_len = (diag * 0.015).min(min_dim * 0.25).max(diag * 1e-4);
-    let half_steps = max_steps.clamp(20, 400);
-    let seeds = collect_streamline_seeds(mesh, &field, count, min_mag);
     let chevron_len = (diag * 0.018) as f32;
 
     let mut segs = Vec::new();
-    for (seed, seed_mag) in seeds {
-        let mut back = trace_streamline_half(mesh, &field, seed, -step_len, half_steps, min_mag);
-        back.reverse();
-        let fwd = trace_streamline_half(mesh, &field, seed, step_len, half_steps, min_mag);
-        let mut poly: Vec<(DVec3, f64)> = Vec::with_capacity(back.len() + 1 + fwd.len());
-        poly.extend(back);
-        poly.push((seed, seed_mag));
-        poly.extend(fwd);
-        if poly.len() < 2 {
-            continue;
-        }
+    for poly in polylines {
         for i in 0..(poly.len() - 1) {
             let (p0, m0) = poly[i];
             let (p1, m1) = poly[i + 1];
@@ -968,6 +988,41 @@ pub fn build_streamline_segments(
         }
     }
     Ok(segs)
+}
+
+/// Normalize a user-supplied axisymmetric revolution angle (degrees) into `(angle_rad, closed_full)`.
+fn resolve_revolve_angle(angle_deg: f32) -> (f64, bool) {
+    let angle_clamped = if angle_deg.is_finite() {
+        angle_deg.clamp(15.0, 360.0) as f64
+    } else {
+        270.0
+    };
+    let closed_full = angle_clamped >= 359.5;
+    let angle_rad = if closed_full {
+        std::f64::consts::TAU
+    } else {
+        angle_clamped.to_radians()
+    };
+    (angle_rad, closed_full)
+}
+
+/// Compute evenly spaced meridian angles `θ ∈ [0, angle_rad]` for placing revolved 3D overlays.
+/// For cutaway views (`< 360°`), both cutaway cross-section planes `θ = 0` and `θ = angle_rad`
+/// are always included. For full `360°` revolutions, `θ = 2π` is not duplicated.
+fn revolve_meridian_angles(angle_deg: f32, full_circle_planes: usize) -> Vec<f64> {
+    let (angle_rad, closed_full) = resolve_revolve_angle(angle_deg);
+    let max_planes = full_circle_planes.max(2);
+    if closed_full {
+        (0..max_planes)
+            .map(|k| std::f64::consts::TAU * (k as f64) / (max_planes as f64))
+            .collect()
+    } else {
+        let frac = (angle_rad / std::f64::consts::TAU).clamp(0.0, 1.0);
+        let n = ((max_planes as f64 * frac).round() as usize).clamp(2, max_planes);
+        (0..n)
+            .map(|k| angle_rad * (k as f64) / ((n - 1) as f64))
+            .collect()
+    }
 }
 
 
@@ -1009,12 +1064,14 @@ pub fn build_axisymmetric_revolved_tris(
     // Helper: deformed (or undeformed) (r, z) coordinate of node `idx`.
     let node_rz = |idx: u32| -> (f64, f64) {
         let p = mesh.nodes[idx as usize];
-        if let Some((d, s)) = disp_valid {
+        let (raw_r, z) = if let Some((d, s)) = disp_valid {
             let u = d[idx as usize];
-            ((p[0] + s * u[0]).max(0.0), p[2] + s * u[2])
+            (p[0] + s * u[0], p[2] + s * u[2])
         } else {
-            (p[0].max(0.0), p[2])
-        }
+            (p[0], p[2])
+        };
+        let r = if raw_r.is_finite() { raw_r.max(0.0) } else { f64::NAN };
+        (r, z)
     };
 
     let sec_tris = collect_axisymmetric_section_tris(mesh, features, &node_rz);
@@ -1418,4 +1475,464 @@ pub fn build_axisymmetric_revolved_slice_tris(
         }
     }
     out
+}
+
+/// Pick a deterministic stride coprime to `n` near the golden ratio to avoid aliasing with
+/// structured grid row/column dimensions when subsampling nodes or tetrahedra.
+fn coprime_subsample_stride(n: usize) -> usize {
+    if n <= 2 {
+        return 1;
+    }
+    let gcd = |mut a: usize, mut b: usize| -> usize {
+        while b != 0 {
+            let t = a % b;
+            a = b;
+            b = t;
+        }
+        a
+    };
+    let mut s = (((n as f64) * 0.618_033_988_75).round() as usize).clamp(1, n - 1);
+    while gcd(s, n) != 1 {
+        s = if s + 1 < n { s + 1 } else { 1 };
+    }
+    s
+}
+
+/// Build 3D revolved vector arrow line segments for a 2D axisymmetric `(r = X >= 0, z = Z)`
+/// solution by projecting `(v_r, v_z)` (with virtual out-of-plane `v_y = 0`) onto evenly spaced
+/// meridian planes `θ_k ∈ [0, angle_rad]`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_axisymmetric_revolved_vector_arrows(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    displacement: Option<(&[[f64; 3]], f32)>,
+    angle_deg: f32,
+    scale: f32,
+    max_arrows: usize,
+) -> Result<Vec<([f32; 3], [f32; 3])>, String> {
+    let mesh = case.mesh.as_ref();
+    let values = &case.result.values;
+    if values.len() != mesh.nodes.len() || mesh.tets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let disp_valid = displacement.and_then(|(d, s)| {
+        if d.len() == mesh.nodes.len() && s.is_finite() {
+            Some((d, s as f64))
+        } else {
+            None
+        }
+    });
+    let meridians = revolve_meridian_angles(angle_deg, 8);
+    let total_budget = max_arrows.clamp(16, 4000);
+    let per_plane_budget = (total_budget / meridians.len()).max(1);
+
+    let mut samples: Vec<((f64, f64), (f64, f64))> = Vec::with_capacity(per_plane_budget);
+    let mut max_mag = 0.0f64;
+
+    let nodal_vec_src: Option<&[[f64; 3]]> = if case.physics.is_structural() {
+        case.result.displacement.as_deref().map(Vec::as_slice)
+    } else if case.physics.uses_fluid() {
+        case.result.velocity.as_deref().map(Vec::as_slice)
+    } else {
+        None
+    };
+
+    if let Some(vec_field) = nodal_vec_src {
+        if vec_field.len() != mesh.nodes.len() {
+            return Ok(Vec::new());
+        }
+        let n_nodes = mesh.nodes.len();
+        let step = if n_nodes > per_plane_budget {
+            coprime_subsample_stride(n_nodes)
+        } else {
+            1
+        };
+        for k in 0..n_nodes {
+            if samples.len() >= per_plane_budget {
+                break;
+            }
+            let i = (k.wrapping_mul(step)) % n_nodes;
+            let u = vec_field[i];
+            let (vr, vz) = (u[0], u[2]);
+            let mag = vr.hypot(vz);
+            if !mag.is_finite() || mag <= 1e-30 {
+                continue;
+            }
+            let p = mesh.nodes[i];
+            let (raw_r, z) = if let Some((d, s)) = disp_valid {
+                let du = d[i];
+                (p[0] + s * du[0], p[2] + s * du[2])
+            } else {
+                (p[0], p[2])
+            };
+            if !raw_r.is_finite() || !z.is_finite() {
+                continue;
+            }
+            let r = raw_r.max(0.0);
+            max_mag = max_mag.max(mag);
+            samples.push(((r, z), (vr, vz)));
+        }
+    } else {
+        check_external_multi_domain_flux(
+            case,
+            "外部求解器返回的替换网格未保留多域材料映射，无法生成多域通量矢量箭头",
+        )?;
+        let parsed_materials = parse_material_diffusivities(project, case.physics);
+        let n_tets = mesh.tets.len();
+        let step = if n_tets > per_plane_budget {
+            coprime_subsample_stride(n_tets)
+        } else {
+            1
+        };
+        for k in 0..n_tets {
+            if samples.len() >= per_plane_budget {
+                break;
+            }
+            let ti = (k.wrapping_mul(step)) % n_tets;
+            let tet = mesh.tets[ti];
+            let Some((centroid, _vol, grad_u)) = tet_grad_vol_centroid(mesh, values, tet) else {
+                continue;
+            };
+            let coeff = tet_diffusivity(project, case, &parsed_materials, params, ti, centroid)?;
+            let flux = -coeff * grad_u;
+            let (vr, vz) = (flux.x, flux.z);
+            let mag = vr.hypot(vz);
+            if !mag.is_finite() || mag <= 1e-30 {
+                continue;
+            }
+            let (raw_r, z) = if let Some((d, s)) = disp_valid {
+                let mut ur = 0.0f64;
+                let mut uz = 0.0f64;
+                for &ni in &tet {
+                    let du = d[ni as usize];
+                    ur += du[0];
+                    uz += du[2];
+                }
+                (centroid.x + s * 0.25 * ur, centroid.z + s * 0.25 * uz)
+            } else {
+                (centroid.x, centroid.z)
+            };
+            if !raw_r.is_finite() || !z.is_finite() {
+                continue;
+            }
+            let r = raw_r.max(0.0);
+            max_mag = max_mag.max(mag);
+            samples.push(((r, z), (vr, vz)));
+        }
+    }
+
+    if max_mag <= 1e-30 || samples.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut r_max = 0.0f64;
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for &((r, z), _) in &samples {
+        r_max = r_max.max(r);
+        z_min = z_min.min(z);
+        z_max = z_max.max(z);
+    }
+    let diag = (2.0 * r_max)
+        .hypot((z_max - z_min).max(0.0))
+        .max(mesh.bbox.extents().length()) as f32;
+    if !diag.is_finite() || diag <= 0.0 {
+        return Ok(Vec::new());
+    }
+    let scale_clamped = if scale.is_finite() {
+        scale.clamp(0.1, 5.0)
+    } else {
+        1.0
+    };
+    let base_len = diag * 0.055 * scale_clamped;
+
+    let mut segs = Vec::with_capacity(samples.len() * meridians.len() * 3);
+    for &theta in &meridians {
+        let (c, s) = (theta.cos(), theta.sin());
+        let e_theta = glam::Vec3::new((-s) as f32, c as f32, 0.0);
+        for &((r, z), (vr, vz)) in &samples {
+            let mag = vr.hypot(vz);
+            let inv_mag = 1.0 / mag;
+            let dr = vr * inv_mag;
+            let dz = vz * inv_mag;
+            let dir = glam::Vec3::new((dr * c) as f32, (dr * s) as f32, dz as f32);
+            let len = base_len * ((mag / max_mag) as f32).clamp(0.18, 1.0);
+            let center = glam::Vec3::new((r * c) as f32, (r * s) as f32, z as f32);
+            let start = center - dir * (0.4 * len);
+            let tip = start + dir * len;
+            // e_theta is strictly orthogonal to every meridian vector, so arrowheads lie flush
+            // inside the meridian plane (including cutaway cross-section faces).
+            let side = dir.cross(e_theta).normalize_or_zero();
+            let head_base = tip - dir * (0.30 * len);
+            let head_offset = side * (0.14 * len);
+            segs.push((start.to_array(), tip.to_array()));
+            segs.push((tip.to_array(), (head_base + head_offset).to_array()));
+            segs.push((tip.to_array(), (head_base - head_offset).to_array()));
+        }
+    }
+    Ok(segs)
+}
+
+/// Build colormap-colored 3D revolved streamline segments (with in-meridian directional chevrons)
+/// for a 2D axisymmetric `(r, z)` solution by tracing RK4 streamlines in the `(r, z)` plane
+/// (zeroing virtual out-of-plane `v_y`) and revolving them onto evenly spaced meridian planes.
+#[allow(clippy::too_many_arguments)]
+pub fn build_axisymmetric_revolved_streamline_segments(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    colormap: ColormapKind,
+    angle_deg: f32,
+    count: usize,
+    max_steps: usize,
+) -> Result<Vec<([f32; 3], [f32; 3], [f32; 4])>, String> {
+    let mesh = case.mesh.as_ref();
+    if mesh.tets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut field = compute_nodal_vector_field(case, project, params)?;
+    for v in &mut field {
+        v[1] = 0.0;
+    }
+    let (polylines, max_mag, diag) =
+        trace_streamline_polylines_from_field(mesh, &field, count.clamp(1, 80), max_steps);
+    if polylines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let meridians = revolve_meridian_angles(angle_deg, 6);
+    let chevron_len = (diag * 0.018) as f32;
+
+    let mut segs = Vec::new();
+    for &theta in &meridians {
+        let (c, s) = (theta.cos(), theta.sin());
+        let e_theta = glam::Vec3::new((-s) as f32, c as f32, 0.0);
+        for poly in &polylines {
+            for i in 0..(poly.len() - 1) {
+                let (p0, m0) = poly[i];
+                let (p1, m1) = poly[i + 1];
+                let r0 = p0.x.max(0.0);
+                let r1 = p1.x.max(0.0);
+                let a = [(r0 * c) as f32, (r0 * s) as f32, p0.z as f32];
+                let b = [(r1 * c) as f32, (r1 * s) as f32, p1.z as f32];
+                let t = ((0.5 * (m0 + m1)) / max_mag).clamp(0.0, 1.0) as f32;
+                let rgb = colormap_rgb(colormap, t);
+                let col = [rgb[0], rgb[1], rgb[2], 0.95];
+                segs.push((a, b, col));
+                if i > 0 && i % 12 == 0 {
+                    let va = glam::Vec3::from_array(a);
+                    let vb = glam::Vec3::from_array(b);
+                    let dir = (vb - va).normalize_or_zero();
+                    if dir.length_squared() > 0.5 {
+                        let side = dir.cross(e_theta).normalize_or_zero();
+                        let base = vb - dir * chevron_len;
+                        let wing = side * (chevron_len * 0.45);
+                        segs.push((b, (base + wing).to_array(), col));
+                        segs.push((b, (base - wing).to_array(), col));
+                    }
+                }
+            }
+        }
+    }
+    Ok(segs)
+}
+
+/// Build 3D revolved isosurface triangles for a 2D axisymmetric `(r, z)` scalar field by running
+/// marching triangles on the 2D cross-section and revolving each iso-contour segment around Z.
+/// Returns `(isosurface_triangles, revolved_body_bounds)`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_axisymmetric_revolved_isosurface_tris(
+    mesh: &MeshData,
+    scalars: &[f64],
+    levels: &[f64],
+    displacement: Option<(&[[f64; 3]], f32)>,
+    angle_deg: f32,
+    segments: usize,
+) -> (Vec<SurfaceTri>, Bounds) {
+    if scalars.len() != mesh.nodes.len() || mesh.boundary_faces.is_empty() {
+        return (Vec::new(), mesh.bbox);
+    }
+    let (angle_rad, closed_full) = resolve_revolve_angle(angle_deg);
+    let segs = segments.clamp(8, 128);
+    let disp_valid = displacement.and_then(|(d, s)| {
+        if d.len() == mesh.nodes.len() && s.is_finite() {
+            Some((d, s as f64))
+        } else {
+            None
+        }
+    });
+    let node_rz = |idx: u32| -> (f64, f64) {
+        let p = mesh.nodes[idx as usize];
+        if let Some((d, s)) = disp_valid {
+            let u = d[idx as usize];
+            ((p[0] + s * u[0]).max(0.0), p[2] + s * u[2])
+        } else {
+            (p[0].max(0.0), p[2])
+        }
+    };
+    let sec_tris = collect_axisymmetric_section_tris(mesh, &[], &node_rz);
+    if sec_tris.is_empty() {
+        return (Vec::new(), mesh.bbox);
+    }
+
+    let mut trig = Vec::with_capacity(segs + 1);
+    for k in 0..=segs {
+        if closed_full && k == segs {
+            trig.push((1.0, 0.0));
+        } else {
+            let theta = angle_rad * (k as f64) / (segs as f64);
+            trig.push((theta.cos(), theta.sin()));
+        }
+    }
+
+    // Compute the full revolved body bounding box so clip planes and camera framing remain
+    // consistent with the revolved surface view even when isosurfaces occupy a sub-volume.
+    let mut r_max = 0.0f64;
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for &(a, b, c, _, _, _) in &sec_tris {
+        for idx in [a, b, c] {
+            let (r, z) = node_rz(idx);
+            if r.is_finite() && z.is_finite() {
+                r_max = r_max.max(r);
+                z_min = z_min.min(z);
+                z_max = z_max.max(z);
+            }
+        }
+    }
+    let mut rev_bbox = Bounds::empty();
+    if r_max.is_finite() && z_min.is_finite() && z_max.is_finite() {
+        for &(c, s) in &trig {
+            for z in [z_min, z_max] {
+                let v0 = DVec3::new(0.0, 0.0, z);
+                let v1 = DVec3::new(r_max * c, r_max * s, z);
+                rev_bbox.min = rev_bbox.min.min(v0).min(v1);
+                rev_bbox.max = rev_bbox.max.max(v0).max(v1);
+            }
+        }
+    }
+    if rev_bbox.is_empty() {
+        rev_bbox = mesh.bbox;
+    }
+
+    if levels.is_empty() {
+        return (Vec::new(), rev_bbox);
+    }
+
+    let mut out = Vec::new();
+    for &iso in levels {
+        if !iso.is_finite() {
+            continue;
+        }
+        let iso_f32 = iso as f32;
+        for &(a, b, c, domain, _, _) in &sec_tris {
+            let ids = [a, b, c];
+            let vals = [
+                scalars[a as usize],
+                scalars[b as usize],
+                scalars[c as usize],
+            ];
+            if !vals[0].is_finite() || !vals[1].is_finite() || !vals[2].is_finite() {
+                continue;
+            }
+            let mut above = [0usize; 3];
+            let mut below = [0usize; 3];
+            let mut na = 0usize;
+            let mut nb = 0usize;
+            for i in 0..3 {
+                if vals[i] >= iso {
+                    above[na] = i;
+                    na += 1;
+                } else {
+                    below[nb] = i;
+                    nb += 1;
+                }
+            }
+            if na == 0 || nb == 0 {
+                continue;
+            }
+            let rz = [node_rz(ids[0]), node_rz(ids[1]), node_rz(ids[2])];
+            if rz.iter().any(|(r, z)| !r.is_finite() || !z.is_finite()) {
+                continue;
+            }
+            let lerp_rz = |i: usize, j: usize| -> (f64, f64) {
+                let denom = vals[j] - vals[i];
+                let t = if denom.abs() > 1e-30 {
+                    ((iso - vals[i]) / denom).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                (
+                    (rz[i].0 + (rz[j].0 - rz[i].0) * t).max(0.0),
+                    rz[i].1 + (rz[j].1 - rz[i].1) * t,
+                )
+            };
+            let (s_idx, o0, o1, s_is_above) = if na == 1 {
+                (above[0], below[0], below[1], true)
+            } else {
+                (below[0], above[0], above[1], false)
+            };
+            let (mut r0, mut z0) = lerp_rz(s_idx, o0);
+            let (mut r1, mut z1) = lerp_rz(s_idx, o1);
+            if r0 <= 1e-12 && r1 <= 1e-12 {
+                continue;
+            }
+            let dr = r1 - r0;
+            let dz = z1 - z0;
+            let elen = dr.hypot(dz);
+            if !elen.is_finite() || elen <= 1e-15 {
+                continue;
+            }
+            // Right-hand normal to segment (r0,z0)->(r1,z1) is (dz, -dr)/elen.
+            // Orient toward higher scalar values for consistent shading across triangles.
+            let mid_r = 0.5 * (r0 + r1);
+            let mid_z = 0.5 * (z0 + z1);
+            let (ref_r, ref_z) = if s_is_above {
+                (rz[s_idx].0 - mid_r, rz[s_idx].1 - mid_z)
+            } else {
+                (mid_r - rz[s_idx].0, mid_z - rz[s_idx].1)
+            };
+            let mut nr = dz / elen;
+            let mut nz = -dr / elen;
+            if nr * ref_r + nz * ref_z < 0.0 {
+                nr = -nr;
+                nz = -nz;
+                std::mem::swap(&mut r0, &mut r1);
+                std::mem::swap(&mut z0, &mut z1);
+            }
+
+            for k in 0..segs {
+                let (c0, sn0) = trig[k];
+                let (c1, sn1) = trig[k + 1];
+                let pu0 = [(r0 * c0) as f32, (r0 * sn0) as f32, z0 as f32];
+                let pv0 = [(r1 * c0) as f32, (r1 * sn0) as f32, z1 as f32];
+                let pu1 = [(r0 * c1) as f32, (r0 * sn1) as f32, z0 as f32];
+                let pv1 = [(r1 * c1) as f32, (r1 * sn1) as f32, z1 as f32];
+
+                let n0 = [(nr * c0) as f32, (nr * sn0) as f32, nz as f32];
+                let n1 = [(nr * c1) as f32, (nr * sn1) as f32, nz as f32];
+
+                if r1 > 1e-12 {
+                    out.push(SurfaceTri {
+                        p: [pu0, pv1, pv0],
+                        n: [n0, n1, n0],
+                        boundary_id: 0,
+                        domain,
+                        color: [0.78, 0.80, 0.84],
+                        scalar: [iso_f32; 3],
+                    });
+                }
+                if r0 > 1e-12 {
+                    out.push(SurfaceTri {
+                        p: [pu0, pu1, pv1],
+                        n: [n0, n1, n1],
+                        boundary_id: 0,
+                        domain,
+                        color: [0.78, 0.80, 0.84],
+                        scalar: [iso_f32; 3],
+                    });
+                }
+            }
+        }
+    }
+    (out, rev_bbox)
 }

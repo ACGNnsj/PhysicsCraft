@@ -759,13 +759,6 @@ impl WorkbenchApp {
                             .add(egui::Slider::new(&mut self.project.results.axisym_revolve_segments, 16..=96))
                             .changed();
                     });
-                    if self.project.results.vector_overlay || self.project.results.streamline_enabled {
-                        ui.label(
-                            RichText::new("提示：矢量箭头与流线仅在 2D 平面视图中叠加显示。")
-                                .size(11.0)
-                                .color(pal.text_faint),
-                        );
-                    }
                 }
             }
             ui.add_space(3.0);

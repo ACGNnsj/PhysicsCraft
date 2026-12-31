@@ -1069,3 +1069,390 @@ fn cutplane_dataset_matches_revolved_axisymmetric_bounds_and_csv_export() {
         other => panic!("expected Slice dataset, got {other:?}"),
     }
 }
+
+#[test]
+fn axisymmetric_revolved_vector_arrows_preserve_meridian_geometry_and_deform() {
+    use crate::fem::FieldResult;
+    use crate::mesh::generate_mesh;
+    use crate::model::{
+        GeometryFeature, GeometryKind, MeshPreset, PhysicsKind, Project, SolidFormulation,
+    };
+    use std::sync::Arc;
+
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::HeatTransfer;
+    p.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry = vec![GeometryFeature {
+        name: "annulus".into(),
+        kind: GeometryKind::Box {
+            width: "0.03".into(),
+            depth: "0.005".into(),
+            height: "0.08".into(),
+        },
+        position: ["0.035".into(), "0".into(), "0.04".into()],
+        material: 0,
+    }];
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let feats = Arc::new(crate::geometry::resolve_features(&p, &params).unwrap());
+    // Linear field T(r, z) = 300 + 2000*r + 1000*z => flux q = -k*(2000, 1000) in (r, z).
+    let scalars: Vec<f64> = mesh
+        .nodes
+        .iter()
+        .map(|n| 300.0 + 2000.0 * n[0] + 1000.0 * n[2])
+        .collect();
+    let result = FieldResult::from_values(scalars, PhysicsKind::HeatTransfer).unwrap();
+    let case = CaseSolution {
+        mesh: mesh.clone(),
+        features: feats.clone(),
+        result,
+        stats: crate::fem::SolveStats {
+            iterations: 1,
+            final_rel_residual: 0.0,
+            initial_residual: 1.0,
+            time_ms: 1.0,
+            dof: mesh.nodes.len(),
+            nnz: mesh.nodes.len(),
+            dirichlet_nodes: 0,
+            converged: true,
+            max_iterations: 100,
+            external: false,
+        },
+        convergence: Vec::new(),
+        param_value: None,
+        physics: PhysicsKind::HeatTransfer,
+        case_label: "axisym_heat".into(),
+    };
+
+    // 1. 270-deg cutaway thermal flux arrows
+    let segs_270 = build_axisymmetric_revolved_vector_arrows(
+        &case, &p, &params, None, 270.0, 1.0, 240,
+    )
+    .unwrap();
+    assert!(!segs_270.is_empty());
+    assert_eq!(segs_270.len() % 3, 0);
+    assert!(segs_270.len() / 3 <= 240);
+    let mut saw_theta_0 = false;
+    let mut saw_theta_270 = false;
+    for chunk in segs_270.chunks_exact(3) {
+        let (a, b) = chunk[0]; // arrow shaft
+        for pt in [a, b, chunk[1].0, chunk[1].1, chunk[2].0, chunk[2].1] {
+            assert!(pt.iter().all(|v| v.is_finite()));
+        }
+        let mid = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
+        let r_mid = mid[0].hypot(mid[1]);
+        assert!(r_mid > 1e-4);
+        let (c, s) = (mid[0] / r_mid, mid[1] / r_mid);
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let v_theta = -s * d[0] + c * d[1];
+        let v_r = c * d[0] + s * d[1];
+        let v_z = d[2];
+        assert!(
+            v_theta.abs() < 1e-4,
+            "revolved arrow must have zero tangential component, got v_theta={v_theta}"
+        );
+        assert!(v_r < 0.0 && v_z < 0.0, "flux must point toward -r and -z, got ({v_r}, {v_z})");
+        assert!(
+            ((v_r / v_z) - 2.0).abs() < 0.15,
+            "expected v_r/v_z ~ 2.0, got {}",
+            v_r / v_z
+        );
+        // No arrow center in the open cutaway wedge (270 deg, 360 deg): x > 0, y < 0
+        assert!(
+            !(mid[0] > 1e-3 && mid[1] < -1e-3),
+            "270-deg cutaway must not place arrows in open wedge: mid={mid:?}"
+        );
+        if mid[0] > 0.01 && mid[1].abs() < 1e-4 {
+            saw_theta_0 = true;
+        }
+        if mid[0].abs() < 1e-4 && mid[1] < -0.01 {
+            saw_theta_270 = true;
+        }
+    }
+    assert!(saw_theta_0 && saw_theta_270, "both cutaway faces (0° and 270°) must have arrows");
+
+    // 2. 360-deg full revolution spans all 4 quadrants; NaN angle/scale safely fall back
+    let segs_360 = build_axisymmetric_revolved_vector_arrows(
+        &case, &p, &params, None, 360.0, 1.0, 240,
+    )
+    .unwrap();
+    let mut quad = [false; 4];
+    for chunk in segs_360.chunks_exact(3) {
+        let (a, b) = chunk[0];
+        let mx = 0.5 * (a[0] + b[0]);
+        let my = 0.5 * (a[1] + b[1]);
+        if mx > 1e-4 && my > 1e-4 { quad[0] = true; }
+        if mx < -1e-4 && my > 1e-4 { quad[1] = true; }
+        if mx < -1e-4 && my < -1e-4 { quad[2] = true; }
+        if mx > 1e-4 && my < -1e-4 { quad[3] = true; }
+    }
+    assert!(quad.iter().all(|&q| q), "360-deg arrows must span all 4 quadrants: {quad:?}");
+
+    let segs_nan = build_axisymmetric_revolved_vector_arrows(
+        &case, &p, &params, None, f32::NAN, f32::NAN, 120,
+    )
+    .unwrap();
+    assert!(!segs_nan.is_empty());
+    assert!(segs_nan.iter().all(|(a, b)| a.iter().chain(b.iter()).all(|v| v.is_finite())));
+
+    // 3. Structural displacement arrows ignore virtual u_y and shift radially under deformation
+    let mut p_sol = p.clone();
+    p_sol.physics.kind = PhysicsKind::SolidMechanics;
+    let disp = vec![[0.01, 0.05, 0.0]; mesh.nodes.len()];
+    let mut sol_res =
+        FieldResult::from_values(vec![0.01; mesh.nodes.len()], PhysicsKind::SolidMechanics)
+            .unwrap();
+    sol_res.displacement = Some(Arc::new(disp.clone()));
+    let sol_case = CaseSolution {
+        mesh: mesh.clone(),
+        features: feats,
+        result: sol_res,
+        stats: case.stats.clone(),
+        convergence: Vec::new(),
+        param_value: None,
+        physics: PhysicsKind::SolidMechanics,
+        case_label: "axisym_solid".into(),
+    };
+    let def_segs = build_axisymmetric_revolved_vector_arrows(
+        &sol_case,
+        &p_sol,
+        &params,
+        Some((&disp, 1.0)),
+        360.0,
+        1.0,
+        240,
+    )
+    .unwrap();
+    assert!(!def_segs.is_empty());
+    let mut max_r = 0.0f32;
+    let mut min_r = f32::INFINITY;
+    for chunk in def_segs.chunks_exact(3) {
+        let (a, b) = chunk[0];
+        let dir = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        // start = center - 0.4*len*dir, tip = center + 0.6*len*dir => center = a + 0.4*dir
+        let cx = a[0] + 0.4 * dir[0];
+        let cy = a[1] + 0.4 * dir[1];
+        let r = cx.hypot(cy);
+        max_r = max_r.max(r);
+        min_r = min_r.min(r);
+        let (c, s) = (cx / r, cy / r);
+        let v_r = c * dir[0] + s * dir[1];
+        let v_theta = -s * dir[0] + c * dir[1];
+        assert!(v_r > 0.0, "pure +r displacement arrow must point radially outward");
+        assert!(v_theta.abs() < 1e-4 && dir[2].abs() < 1e-4);
+    }
+    assert!(
+        (max_r - 0.06).abs() < 3e-3 && (min_r - 0.03).abs() < 3e-3,
+        "deformed arrow centers expected in r∈[0.03, 0.06], got [{min_r}, {max_r}]"
+    );
+}
+
+#[test]
+fn axisymmetric_revolved_streamlines_follow_meridians_and_respect_cutaway() {
+    use crate::fem::FieldResult;
+    use crate::mesh::generate_mesh;
+    use crate::model::{
+        ColormapKind, GeometryFeature, GeometryKind, MeshPreset, PhysicsKind, Project,
+        SolidFormulation,
+    };
+    use std::sync::Arc;
+
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::HeatTransfer;
+    p.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry = vec![GeometryFeature {
+        name: "annulus".into(),
+        kind: GeometryKind::Box {
+            width: "0.03".into(),
+            depth: "0.005".into(),
+            height: "0.08".into(),
+        },
+        position: ["0.035".into(), "0".into(), "0.04".into()],
+        material: 0,
+    }];
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let feats = Arc::new(crate::geometry::resolve_features(&p, &params).unwrap());
+    let scalars: Vec<f64> = mesh
+        .nodes
+        .iter()
+        .map(|n| 300.0 + 1000.0 * n[2] + 500.0 * n[0])
+        .collect();
+    let result = FieldResult::from_values(scalars, PhysicsKind::HeatTransfer).unwrap();
+    let case = CaseSolution {
+        mesh,
+        features: feats,
+        result,
+        stats: crate::fem::SolveStats {
+            iterations: 1,
+            final_rel_residual: 0.0,
+            initial_residual: 1.0,
+            time_ms: 1.0,
+            dof: 1,
+            nnz: 1,
+            dirichlet_nodes: 0,
+            converged: true,
+            max_iterations: 100,
+            external: false,
+        },
+        convergence: Vec::new(),
+        param_value: None,
+        physics: PhysicsKind::HeatTransfer,
+        case_label: "axisym_stream".into(),
+    };
+
+    let segs_270 = build_axisymmetric_revolved_streamline_segments(
+        &case,
+        &p,
+        &params,
+        ColormapKind::Rainbow,
+        270.0,
+        16,
+        120,
+    )
+    .unwrap();
+    assert!(!segs_270.is_empty(), "revolved streamlines must be non-empty");
+    let mut saw_theta_0 = false;
+    let mut saw_theta_270 = false;
+    for &(a, b, col) in &segs_270 {
+        assert!(a.iter().chain(b.iter()).chain(col.iter()).all(|v| v.is_finite()));
+        assert!((col[3] - 0.95).abs() < 1e-6);
+        for pt in [a, b] {
+            assert!(
+                !(pt[0] > 1e-3 && pt[1] < -1e-3),
+                "270-deg cutaway streamline must not enter open wedge: {pt:?}"
+            );
+            if pt[0] > 0.01 && pt[1].abs() < 1e-4 {
+                saw_theta_0 = true;
+            }
+            if pt[0].abs() < 1e-4 && pt[1] < -0.01 {
+                saw_theta_270 = true;
+            }
+        }
+    }
+    assert!(saw_theta_0 && saw_theta_270, "both cutaway faces must carry streamlines");
+
+    let segs_360 = build_axisymmetric_revolved_streamline_segments(
+        &case,
+        &p,
+        &params,
+        ColormapKind::Viridis,
+        360.0,
+        16,
+        120,
+    )
+    .unwrap();
+    assert!(segs_360.len() > segs_270.len());
+    let mut quad = [false; 4];
+    for &(a, _, _) in &segs_360 {
+        if a[0] > 1e-4 && a[1] > 1e-4 { quad[0] = true; }
+        if a[0] < -1e-4 && a[1] > 1e-4 { quad[1] = true; }
+        if a[0] < -1e-4 && a[1] < -1e-4 { quad[2] = true; }
+        if a[0] > 1e-4 && a[1] < -1e-4 { quad[3] = true; }
+    }
+    assert!(quad.iter().all(|&q| q), "360-deg streamlines must span all 4 quadrants: {quad:?}");
+}
+
+#[test]
+fn axisymmetric_revolved_isosurfaces_match_analytical_cylinder_plane_and_deform() {
+    use crate::mesh::generate_mesh;
+    use crate::model::{
+        GeometryFeature, GeometryKind, MeshPreset, PhysicsKind, Project, SolidFormulation,
+    };
+
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::HeatTransfer;
+    p.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry = vec![GeometryFeature {
+        name: "annulus".into(),
+        kind: GeometryKind::Box {
+            width: "0.03".into(),
+            depth: "0.005".into(),
+            height: "0.08".into(),
+        },
+        position: ["0.035".into(), "0".into(), "0.04".into()],
+        material: 0,
+    }];
+    let params = p.param_map();
+    let mesh = generate_mesh(&p, &params).unwrap();
+
+    // 1. Purely radial scalar s = r, iso = 0.035 => exact cylinder r = 0.035
+    let s_radial: Vec<f64> = mesh.nodes.iter().map(|n| n[0]).collect();
+    let (cyl_tris, bbox_360) = build_axisymmetric_revolved_isosurface_tris(
+        &mesh,
+        &s_radial,
+        &[0.035],
+        None,
+        360.0,
+        24,
+    );
+    assert!(!cyl_tris.is_empty(), "radial isosurface must produce triangles");
+    for t in &cyl_tris {
+        assert_eq!(t.boundary_id, 0);
+        assert!(t.scalar.iter().all(|&v| (v - 0.035).abs() < 1e-6));
+        for pt in &t.p {
+            assert!(pt.iter().all(|v| v.is_finite()));
+            let r = pt[0].hypot(pt[1]);
+            assert!((r - 0.035).abs() < 1e-4, "expected cylindrical iso-radius 0.035, got {r}");
+            assert!(pt[2] >= -1e-4 && pt[2] <= 0.0801);
+        }
+    }
+    assert!((bbox_360.max.x - 0.05).abs() < 1e-3 && (bbox_360.min.x + 0.05).abs() < 1e-3);
+
+    // 2. Purely axial scalar s = z, iso = 0.04, 270-deg cutaway => annulus at z = 0.04
+    let s_axial: Vec<f64> = mesh.nodes.iter().map(|n| n[2]).collect();
+    let (plane_tris, _bbox_270) = build_axisymmetric_revolved_isosurface_tris(
+        &mesh,
+        &s_axial,
+        &[0.04],
+        None,
+        270.0,
+        24,
+    );
+    assert!(!plane_tris.is_empty(), "axial isosurface must produce triangles");
+    for t in &plane_tris {
+        for pt in &t.p {
+            assert!((pt[2] - 0.04).abs() < 1e-4, "expected planar iso-height z=0.04, got {}", pt[2]);
+            let r = pt[0].hypot(pt[1]);
+            assert!(r >= 0.0199 && r <= 0.0501);
+            assert!(
+                !(pt[0] > 1e-4 && pt[1] < -1e-4),
+                "270-deg cutaway isosurface must not enter open wedge: {pt:?}"
+            );
+        }
+    }
+
+    // 3. Deformed radial expansion (+0.01 m) shifts cylindrical isosurface r=0.035 to r=0.045
+    let disp = vec![[0.01, 0.0, 0.0]; mesh.nodes.len()];
+    let (def_tris, bbox_def) = build_axisymmetric_revolved_isosurface_tris(
+        &mesh,
+        &s_radial,
+        &[0.035],
+        Some((&disp, 1.0)),
+        360.0,
+        24,
+    );
+    assert!(!def_tris.is_empty());
+    for t in &def_tris {
+        for pt in &t.p {
+            let r = pt[0].hypot(pt[1]);
+            assert!((r - 0.045).abs() < 1e-4, "expected deformed iso-radius 0.045, got {r}");
+        }
+    }
+    assert!((bbox_def.max.x - 0.06).abs() < 1e-3);
+
+    // 4. Non-finite level safely yields empty triangles with valid revolved bounds
+    let (nan_tris, nan_bbox) = build_axisymmetric_revolved_isosurface_tris(
+        &mesh,
+        &s_radial,
+        &[f64::NAN],
+        None,
+        360.0,
+        24,
+    );
+    assert!(nan_tris.is_empty());
+    assert!(!nan_bbox.is_empty());
+}
