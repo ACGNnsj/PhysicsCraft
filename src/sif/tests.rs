@@ -2002,4 +2002,42 @@ fn elmer_heat_conductivity_table_preserves_floor_crossing_kink() {
             );
         }
     }
+
+    // Constant low-k material (ak == 0) must preserve raw positive k without 1e-9 clamping
+    p.materials[mat_idx].k = "1e-10".into();
+    p.materials[mat_idx].k_temp_coeff = "".into();
+    let sif_const = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    let k_const_line = sif_const
+        .lines()
+        .find(|l| l.trim_start().starts_with("Heat Conductivity = Real "))
+        .expect("expected scalar Heat Conductivity for constant material");
+    let k_const_val: f64 = k_const_line
+        .trim_start()
+        .strip_prefix("Heat Conductivity = Real ")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        (k_const_val - 1e-10).abs() < 1e-18,
+        "constant k=1e-10 must not be clamped to 1e-9, got {k_const_val:.3e}"
+    );
+
+    // Steep ak=1e11 collides under standard fmt_sif but upgrades to 15-digit scientific table
+    p.materials[mat_idx].k = "1.0".into();
+    p.materials[mat_idx].k_temp_coeff = "1e11".into();
+    let sif_steep = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    let steep_pts = parse_k_table(&sif_steep);
+    assert_eq!(steep_pts.len(), 4);
+    assert!(
+        steep_pts.windows(2).all(|w| w[0].0 < w[1].0),
+        "high-precision steep k(T) table must stay strictly monotonic: {steep_pts:?}"
+    );
+
+    // Unrepresentably steep ak=1e18 must return an error rather than silently dropping temperature dependence
+    p.materials[mat_idx].k_temp_coeff = "1e18".into();
+    assert!(
+        build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).is_err(),
+        "unrepresentably steep ak=1e18 must be rejected instead of silently falling back to constant k"
+    );
 }

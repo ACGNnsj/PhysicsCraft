@@ -799,15 +799,42 @@ pub(super) fn emit_sif_materials(
                             }
                         }
                     }
-                    let pad = (t_hi - t_lo).max(1.0);
-                    let t_pad_lo = t_lo - pad;
-                    let t_pad_hi = t_hi + pad;
-                    if t_pad_lo.is_finite() && t_pad_hi.is_finite() {
-                        let s_pad_lo = fmt_sif(t_pad_lo);
-                        let s_lo = fmt_sif(t_lo);
-                        let s_hi = fmt_sif(t_hi);
-                        let s_pad_hi = fmt_sif(t_pad_hi);
-                        if s_pad_lo != s_lo && s_lo != s_hi && s_hi != s_pad_hi {
+                    if (k_hi - k_lo).abs() > 0.0 {
+                        let pad = (t_hi - t_lo).max(1.0);
+                        let t_pad_lo = t_lo - pad;
+                        let t_pad_hi = t_hi + pad;
+                        if t_pad_lo.is_finite() && t_pad_hi.is_finite() {
+                            let format_strict_knots =
+                                |vals: [f64; 4], hi_prec: bool| -> Option<[String; 4]> {
+                                    let strs: [String; 4] = if hi_prec {
+                                        vals.map(|v| format!("{v:.15e}"))
+                                    } else {
+                                        vals.map(fmt_sif)
+                                    };
+                                    let parsed: [f64; 4] = [
+                                        strs[0].parse().ok()?,
+                                        strs[1].parse().ok()?,
+                                        strs[2].parse().ok()?,
+                                        strs[3].parse().ok()?,
+                                    ];
+                                    if parsed[0] < parsed[1]
+                                        && parsed[1] < parsed[2]
+                                        && parsed[2] < parsed[3]
+                                    {
+                                        Some(strs)
+                                    } else {
+                                        None
+                                    }
+                                };
+                            let knots = [t_pad_lo, t_lo, t_hi, t_pad_hi];
+                            let [s_pad_lo, s_lo, s_hi, s_pad_hi] =
+                                format_strict_knots(knots, false)
+                                    .or_else(|| format_strict_knots(knots, true))
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "材料「{name}」的导热温度系数 α_k ({ak:.3e}) 过于陡峭，无法在 Elmer 分段线性表中区分温度节点；请减小 |α_k| 或改用内置求解器"
+                                        )
+                                    })?;
                             s.push_str(&format!(
                                 "  Heat Conductivity = Variable Temperature\n    Real\n      {} {}\n      {} {}\n      {} {}\n      {} {}\n    End\n",
                                 s_pad_lo,
@@ -825,7 +852,8 @@ pub(super) fn emit_sif_materials(
                 }
             }
             if !emitted_k_table {
-                s.push_str(&format!("  Heat Conductivity = Real {}\n", fmt_sif(k.max(1e-9))));
+                let k_scalar = if ak.abs() > 0.0 { k.max(1e-9) } else { k };
+                s.push_str(&format!("  Heat Conductivity = Real {}\n", fmt_sif(k_scalar)));
             }
             s.push_str(&format!(
                 "  Density = Real {}\n  Specific Heat = Real {}\n",
