@@ -531,3 +531,288 @@ fn e2e_elmer_heat_matches_internal_if_installed() {
         "ElmerSolver vs internal FEM max temp diff={max_diff:.4e} K"
     );
 }
+
+#[test]
+fn e2e_calculix_oblique_roller_transform_and_nonlinear_k_matches_internal() {
+    let Ok(ccx_bin) = find_calculix_solver("") else {
+        eprintln!("[skip] calculix ccx binary not installed; skipping oblique/nonlinear ccx E2E");
+        return;
+    };
+    let tmp = TempDirGuard::new("ccx_adv");
+
+    // 1. Oblique roller (*TRANSFORM + local *CLOAD) on a 30°-rotated planar box mesh
+    let mut p_obl = steel_solid_box("0.10", "0.04", "0.04", ElementOrder::LinearP1, 200e9, 0.30);
+    let params_o = evaluate_project_parameters(&p_obl).0;
+    let features_o = Arc::new(resolve_features(&p_obl, &params_o).unwrap());
+    let base_mesh = generate_mesh(&p_obl, &params_o).unwrap();
+    let theta = 30.0_f64.to_radians();
+    let (ct, st) = (theta.cos(), theta.sin());
+    let mut rot_mesh = (*base_mesh).clone();
+    for n in &mut rot_mesh.nodes {
+        let (x, y) = (n[0], n[1]);
+        n[0] = x * ct - y * st;
+        n[1] = x * st + y * ct;
+    }
+    let mesh_o = Arc::new(rot_mesh);
+    let bx0 = bnd_by_tag(&mesh_o, "-X");
+    let b_oblique = bnd_by_tag(&mesh_o, "+X");
+    let oblique_normal = glam::DVec3::new(ct, st, 0.0);
+    p_obl.physics.solid.boundaries = vec![
+        SolidBc {
+            id: 1,
+            boundary: bx0,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        },
+        SolidBc {
+            id: 2,
+            boundary: b_oblique,
+            kind: SolidBcKind::Roller,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        },
+        SolidBc {
+            id: 3,
+            boundary: b_oblique,
+            kind: SolidBcKind::BoundaryLoad,
+            values: ["0".into(), "5e6".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        },
+    ];
+    let obl_dir = tmp.0.join("oblique");
+    let ccx_obl = run_calculix_e2e(&ccx_bin, &obl_dir, &p_obl, &params_o, &mesh_o, features_o.clone(), "oblique_roller");
+    let inp_text = std::fs::read_to_string(obl_dir.join("case.inp")).unwrap();
+    assert!(inp_text.contains("*TRANSFORM"), "expected *TRANSFORM in oblique roller case.inp");
+    let disp_ccx = ccx_obl[0].result.displacement.as_ref().expect("ccx oblique displacement missing");
+    // Verify zero normal displacement u · n ≈ 0 on every node of the oblique roller face
+    let mut oblique_nodes = std::collections::HashSet::new();
+    for bf in mesh_o.boundary_faces.iter().filter(|f| f.boundary_id == b_oblique) {
+        for &ni in &bf.tri {
+            oblique_nodes.insert(ni as usize);
+        }
+    }
+    let max_u_mag = disp_ccx
+        .iter()
+        .map(|u| (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt())
+        .fold(0.0f64, f64::max);
+    assert!(max_u_mag > 1e-9, "oblique roller tangential load should produce nonzero displacement");
+    for &ni in &oblique_nodes {
+        let u = glam::DVec3::from_array(disp_ccx[ni]);
+        let un = u.dot(oblique_normal).abs();
+        assert!(
+            un <= 1e-3 * max_u_mag + 1e-12,
+            "oblique roller normal penetration too large at node {ni}: |u·n|={un:.3e}, max|u|={max_u_mag:.3e}"
+        );
+    }
+    // Cross-check against internal FEM solver on the exact same rotated mesh
+    let (int_obl, _, _) = solve_case(&p_obl, &params_o, &mesh_o, &features_o, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
+    let int_disp = int_obl.displacement.as_ref().expect("internal oblique displacement missing");
+    let max_disp_diff = disp_ccx
+        .iter()
+        .zip(int_disp.iter())
+        .map(|(a, b)| {
+            ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+        })
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_disp_diff <= 0.05 * max_u_mag,
+        "CalculiX *TRANSFORM + local *CLOAD vs internal FEM max displacement diff={max_disp_diff:.3e} vs max|u|={max_u_mag:.3e}"
+    );
+
+    // 2. Temperature-dependent *CONDUCTIVITY in ThermalStress vs internal nonlinear FEM
+    let mut p_nl = box_project("0.10", "0.04", "0.04", PhysicsKind::ThermalStress, MeshPreset::Coarser);
+    p_nl.physics.heat.domain_sources.clear();
+    p_nl.materials[0].k = "50.0".into();
+    p_nl.materials[0].k_temp_coeff = "0.005".into();
+    p_nl.materials[0].ref_temp = "293.15".into();
+    p_nl.materials[0].youngs_modulus = "200e9".into();
+    p_nl.materials[0].poisson_ratio = "0.30".into();
+    p_nl.materials[0].thermal_expansion = "1.2e-5".into();
+    let params_nl = evaluate_project_parameters(&p_nl).0;
+    let features_nl = Arc::new(resolve_features(&p_nl, &params_nl).unwrap());
+    let mesh_nl = generate_mesh(&p_nl, &params_nl).unwrap();
+    p_nl.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bnd_by_tag(&mesh_nl, "-X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 2, boundary: bnd_by_tag(&mesh_nl, "+X"), kind: HeatBcKind::Temperature, value: "500".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+    ];
+    p_nl.physics.solid.boundaries = vec![
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh_nl, "-X"), kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+    ];
+    let nl_dir = tmp.0.join("nl_k");
+    let ccx_nl = run_calculix_e2e(&ccx_bin, &nl_dir, &p_nl, &params_nl, &mesh_nl, features_nl.clone(), "nonlinear_k");
+    let ccx_temp = ccx_nl[0].result.temperature.as_ref().expect("ccx thermal stress temperature missing");
+    let (int_res, _, _) = solve_case(&p_nl, &params_nl, &mesh_nl, &features_nl, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
+    let int_temp = int_res.temperature.as_ref().expect("internal thermal stress temperature missing");
+    let max_t_diff = ccx_temp
+        .iter()
+        .zip(int_temp.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_t_diff < 1.5,
+        "CalculiX nonlinear *CONDUCTIVITY max temp diff vs internal FEM = {max_t_diff:.3} K"
+    );
+}
+
+#[test]
+fn e2e_elmer_nonlinear_k_matc_joule_and_coupled_harmonic() {
+    let Ok(elmer_bin) = find_elmer_solver() else {
+        eprintln!("[skip] ElmerSolver binary not installed; skipping advanced Elmer E2E");
+        return;
+    };
+    let tmp = TempDirGuard::new("elmer_adv");
+
+    // 1. 4-point nonlinear k(T) table vs internal FEM
+    let mut p_k = box_project("0.10", "0.04", "0.04", PhysicsKind::HeatTransfer, MeshPreset::Coarser);
+    p_k.physics.heat.domain_sources.clear();
+    p_k.materials[0].k = "50.0".into();
+    p_k.materials[0].k_temp_coeff = "0.005".into();
+    p_k.materials[0].ref_temp = "293.15".into();
+    let params_k = evaluate_project_parameters(&p_k).0;
+    let features_k = resolve_features(&p_k, &params_k).unwrap();
+    let mesh_k = generate_mesh(&p_k, &params_k).unwrap();
+    p_k.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bnd_by_tag(&mesh_k, "-X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 2, boundary: bnd_by_tag(&mesh_k, "+X"), kind: HeatBcKind::Temperature, value: "500".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+    ];
+    let dir_k = tmp.0.join("nl_k");
+    let opts = ElmerExportOptions::default();
+    write_elmer_case_with_options(&p_k, &params_k, &mesh_k, &dir_k, &opts).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(&elmer_bin, &dir_k, mesh_k.clone(), features_k.clone(), p_k.physics.kind, p_k.study.kind, opts, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    let elmer_k = collect_cases(rx).expect("Elmer nonlinear k(T) failed");
+    let (int_k, _, _) = solve_case(&p_k, &params_k, &mesh_k, &features_k, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
+    let max_k_diff = elmer_k[0]
+        .result
+        .values
+        .iter()
+        .zip(int_k.values.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(max_k_diff < 0.5, "Elmer 4-point k(T) vs internal FEM max diff = {max_k_diff:.4} K");
+
+    // 2. MATC sigma(T) in JouleHeating
+    let mut p_jh = box_project("0.10", "0.04", "0.04", PhysicsKind::JouleHeating, MeshPreset::Coarser);
+    p_jh.physics.heat.domain_sources.clear();
+    p_jh.materials[0].k = "100.0".into();
+    p_jh.materials[0].sigma = "1e6".into();
+    p_jh.materials[0].sigma_temp_coeff = "0.004".into();
+    p_jh.materials[0].ref_temp = "293.15".into();
+    let params_jh = evaluate_project_parameters(&p_jh).0;
+    let features_jh = resolve_features(&p_jh, &params_jh).unwrap();
+    let mesh_jh = generate_mesh(&p_jh, &params_jh).unwrap();
+    p_jh.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bnd_by_tag(&mesh_jh, "-X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 2, boundary: bnd_by_tag(&mesh_jh, "+X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+    ];
+    p_jh.physics.current.boundaries = vec![
+        crate::model::CurrentBc { id: 1, boundary: bnd_by_tag(&mesh_jh, "-X"), kind: crate::model::CurrentBcKind::Ground, value: "0".into(), selection: None },
+        crate::model::CurrentBc { id: 2, boundary: bnd_by_tag(&mesh_jh, "+X"), kind: crate::model::CurrentBcKind::Potential, value: "0.05".into(), selection: None },
+    ];
+    let dir_jh = tmp.0.join("matc_jh");
+    write_elmer_case_with_options(&p_jh, &params_jh, &mesh_jh, &dir_jh, &opts).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(&elmer_bin, &dir_jh, mesh_jh.clone(), features_jh.clone(), p_jh.physics.kind, p_jh.study.kind, opts, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    let elmer_jh = collect_cases(rx).expect("Elmer MATC sigma(T) JouleHeating failed");
+    let (int_jh, _, _) = solve_case(&p_jh, &params_jh, &mesh_jh, &features_jh, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
+    let max_jh_diff = elmer_jh[0]
+        .result
+        .values
+        .iter()
+        .zip(int_jh.values.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(max_jh_diff < 1.0, "Elmer MATC sigma(T) JouleHeating max temp diff = {max_jh_diff:.4} K");
+
+    // 3. Coupled ThermalStress single-point FrequencyDomain harmonic export & VTU readback
+    let mut p_hf = box_project("0.10", "0.04", "0.04", PhysicsKind::ThermalStress, MeshPreset::Coarser);
+    p_hf.study.kind = StudyKind::FrequencyDomain;
+    p_hf.study.freq_start_hz = "50.0".into();
+    p_hf.study.freq_steps = 1;
+    p_hf.study.damping_alpha = "1.0".into();
+    p_hf.study.damping_beta = "1e-5".into();
+    p_hf.physics.heat.domain_sources.clear();
+    p_hf.materials[0].k = "100.0".into();
+    p_hf.materials[0].youngs_modulus = "200e9".into();
+    p_hf.materials[0].poisson_ratio = "0.30".into();
+    p_hf.materials[0].rho = "7850".into();
+    p_hf.materials[0].thermal_expansion = "1.2e-5".into();
+    let params_hf = evaluate_project_parameters(&p_hf).0;
+    let features_hf = resolve_features(&p_hf, &params_hf).unwrap();
+    let mesh_hf = generate_mesh(&p_hf, &params_hf).unwrap();
+    p_hf.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bnd_by_tag(&mesh_hf, "-X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 2, boundary: bnd_by_tag(&mesh_hf, "+X"), kind: HeatBcKind::Temperature, value: "350".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+    ];
+    p_hf.physics.solid.boundaries = vec![
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh_hf, "-X"), kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+        SolidBc { id: 2, boundary: bnd_by_tag(&mesh_hf, "+X"), kind: SolidBcKind::BoundaryLoad, values: ["1e6".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+    ];
+    let dir_hf = tmp.0.join("coupled_harm");
+    write_elmer_case_with_options(&p_hf, &params_hf, &mesh_hf, &dir_hf, &opts).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(&elmer_bin, &dir_hf, mesh_hf.clone(), features_hf, p_hf.physics.kind, p_hf.study.kind, opts, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    let elmer_hf = collect_cases(rx).expect("Elmer coupled ThermalStress FrequencyDomain failed");
+    assert_eq!(elmer_hf.len(), 1);
+    let r_hf = &elmer_hf[0].result;
+    assert!(r_hf.displacement.is_some(), "coupled harmonic must read back real displacement");
+    assert!(r_hf.values.iter().any(|&v| v > 0.0), "coupled harmonic displacement must be nonzero");
+    let t_hf = r_hf.temperature.as_ref().expect("coupled harmonic must read back steady temperature");
+    assert_eq!(t_hf.len(), mesh_hf.nodes.len());
+    let t_min = t_hf.iter().copied().fold(f64::INFINITY, f64::min);
+    let t_max = t_hf.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!((t_min - 300.0).abs() < 1.0 && (t_max - 350.0).abs() < 1.0, "expected steady T in [300, 350], got [{t_min}, {t_max}]");
+}
+
+#[test]
+fn e2e_openfoam_fvoptions_body_force_reduces_duct_pressure_drop() {
+    let solver_lam = openfoam_solver_name(PhysicsKind::LaminarFlow, StudyKind::Stationary).unwrap();
+    let Ok(simple_bin) = find_openfoam_solver(solver_lam, "") else {
+        eprintln!("[skip] OpenFOAM simpleFoam binary not installed; skipping fvOptions E2E");
+        return;
+    };
+    let tmp = TempDirGuard::new("openfoam_fvopt");
+
+    let mut p = box_project("0.20", "0.04", "0.04", PhysicsKind::LaminarFlow, MeshPreset::Coarser);
+    p.materials[0].rho = "1000".into();
+    p.materials[0].mu = "0.05".into();
+    p.materials[0].k = "0.6".into();
+    p.materials[0].cp = "4180".into();
+    let params = evaluate_project_parameters(&p).0;
+    let features = Arc::new(resolve_features(&p, &params).unwrap());
+    let mesh = generate_mesh(&p, &params).unwrap();
+    p.physics.fluid.boundaries = vec![
+        FluidBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: FluidBcKind::Inlet, velocity: ["0.02".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 2, boundary: bnd_by_tag(&mesh, "+X"), kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 3, boundary: bnd_by_tag(&mesh, "-Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 4, boundary: bnd_by_tag(&mesh, "+Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 5, boundary: bnd_by_tag(&mesh, "-Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 6, boundary: bnd_by_tag(&mesh, "+Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+    ];
+    let opts = OpenFoamOptions {
+        max_iterations: 60,
+        ..OpenFoamOptions::default()
+    };
+
+    // Baseline without body force
+    let base_cases = run_openfoam_e2e(&simple_bin, &tmp.0.join("base"), &p, &params, &mesh, features.clone(), &opts, "fvopt_base");
+    let dp_base = duct_pressure_drop(&mesh, base_cases[0].result.pressure.as_ref().unwrap(), 0.10);
+
+    // Assisting +X uniform body force via system/fvOptions (500 N/m^3 over 0.20 m -> ~100 Pa assist)
+    p.physics.fluid.domain_sources = vec![crate::model::DomainCondition {
+        domain: 0,
+        expression: "500, 0, 0".into(),
+    }];
+    let bf_dir = tmp.0.join("body_force");
+    let bf_cases = run_openfoam_e2e(&simple_bin, &bf_dir, &p, &params, &mesh, features, &opts, "fvopt_bf");
+    assert!(bf_dir.join("system").join("fvOptions").exists(), "system/fvOptions must be generated");
+    let dp_bf = duct_pressure_drop(&mesh, bf_cases[0].result.pressure.as_ref().unwrap(), 0.10);
+    assert!(
+        dp_bf < dp_base - 10.0,
+        "assisting +X fvOptions body force should reduce inlet pressure drop: dp_base={dp_base:.2} Pa, dp_bf={dp_bf:.2} Pa"
+    );
+}
