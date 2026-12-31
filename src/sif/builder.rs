@@ -807,7 +807,7 @@ pub(super) fn emit_sif_materials(
                             let format_strict_knots =
                                 |vals: [f64; 4], hi_prec: bool| -> Option<[String; 4]> {
                                     let strs: [String; 4] = if hi_prec {
-                                        vals.map(|v| format!("{v:.15e}"))
+                                        vals.map(|v| format!("{v:.16e}"))
                                     } else {
                                         vals.map(fmt_sif)
                                     };
@@ -817,9 +817,14 @@ pub(super) fn emit_sif_materials(
                                         strs[2].parse().ok()?,
                                         strs[3].parse().ok()?,
                                     ];
+                                    let span = vals[2] - vals[1];
+                                    let err = (parsed[1] - vals[1]).abs()
+                                        + (parsed[2] - vals[2]).abs();
                                     if parsed[0] < parsed[1]
                                         && parsed[1] < parsed[2]
                                         && parsed[2] < parsed[3]
+                                        && span > 0.0
+                                        && err <= 1e-4 * span
                                     {
                                         Some(strs)
                                     } else {

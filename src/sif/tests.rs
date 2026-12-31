@@ -2023,8 +2023,21 @@ fn elmer_heat_conductivity_table_preserves_floor_crossing_kink() {
         "constant k=1e-10 must not be clamped to 1e-9, got {k_const_val:.3e}"
     );
 
-    // Steep ak=1e11 collides under standard fmt_sif but upgrades to 15-digit scientific table
+    // Steep ak=1e10 stays ordered under fmt_sif but distorts k(300K) to 0.05 unless upgraded to {:.16e}
     p.materials[mat_idx].k = "1.0".into();
+    p.materials[mat_idx].ref_temp = "300.0".into();
+    p.materials[mat_idx].k_temp_coeff = "1e10".into();
+    let sif_1e10 = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    let pts_1e10 = parse_k_table(&sif_1e10);
+    assert_eq!(pts_1e10.len(), 4);
+    assert!(pts_1e10.windows(2).all(|w| w[0].0 < w[1].0));
+    let k_at_300 = interp(&pts_1e10, 300.0);
+    assert!(
+        (k_at_300 - 1.0).abs() < 1e-3,
+        "ak=1e10 table at T_ref=300 must preserve k≈1.0 instead of 0.05, got {k_at_300} (pts={pts_1e10:?})"
+    );
+
+    // Steep ak=1e11 collides under standard fmt_sif and upgrades to lossless 17-digit scientific table
     p.materials[mat_idx].k_temp_coeff = "1e11".into();
     let sif_steep = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
     let steep_pts = parse_k_table(&sif_steep);
@@ -2032,6 +2045,11 @@ fn elmer_heat_conductivity_table_preserves_floor_crossing_kink() {
     assert!(
         steep_pts.windows(2).all(|w| w[0].0 < w[1].0),
         "high-precision steep k(T) table must stay strictly monotonic: {steep_pts:?}"
+    );
+    let k_at_300_1e11 = interp(&steep_pts, 300.0);
+    assert!(
+        (k_at_300_1e11 - 1.0).abs() < 1e-2,
+        "ak=1e11 table at T_ref=300 must preserve k≈1.0, got {k_at_300_1e11} (pts={steep_pts:?})"
     );
 
     // Unrepresentably steep ak=1e18 must return an error rather than silently dropping temperature dependence
