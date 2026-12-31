@@ -774,13 +774,15 @@ fn require_elmer_solver() -> Option<String> {
     match find_elmer_solver() {
         Ok(s) => Some(s),
         Err(e) => {
-            let required = std::env::var("REQUIRE_ELMER")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-            if required {
-                panic!("REQUIRE_ELMER is set but ElmerSolver was not found: {e}");
+            let is_truthy = |key: &str| {
+                std::env::var(key)
+                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
+                    .unwrap_or(false)
+            };
+            if is_truthy("REQUIRE_ELMER") || is_truthy("PHYSICSCRAFT_REQUIRE_EXTERNAL_SOLVERS") {
+                panic!("REQUIRE_ELMER / PHYSICSCRAFT_REQUIRE_EXTERNAL_SOLVERS is set but ElmerSolver was not found: {e}");
             }
-            eprintln!("skip: {e} (set REQUIRE_ELMER=1 to fail instead of skipping)");
+            eprintln!("skip: {e} (set REQUIRE_ELMER=1 or PHYSICSCRAFT_REQUIRE_EXTERNAL_SOLVERS=1 to fail instead of skipping)");
             None
         }
     }

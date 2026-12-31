@@ -55,22 +55,78 @@ impl Drop for TempDirGuard {
 
 fn collect_cases(rx: std::sync::mpsc::Receiver<SolverMsg>) -> Result<Vec<Arc<CaseSolution>>, String> {
     let mut cases = Vec::new();
+    let mut logs = Vec::new();
     for msg in rx {
         match msg {
             SolverMsg::CaseDone { solution, .. } => cases.push(solution),
-            SolverMsg::Failed { message } => return Err(message),
+            SolverMsg::Failed { message } => {
+                let tail: String = logs.iter().rev().take(25).rev().cloned().collect::<Vec<_>>().join("
+");
+                return Err(if tail.is_empty() { message } else { format!("{message}
+--- solver log tail ---
+{tail}") });
+            }
             SolverMsg::Cancelled => return Err("solver cancelled".into()),
             SolverMsg::Finished { .. } => break,
-            SolverMsg::Progress { .. } | SolverMsg::Log(_) => {}
+            SolverMsg::Log(line) => logs.push(line),
+            SolverMsg::Progress { .. } => {}
         }
     }
     Ok(cases)
 }
 
+fn require_external_solvers() -> bool {
+    std::env::var("PHYSICSCRAFT_REQUIRE_EXTERNAL_SOLVERS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes"))
+        .unwrap_or(false)
+}
+
+fn resolve_solver_or_skip(name: &str, res: Result<String, String>) -> Option<String> {
+    match res {
+        Ok(bin) => Some(bin),
+        Err(err) => {
+            if require_external_solvers() {
+                panic!(
+                    "PHYSICSCRAFT_REQUIRE_EXTERNAL_SOLVERS is set, but `{name}` binary was not found: {err}"
+                );
+            }
+            eprintln!("[skip] {name} binary not installed; skipping E2E ({err})");
+            None
+        }
+    }
+}
+
+fn boundary_by_extreme_x(mesh: &MeshData, pick_max: bool) -> u32 {
+    let avg_x = |bid: u32| -> f64 {
+        let (mut s, mut c) = (0.0, 0usize);
+        for bf in mesh.boundary_faces.iter().filter(|f| f.boundary_id == bid) {
+            s += (mesh.nodes[bf.tri[0] as usize][0]
+                + mesh.nodes[bf.tri[1] as usize][0]
+                + mesh.nodes[bf.tri[2] as usize][0])
+                / 3.0;
+            c += 1;
+        }
+        assert!(c > 0, "boundary {bid} has no faces");
+        s / c as f64
+    };
+    if pick_max {
+        mesh.boundaries
+            .iter()
+            .max_by(|a, b| avg_x(a.id).total_cmp(&avg_x(b.id)))
+            .expect("mesh must have boundaries")
+            .id
+    } else {
+        mesh.boundaries
+            .iter()
+            .min_by(|a, b| avg_x(a.id).total_cmp(&avg_x(b.id)))
+            .expect("mesh must have boundaries")
+            .id
+    }
+}
+
 #[test]
 fn e2e_gmsh_parametric_meshing_step_cad_units_and_fem_solve() {
-    let Ok(gmsh_bin) = find_gmsh_binary("") else {
-        eprintln!("[skip] gmsh binary not installed; skipping e2e_gmsh test");
+    let Some(gmsh_bin) = resolve_solver_or_skip("gmsh", find_gmsh_binary("")) else {
         return;
     };
     let tmp = TempDirGuard::new("gmsh");
@@ -239,8 +295,7 @@ fn steel_solid_box(w: &str, d: &str, h: &str, order: ElementOrder, e_val: f64, n
 
 #[test]
 fn e2e_calculix_uniaxial_tension_and_eigenfrequency_analytical() {
-    let Ok(ccx_bin) = find_calculix_solver("") else {
-        eprintln!("[skip] calculix ccx binary not installed; skipping e2e_calculix test");
+    let Some(ccx_bin) = resolve_solver_or_skip("ccx", find_calculix_solver("")) else {
         return;
     };
     let tmp = TempDirGuard::new("ccx");
@@ -383,8 +438,7 @@ fn duct_pressure_drop(mesh: &MeshData, pres: &[f64], half_len: f64) -> f64 {
 #[test]
 fn e2e_openfoam_simplefoam_rans_and_pimplefoam_roundtrip() {
     let solver_lam = openfoam_solver_name(PhysicsKind::LaminarFlow, StudyKind::Stationary).unwrap();
-    let Ok(simple_bin) = find_openfoam_solver(solver_lam, "") else {
-        eprintln!("[skip] OpenFOAM simpleFoam binary not installed; skipping e2e_openfoam test");
+    let Some(simple_bin) = resolve_solver_or_skip(solver_lam, find_openfoam_solver(solver_lam, "")) else {
         return;
     };
     let tmp = TempDirGuard::new("openfoam");
@@ -445,8 +499,7 @@ fn e2e_openfoam_simplefoam_rans_and_pimplefoam_roundtrip() {
 
     // 3. Transient laminar duct flow with real pimpleFoam (multi-step time-series readback)
     let solver_tr = openfoam_solver_name(PhysicsKind::LaminarFlow, StudyKind::Transient).unwrap();
-    let Ok(pimple_bin) = find_openfoam_solver(solver_tr, "") else {
-        eprintln!("[skip] OpenFOAM pimpleFoam binary not installed; skipping transient sub-test");
+    let Some(pimple_bin) = resolve_solver_or_skip(solver_tr, find_openfoam_solver(solver_tr, "")) else {
         return;
     };
     p.study.kind = StudyKind::Transient;
@@ -471,8 +524,7 @@ fn e2e_openfoam_simplefoam_rans_and_pimplefoam_roundtrip() {
 
 #[test]
 fn e2e_elmer_heat_matches_internal_if_installed() {
-    let Ok(elmer_bin) = find_elmer_solver() else {
-        eprintln!("[skip] ElmerSolver binary not installed; skipping e2e_elmer test");
+    let Some(elmer_bin) = resolve_solver_or_skip("ElmerSolver", find_elmer_solver()) else {
         return;
     };
     let tmp = TempDirGuard::new("elmer");
@@ -567,8 +619,7 @@ fn max_vec3_diff_strict(a: &[[f64; 3]], b: &[[f64; 3]], expected_len: usize, lab
 
 #[test]
 fn e2e_calculix_oblique_roller_transform_and_nonlinear_k_matches_internal() {
-    let Ok(ccx_bin) = find_calculix_solver("") else {
-        eprintln!("[skip] calculix ccx binary not installed; skipping oblique/nonlinear ccx E2E");
+    let Some(ccx_bin) = resolve_solver_or_skip("ccx", find_calculix_solver("")) else {
         return;
     };
     let tmp = TempDirGuard::new("ccx_adv");
@@ -689,8 +740,7 @@ fn e2e_calculix_oblique_roller_transform_and_nonlinear_k_matches_internal() {
 
 #[test]
 fn e2e_elmer_nonlinear_k_matc_joule_and_coupled_harmonic() {
-    let Ok(elmer_bin) = find_elmer_solver() else {
-        eprintln!("[skip] ElmerSolver binary not installed; skipping advanced Elmer E2E");
+    let Some(elmer_bin) = resolve_solver_or_skip("ElmerSolver", find_elmer_solver()) else {
         return;
     };
     let tmp = TempDirGuard::new("elmer_adv");
@@ -815,8 +865,7 @@ fn e2e_elmer_nonlinear_k_matc_joule_and_coupled_harmonic() {
 #[test]
 fn e2e_openfoam_fvoptions_body_force_reduces_duct_pressure_drop() {
     let solver_lam = openfoam_solver_name(PhysicsKind::LaminarFlow, StudyKind::Stationary).unwrap();
-    let Ok(simple_bin) = find_openfoam_solver(solver_lam, "") else {
-        eprintln!("[skip] OpenFOAM simpleFoam binary not installed; skipping fvOptions E2E");
+    let Some(simple_bin) = resolve_solver_or_skip(solver_lam, find_openfoam_solver(solver_lam, "")) else {
         return;
     };
     let tmp = TempDirGuard::new("openfoam_fvopt");
@@ -858,5 +907,330 @@ fn e2e_openfoam_fvoptions_body_force_reduces_duct_pressure_drop() {
     assert!(
         dp_bf < dp_base - 10.0,
         "assisting +X fvOptions body force should reduce inlet pressure drop: dp_base={dp_base:.2} Pa, dp_bf={dp_bf:.2} Pa"
+    );
+}
+
+#[test]
+fn e2e_openfoam_kepsilon_rans_and_symmetry_bc() {
+    let solver_lam = openfoam_solver_name(PhysicsKind::LaminarFlow, StudyKind::Stationary).unwrap();
+    let Some(simple_bin) = resolve_solver_or_skip(solver_lam, find_openfoam_solver(solver_lam, "")) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("openfoam_keps_sym");
+
+    let mut p = box_project("0.20", "0.04", "0.04", PhysicsKind::LaminarFlow, MeshPreset::Coarser);
+    p.materials[0].rho = "1000".into();
+    p.materials[0].mu = "0.001".into();
+    p.materials[0].k = "0.6".into();
+    p.materials[0].cp = "4180".into();
+    let params = evaluate_project_parameters(&p).0;
+    let features = Arc::new(resolve_features(&p, &params).unwrap());
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    let bx1 = bnd_by_tag(&mesh, "+X");
+    let by0 = bnd_by_tag(&mesh, "-Y");
+    let by1 = bnd_by_tag(&mesh, "+Y");
+    let bz0 = bnd_by_tag(&mesh, "-Z");
+    let bz1 = bnd_by_tag(&mesh, "+Z");
+    p.physics.fluid.boundaries = vec![
+        FluidBc { id: 1, boundary: bx0, kind: FluidBcKind::Inlet, velocity: ["0.5".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 2, boundary: bx1, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 3, boundary: by0, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 4, boundary: by1, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 5, boundary: bz0, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 6, boundary: bz1, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+    ];
+    let opts_keps = OpenFoamOptions {
+        turbulence: OpenFoamTurbulence::KEpsilon,
+        max_iterations: 60,
+        ..OpenFoamOptions::default()
+    };
+
+    // 1. Full-wall duct with kEpsilon RANS
+    let wall_dir = tmp.0.join("keps_wall");
+    let wall_cases = run_openfoam_e2e(&simple_bin, &wall_dir, &p, &params, &mesh, features.clone(), &opts_keps, "keps_wall");
+    let turb_txt = std::fs::read_to_string(wall_dir.join("constant").join("turbulenceProperties")).unwrap();
+    assert!(turb_txt.contains("kEpsilon"), "expected kEpsilon RASModel in turbulenceProperties");
+    assert!(wall_dir.join("0").join("epsilon").is_file(), "expected 0/epsilon field for kEpsilon RANS");
+    let p_wall = wall_cases[0].result.pressure.as_ref().expect("kEpsilon wall pressure missing");
+    assert_eq!(p_wall.len(), mesh.nodes.len());
+    assert!(p_wall.iter().all(|v| v.is_finite()), "kEpsilon wall pressure contains non-finite value");
+    let dp_wall = duct_pressure_drop(&mesh, p_wall, 0.10);
+    assert!(dp_wall.is_finite() && dp_wall > 0.0, "full-wall kEpsilon duct should have positive pressure drop, got {dp_wall}");
+
+    // 2. Replace +Y and +Z walls with Symmetry planes -> strictly lower wall shear & pressure drop
+    p.physics.fluid.boundaries[3].kind = FluidBcKind::Symmetry;
+    p.physics.fluid.boundaries[5].kind = FluidBcKind::Symmetry;
+    let sym_dir = tmp.0.join("keps_sym");
+    let sym_cases = run_openfoam_e2e(&simple_bin, &sym_dir, &p, &params, &mesh, features, &opts_keps, "keps_sym");
+    let u_txt = std::fs::read_to_string(sym_dir.join("0").join("U")).unwrap();
+    assert!(u_txt.contains("type            symmetry;"), "expected symmetry BC in 0/U");
+    let p_sym = sym_cases[0].result.pressure.as_ref().expect("kEpsilon symmetry pressure missing");
+    assert_eq!(p_sym.len(), mesh.nodes.len());
+    assert!(p_sym.iter().all(|v| v.is_finite()), "kEpsilon symmetry pressure contains non-finite value");
+    let dp_sym = duct_pressure_drop(&mesh, p_sym, 0.10);
+    assert!(
+        dp_sym.is_finite() && dp_sym > 0.0 && dp_sym < dp_wall,
+        "symmetry planes on +Y/+Z must reduce turbulent duct pressure drop vs full-wall: dp_sym={dp_sym:.2} Pa, dp_wall={dp_wall:.2} Pa"
+    );
+}
+
+#[test]
+fn e2e_calculix_buckling_and_j2_plasticity_matches_internal() {
+    let Some(ccx_bin) = resolve_solver_or_skip("ccx", find_calculix_solver("")) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("ccx_buckle_j2");
+
+    // 1. Linear buckling (*BUCKLE) on a slender cantilever column vs internal FEM
+    let mut p_buck = steel_solid_box("0.40", "0.04", "0.04", ElementOrder::LinearP1, 200e9, 0.30);
+    p_buck.study.kind = StudyKind::LinearBuckling;
+    p_buck.study.buckling_modes = 2;
+    let params_b = evaluate_project_parameters(&p_buck).0;
+    let features_b = Arc::new(resolve_features(&p_buck, &params_b).unwrap());
+    let mesh_b = generate_mesh(&p_buck, &params_b).unwrap();
+    p_buck.physics.solid.boundaries = vec![
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh_b, "-X"), kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+        SolidBc { id: 2, boundary: bnd_by_tag(&mesh_b, "+X"), kind: SolidBcKind::BoundaryLoad, values: ["-1e6".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+    ];
+    let buck_dir = tmp.0.join("buckle");
+    let ccx_buck = run_calculix_e2e(&ccx_bin, &buck_dir, &p_buck, &params_b, &mesh_b, features_b.clone(), "buckle");
+    let buck_inp = std::fs::read_to_string(buck_dir.join("case.inp")).unwrap();
+    assert!(buck_inp.contains("*BUCKLE"), "expected *BUCKLE in buckling case.inp");
+    assert!(!ccx_buck.is_empty(), "CalculiX buckling must return at least 1 mode");
+    let lam_ccx = ccx_buck[0].result.buckling_factor.expect("ccx buckling_factor missing");
+    assert!(lam_ccx.is_finite() && lam_ccx > 0.0, "ccx buckling factor must be positive finite, got {lam_ccx}");
+    let int_buck_cases = crate::fem::buckling::solve_linear_buckling_cases(
+        &p_buck,
+        &params_b,
+        &mesh_b,
+        &features_b,
+        &AtomicBool::new(false),
+        |_, _, _| {},
+    )
+    .unwrap();
+    let lam_int = int_buck_cases[0].result.buckling_factor.expect("internal buckling_factor missing");
+    assert!(lam_int.is_finite() && lam_int > 0.0, "internal buckling factor must be positive finite, got {lam_int}");
+    let rel_buck = (lam_ccx - lam_int).abs() / lam_int;
+    assert!(
+        rel_buck < 0.15,
+        "CalculiX *BUCKLE vs internal FEM critical factor mismatch: ccx={lam_ccx:.4}, internal={lam_int:.4}, rel={rel_buck:.3}"
+    );
+
+    // 2. P2 J2 elastoplasticity (*PLASTIC) uniaxial tension past yield vs elastic control & internal FEM
+    let mut p_pl = steel_solid_box("0.10", "0.04", "0.04", ElementOrder::QuadraticP2, 200e9, 0.30);
+    p_pl.materials[0].yield_stress = "200e6".into();
+    p_pl.materials[0].hardening_modulus = "2e9".into();
+    let params_p = evaluate_project_parameters(&p_pl).0;
+    let features_p = Arc::new(resolve_features(&p_pl, &params_p).unwrap());
+    let mesh_p = generate_mesh(&p_pl, &params_p).unwrap();
+    // Pure uniaxial tension (symmetry rollers on -X, -Y, -Z) avoids lateral clamping locking
+    p_pl.physics.solid.boundaries = vec![
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh_p, "-X"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+        SolidBc { id: 2, boundary: bnd_by_tag(&mesh_p, "-Y"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+        SolidBc { id: 3, boundary: bnd_by_tag(&mesh_p, "-Z"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+        SolidBc { id: 4, boundary: bnd_by_tag(&mesh_p, "+X"), kind: SolidBcKind::BoundaryLoad, values: ["240e6".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+    ];
+    let pl_dir = tmp.0.join("plastic");
+    let ccx_pl = run_calculix_e2e(&ccx_bin, &pl_dir, &p_pl, &params_p, &mesh_p, features_p.clone(), "j2_plastic");
+    let pl_inp = std::fs::read_to_string(pl_dir.join("case.inp")).unwrap();
+    assert!(pl_inp.contains("*PLASTIC"), "expected *PLASTIC in J2 plasticity case.inp");
+    assert!(ccx_pl[0].result.is_p2, "expected QuadraticP2 result flag");
+    let disp_pl = ccx_pl[0].result.displacement.as_ref().expect("ccx plastic displacement missing");
+    assert_eq!(disp_pl.len(), mesh_p.nodes.len());
+    assert!(disp_pl.iter().flatten().all(|v| v.is_finite()), "ccx plastic displacement contains non-finite value");
+    let max_ux_pl = disp_pl.iter().map(|u| u[0]).fold(f64::NEG_INFINITY, f64::max);
+
+    // Elastic control (no yield_stress) must show much smaller elongation
+    let mut p_el = p_pl.clone();
+    p_el.materials[0].yield_stress.clear();
+    p_el.materials[0].hardening_modulus.clear();
+    let ccx_el = run_calculix_e2e(&ccx_bin, &tmp.0.join("elastic"), &p_el, &params_p, &mesh_p, features_p.clone(), "elastic_ctrl");
+    let disp_el = ccx_el[0].result.displacement.as_ref().expect("ccx elastic displacement missing");
+    assert_eq!(disp_el.len(), mesh_p.nodes.len());
+    assert!(disp_el.iter().flatten().all(|v| v.is_finite()));
+    let max_ux_el = disp_el.iter().map(|u| u[0]).fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        max_ux_pl > 2.0 * max_ux_el,
+        "J2 plastic yielding past 200 MPa should produce >2x elastic elongation: ux_pl={max_ux_pl:.4e}, ux_el={max_ux_el:.4e}"
+    );
+    // Cross-check against internal J2 elastoplastic FEM (internal J2 uses LinearP1)
+    let mut p_pl_int = p_pl.clone();
+    p_pl_int.mesh.element_order = ElementOrder::LinearP1;
+    let (int_pl, _, _) = solve_case(&p_pl_int, &params_p, &mesh_p, &features_p, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
+    let int_disp_pl = int_pl.displacement.as_ref().expect("internal plastic displacement missing");
+    let max_pl_diff = max_vec3_diff_strict(disp_pl, int_disp_pl, mesh_p.nodes.len(), "ccx_j2_disp");
+    assert!(
+        max_pl_diff <= 0.15 * max_ux_pl,
+        "CalculiX P2 *PLASTIC vs internal J2 FEM diff={max_pl_diff:.4e} vs max_ux={max_ux_pl:.4e}"
+    );
+}
+
+#[test]
+fn e2e_elmer_mortar_assembly_and_electrostatics_matches_internal() {
+    let Some(elmer_bin) = resolve_solver_or_skip("ElmerSolver", find_elmer_solver()) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("elmer_mortar_es");
+    let opts = ElmerExportOptions::default();
+
+    // 1. FormAssembly Mortar BC heat conduction across two touching blocks
+    let mut p_m = Project::demo();
+    p_m.physics.kind = PhysicsKind::HeatTransfer;
+    p_m.study.kind = StudyKind::Stationary;
+    p_m.mesh.preset = MeshPreset::Coarser;
+    p_m.geometry_finalization = crate::model::GeometryFinalization::FormAssembly;
+    p_m.physics.heat.domain_sources.clear();
+    p_m.materials[0].k = "100.0".into();
+    p_m.materials[0].k_temp_coeff.clear();
+    p_m.geometry = vec![
+        crate::model::GeometryFeature {
+            name: "LeftBlock".into(),
+            material: 0,
+            kind: crate::model::GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0.0".into(), "0.0".into(), "0.0".into()],
+        },
+        crate::model::GeometryFeature {
+            name: "RightBlock".into(),
+            material: 0,
+            kind: crate::model::GeometryKind::Box { width: "0.05".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0.05".into(), "0.0".into(), "0.0".into()],
+        },
+    ];
+    let params_m = evaluate_project_parameters(&p_m).0;
+    let features_m = resolve_features(&p_m, &params_m).unwrap();
+    let mesh_m = generate_mesh(&p_m, &params_m).unwrap();
+    assert!(!mesh_m.identity_pairs.is_empty(), "FormAssembly two touching blocks must detect identity pair");
+    let b_left = boundary_by_extreme_x(&mesh_m, false);
+    let b_right = boundary_by_extreme_x(&mesh_m, true);
+    p_m.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: b_left, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 2, boundary: b_right, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+    ];
+    let dir_m = tmp.0.join("mortar");
+    write_elmer_case_with_options(&p_m, &params_m, &mesh_m, &dir_m, &opts).unwrap();
+    let sif_m = std::fs::read_to_string(dir_m.join("case.sif")).unwrap();
+    assert!(sif_m.contains("Mortar BC"), "expected Mortar BC in FormAssembly case.sif");
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(&elmer_bin, &dir_m, mesh_m.clone(), features_m.clone(), p_m.physics.kind, p_m.study.kind, opts, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    let elmer_m = collect_cases(rx).expect("Elmer Mortar BC assembly solve failed");
+    let (int_m, _, _) = solve_case(&p_m, &params_m, &mesh_m, &features_m, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
+    let max_m_diff = max_scalar_diff_strict(&elmer_m[0].result.values, &int_m.values, mesh_m.nodes.len(), "elmer_mortar");
+    assert!(
+        max_m_diff < 1.5,
+        "Elmer FormAssembly Mortar BC vs internal FEM max temp diff = {max_m_diff:.4} K"
+    );
+
+    // 2. Electrostatics (StatElecSolve) parallel-plate potential vs analytical & internal FEM
+    let mut p_es = box_project("0.10", "0.04", "0.04", PhysicsKind::Electrostatics, MeshPreset::Coarser);
+    p_es.physics.electro.domain_sources.clear();
+    p_es.materials[0].eps_r = "4.0".into();
+    let params_es = evaluate_project_parameters(&p_es).0;
+    let features_es = resolve_features(&p_es, &params_es).unwrap();
+    let mesh_es = generate_mesh(&p_es, &params_es).unwrap();
+    p_es.physics.electro.boundaries = vec![
+        crate::model::ElectroBc { id: 1, boundary: bnd_by_tag(&mesh_es, "-X"), kind: crate::model::ElectroBcKind::Ground, value: "0".into(), selection: None },
+        crate::model::ElectroBc { id: 2, boundary: bnd_by_tag(&mesh_es, "+X"), kind: crate::model::ElectroBcKind::Potential, value: "100".into(), selection: None },
+    ];
+    let dir_es = tmp.0.join("statelec");
+    write_elmer_case_with_options(&p_es, &params_es, &mesh_es, &dir_es, &opts).unwrap();
+    let sif_es = std::fs::read_to_string(dir_es.join("case.sif")).unwrap();
+    assert!(sif_es.contains("StatElecSolve"), "expected StatElecSolve in Electrostatics case.sif");
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(&elmer_bin, &dir_es, mesh_es.clone(), features_es.clone(), p_es.physics.kind, p_es.study.kind, opts, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    let elmer_es = collect_cases(rx).expect("Elmer StatElecSolve failed");
+    let (int_es, _, _) = solve_case(&p_es, &params_es, &mesh_es, &features_es, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
+    let max_es_diff = max_scalar_diff_strict(&elmer_es[0].result.values, &int_es.values, mesh_es.nodes.len(), "elmer_statelec");
+    assert!(max_es_diff < 0.1, "Elmer StatElec vs internal FEM max potential diff = {max_es_diff:.4e} V");
+    let x_min = mesh_es.bbox.min.x as f64;
+    let x_len = (mesh_es.bbox.max.x - mesh_es.bbox.min.x) as f64;
+    let analytical: Vec<f64> = mesh_es.nodes.iter().map(|n| 100.0 * (n[0] - x_min) / x_len).collect();
+    let max_ana_diff = max_scalar_diff_strict(&elmer_es[0].result.values, &analytical, mesh_es.nodes.len(), "elmer_statelec_ana");
+    assert!(max_ana_diff < 0.1, "Elmer StatElec vs analytical linear V(x) max diff = {max_ana_diff:.4e} V");
+}
+
+#[test]
+fn e2e_gmsh_form_union_fragment_multimaterial_conformal_solve() {
+    let Some(gmsh_bin) = resolve_solver_or_skip("gmsh", find_gmsh_binary("")) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("gmsh_union_mm");
+
+    let mut p = Project::demo();
+    p.physics.kind = PhysicsKind::HeatTransfer;
+    p.study.kind = StudyKind::Stationary;
+    p.mesh.preset = MeshPreset::Coarser;
+    p.geometry_finalization = crate::model::GeometryFinalization::FormUnion;
+    p.physics.heat.domain_sources.clear();
+    let mut mat0 = p.materials[0].clone();
+    mat0.k = "50.0".into();
+    mat0.k_temp_coeff.clear();
+    let mut mat1 = mat0.clone();
+    mat1.name = "HighK".into();
+    mat1.k = "150.0".into();
+    p.materials = vec![mat0, mat1];
+    p.geometry = vec![
+        crate::model::GeometryFeature {
+            name: "LeftBlock".into(),
+            material: 0,
+            kind: crate::model::GeometryKind::Box { width: "0.10".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0.05".into(), "0.02".into(), "0.02".into()],
+        },
+        crate::model::GeometryFeature {
+            name: "RightBlock".into(),
+            material: 1,
+            kind: crate::model::GeometryKind::Box { width: "0.10".into(), depth: "0.04".into(), height: "0.04".into() },
+            position: ["0.15".into(), "0.02".into(), "0.02".into()],
+        },
+    ];
+    p.mesh.domain_size_factors = vec![(1, 0.7)];
+    let params = evaluate_project_parameters(&p).0;
+    let opts = GmshOptions {
+        gmsh_bin_override: gmsh_bin,
+        ..GmshOptions::default()
+    };
+    let (mesh, msh_path, _warnings) =
+        run_gmsh_mesher(&p, &params, &tmp.0, &opts).expect("real gmsh FormUnion BooleanFragments failed");
+    assert!(msh_path.exists());
+    assert!(mesh.tet_domain.iter().any(|&d| d == 0), "Gmsh FormUnion mesh missing domain 0");
+    assert!(mesh.tet_domain.iter().any(|&d| d == 1), "Gmsh FormUnion mesh missing domain 1");
+
+    // Verify conformal welding: domain 0 and domain 1 must share exact node indices at x = 0.10
+    let mut d0_nodes = std::collections::HashSet::new();
+    let mut d1_nodes = std::collections::HashSet::new();
+    for (ti, tet) in mesh.tets.iter().enumerate() {
+        let set = if mesh.tet_domain[ti] == 0 { &mut d0_nodes } else { &mut d1_nodes };
+        for &ni in tet {
+            set.insert(ni);
+        }
+    }
+    let shared_count = d0_nodes.intersection(&d1_nodes).count();
+    assert!(shared_count >= 4, "FormUnion BooleanFragments must conformally weld shared interface nodes, got {shared_count}");
+
+    // Solve 1D two-material series conduction: k0=50, k1=150, T(0)=300, T(0.20)=400 => T_mid = 375 K
+    let b_xmin = boundary_by_extreme_x(&mesh, false);
+    let b_xmax = boundary_by_extreme_x(&mesh, true);
+    p.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: b_xmin, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 2, boundary: b_xmax, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+    ];
+    let features = resolve_features(&p, &params).unwrap();
+    let (sol, _, _) = solve_case(&p, &params, &mesh, &features, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
+    let x_min = mesh.bbox.min.x as f64;
+    let x_max = mesh.bbox.max.x as f64;
+    let x_mid = 0.5 * (x_min + x_max);
+    let half_l = 0.5 * (x_max - x_min);
+    let analytical: Vec<f64> = mesh.nodes.iter().map(|n| {
+        let x = n[0];
+        if x <= x_mid {
+            300.0 + 75.0 * ((x - x_min) / half_l)
+        } else {
+            375.0 + 25.0 * ((x - x_mid) / half_l)
+        }
+    }).collect();
+    let max_diff = max_scalar_diff_strict(&sol.values, &analytical, mesh.nodes.len(), "gmsh_mm_conduction");
+    assert!(
+        max_diff < 1.0,
+        "Gmsh FormUnion 2-material composite conduction vs analytical (T_mid=375 K) max diff = {max_diff:.4} K"
     );
 }
