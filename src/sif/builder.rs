@@ -499,6 +499,125 @@ pub(super) fn validate_elmer_export_constraints(
         }
     }
 
+    if resolved.uses_solid() {
+        let use_p2 = project.mesh.element_order == crate::model::ElementOrder::QuadraticP2;
+        let face_normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
+        let mut edge_mid: HashMap<(u32, u32), (u32, [f64; 3])> = HashMap::new();
+        let mut next_mid_id = n as u32;
+        let mut bnd_pts: HashMap<u32, Vec<(u32, [f64; 3])>> = HashMap::new();
+        for (&bid, faces) in &bnd_faces {
+            let mut pts: Vec<(u32, [f64; 3])> = Vec::new();
+            let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+            for &fi in faces {
+                let tri = mesh.boundary_faces[fi].tri;
+                for &nid in &tri {
+                    if seen.insert(nid) {
+                        pts.push((nid, mesh.nodes[nid as usize]));
+                    }
+                }
+                if use_p2 {
+                    for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                        let key = if a < b { (a, b) } else { (b, a) };
+                        let (mid_id, mid_pt) = *edge_mid.entry(key).or_insert_with(|| {
+                            let pa = mesh.nodes[a as usize];
+                            let pb = mesh.nodes[b as usize];
+                            let id = next_mid_id;
+                            next_mid_id += 1;
+                            (
+                                id,
+                                [
+                                    0.5 * (pa[0] + pb[0]),
+                                    0.5 * (pa[1] + pb[1]),
+                                    0.5 * (pa[2] + pb[2]),
+                                ],
+                            )
+                        });
+                        if seen.insert(mid_id) {
+                            pts.push((mid_id, mid_pt));
+                        }
+                    }
+                }
+            }
+            bnd_pts.insert(bid, pts);
+        }
+
+        let mut assigned: HashMap<(u32, usize), f64> = HashMap::new();
+        let check_assign = |assigned: &mut HashMap<(u32, usize), f64>,
+                            nid: u32,
+                            axis: usize,
+                            val: f64,
+                            label: &str|
+         -> Result<(), String> {
+            if !val.is_finite() {
+                return Err(format!("节点 #{nid} 的位移约束非有限数值（{label}）"));
+            }
+            if let Some(&prev) = assigned.get(&(nid, axis)) {
+                let tol = 1e-9 * (1.0 + prev.abs().max(val.abs()));
+                if (prev - val).abs() > tol {
+                    let ax = ["X", "Y", "Z"][axis];
+                    return Err(format!(
+                        "节点 #{nid} 的 {ax} 位移约束冲突（{label}）：已指定 {prev:.4e} 与新值 {val:.4e} 不一致"
+                    ));
+                }
+            } else {
+                assigned.insert((nid, axis), val);
+            }
+            Ok(())
+        };
+
+        for bc in &project.physics.solid.boundaries {
+            if !remaining_bnds.contains(&bc.boundary) {
+                continue;
+            }
+            let Some(pts) = bnd_pts.get(&bc.boundary) else {
+                continue;
+            };
+            match bc.kind {
+                SolidBcKind::FixedConstraint => {
+                    let lbl = format!("边界 {} 固定约束", bc.boundary);
+                    for &(nid, _) in pts {
+                        for axis in 0..3 {
+                            check_assign(&mut assigned, nid, axis, 0.0, &lbl)?;
+                        }
+                    }
+                }
+                SolidBcKind::PrescribedDisplacement => {
+                    let comp_names = ["ux", "uy", "uz"];
+                    let mut ex: [Option<crate::expr::Expr>; 3] = [None, None, None];
+                    for axis in 0..3 {
+                        if bc.mask[axis] {
+                            ex[axis] = Some(
+                                crate::expr::parse(bc.values[axis].trim()).map_err(|e| {
+                                    format!("边界 {} 位移 {}: {e}", bc.boundary, comp_names[axis])
+                                })?,
+                            );
+                        }
+                    }
+                    let lbl = format!("边界 {} 指定位移", bc.boundary);
+                    for &(nid, pt) in pts {
+                        for (axis, ast_opt) in ex.iter().enumerate() {
+                            if let Some(ast) = ast_opt {
+                                let val = eval_expr_on_node(ast, params, pt, &lbl)?;
+                                check_assign(&mut assigned, nid, axis, val, &lbl)?;
+                            }
+                        }
+                    }
+                }
+                SolidBcKind::Roller => {
+                    if let Some(axis) =
+                        boundary_axis_aligned_normal(mesh, &face_normals, bc.boundary)
+                    {
+                        let lbl = format!("边界 {} 辊支承", bc.boundary);
+                        for &(nid, _) in pts {
+                            check_assign(&mut assigned, nid, axis, 0.0, &lbl)?;
+                        }
+                    }
+                }
+                SolidBcKind::BoundaryLoad => {}
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -1480,9 +1599,6 @@ pub(super) fn build_sif_with_plan(
     options: &ElmerExportOptions,
     resolved: ResolvedElmerPhysics,
 ) -> Result<String, String> {
-    if project.mesh.element_order == crate::model::ElementOrder::QuadraticP2 && resolved.uses_solid() {
-        return Err("Elmer 外部导出当前仅支持一阶 P1 四面体（504 单元）；请先将网格单元阶次切换为「一阶 P1」或改用内置求解器计算二阶 P2。".to_owned());
-    }
     let (init_temp_clause, init_pot_clause) =
         build_sif_initial_clauses(project, params, options, resolved)?;
 

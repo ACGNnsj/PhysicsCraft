@@ -881,11 +881,17 @@ impl WorkbenchApp {
                     .map_err(|_| format!("无效的目标网格尺寸: '{}'", this.gmsh_target_size))?;
                 Some(v)
             };
+            let element_order = match this.project.mesh.element_order {
+                crate::model::ElementOrder::LinearP1 => 1,
+                crate::model::ElementOrder::QuadraticP2 => 2,
+            };
             Ok(crate::gmsh::GmshOptions {
                 source,
                 target_size,
                 feature_angle_deg: this.project.mesh.feature_angle_deg,
                 gmsh_bin_override: this.gmsh_bin.clone(),
+                binary_msh: false,
+                element_order,
             })
         };
         if export_geo_clicked {

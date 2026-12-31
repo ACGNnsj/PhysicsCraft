@@ -1234,3 +1234,154 @@ fn e2e_gmsh_form_union_fragment_multimaterial_conformal_solve() {
         "Gmsh FormUnion 2-material composite conduction vs analytical (T_mid=375 K) max diff = {max_diff:.4} K"
     );
 }
+
+#[test]
+fn e2e_gmsh_binary_and_tet10_roundtrip_and_fem_solve() {
+    let Some(gmsh_bin) = resolve_solver_or_skip("gmsh", find_gmsh_binary("")) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("gmsh_bin_tet10");
+    let mut p = box_project("0.20", "0.08", "0.04", PhysicsKind::HeatTransfer, MeshPreset::Coarser);
+    p.physics.heat.domain_sources.clear();
+    p.materials[0].k = "100.0".into();
+    let params = evaluate_project_parameters(&p).0;
+    let opts = GmshOptions {
+        gmsh_bin_override: gmsh_bin,
+        binary_msh: true,
+        element_order: 2,
+        ..GmshOptions::default()
+    };
+    let (mesh, msh_path, _warnings) =
+        run_gmsh_mesher(&p, &params, &tmp.0, &opts).expect("real gmsh binary Tet10 meshing failed");
+    assert!(msh_path.exists());
+    let raw_head = std::fs::read(&msh_path).unwrap();
+    let head_str = String::from_utf8_lossy(&raw_head[..raw_head.len().min(64)]);
+    assert!(
+        head_str.contains("4.1 1 8"),
+        "expected binary v4.1 header in .msh, got: {head_str:?}"
+    );
+    assert!(mesh.nodes.len() >= 8 && !mesh.tets.is_empty());
+
+    let b_xmin = boundary_by_extreme_x(&mesh, false);
+    let b_xmax = boundary_by_extreme_x(&mesh, true);
+    p.physics.heat.boundaries = vec![
+        HeatBc {
+            id: 1,
+            boundary: b_xmin,
+            kind: HeatBcKind::Temperature,
+            value: "300".into(),
+            h: "0".into(),
+            t_inf: "0".into(),
+            selection: None,
+        },
+        HeatBc {
+            id: 2,
+            boundary: b_xmax,
+            kind: HeatBcKind::Temperature,
+            value: "400".into(),
+            h: "0".into(),
+            t_inf: "0".into(),
+            selection: None,
+        },
+    ];
+    let features = resolve_features(&p, &params).unwrap();
+    let (res, stats, _) =
+        solve_case(&p, &params, &mesh, &features, &AtomicBool::new(false), &mut |_, _, _| {})
+            .expect("FEM solve on binary Tet10 Gmsh mesh failed");
+    assert!(stats.converged);
+    let x_min = mesh.bbox.min.x as f64;
+    let x_max = mesh.bbox.max.x as f64;
+    let span = (x_max - x_min).max(1e-12);
+    let max_err = mesh
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, pt)| (res.values[i] - (300.0 + 100.0 * (pt[0] - x_min) / span)).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_err < 1e-2,
+        "1D conduction on binary Tet10 Gmsh mesh max_err={max_err:.4e}"
+    );
+}
+
+#[test]
+fn e2e_elmer_p2_510_solid_tension_matches_analytical() {
+    let Some(elmer_bin) = resolve_solver_or_skip("ElmerSolver", find_elmer_solver()) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("elmer_p2_510");
+    let mut p = box_project("0.20", "0.04", "0.04", PhysicsKind::SolidMechanics, MeshPreset::Coarser);
+    p.mesh.element_order = ElementOrder::QuadraticP2;
+    p.materials[0].youngs_modulus = "200e9".into();
+    p.materials[0].poisson_ratio = "0.3".into();
+    p.materials[0].rho = "7850".into();
+    let params = evaluate_project_parameters(&p).0;
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let features = resolve_features(&p, &params).unwrap();
+    let b_xmin = bnd_by_tag(&mesh, "-X");
+    let b_xmax = bnd_by_tag(&mesh, "+X");
+    p.physics.solid.boundaries = vec![
+        SolidBc {
+            id: 1,
+            boundary: b_xmin,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        },
+        SolidBc {
+            id: 2,
+            boundary: b_xmax,
+            kind: SolidBcKind::BoundaryLoad,
+            values: ["1e7".into(), "0".into(), "0".into()],
+            mask: [true, true, true],
+            selection: None,
+        },
+    ];
+
+    let opts = ElmerExportOptions::default();
+    write_elmer_case_with_options(&p, &params, &mesh, &tmp.0, &opts)
+        .expect("write_elmer_case P2 failed");
+    let header = std::fs::read_to_string(tmp.0.join("mesh").join("mesh.header")).unwrap();
+    assert!(header.contains("510 ") && header.contains("306 "));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(
+        &elmer_bin,
+        &tmp.0,
+        mesh.clone(),
+        features,
+        p.physics.kind,
+        p.study.kind,
+        opts,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_elmer_solver P2 failed");
+    let cases = collect_cases(rx).expect("ElmerSolver P2 solid tension failed");
+    assert_eq!(cases.len(), 1);
+    let sol = &cases[0];
+    assert!(sol.result.is_p2, "Elmer P2 (510) result must preserve is_p2 = true");
+    let disp = sol.result.displacement.as_ref().expect("displacement missing");
+    assert_eq!(disp.len(), mesh.nodes.len());
+    assert!(disp.iter().all(|u| u.iter().all(|v| v.is_finite())));
+
+    // Average +X face displacement vs analytical u_x = sigma * L / E = 1e7 * 0.20 / 200e9 = 1e-5 m
+    let x_max = mesh.bbox.max.x as f64;
+    let mut sum_ux = 0.0;
+    let mut cnt = 0usize;
+    for (i, pt) in mesh.nodes.iter().enumerate() {
+        if (pt[0] - x_max).abs() < 1e-6 {
+            sum_ux += disp[i][0];
+            cnt += 1;
+        }
+    }
+    assert!(cnt > 0);
+    let avg_ux = sum_ux / cnt as f64;
+    let analytical_ux = 1e7 * 0.20 / 200e9;
+    let rel_err = ((avg_ux - analytical_ux) / analytical_ux).abs();
+    assert!(
+        rel_err < 0.05,
+        "Elmer P2 (510) uniaxial tension tip u_x={avg_ux:.4e} vs analytical={analytical_ux:.4e} (rel_err={rel_err:.4})"
+    );
+}

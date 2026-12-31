@@ -101,7 +101,7 @@ pub fn parse_gmsh_msh(
         parse_msh2_elements(text, &id_to_idx)?
     };
     if raw_tets.is_empty() {
-        return Err("Gmsh .msh 文件中未找到任何 3D 四面体单元（类型 4）".to_owned());
+        return Err("Gmsh .msh 文件中未找到任何 3D 四面体单元（类型 4/11）".to_owned());
     }
     build_mesh_data(
         nodes,
@@ -520,16 +520,14 @@ impl<'a> BinCursor<'a> {
 fn is_unsupported_3d_elem_type(elem_type: i32) -> bool {
     matches!(
         elem_type,
-        5 | 6 | 7 | 11 | 12 | 13 | 14 | 17 | 18 | 19 | 29 | 30 | 31 | 92 | 93
+        5 | 6 | 7 | 12 | 13 | 14 | 17 | 18 | 19 | 29 | 30 | 31 | 92 | 93
     )
 }
 
 fn unsupported_3d_elem_err(elem_type: i32) -> String {
-    if elem_type == 11 {
-        "Gmsh 二进制 .msh 包含二阶四面体单元（类型 11），当前网格导入仅支持一阶四面体（类型 4）".to_owned()
-    } else {
-        format!("Gmsh 二进制 .msh 包含不支持的 3D 体单元（类型 {elem_type}），当前网格导入仅支持一阶四面体（类型 4）")
-    }
+    format!(
+        "Gmsh 二进制 .msh 包含不支持的 3D 体单元（类型 {elem_type}），当前网格导入仅支持一阶/二阶四面体（类型 4/11）"
+    )
 }
 
 fn gmsh_elem_node_count(elem_type: i32) -> Result<usize, String> {
@@ -579,7 +577,7 @@ fn parse_gmsh_msh_binary(
         return Err("Gmsh 二进制 .msh 文件中未找到任何节点".to_owned());
     }
     if raw_tets.is_empty() {
-        return Err("Gmsh 二进制 .msh 文件中未找到任何 3D 四面体单元（类型 4）".to_owned());
+        return Err("Gmsh 二进制 .msh 文件中未找到任何 3D 四面体单元（类型 4/11）".to_owned());
     }
     build_mesh_data(
         nodes,
@@ -692,7 +690,10 @@ fn parse_msh2_binary_elements(
                 }
                 *slot = nid as usize;
             }
-            if elem_type == 4 {
+            if elem_type == 4 || elem_type == 11 {
+                if elem_type == 11 && node_buf.iter().any(|id| !id_to_idx.contains_key(id)) {
+                    return Err("Gmsh v2 二进制二阶四面体单元（类型 11）引用了不存在的节点编号".to_owned());
+                }
                 if let Some(tet) = map_nodes_4(&node_buf[..4], id_to_idx) {
                     let phys_tag = if n_tags > 0 && raw_first_tag > 0 {
                         raw_first_tag as usize
@@ -704,9 +705,14 @@ fn parse_msh2_binary_elements(
                     tets.push(tet);
                     tet_doms.push(dom);
                 }
-            } else if elem_type == 2 && n_tags > 0 && raw_first_tag > 0 {
-                if let Some(tri) = map_nodes_3(&node_buf[..3], id_to_idx) {
-                    surf_tags.insert(sorted_tri(tri), raw_first_tag as u32);
+            } else if elem_type == 2 || elem_type == 9 {
+                if elem_type == 9 && node_buf.iter().any(|id| !id_to_idx.contains_key(id)) {
+                    return Err("Gmsh v2 二进制二阶三角形单元（类型 9）引用了不存在的节点编号".to_owned());
+                }
+                if n_tags > 0 && raw_first_tag > 0 {
+                    if let Some(tri) = map_nodes_3(&node_buf[..3], id_to_idx) {
+                        surf_tags.insert(sorted_tri(tri), raw_first_tag as u32);
+                    }
                 }
             }
             read_elems += 1;
@@ -866,7 +872,7 @@ fn parse_msh4_binary_elements(
         if entity_tag < 0 {
             return Err(format!("Gmsh v4 二进制 $Elements 实体标签为负: {entity_tag}"));
         }
-        if count > 0 && (is_unsupported_3d_elem_type(elem_type) || (entity_dim == 3 && elem_type != 4)) {
+        if count > 0 && (is_unsupported_3d_elem_type(elem_type) || (entity_dim == 3 && elem_type != 4 && elem_type != 11)) {
             return Err(unsupported_3d_elem_err(elem_type));
         }
         let n_nodes = gmsh_elem_node_count(elem_type)?;
@@ -887,14 +893,22 @@ fn parse_msh4_binary_elements(
             for slot in &mut node_buf {
                 *slot = cur.read_size_t()?;
             }
-            if elem_type == 4 {
+            if elem_type == 4 || elem_type == 11 {
+                if elem_type == 11 && node_buf.iter().any(|id| !id_to_idx.contains_key(id)) {
+                    return Err("Gmsh v4 二进制二阶四面体单元（类型 11）引用了不存在的节点编号".to_owned());
+                }
                 if let Some(tet) = map_nodes_4(&node_buf[..4], id_to_idx) {
                     tets.push(tet);
                     tet_raw_keys.push(group_key);
                 }
-            } else if elem_type == 2 && etag > 0 {
-                if let Some(tri) = map_nodes_3(&node_buf[..3], id_to_idx) {
-                    surf_tags.insert(sorted_tri(tri), etag as u32);
+            } else if elem_type == 2 || elem_type == 9 {
+                if elem_type == 9 && node_buf.iter().any(|id| !id_to_idx.contains_key(id)) {
+                    return Err("Gmsh v4 二进制二阶三角形单元（类型 9）引用了不存在的节点编号".to_owned());
+                }
+                if etag > 0 {
+                    if let Some(tri) = map_nodes_3(&node_buf[..3], id_to_idx) {
+                        surf_tags.insert(sorted_tri(tri), etag as u32);
+                    }
                 }
             }
         }
@@ -1048,19 +1062,75 @@ fn parse_msh2_elements(
             continue;
         }
         let elem_type = nums[1];
+        if let Ok(et_i32) = i32::try_from(elem_type) {
+            if is_unsupported_3d_elem_type(et_i32) {
+                return Err(format!(
+                    "Gmsh v2 .msh 包含不支持的 3D 体单元（类型 {et_i32}），当前网格导入仅支持一阶/二阶四面体（类型 4/11）"
+                ));
+            }
+        }
         let n_tags = nums[2];
-        let tag_start = 3;
-        let node_start = tag_start + n_tags;
+        let tag_start = 3usize;
+        let node_start = tag_start
+            .checked_add(n_tags)
+            .ok_or_else(|| format!("Gmsh v2 单元标签数溢出: {n_tags}"))?;
         let phys_tag = if n_tags > 0 { nums[tag_start] } else { 1 };
-        if elem_type == 4 && nums.len() >= node_start + 4 {
-            let Some(tet) = map_nodes_4(&nums[node_start..node_start + 4], id_to_idx) else {
+        if elem_type == 4 {
+            let end4 = node_start
+                .checked_add(4)
+                .ok_or_else(|| "Gmsh v2 四面体单元节点索引溢出".to_owned())?;
+            if nums.len() >= end4 {
+                let Some(tet) = map_nodes_4(&nums[node_start..end4], id_to_idx) else {
+                    continue;
+                };
+                let next_id = dom_remap.len() as u32;
+                let dom = *dom_remap.entry(phys_tag).or_insert(next_id);
+                tets.push(tet);
+                tet_doms.push(dom);
+            }
+        } else if elem_type == 11 {
+            let end10 = node_start
+                .checked_add(10)
+                .ok_or_else(|| "Gmsh v2 二阶四面体单元节点索引溢出".to_owned())?;
+            if nums.len() < end10 {
+                return Err("Gmsh v2 二阶四面体单元（类型 11）节点数不足 10 个".to_owned());
+            }
+            if nums[node_start..end10]
+                .iter()
+                .any(|id| !id_to_idx.contains_key(id))
+            {
+                return Err("Gmsh v2 二阶四面体单元（类型 11）引用了不存在的节点编号".to_owned());
+            }
+            let end4 = node_start + 4;
+            let Some(tet) = map_nodes_4(&nums[node_start..end4], id_to_idx) else {
                 continue;
             };
             let next_id = dom_remap.len() as u32;
             let dom = *dom_remap.entry(phys_tag).or_insert(next_id);
             tets.push(tet);
             tet_doms.push(dom);
-        } else if elem_type == 2 && nums.len() >= node_start + 3 {
+        } else if elem_type == 2 {
+            let end3 = node_start
+                .checked_add(3)
+                .ok_or_else(|| "Gmsh v2 三角形单元节点索引溢出".to_owned())?;
+            if nums.len() >= end3 && n_tags > 0 && nums[tag_start] > 0 {
+                if let Some(tri) = map_nodes_3(&nums[node_start..end3], id_to_idx) {
+                    surf_tags.insert(sorted_tri(tri), nums[tag_start] as u32);
+                }
+            }
+        } else if elem_type == 9 {
+            let end6 = node_start
+                .checked_add(6)
+                .ok_or_else(|| "Gmsh v2 二阶三角形单元节点索引溢出".to_owned())?;
+            if nums.len() < end6 {
+                return Err("Gmsh v2 二阶三角形单元（类型 9）节点数不足 6 个".to_owned());
+            }
+            if nums[node_start..end6]
+                .iter()
+                .any(|id| !id_to_idx.contains_key(id))
+            {
+                return Err("Gmsh v2 二阶三角形单元（类型 9）引用了不存在的节点编号".to_owned());
+            }
             if n_tags > 0 && nums[tag_start] > 0 {
                 if let Some(tri) = map_nodes_3(&nums[node_start..node_start + 3], id_to_idx) {
                     surf_tags.insert(sorted_tri(tri), nums[tag_start] as u32);
@@ -1148,10 +1218,22 @@ fn parse_msh4_elements(
         if bh.len() < 4 {
             return Err("Gmsh v4 单元块头格式错误".to_owned());
         }
+        let entity_dim = bh[0];
         let entity_tag = bh[1];
         let elem_type = bh[2];
         let count = bh[3];
-        if cursor + count > lines.len() {
+        if count > 0 {
+            let unsupported_3d = i32::try_from(elem_type)
+                .map(is_unsupported_3d_elem_type)
+                .unwrap_or(false)
+                || (entity_dim == 3 && elem_type != 4 && elem_type != 11);
+            if unsupported_3d {
+                return Err(format!(
+                    "Gmsh v4 .msh 包含不支持的 3D 体单元（类型 {elem_type}），当前网格导入仅支持一阶/二阶四面体（类型 4/11）"
+                ));
+            }
+        }
+        if cursor.saturating_add(count) > lines.len() {
             return Err("Gmsh v4 单元块数据被截断".to_owned());
         }
         for _ in 0..count {
@@ -1169,7 +1251,32 @@ fn parse_msh4_elements(
                     tets.push(tet);
                     tet_raw_keys.push(group_key);
                 }
+            } else if elem_type == 11 {
+                if nums.len() < 11 {
+                    return Err("Gmsh v4 二阶四面体单元（类型 11）节点数不足 10 个".to_owned());
+                }
+                if nums[1..11].iter().any(|id| !id_to_idx.contains_key(id)) {
+                    return Err("Gmsh v4 二阶四面体单元（类型 11）引用了不存在的节点编号".to_owned());
+                }
+                if let Some(tet) = map_nodes_4(&nums[1..5], id_to_idx) {
+                    let group_key = match vol_to_phys.get(&entity_tag) {
+                        Some(&phys) => (0u8, phys),
+                        None => (1u8, entity_tag),
+                    };
+                    tets.push(tet);
+                    tet_raw_keys.push(group_key);
+                }
             } else if elem_type == 2 && nums.len() >= 4 {
+                if let Some(tri) = map_nodes_3(&nums[1..4], id_to_idx) {
+                    surf_tags.insert(sorted_tri(tri), entity_tag.max(1) as u32);
+                }
+            } else if elem_type == 9 {
+                if nums.len() < 7 {
+                    return Err("Gmsh v4 二阶三角形单元（类型 9）节点数不足 6 个".to_owned());
+                }
+                if nums[1..7].iter().any(|id| !id_to_idx.contains_key(id)) {
+                    return Err("Gmsh v4 二阶三角形单元（类型 9）引用了不存在的节点编号".to_owned());
+                }
                 if let Some(tri) = map_nodes_3(&nums[1..4], id_to_idx) {
                     surf_tags.insert(sorted_tri(tri), entity_tag.max(1) as u32);
                 }
@@ -2087,5 +2194,178 @@ $EndElements
         let m_pruned = parse_gmsh_msh_bytes(orphan_msh.as_bytes(), MeshPreset::Coarser, 35.0).unwrap();
         assert_eq!(m_pruned.nodes.len(), 4, "Orphan node #5 must be pruned");
         assert_eq!(m_pruned.tets.len(), 1);
+    }
+
+    #[test]
+    fn gmsh_tet10_and_tri6_ascii_and_binary_v2_v4_roundtrip() {
+        // 4 corner nodes + 6 mid-edge nodes of a unit tetrahedron
+        let pts: [[f64; 3]; 10] = [
+            [0.0, 0.0, 0.0], // 1
+            [1.0, 0.0, 0.0], // 2
+            [0.0, 1.0, 0.0], // 3
+            [0.0, 0.0, 1.0], // 4
+            [0.5, 0.0, 0.0], // 5: (1,2)
+            [0.5, 0.5, 0.0], // 6: (2,3)
+            [0.0, 0.5, 0.0], // 7: (3,1)
+            [0.0, 0.0, 0.5], // 8: (1,4)
+            [0.5, 0.0, 0.5], // 9: (2,4)
+            [0.0, 0.5, 0.5], // 10: (3,4)
+        ];
+
+        // 1. ASCII v2.2 with Tri6 (type 9) + Tet10 (type 11)
+        let mut v2_ascii = String::from("$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n10\n");
+        for (i, p) in pts.iter().enumerate() {
+            v2_ascii.push_str(&format!("{} {} {} {}\n", i + 1, p[0], p[1], p[2]));
+        }
+        v2_ascii.push_str("$EndNodes\n$Elements\n2\n");
+        v2_ascii.push_str("1 9 2 7 1 1 2 3 5 6 7\n");
+        v2_ascii.push_str("2 11 2 3 1 1 2 3 4 5 6 7 8 9 10\n");
+        v2_ascii.push_str("$EndElements\n");
+        let m2a = parse_gmsh_msh_bytes(v2_ascii.as_bytes(), MeshPreset::Coarser, 35.0)
+            .expect("ASCII v2 Tet10+Tri6 must parse");
+        assert_eq!(m2a.nodes.len(), 4, "mid-edge nodes must be pruned to corner mesh");
+        assert_eq!(m2a.tets.len(), 1);
+        assert!(m2a.boundaries.len() >= 1);
+
+        // 2. ASCII v4.1 with Tri6 (type 9) + Tet10 (type 11)
+        let mut v4_ascii = String::from("$MeshFormat\n4.1 0 8\n$EndMeshFormat\n$Nodes\n1 10 1 10\n3 1 0 10\n");
+        for i in 1..=10 {
+            v4_ascii.push_str(&format!("{i}\n"));
+        }
+        for p in &pts {
+            v4_ascii.push_str(&format!("{} {} {}\n", p[0], p[1], p[2]));
+        }
+        v4_ascii.push_str("$EndNodes\n$Elements\n2 2 1 2\n");
+        v4_ascii.push_str("2 5 9 1\n1 1 2 3 5 6 7\n");
+        v4_ascii.push_str("3 1 11 1\n2 1 2 3 4 5 6 7 8 9 10\n");
+        v4_ascii.push_str("$EndElements\n");
+        let m4a = parse_gmsh_msh_bytes(v4_ascii.as_bytes(), MeshPreset::Coarser, 35.0)
+            .expect("ASCII v4 Tet10+Tri6 must parse");
+        assert_eq!(m4a.nodes.len(), 4);
+        assert_eq!(m4a.tets.len(), 1);
+
+        // 3. Binary v2.2 with Tri6 (type 9) + Tet10 (type 11)
+        let mut v2_bin = Vec::new();
+        v2_bin.extend_from_slice(b"$MeshFormat\n2.2 1 8\n");
+        v2_bin.extend_from_slice(&1i32.to_le_bytes());
+        v2_bin.extend_from_slice(b"\n$EndMeshFormat\n$Nodes\n10\n");
+        for (i, p) in pts.iter().enumerate() {
+            v2_bin.extend_from_slice(&((i + 1) as i32).to_le_bytes());
+            for &c in p {
+                v2_bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        v2_bin.extend_from_slice(b"\n$EndNodes\n$Elements\n2\n");
+        // Block 1: 1 Tri6 with 1 tag
+        for v in [9i32, 1, 1, 1, 7, 1, 2, 3, 5, 6, 7] {
+            v2_bin.extend_from_slice(&v.to_le_bytes());
+        }
+        // Block 2: 1 Tet10 with 1 tag
+        for v in [11i32, 1, 1, 2, 3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+            v2_bin.extend_from_slice(&v.to_le_bytes());
+        }
+        v2_bin.extend_from_slice(b"\n$EndElements\n");
+        let m2b = parse_gmsh_msh_bytes(&v2_bin, MeshPreset::Coarser, 35.0)
+            .expect("Binary v2 Tet10+Tri6 must parse");
+        assert_eq!(m2b.nodes.len(), 4);
+        assert_eq!(m2b.tets.len(), 1);
+
+        // 4. Binary v4.1 with Tri6 (type 9) + Tet10 (type 11)
+        let mut v4_bin = Vec::new();
+        v4_bin.extend_from_slice(b"$MeshFormat\n4.1 1 8\n");
+        v4_bin.extend_from_slice(&1i32.to_le_bytes());
+        v4_bin.extend_from_slice(b"\n$EndMeshFormat\n$Nodes\n");
+        for v in [1u64, 10, 1, 10] {
+            v4_bin.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [3i32, 1, 0] {
+            v4_bin.extend_from_slice(&v.to_le_bytes());
+        }
+        v4_bin.extend_from_slice(&10u64.to_le_bytes());
+        for id in 1..=10u64 {
+            v4_bin.extend_from_slice(&id.to_le_bytes());
+        }
+        for p in &pts {
+            for &c in p {
+                v4_bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        v4_bin.extend_from_slice(b"\n$EndNodes\n$Elements\n");
+        for v in [2u64, 2, 1, 2] {
+            v4_bin.extend_from_slice(&v.to_le_bytes());
+        }
+        // Tri6 block
+        for v in [2i32, 5, 9] {
+            v4_bin.extend_from_slice(&v.to_le_bytes());
+        }
+        v4_bin.extend_from_slice(&1u64.to_le_bytes());
+        for v in [1u64, 1, 2, 3, 5, 6, 7] {
+            v4_bin.extend_from_slice(&v.to_le_bytes());
+        }
+        // Tet10 block
+        for v in [3i32, 1, 11] {
+            v4_bin.extend_from_slice(&v.to_le_bytes());
+        }
+        v4_bin.extend_from_slice(&1u64.to_le_bytes());
+        for v in [2u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+            v4_bin.extend_from_slice(&v.to_le_bytes());
+        }
+        v4_bin.extend_from_slice(b"\n$EndElements\n");
+        let m4b = parse_gmsh_msh_bytes(&v4_bin, MeshPreset::Coarser, 35.0)
+            .expect("Binary v4 Tet10+Tri6 must parse");
+        assert_eq!(m4b.nodes.len(), 4);
+        assert_eq!(m4b.tets.len(), 1);
+
+        // 5. Invalid mid-edge node ID in Tet10 must be rejected (ASCII & binary)
+        let bad_v2_ascii = v2_ascii.replace("8 9 10", "8 9 999");
+        assert!(parse_gmsh_msh_bytes(bad_v2_ascii.as_bytes(), MeshPreset::Coarser, 35.0).is_err());
+        let bad_v4_ascii = v4_ascii.replace("8 9 10", "8 9 999");
+        assert!(parse_gmsh_msh_bytes(bad_v4_ascii.as_bytes(), MeshPreset::Coarser, 35.0).is_err());
+
+        // 6. Untagged binary v2 Tri6 & entity_tag=0 binary v4 Tri6 with invalid node ID must be rejected
+        let mut bad_v2_untagged_tri6 = Vec::new();
+        bad_v2_untagged_tri6.extend_from_slice(b"$MeshFormat\n2.2 1 8\n");
+        bad_v2_untagged_tri6.extend_from_slice(&1i32.to_le_bytes());
+        bad_v2_untagged_tri6.extend_from_slice(b"\n$EndMeshFormat\n$Nodes\n10\n");
+        for (i, p) in pts.iter().enumerate() {
+            bad_v2_untagged_tri6.extend_from_slice(&((i + 1) as i32).to_le_bytes());
+            for &c in p {
+                bad_v2_untagged_tri6.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        bad_v2_untagged_tri6.extend_from_slice(b"\n$EndNodes\n$Elements\n2\n");
+        // Untagged Tri6 (n_tags=0) referencing missing node 999
+        for v in [9i32, 1, 0, 1, 1, 2, 3, 5, 6, 999] {
+            bad_v2_untagged_tri6.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [11i32, 1, 0, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] {
+            bad_v2_untagged_tri6.extend_from_slice(&v.to_le_bytes());
+        }
+        bad_v2_untagged_tri6.extend_from_slice(b"\n$EndElements\n");
+        assert!(parse_gmsh_msh_bytes(&bad_v2_untagged_tri6, MeshPreset::Coarser, 35.0).is_err());
+
+        // 7. Mixed ASCII v2 and v4 meshes (Tet10 + unsupported Hex8/Prism18) must be rejected
+        let mixed_v2_ascii = v2_ascii
+            .replace("$Elements\n2\n", "$Elements\n3\n")
+            .replace(
+                "$EndElements\n",
+                "3 5 2 1 1 1 2 3 4 5 6 7 8\n$EndElements\n",
+            );
+        assert!(parse_gmsh_msh_bytes(mixed_v2_ascii.as_bytes(), MeshPreset::Coarser, 35.0).is_err());
+
+        let mixed_v4_ascii = v4_ascii
+            .replace("$Elements\n2 2 1 2\n", "$Elements\n3 3 1 3\n")
+            .replace(
+                "$EndElements\n",
+                "3 1 13 1\n3 1 2 3 4 5 6 7 8 9 10 1 2 3 4 5 6 7 8\n$EndElements\n",
+            );
+        assert!(parse_gmsh_msh_bytes(mixed_v4_ascii.as_bytes(), MeshPreset::Coarser, 35.0).is_err());
+
+        // 8. Malformed huge n_tags in ASCII v2 must return Err without integer overflow
+        let huge_tags = format!(
+            "$MeshFormat\n2.2 0 8\n$EndMeshFormat\n$Nodes\n4\n1 0 0 0\n2 1 0 0\n3 0 1 0\n4 0 0 1\n$EndNodes\n$Elements\n1\n1 11 {} 1\n$EndElements\n",
+            usize::MAX - 5
+        );
+        assert!(parse_gmsh_msh_bytes(huge_tags.as_bytes(), MeshPreset::Coarser, 35.0).is_err());
     }
 }

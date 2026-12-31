@@ -547,7 +547,8 @@ pub fn write_elmer_case_with_options(
     let mortar_plan = plan_elmer_mortar(project, mesh, resolved)?;
     let sif = build_sif_with_plan(project, params, mesh, &mortar_plan, options, resolved)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("无法创建导出目录: {e}"))?;
-    write_elmer_mesh(mesh, &mortar_plan, dir)?;
+    let use_p2 = resolved.uses_solid() && project.mesh.element_order == crate::model::ElementOrder::QuadraticP2;
+    write_elmer_mesh(mesh, &mortar_plan, dir, use_p2)?;
     let sif_path = dir.join("case.sif");
     std::fs::write(&sif_path, sif).map_err(|e| format!("写入 case.sif 失败: {e}"))?;
     std::fs::write(dir.join("ELMERSOLVER_STARTINFO"), "case.sif\n")
@@ -555,32 +556,125 @@ pub fn write_elmer_case_with_options(
     Ok(sif_path)
 }
 
+/// Total node count (corner + unique mid-edge nodes) when `mesh` is exported to
+/// Elmer as second-order P2 (`510` 10-node tets / `306` 6-node boundary tris).
+pub(super) fn elmer_p2_node_count(mesh: &MeshData) -> usize {
+    let mut edges: std::collections::HashSet<(u32, u32)> =
+        std::collections::HashSet::with_capacity(mesh.tets.len() * 3);
+    let mut add_edge = |a: u32, b: u32| {
+        let key = if a < b { (a, b) } else { (b, a) };
+        edges.insert(key);
+    };
+    for t in &mesh.tets {
+        add_edge(t[0], t[1]);
+        add_edge(t[1], t[2]);
+        add_edge(t[2], t[0]);
+        add_edge(t[0], t[3]);
+        add_edge(t[1], t[3]);
+        add_edge(t[2], t[3]);
+    }
+    for f in &mesh.boundary_faces {
+        add_edge(f.tri[0], f.tri[1]);
+        add_edge(f.tri[1], f.tri[2]);
+        add_edge(f.tri[2], f.tri[0]);
+    }
+    mesh.nodes.len() + edges.len()
+}
+
 /// Write the native Elmer mesh under `dir/mesh/`: `mesh.header`, `mesh.nodes`,
 /// `mesh.elements`, `mesh.boundary` (with parent bulk elements) and `mesh.names`.
-fn write_elmer_mesh(mesh: &MeshData, mortar_plan: &ElmerMortarPlan, dir: &Path) -> Result<(), String> {
-    // Faces of a linear tetrahedron (node indices are 0-based here; the writer
-    // adds 1).
+/// When `use_p2` is true, emits 10-node quadratic tets (`510`) and 6-node
+/// quadratic boundary triangles (`306`) with shared mid-edge nodes appended
+/// after the corner nodes.
+fn write_elmer_mesh(
+    mesh: &MeshData,
+    mortar_plan: &ElmerMortarPlan,
+    dir: &Path,
+    use_p2: bool,
+) -> Result<(), String> {
+    // Faces of a tetrahedron (node indices are 0-based here; the writer adds 1).
     let faces = [[0u32, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
-    // Bulk elements: 1-based ids, body = domain + 1, type 504 (tet, 4 corners).
-    let mut bulk = String::with_capacity(mesh.tets.len() * 48);
+    let mut bulk = String::with_capacity(mesh.tets.len() * if use_p2 { 88 } else { 48 });
     let face_of = |tri: [u32; 3]| -> [u32; 3] {
         let mut k = tri;
         k.sort_unstable();
         k
     };
+    let mut edge_mid: HashMap<(u32, u32), u32> = if use_p2 {
+        HashMap::with_capacity(mesh.tets.len() * 3)
+    } else {
+        HashMap::new()
+    };
+    let mut extra_nodes: Vec<[f64; 3]> = Vec::new();
+    let corner_count = mesh.nodes.len();
+    let mut get_or_create_mid = |a: u32, b: u32| -> u32 {
+        let key = if a < b { (a, b) } else { (b, a) };
+        *edge_mid.entry(key).or_insert_with(|| {
+            let pa = mesh.nodes[a as usize];
+            let pb = mesh.nodes[b as usize];
+            let idx = (corner_count + extra_nodes.len()) as u32;
+            extra_nodes.push([
+                0.5 * (pa[0] + pb[0]),
+                0.5 * (pa[1] + pb[1]),
+                0.5 * (pa[2] + pb[2]),
+            ]);
+            idx
+        })
+    };
     let mut face_parents: HashMap<[u32; 3], [usize; 2]> = HashMap::with_capacity(mesh.tets.len() * 2);
     for (i, t) in mesh.tets.iter().enumerate() {
         let elem_id = i + 1;
         let domain = mesh.tet_domain.get(i).copied().unwrap_or(0);
-        bulk.push_str(&format!(
-            "{} {} 504 {} {} {} {}\n",
-            elem_id,
-            domain + 1,
-            t[0] + 1,
-            t[1] + 1,
-            t[2] + 1,
-            t[3] + 1
-        ));
+        if use_p2 {
+            // Ensure positive Jacobian orientation for Elmer 510 quadratic tets:
+            // [v0, v1, v2, v3, mid(0,1), mid(1,2), mid(2,0), mid(0,3), mid(1,3), mid(2,3)]
+            let p0 = mesh.nodes[t[0] as usize];
+            let p1 = mesh.nodes[t[1] as usize];
+            let p2 = mesh.nodes[t[2] as usize];
+            let p3 = mesh.nodes[t[3] as usize];
+            let a = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+            let b = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+            let c = [p3[0] - p0[0], p3[1] - p0[1], p3[2] - p0[2]];
+            let vol6 = (a[1] * b[2] - a[2] * b[1]) * c[0]
+                + (a[2] * b[0] - a[0] * b[2]) * c[1]
+                + (a[0] * b[1] - a[1] * b[0]) * c[2];
+            let [v0, v1, v2, v3] = if vol6 < 0.0 {
+                [t[0], t[2], t[1], t[3]]
+            } else {
+                *t
+            };
+            let m01 = get_or_create_mid(v0, v1);
+            let m12 = get_or_create_mid(v1, v2);
+            let m20 = get_or_create_mid(v2, v0);
+            let m03 = get_or_create_mid(v0, v3);
+            let m13 = get_or_create_mid(v1, v3);
+            let m23 = get_or_create_mid(v2, v3);
+            bulk.push_str(&format!(
+                "{} {} 510 {} {} {} {} {} {} {} {} {} {}\n",
+                elem_id,
+                domain + 1,
+                v0 + 1,
+                v1 + 1,
+                v2 + 1,
+                v3 + 1,
+                m01 + 1,
+                m12 + 1,
+                m20 + 1,
+                m03 + 1,
+                m13 + 1,
+                m23 + 1
+            ));
+        } else {
+            bulk.push_str(&format!(
+                "{} {} 504 {} {} {} {}\n",
+                elem_id,
+                domain + 1,
+                t[0] + 1,
+                t[1] + 1,
+                t[2] + 1,
+                t[3] + 1
+            ));
+        }
         for f in faces.iter() {
             let key = face_of([t[f[0] as usize], t[f[1] as usize], t[f[2] as usize]]);
             let entry = face_parents.entry(key).or_insert([0, 0]);
@@ -593,28 +687,58 @@ fn write_elmer_mesh(mesh: &MeshData, mortar_plan: &ElmerMortarPlan, dir: &Path) 
     }
     // Boundary elements: ids continue after the bulk ones, parents via O(1) map
     // lookup. Node indices are 1-based everywhere in the Elmer mesh format.
-    let mut boundary = String::with_capacity(mesh.boundary_faces.len() * 64);
+    let mut boundary = String::with_capacity(mesh.boundary_faces.len() * if use_p2 { 88 } else { 64 });
     for (i, f) in mesh.boundary_faces.iter().enumerate() {
         let key = face_of(f.tri);
         let parents = face_parents.get(&key).copied().unwrap_or([0, 0]);
-        boundary.push_str(&format!(
-            "{} {} {} {} 303 {} {} {}\n",
-            mesh.tets.len() as u64 + i as u64 + 1,
-            mortar_plan.face_boundary_ids[i],
-            parents[0],
-            parents[1],
-            f.tri[0] + 1,
-            f.tri[1] + 1,
-            f.tri[2] + 1
-        ));
+        if use_p2 {
+            let [t0, t1, t2] = f.tri;
+            let m01 = get_or_create_mid(t0, t1);
+            let m12 = get_or_create_mid(t1, t2);
+            let m20 = get_or_create_mid(t2, t0);
+            boundary.push_str(&format!(
+                "{} {} {} {} 306 {} {} {} {} {} {}\n",
+                mesh.tets.len() as u64 + i as u64 + 1,
+                mortar_plan.face_boundary_ids[i],
+                parents[0],
+                parents[1],
+                t0 + 1,
+                t1 + 1,
+                t2 + 1,
+                m01 + 1,
+                m12 + 1,
+                m20 + 1
+            ));
+        } else {
+            boundary.push_str(&format!(
+                "{} {} {} {} 303 {} {} {}\n",
+                mesh.tets.len() as u64 + i as u64 + 1,
+                mortar_plan.face_boundary_ids[i],
+                parents[0],
+                parents[1],
+                f.tri[0] + 1,
+                f.tri[1] + 1,
+                f.tri[2] + 1
+            ));
+        }
     }
     let n_bulk = mesh.tets.len();
     let n_bnd = mesh.boundary_faces.len();
-    let mut nodes = String::with_capacity(mesh.nodes.len() * 48);
+    let total_nodes = corner_count + extra_nodes.len();
+    let mut nodes = String::with_capacity(total_nodes * 48);
     for (i, p) in mesh.nodes.iter().enumerate() {
         nodes.push_str(&format!(
             "{} -1 {} {} {}\n",
             i + 1,
+            fmt(p[0]),
+            fmt(p[1]),
+            fmt(p[2])
+        ));
+    }
+    for (i, p) in extra_nodes.iter().enumerate() {
+        nodes.push_str(&format!(
+            "{} -1 {} {} {}\n",
+            corner_count + i + 1,
             fmt(p[0]),
             fmt(p[1]),
             fmt(p[2])
@@ -638,17 +762,13 @@ fn write_elmer_mesh(mesh: &MeshData, mortar_plan: &ElmerMortarPlan, dir: &Path) 
     for (bid, name) in &mortar_plan.extra_names {
         named.push_str(&format!("$ {name} = {bid}\n"));
     }
+    let (bulk_code, bnd_code) = if use_p2 { (510, 306) } else { (504, 303) };
     let header = if n_bnd > 0 {
         format!(
-            "{} {} {}\n2\n504 {}\n303 {}\n",
-            mesh.nodes.len(),
-            n_bulk,
-            n_bnd,
-            n_bulk,
-            n_bnd
+            "{total_nodes} {n_bulk} {n_bnd}\n2\n{bulk_code} {n_bulk}\n{bnd_code} {n_bnd}\n"
         )
     } else {
-        format!("{} {} 0\n1\n504 {}\n", mesh.nodes.len(), n_bulk, n_bulk)
+        format!("{total_nodes} {n_bulk} 0\n1\n{bulk_code} {n_bulk}\n")
     };
     let mesh_dir = dir.join("mesh");
     std::fs::create_dir_all(&mesh_dir).map_err(|e| format!("无法创建 mesh 目录: {e}"))?;
