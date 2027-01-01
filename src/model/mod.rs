@@ -1564,6 +1564,9 @@ pub struct StudyConfig {
     /// Export Elmer ResultOutputSolver VTU files in binary format instead of ASCII.
     #[serde(default)]
     pub elmer_binary_vtu: bool,
+    /// Optional user-supplied Elmer solver keywords (`Key = Value` per line) appended to solver sections.
+    #[serde(default)]
+    pub elmer_additional_keywords: String,
 }
 
 impl Default for StudyConfig {
@@ -1596,6 +1599,7 @@ impl Default for StudyConfig {
             topo_max_iter: default_topo_max_iter(),
             elmer_abort_not_converged: true,
             elmer_binary_vtu: false,
+            elmer_additional_keywords: String::new(),
         }
     }
 }

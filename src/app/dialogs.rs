@@ -313,6 +313,7 @@ impl WorkbenchApp {
             time,
             abort_not_converged: self.project.study.elmer_abort_not_converged,
             binary_vtu: self.project.study.elmer_binary_vtu,
+            additional_keywords: self.project.study.elmer_additional_keywords.clone(),
         };
         opts.validate(self.project.physics.kind)?;
         Ok(opts)
@@ -425,6 +426,8 @@ impl WorkbenchApp {
                 }
                 ui.add_space(4.0);
                 self.ui_elmer_binary_vtu_toggle(ui, &pal);
+                ui.add_space(6.0);
+                self.ui_elmer_advanced_keywords_card(ui, &pal);
                 if !has_mesh {
                     ui.add_space(4.0);
                     ui.label(RichText::new("当前没有网格：请先生成网格再导出或求解。").size(11.5).color(pal.error));
@@ -521,6 +524,7 @@ impl WorkbenchApp {
             }
         }
         self.show_export = open;
+        self.ui_elmer_sif_preview_window(ctx);
     }
 
     pub(super) fn ui_box_selection_window(&mut self, ctx: &egui::Context) {

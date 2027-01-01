@@ -862,6 +862,7 @@ fn build_elmer_options(
         time,
         abort_not_converged: project.study.elmer_abort_not_converged,
         binary_vtu: project.study.elmer_binary_vtu,
+        additional_keywords: project.study.elmer_additional_keywords.clone(),
     })
 }
 
