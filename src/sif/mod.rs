@@ -214,6 +214,18 @@ pub enum ResolvedElmerPhysics {
 }
 
 impl ResolvedElmerPhysics {
+    pub const ALL: [ResolvedElmerPhysics; 9] = [
+        Self::HeatTransfer,
+        Self::Electrostatics,
+        Self::ElectricCurrents,
+        Self::JouleHeating,
+        Self::SolidMechanics,
+        Self::ThermalStress,
+        Self::ElectroThermalStress,
+        Self::LaminarFlow,
+        Self::ConjugateHeatTransfer,
+    ];
+
     pub fn uses_heat(self) -> bool {
         matches!(
             self,
@@ -252,6 +264,30 @@ impl ResolvedElmerPhysics {
 
     pub fn supports_transient(self) -> bool {
         self.uses_heat()
+    }
+
+    /// Short labels for every resolved Elmer physics mode where [`Self::supports_transient`] is true.
+    pub fn transient_supported_labels() -> Vec<&'static str> {
+        Self::ALL
+            .into_iter()
+            .filter(|p| p.supports_transient())
+            .map(|p| p.short_label())
+            .collect()
+    }
+
+    /// Exact matching [`PhysicsKind`] for capability queries.
+    pub fn as_physics_kind(self) -> PhysicsKind {
+        match self {
+            Self::HeatTransfer => PhysicsKind::HeatTransfer,
+            Self::Electrostatics => PhysicsKind::Electrostatics,
+            Self::ElectricCurrents => PhysicsKind::ElectricCurrents,
+            Self::JouleHeating => PhysicsKind::JouleHeating,
+            Self::SolidMechanics => PhysicsKind::SolidMechanics,
+            Self::ThermalStress => PhysicsKind::ThermalStress,
+            Self::ElectroThermalStress => PhysicsKind::ElectroThermalStress,
+            Self::LaminarFlow => PhysicsKind::LaminarFlow,
+            Self::ConjugateHeatTransfer => PhysicsKind::ConjugateHeatTransfer,
+        }
     }
 
     /// Primary VTU nodal scalar field name to read back into the 3D viewport.
@@ -324,9 +360,19 @@ impl ElmerExportOptions {
         } = self.time
         {
             if !resolved.supports_transient() {
-                return Err(format!(
-                    "瞬态时间步仅支持固体传热或焦耳热耦合模式（{}为稳态方程）",
-                    resolved.short_label()
+                let supported = ResolvedElmerPhysics::transient_supported_labels().join("、");
+                let alts = crate::external::supporting_backends_for(
+                    resolved.as_physics_kind(),
+                    crate::model::StudyKind::Transient,
+                    Some(crate::external::ExternalBackend::Elmer),
+                );
+                return Err(crate::external::format_unsupported_error(
+                    crate::external::ExternalBackend::Elmer,
+                    &format!(
+                        "「{}」的瞬态时间步导出（瞬态时间步仅支持包含传热的模式：{supported}）",
+                        resolved.short_label()
+                    ),
+                    &alts,
                 ));
             }
             if !timestep_size.is_finite() || timestep_size <= 0.0 {
@@ -354,10 +400,28 @@ impl ElmerExportOptions {
         study_kind: crate::model::StudyKind,
     ) -> Result<ResolvedElmerPhysics, String> {
         if study_kind == crate::model::StudyKind::LinearBuckling {
-            return Err("Elmer SIF 导出暂不支持线性屈曲特征值研究，请使用内置求解器".to_owned());
+            let alts = crate::external::supporting_backends_for(
+                project_kind,
+                study_kind,
+                Some(crate::external::ExternalBackend::Elmer),
+            );
+            return Err(crate::external::format_unsupported_error(
+                crate::external::ExternalBackend::Elmer,
+                "线性屈曲特征值研究",
+                &alts,
+            ));
         }
         if study_kind == crate::model::StudyKind::TopologyOptimization {
-            return Err("Elmer SIF 导出暂不支持 SIMP 拓扑优化研究，请使用内置求解器".to_owned());
+            let alts = crate::external::supporting_backends_for(
+                project_kind,
+                study_kind,
+                Some(crate::external::ExternalBackend::Elmer),
+            );
+            return Err(crate::external::format_unsupported_error(
+                crate::external::ExternalBackend::Elmer,
+                "SIMP 拓扑优化研究",
+                &alts,
+            ));
         }
         if matches!(
             study_kind,
@@ -370,13 +434,23 @@ impl ElmerExportOptions {
             };
             let raw = self.mode.resolve(project_kind);
             if !raw.uses_solid() {
-                return Err(format!(
-                    "{kind_name}仅支持包含固体力学的物理场（当前为{}）",
-                    raw.short_label()
+                let alts = crate::external::supporting_backends_for(
+                    raw.as_physics_kind(),
+                    study_kind,
+                    Some(crate::external::ExternalBackend::Elmer),
+                );
+                return Err(crate::external::format_unsupported_error(
+                    crate::external::ExternalBackend::Elmer,
+                    &format!("「{}」的{kind_name}（仅支持包含固体力学的物理场）", raw.short_label()),
+                    &alts,
                 ));
             }
             if matches!(self.time, ElmerTimeMode::Transient { .. }) {
-                return Err(format!("{kind_name}不支持瞬态时间步，请切换为稳态模式导出"));
+                return Err(crate::external::format_unsupported_error(
+                    crate::external::ExternalBackend::Elmer,
+                    &format!("{kind_name}搭配瞬态时间步（请切换为稳态模式导出）"),
+                    &["内置求解器"],
+                ));
             }
             if study_kind == crate::model::StudyKind::Eigenfrequency {
                 return Ok(ResolvedElmerPhysics::SolidMechanics);
@@ -486,7 +560,11 @@ pub fn write_elmer_case_with_options(
     if (resolved.uses_solid() && project.physics.solid.formulation.is_2d())
         || project.physics.is_axisymmetric_active()
     {
-        return Err("Elmer 外部导出当前仅支持 3D 笛卡尔模型；2D 平面应力/应变或 2D 轴对称模型请使用内置求解器求解".to_owned());
+        return Err(crate::external::format_unsupported_error(
+            crate::external::ExternalBackend::Elmer,
+            "2D 平面应力/应变或 2D 轴对称模型导出（当前仅支持 3D 笛卡尔模型）",
+            &["内置求解器", "CalculiX"],
+        ));
     }
     if mesh.nodes.is_empty() || mesh.tets.is_empty() {
         return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
@@ -522,9 +600,13 @@ pub fn write_elmer_case_with_options(
                     ));
                 }
                 if sy > 0.0 {
-                    return Err(format!(
-                        "Elmer SIF 导出暂不支持材料 '{}' 的 J2 弹塑性屈服模型（σ_y = {sy} Pa），请改用内置求解器或清空屈服应力",
-                        mat.name
+                    return Err(crate::external::format_unsupported_error(
+                        crate::external::ExternalBackend::Elmer,
+                        &format!(
+                            "材料 '{}' 的 J2 弹塑性屈服模型（σ_y = {sy} Pa，也可清空屈服应力按线弹性导出）",
+                            mat.name
+                        ),
+                        &["内置求解器", "CalculiX"],
                     ));
                 }
             }
@@ -532,15 +614,23 @@ pub fn write_elmer_case_with_options(
     }
     for pair in project.active_identity_pairs(&mesh.identity_pairs) {
         if project.physics.kind.uses_heat() && !pair.thermal_conductance.trim().is_empty() {
-            return Err(format!(
-                "Elmer SIF 导出暂不支持一致对 '{}' 的有限热接触导率 hc（当前仅导出理想连续 Mortar BC），请改用内置求解器",
-                pair.name
+            return Err(crate::external::format_unsupported_error(
+                crate::external::ExternalBackend::Elmer,
+                &format!(
+                    "一致对 '{}' 的有限热接触导率 hc（当前仅导出理想连续 Mortar BC）",
+                    pair.name
+                ),
+                &["内置求解器"],
             ));
         }
         if project.physics.kind.is_structural() && !pair.contact_stiffness.trim().is_empty() {
-            return Err(format!(
-                "Elmer SIF 导出暂不支持一致对 '{}' 的法向罚接触刚度 kn（当前仅导出绑定连续 Mortar BC），请改用内置求解器",
-                pair.name
+            return Err(crate::external::format_unsupported_error(
+                crate::external::ExternalBackend::Elmer,
+                &format!(
+                    "一致对 '{}' 的法向罚接触刚度 kn（当前仅导出绑定连续 Mortar BC）",
+                    pair.name
+                ),
+                &["内置求解器"],
             ));
         }
     }
