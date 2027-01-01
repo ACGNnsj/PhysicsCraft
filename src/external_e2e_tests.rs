@@ -1019,8 +1019,9 @@ fn e2e_openfoam_cht_robin_convection_roundtrip() {
     let cases = run_openfoam_e2e(&cht_bin, &case_dir, &p, &params, &mesh, features, &opts, "cht_robin");
     assert_eq!(cases.len(), 1);
     let t_txt = std::fs::read_to_string(case_dir.join("0").join("T")).unwrap();
-    assert!(t_txt.contains("externalWallHeatFluxTemperature;"));
-    assert!(case_dir.join("0").join("kappa").is_file());
+    assert!(t_txt.contains("type            mixed;"));
+    assert!(t_txt.contains("valueFraction   nonuniform List<scalar>"));
+    assert!(!case_dir.join("0").join("kappa").exists());
 
     let temp = &cases[0].result.values;
     assert_eq!(temp.len(), mesh.nodes.len());

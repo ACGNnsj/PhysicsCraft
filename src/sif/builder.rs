@@ -1050,7 +1050,7 @@ pub(super) fn emit_sif_materials(
                 s.push_str(&format!("  Heat Conductivity = Real {}\n", fmt_sif(k_scalar)));
             }
             s.push_str(&format!(
-                "  Density = Real {}\n  Specific Heat = Real {}\n",
+                "  Density = Real {}\n  Heat Capacity = Real {}\n",
                 fmt_sif(rho),
                 fmt_sif(cp)
             ));

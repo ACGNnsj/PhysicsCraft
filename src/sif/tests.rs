@@ -3851,6 +3851,8 @@ fn elmer_multi_segment_transient_export_timestamps_and_validation() {
     let sif = build_sif_text_with_options(&p, &params, &mesh, &opts).unwrap();
     assert!(sif.contains("Simulation Type = Transient"));
     assert!(sif.contains("Timestepping Method = BDF"));
+    assert!(sif.contains("Heat Capacity = Real "));
+    assert!(!sif.contains("Specific Heat ="));
     assert!(sif.contains("BDF Order = 2"));
     assert!(
         sif.contains(&format!("Timestep Sizes(2) = {} {}", fmt_sif(0.05), fmt_sif(0.2))),

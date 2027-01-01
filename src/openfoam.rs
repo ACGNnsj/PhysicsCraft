@@ -1008,7 +1008,19 @@ fn build_initial_fields(
                     }
                 }
             }
-            if let Some(tv) = fixed_temp {
+            if patch.patch_type == "symmetry" {
+                if fixed_temp.is_some() || h_total > 0.0 || has_flux {
+                    return Err(format!(
+                        "OpenFOAM 导出失败：对称边界 '{}'（#{}）不支持叠加显式传热边界条件（对称面在 OpenFOAM 中必须保持 symmetry 约束，请移除该边界上的传热条件或改用壁面）。",
+                        patch.name, patch.boundary_id.unwrap_or(0)
+                    ));
+                }
+                let _ = writeln!(
+                    t_buf,
+                    "    {}\n    {{\n        type            symmetry;\n    }}",
+                    patch.name
+                );
+            } else if let Some(tv) = fixed_temp {
                 let _ = writeln!(
                     t_buf,
                     "    {}\n    {{\n        type            fixedValue;\n        value           uniform {tv:.6};\n    }}",
@@ -1018,6 +1030,8 @@ fn build_initial_fields(
                 // Built-in OpenFOAM `mixed` BC for exact Robin + optional heat-flux condition:
                 //   k*(T_f - T_c)/Δn = q - h*(T_f - T_inf)
                 // => T_f = w * T_inf + (1 - w) * (T_c + Δn * q/k), w = (h*Δn/k)/(1 + h*Δn/k).
+                // Note: uses static laminar `k_cond`; under turbulent RANS (kOmegaSST/kEpsilon),
+                // effective wall conductivity k_eff = rho*cp*(alpha + alphat) is not dynamically folded into `valueFraction`.
                 let t_inf_eff = h_t_inf_sum / h_total;
                 let grad_t = q_total / k_cond;
                 let _ = writeln!(
@@ -1200,7 +1214,7 @@ fn build_fv_schemes(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) 
 fn build_fv_solution(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) -> String {
     let mut buf = foam_header("dictionary", "system", "fvSolution");
     buf.push_str(
-        "solvers\n{\n    \"(p|p_rgh)\"\n    {\n        solver          GAMG;\n        tolerance       1e-06;\n        relTol          0.05;\n        smoother        GaussSeidel;\n    }\n    \"(p|p_rgh)Final\"\n    {\n        solver          GAMG;\n        tolerance       1e-06;\n        relTol          0;\n        smoother        GaussSeidel;\n    }\n    \"(U|T|k|omega|epsilon)\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0.1;\n    }\n    \"(U|T|k|omega|epsilon)Final\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0;\n    }\n}\n\n",
+        "solvers\n{\n    \"(p|p_rgh)\"\n    {\n        solver          PCG;\n        preconditioner  DIC;\n        tolerance       1e-06;\n        relTol          0.05;\n    }\n    \"(p|p_rgh)Final\"\n    {\n        solver          PCG;\n        preconditioner  DIC;\n        tolerance       1e-06;\n        relTol          0;\n    }\n    \"(U|T|k|omega|epsilon)\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0.1;\n    }\n    \"(U|T|k|omega|epsilon)Final\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0;\n    }\n}\n\n",
     );
     if is_transient {
         buf.push_str(
@@ -2204,6 +2218,18 @@ mod tests {
         let t_comb = std::fs::read_to_string(tmp.join("0/T")).unwrap();
         assert!(t_comb.contains("type            mixed;"));
         assert!(!t_comb.contains("refGradient     uniform 0.00000000e0;"), "combined flux+convection must emit non-zero refGradient");
+
+        // Heat BC on a symmetry patch must be rejected rather than emitting invalid non-symmetry T type.
+        p.physics.fluid.boundaries = vec![crate::model::FluidBc {
+            id: 10,
+            boundary: 2,
+            kind: crate::model::FluidBcKind::Symmetry,
+            velocity: ["0".into(), "0".into(), "0".into()],
+            pressure: "0".into(),
+            selection: None,
+        }];
+        let sym_err = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap_err();
+        assert!(sym_err.contains("对称边界"), "expected symmetry conflict error, got: {sym_err}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
