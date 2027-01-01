@@ -576,6 +576,7 @@ mod tests {
                     values: ["0".into(), "0".into(), "0".into()],
                     mask: [true, false, false],
                     selection: None,
+                    named_selection_id: None,
                 },
                 // Bottom face (-Y, bid=3): roller u_y = 0
                 SolidBc {
@@ -585,6 +586,7 @@ mod tests {
                     values: ["0".into(), "0".into(), "0".into()],
                     mask: [false, true, false],
                     selection: None,
+                    named_selection_id: None,
                 },
                 // Right face (+X, bid=2): uniform tensile traction sigma0
                 SolidBc {
@@ -594,6 +596,7 @@ mod tests {
                     values: [format!("{sigma0}"), "0".into(), "0".into()],
                     mask: [true, true, true],
                     selection: None,
+                    named_selection_id: None,
                 },
             ],
         );
@@ -640,6 +643,7 @@ mod tests {
                     values: ["0".into(), "0".into(), "0".into()],
                     mask: [true, false, false],
                     selection: None,
+                    named_selection_id: None,
                 },
                 SolidBc {
                     id: 2,
@@ -648,6 +652,7 @@ mod tests {
                     values: ["0".into(), "0".into(), "0".into()],
                     mask: [false, true, false],
                     selection: None,
+                    named_selection_id: None,
                 },
                 SolidBc {
                     id: 3,
@@ -656,6 +661,7 @@ mod tests {
                     values: [format!("{sigma0}"), "0".into(), "0".into()],
                     mask: [true, true, true],
                     selection: None,
+                    named_selection_id: None,
                 },
             ],
         );
@@ -706,6 +712,7 @@ mod tests {
                     values: [format!("{p_i}"), "0".into(), "0".into()],
                     mask: [true, true, true],
                     selection: None,
+                    named_selection_id: None,
                 },
                 // Bottom face (-Z, bid=5): axial roller u_z = 0
                 SolidBc {
@@ -715,6 +722,7 @@ mod tests {
                     values: ["0".into(), "0".into(), "0".into()],
                     mask: [false, false, true],
                     selection: None,
+                    named_selection_id: None,
                 },
                 // Top face (+Z, bid=6): axial roller u_z = 0
                 SolidBc {
@@ -724,6 +732,7 @@ mod tests {
                     values: ["0".into(), "0".into(), "0".into()],
                     mask: [false, false, true],
                     selection: None,
+                    named_selection_id: None,
                 },
             ],
         );
@@ -805,6 +814,7 @@ mod tests {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [false, false, true],
                 selection: None,
+                named_selection_id: None,
             }],
         );
         let params = p_neg.param_map();
@@ -844,6 +854,7 @@ mod tests {
                     values: ["0".into(), "0".into(), "0".into()],
                     mask: [false, false, true],
                     selection: None,
+                    named_selection_id: None,
                 },
                 SolidBc {
                     id: 2,
@@ -852,6 +863,7 @@ mod tests {
                     values: ["1.0e6".into(), "0".into(), "0".into()],
                     mask: [true, false, false],
                     selection: None,
+                    named_selection_id: None,
                 },
             ],
         );
@@ -911,6 +923,7 @@ mod tests {
             values: ["0".into(), "1e-4".into(), "0".into()],
             mask: [false, true, false],
             selection: None,
+            named_selection_id: None,
         });
         assert!(solve_case(&p, &params, &mesh, &feats, &cancel, &mut |_, _, _| {}).is_err());
 
@@ -938,6 +951,7 @@ mod tests {
                     values: ["0".into(), "0".into(), "0".into()],
                     mask: [true, true, true],
                     selection: None,
+                    named_selection_id: None,
                 },
                 SolidBc {
                     id: 2,
@@ -946,6 +960,7 @@ mod tests {
                     values: ["1.0e6".into(), "0".into(), "0".into()],
                     mask: [true, false, false],
                     selection: None,
+                    named_selection_id: None,
                 },
             ],
         );
@@ -972,6 +987,7 @@ mod tests {
             value: "350".into(),
             h: "0".into(),
             t_inf: "293.15".into(),
+            named_selection_id: None,
         }];
         let tr_cases = crate::fem::transient::solve_transient_cases(
             &p,
@@ -1022,6 +1038,7 @@ mod tests {
                     values: ["0".into(), "0".into(), "0".into()],
                     mask: [true, false, false],
                     selection: None,
+                    named_selection_id: None,
                 },
                 SolidBc {
                     id: 2,
@@ -1030,6 +1047,7 @@ mod tests {
                     values: ["0".into(), "0".into(), "0".into()],
                     mask: [false, true, false],
                     selection: None,
+                    named_selection_id: None,
                 },
                 SolidBc {
                     id: 3,
@@ -1038,6 +1056,7 @@ mod tests {
                     values: ["1.0e7".into(), "0".into(), "0".into()],
                     mask: [true, false, false],
                     selection: None,
+                    named_selection_id: None,
                 },
             ],
         );
@@ -1088,6 +1107,7 @@ mod tests {
                 h: "0".into(),
                 t_inf: "300".into(),
                 selection: None,
+                named_selection_id: None,
             },
             HeatBc {
                 id: 2,
@@ -1097,6 +1117,7 @@ mod tests {
                 h: "0".into(),
                 t_inf: "300".into(),
                 selection: None,
+                named_selection_id: None,
             },
         ];
         // Free expansion (remove boundary load on +X)
@@ -1150,6 +1171,7 @@ mod tests {
                 value: format!("{t_i}"),
                 h: "0".into(),
                 t_inf: "300".into(),
+                named_selection_id: None,
             },
             HeatBc {
                 id: 2,
@@ -1159,6 +1181,7 @@ mod tests {
                 value: format!("{t_o}"),
                 h: "0".into(),
                 t_inf: "300".into(),
+                named_selection_id: None,
             },
         ];
         p.mesh.preset = MeshPreset::Finer;
@@ -1248,6 +1271,7 @@ mod tests {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [false, false, true],
                 selection: None,
+                named_selection_id: None,
             }],
         );
         p.physics.kind = PhysicsKind::ThermalStress;
@@ -1262,6 +1286,7 @@ mod tests {
             value: format!("{}", t_ref + dt),
             h: "0".into(),
             t_inf: format!("{t_ref}"),
+            named_selection_id: None,
         }];
         let params = p.param_map();
         let feats = resolve_features(&p, &params).unwrap();
@@ -1299,6 +1324,7 @@ mod tests {
                     values: ["0".into(), "0".into(), "0".into()],
                     mask: [false, false, true],
                     selection: None,
+                    named_selection_id: None,
                 },
                 SolidBc {
                     id: 2,
@@ -1307,6 +1333,7 @@ mod tests {
                     values: [format!("{p_i}"), "0".into(), "0".into()],
                     mask: [true, false, false],
                     selection: None,
+                    named_selection_id: None,
                 },
             ],
         );
@@ -1357,6 +1384,7 @@ mod tests {
                     values: ["0".into(), "0".into(), "0".into()],
                     mask: [false, false, true],
                     selection: None,
+                    named_selection_id: None,
                 },
                 SolidBc {
                     id: 2,
@@ -1365,6 +1393,7 @@ mod tests {
                     values: ["0".into(), "0".into(), format!("{sigma_z}")],
                     mask: [false, false, true],
                     selection: None,
+                    named_selection_id: None,
                 },
             ],
         );
@@ -1418,8 +1447,8 @@ mod tests {
         p_base.physics.heat.domain_sources.clear();
         p_base.materials[0].k = "50".into();
         p_base.physics.heat.boundaries = vec![
-            HeatBc { id: 1, boundary: 1, selection: None, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "300".into() },
-            HeatBc { id: 2, boundary: 2, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into() },
+            HeatBc { id: 1, boundary: 1, selection: None, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "300".into(), named_selection_id: None },
+            HeatBc { id: 2, boundary: 2, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into(), named_selection_id: None },
         ];
         let params_b = p_base.param_map();
         let feats_b = resolve_features(&p_base, &params_b).unwrap();
@@ -1430,9 +1459,11 @@ mod tests {
         let mut p_yconv = p_base.clone();
         p_yconv.physics.heat.boundaries.push(HeatBc {
             id: 3, boundary: 3, selection: None, kind: HeatBcKind::Convection, value: "0".into(), h: "5000".into(), t_inf: "200".into(),
+            named_selection_id: None,
         });
         p_yconv.physics.heat.boundaries.push(HeatBc {
             id: 4, boundary: 4, selection: None, kind: HeatBcKind::Convection, value: "0".into(), h: "5000".into(), t_inf: "200".into(),
+            named_selection_id: None,
         });
         let (f_yconv, s_yconv, _) = solve_case(&p_yconv, &params_b, &mesh_b, &feats_b, &cancel, &mut |_, _, _| {}).unwrap();
         assert!(s_yconv.converged);
@@ -1453,6 +1484,7 @@ mod tests {
         p_axis.physics.heat.domain_sources.clear();
         p_axis.physics.heat.boundaries = vec![HeatBc {
             id: 1, boundary: 1, selection: None, kind: HeatBcKind::Convection, value: "0".into(), h: "100".into(), t_inf: "300".into(),
+            named_selection_id: None,
         }];
         let params_ax = p_axis.param_map();
         let feats_ax = resolve_features(&p_axis, &params_ax).unwrap();
@@ -1468,8 +1500,8 @@ mod tests {
         p_joule.materials[0].sigma = "1.0e4".into();
         p_joule.physics.current.domain_sources.clear();
         p_joule.physics.current.boundaries = vec![
-            CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
-            CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+            CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Potential, value: "10".into(), named_selection_id: None },
+            CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Ground, value: "0".into(), named_selection_id: None },
         ];
         let (f_j, s_j, _) = solve_case(&p_joule, &params_b, &mesh_b, &feats_b, &cancel, &mut |_, _, _| {}).unwrap();
         assert!(s_j.converged);
@@ -1530,10 +1562,12 @@ mod tests {
                 SolidBc {
                     id: 1, boundary: 5, kind: SolidBcKind::PrescribedDisplacement,
                     values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None,
+                    named_selection_id: None,
                 },
                 SolidBc {
                     id: 2, boundary: 1, kind: SolidBcKind::BoundaryLoad,
                     values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None,
+                    named_selection_id: None,
                 },
             ],
         );
@@ -1546,6 +1580,7 @@ mod tests {
         p_s_clean.physics.solid.boundaries.push(SolidBc {
             id: 3, boundary: 3, kind: SolidBcKind::BoundaryLoad,
             values: ["5.0e8".into(), "0".into(), "5.0e8".into()], mask: [true, false, true], selection: None,
+            named_selection_id: None,
         });
         let (fs_y, ss_y, _) = solve_case(&p_s_clean, &params_s, &mesh_s, &feats_s, &cancel, &mut |_, _, _| {}).unwrap();
         assert!(ss_y.converged);
@@ -1573,6 +1608,7 @@ mod tests {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [false, false, true],
                 selection: None,
+                named_selection_id: None,
             }],
         );
         p.physics.kind = PhysicsKind::ElectroThermalStress;
@@ -1584,8 +1620,8 @@ mod tests {
         p.materials[0].thermal_expansion = "1.2e-5".into();
         p.physics.current.domain_sources.clear();
         p.physics.current.boundaries = vec![
-            CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
-            CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+            CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Potential, value: "10".into(), named_selection_id: None },
+            CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Ground, value: "0".into(), named_selection_id: None },
         ];
         p.physics.heat.domain_sources.clear();
         p.physics.heat.boundaries = vec![
@@ -1597,6 +1633,7 @@ mod tests {
                 value: "300".into(),
                 h: "10".into(),
                 t_inf: "300".into(),
+                named_selection_id: None,
             },
         ];
 
@@ -1672,6 +1709,7 @@ mod tests {
                         values: ["0".into(), "0".into(), "0".into()],
                         mask: [true, true, true],
                         selection: None,
+                        named_selection_id: None,
                     },
                     SolidBc {
                         id: 2,
@@ -1680,6 +1718,7 @@ mod tests {
                         values: ["-1.0e7".into(), "0".into(), "0".into()],
                         mask: [true, false, false],
                         selection: None,
+                        named_selection_id: None,
                     },
                 ],
             );
@@ -1761,8 +1800,8 @@ mod tests {
             "0.01",
             ["0.05", "0.02", "0.005"],
             vec![
-                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
-                SolidBc { id: 2, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
+                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
+                SolidBc { id: 2, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None, named_selection_id: None },
             ],
         );
         p_pe_th.physics.kind = PhysicsKind::ThermalStress;
@@ -1772,6 +1811,7 @@ mod tests {
         p_pe_th.physics.heat.boundaries = vec![crate::model::HeatBc {
             id: 1, boundary: 1, selection: None, kind: crate::model::HeatBcKind::Temperature,
             value: "400".into(), h: "0".into(), t_inf: "300".into(),
+            named_selection_id: None,
         }];
         let params_th = p_pe_th.param_map();
         let feats_th = resolve_features(&p_pe_th, &params_th).unwrap();
@@ -1835,6 +1875,7 @@ mod tests {
                         values: ["0".into(), "0".into(), "0".into()],
                         mask: [true, true, true],
                         selection: None,
+                        named_selection_id: None,
                     },
                     SolidBc {
                         id: 2,
@@ -1843,6 +1884,7 @@ mod tests {
                         values: ["0".into(), "0".into(), "-1.0e7".into()],
                         mask: [false, false, true],
                         selection: None,
+                        named_selection_id: None,
                     },
                 ],
             );
@@ -2000,8 +2042,8 @@ mod tests {
                 tz,
                 ["0.05", "0.01", z_mid],
                 vec![
-                    SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-                    SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["-1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                    SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+                    SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["-1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
                 ],
             );
             p.materials[0].rho = "7850".into();
@@ -2072,9 +2114,9 @@ mod tests {
             "0.01",
             ["0.05", "0.02", "0.005"],
             vec![
-                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
-                SolidBc { id: 2, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
-                SolidBc { id: 3, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["3.5e8".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
+                SolidBc { id: 2, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None, named_selection_id: None },
+                SolidBc { id: 3, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["3.5e8".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
             ],
         );
         p_ps.materials[0].yield_stress = "2.5e8".into();
@@ -2182,9 +2224,9 @@ mod tests {
             "0.04",
             ["0.03", "0.002", "0.02"],
             vec![
-                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
-                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
-                SolidBc { id: 3, boundary: 1, kind: SolidBcKind::BoundaryLoad, values: ["8.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
+                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
+                SolidBc { id: 3, boundary: 1, kind: SolidBcKind::BoundaryLoad, values: ["8.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
             ],
         );
         p_axi.materials[0].yield_stress = "2.5e8".into();
@@ -2310,8 +2352,8 @@ mod tests {
             "0.005",
             ["0.10", "0.01", "0.0025"],
             vec![
-                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-                SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "-1.0e6".into(), "0".into()], mask: [false, true, false], selection: None },
+                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+                SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "-1.0e6".into(), "0".into()], mask: [false, true, false], selection: None, named_selection_id: None },
             ],
         );
         p_beam.materials[0].rho = "7850".into();
@@ -2415,9 +2457,9 @@ mod tests {
             "0.01",
             ["0.05", "0.02", "0.005"],
             vec![
-                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
-                SolidBc { id: 2, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
-                SolidBc { id: 3, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
+                SolidBc { id: 2, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None, named_selection_id: None },
+                SolidBc { id: 3, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
             ],
         );
         p_pe.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
@@ -2459,6 +2501,7 @@ mod tests {
                 h: "0".into(),
                 t_inf: "293.15".into(),
                 selection: None,
+                named_selection_id: None,
             }];
             p_th.materials[0].thermal_expansion = "1.2e-5".into();
             let (res_th, st_th, _) = solve_case(&p_th, &pr_pe, &m_pe, &f_pe, &cancel, &mut |_, _, _| {}).unwrap();
@@ -2490,9 +2533,9 @@ mod tests {
             "0.04",
             ["0.03", "0.002", "0.02"],
             vec![
-                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
-                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
-                SolidBc { id: 3, boundary: 1, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
+                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
+                SolidBc { id: 3, boundary: 1, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
             ],
         );
         p_axi.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
@@ -2526,7 +2569,7 @@ mod tests {
         p_axi_th.physics.kind = PhysicsKind::ThermalStress;
         p_axi_th.physics.heat.axisymmetric = true;
         p_axi_th.physics.solid.boundaries = vec![
-            SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+            SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
         ];
         p_axi_th.physics.solid.ref_temperature = "293.15".into();
         p_axi_th.physics.heat.domain_sources.clear();
@@ -2538,6 +2581,7 @@ mod tests {
             h: "0".into(),
             t_inf: "293.15".into(),
             selection: None,
+            named_selection_id: None,
         }];
         p_axi_th.materials[0].thermal_expansion = "1.2e-5".into();
         let (res_ath, st_ath, _) = solve_case(&p_axi_th, &pr_a, &m_a, &f_a, &cancel, &mut |_, _, _| {}).unwrap();
@@ -2573,9 +2617,9 @@ mod tests {
             "0.12",
             ["0.01", "0.002", "0.06"],
             vec![
-                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
-                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
-                SolidBc { id: 3, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
+                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
+                SolidBc { id: 3, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
             ],
         );
         p_solid.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
@@ -2608,7 +2652,7 @@ mod tests {
         let mut p_rod = p_solid.clone();
         p_rod.materials[0].poisson_ratio = "0.01".into();
         p_rod.physics.solid.boundaries = vec![
-            SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+            SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
         ];
         let f1_rod_exact = (1.0 / (4.0 * 0.12)) * (e / rho).sqrt();
         let eig_rod1 = crate::fem::solid::solve_eigenfrequency_cases(&p_rod, &pr_s, &m_s, &f_s, &cancel, |_, _, _| {}).unwrap();
@@ -2644,8 +2688,8 @@ mod tests {
             "0.01",
             ["0.02", "0.02", "0.005"],
             vec![
-                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-                SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["1e7 * exp(-((y - 0.02) / 0.002)^2)".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+                SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["1e7 * exp(-((y - 0.02) / 0.002)^2)".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
             ],
         );
         p_loc.mesh.element_order = crate::model::ElementOrder::QuadraticP2;
@@ -2748,8 +2792,8 @@ mod tests {
         let b_left_x0 = find_bnd(0, -0.025);
         let b_right_x1 = find_bnd(1, 0.075);
         p_asm.physics.solid.boundaries = vec![
-            SolidBc { id: 1, boundary: b_left_x0, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-            SolidBc { id: 2, boundary: b_right_x1, kind: SolidBcKind::PrescribedDisplacement, values: ["0".into(), "1e-4".into(), "0".into()], mask: [false, true, false], selection: None },
+            SolidBc { id: 1, boundary: b_left_x0, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+            SolidBc { id: 2, boundary: b_right_x1, kind: SolidBcKind::PrescribedDisplacement, values: ["0".into(), "1e-4".into(), "0".into()], mask: [false, true, false], selection: None, named_selection_id: None },
         ];
         let (res_asm, st_asm, _) = solve_case(&p_asm, &pr_asm, &m_asm, &f_asm, &cancel, &mut |_, _, _| {})
             .expect("P2 normal-only contact sliding must succeed");
@@ -2781,9 +2825,9 @@ mod tests {
             pair.contact_stiffness = "1e11".into();
         }
         p_asm.physics.solid.boundaries = vec![
-            SolidBc { id: 1, boundary: b_left_x0, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-            SolidBc { id: 2, boundary: b_right_x1, kind: SolidBcKind::PrescribedDisplacement, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
-            SolidBc { id: 3, boundary: b_right_x1, kind: SolidBcKind::BoundaryLoad, values: ["-1e6".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+            SolidBc { id: 1, boundary: b_left_x0, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+            SolidBc { id: 2, boundary: b_right_x1, kind: SolidBcKind::PrescribedDisplacement, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None, named_selection_id: None },
+            SolidBc { id: 3, boundary: b_right_x1, kind: SolidBcKind::BoundaryLoad, values: ["-1e6".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
         ];
         let (res_norm, st_norm, _) = solve_case(&p_asm, &pr_asm, &m_asm, &f_asm, &cancel, &mut |_, _, _| {})
             .expect("P2 PlaneStress normal contact compression must succeed");
@@ -2849,8 +2893,8 @@ mod tests {
         let b_bot = find_z_bnd(0, 0.0);
         let b_top = find_z_bnd(1, 0.10);
         p_axi.physics.solid.boundaries = vec![
-            SolidBc { id: 1, boundary: b_bot, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-            SolidBc { id: 2, boundary: b_top, kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "0".into(), "-1e6".into()], mask: [false, false, true], selection: None },
+            SolidBc { id: 1, boundary: b_bot, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+            SolidBc { id: 2, boundary: b_top, kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "0".into(), "-1e6".into()], mask: [false, false, true], selection: None, named_selection_id: None },
         ];
         let (res_axi, st_axi, _) = solve_case(&p_axi, &pr_axi, &m_axi, &f_axi, &cancel, &mut |_, _, _| {})
             .expect("P2 Axisymmetric2D normal contact compression must succeed");
@@ -2941,8 +2985,8 @@ mod tests {
                 .unwrap()
         };
         p_nm.physics.solid.boundaries = vec![
-            SolidBc { id: 1, boundary: find_x_nm(0, -0.025), kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-            SolidBc { id: 2, boundary: find_x_nm(1, 0.075), kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "-1e6".into(), "0".into()], mask: [false, true, false], selection: None },
+            SolidBc { id: 1, boundary: find_x_nm(0, -0.025), kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+            SolidBc { id: 2, boundary: find_x_nm(1, 0.075), kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "-1e6".into(), "0".into()], mask: [false, true, false], selection: None, named_selection_id: None },
         ];
         let (res_nm, st_nm, _) = solve_case(&p_nm, &pr_nm, &m_nm, &f_nm, &cancel, &mut |_, _, _| {})
             .expect("Nonmatching P2 continuity bending solve must succeed");
@@ -3091,9 +3135,9 @@ mod tests {
             "0.01",
             ["0.02", "0.01", "0.005"],
             vec![
-                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
-                SolidBc { id: 2, boundary: 2, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
-                SolidBc { id: 3, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
+                SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
+                SolidBc { id: 2, boundary: 2, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
+                SolidBc { id: 3, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None, named_selection_id: None },
             ],
         );
         p_ps.physics.kind = PhysicsKind::ThermalStress;
@@ -3235,8 +3279,8 @@ mod tests {
             "0.04",
             ["0.03", "0.002", "0.02"],
             vec![
-                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
-                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
+                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
             ],
         );
         p_axi.physics.kind = PhysicsKind::ThermalStress;
@@ -3249,8 +3293,8 @@ mod tests {
         p_axi.materials[0].cp = "450".into();
         p_axi.physics.heat.domain_sources.clear();
         p_axi.physics.heat.boundaries = vec![
-            HeatBc { id: 1, boundary: 1, selection: None, kind: HeatBcKind::Temperature, value: "650".into(), h: "0".into(), t_inf: "300".into() },
-            HeatBc { id: 2, boundary: 2, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into() },
+            HeatBc { id: 1, boundary: 1, selection: None, kind: HeatBcKind::Temperature, value: "650".into(), h: "0".into(), t_inf: "300".into(), named_selection_id: None },
+            HeatBc { id: 2, boundary: 2, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into(), named_selection_id: None },
         ];
         p_axi.study.initial_temp = "300".into();
         p_axi.study.time_step = "2.0".into();
@@ -3350,9 +3394,9 @@ mod tests {
                 "0.005",
                 ["0.10", "0.01", "0.0025"],
                 vec![
-                    SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
-                    SolidBc { id: 2, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
-                    SolidBc { id: 3, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                    SolidBc { id: 1, boundary: 1, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
+                    SolidBc { id: 2, boundary: 3, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None, named_selection_id: None },
+                    SolidBc { id: 3, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
                 ],
             );
             p.materials[0].rho = "7850".into();
@@ -3391,9 +3435,9 @@ mod tests {
             "0.01",
             ["0.10", "0.002", "0.005"],
             vec![
-                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
-                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
-                SolidBc { id: 3, boundary: 1, kind: SolidBcKind::BoundaryLoad, values: ["1.0e6".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
+                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
+                SolidBc { id: 3, boundary: 1, kind: SolidBcKind::BoundaryLoad, values: ["1.0e6".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
             ],
         );
         p_ring.materials[0].rho = "7850".into();
@@ -3492,8 +3536,8 @@ mod tests {
                 "0.004",
                 ["0.08", "0.016", "0.002"],
                 vec![
-                    SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-                    SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["-1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                    SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+                    SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["-1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
                 ],
             );
             p.mesh.preset = MeshPreset::Finer;
@@ -3533,8 +3577,8 @@ mod tests {
                 "0.08",
                 ["0.04", "0.002", "0.04"],
                 vec![
-                    SolidBc { id: 1, boundary: 5, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-                    SolidBc { id: 2, boundary: 6, kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "0".into(), load_z.into()], mask: [false, false, true], selection: None },
+                    SolidBc { id: 1, boundary: 5, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+                    SolidBc { id: 2, boundary: 6, kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "0".into(), load_z.into()], mask: [false, false, true], selection: None, named_selection_id: None },
                 ],
             );
             p.study.buckling_modes = 1;
@@ -3571,8 +3615,8 @@ mod tests {
                 "0.005",
                 ["0.04", "0.015", "0.0025"],
                 vec![
-                    SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-                    SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "-1.0e7".into(), "0".into()], mask: [false, true, false], selection: None },
+                    SolidBc { id: 1, boundary: 1, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+                    SolidBc { id: 2, boundary: 2, kind: SolidBcKind::BoundaryLoad, values: ["0".into(), "-1.0e7".into(), "0".into()], mask: [false, true, false], selection: None, named_selection_id: None },
                 ],
             );
             p.study.topo_vol_frac = vf.into();
@@ -3606,8 +3650,8 @@ mod tests {
             "0.06",
             ["0.025", "0.002", "0.03"], // r in [0.005, 0.045]: 9x radial ratio separates 2πr vs Euclidean weights
             vec![
-                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
+                SolidBc { id: 1, boundary: 5, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+                SolidBc { id: 2, boundary: 6, kind: SolidBcKind::BoundaryLoad, values: ["1.0e7".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
             ],
         );
         p_axi_t.study.topo_vol_frac = "0.5".into();

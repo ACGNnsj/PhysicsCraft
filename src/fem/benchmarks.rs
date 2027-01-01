@@ -78,6 +78,7 @@ fn benchmark_heat_1d_source_robin_analytical_and_mesh_convergence() {
                 h: "0".into(),
                 t_inf: "0".into(),
                 selection: None,
+                named_selection_id: None,
             },
             HeatBc {
                 id: 2,
@@ -87,6 +88,7 @@ fn benchmark_heat_1d_source_robin_analytical_and_mesh_convergence() {
                 h: format!("{h_conv}"),
                 t_inf: format!("{t_inf}"),
                 selection: None,
+                named_selection_id: None,
             },
         ];
 
@@ -238,6 +240,7 @@ fn benchmark_heat_1d_transient_analytical_fourier_series() {
             h: "0".into(),
             t_inf: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
         HeatBc {
             id: 2,
@@ -247,6 +250,7 @@ fn benchmark_heat_1d_transient_analytical_fourier_series() {
             h: "0".into(),
             t_inf: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
 
@@ -319,6 +323,7 @@ fn benchmark_solid_p2_cantilever_timoshenko_and_linear_scaling() {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
             SolidBc {
                 id: 2,
@@ -327,6 +332,7 @@ fn benchmark_solid_p2_cantilever_timoshenko_and_linear_scaling() {
                 values: ["0".into(), "0".into(), tz_str.into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let (res, stats, _) =
@@ -397,6 +403,7 @@ fn benchmark_euler_buckling_analytical_and_modulus_scaling() {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
             SolidBc {
                 id: 2,
@@ -405,6 +412,7 @@ fn benchmark_euler_buckling_analytical_and_modulus_scaling() {
                 values: [format!("-{p_trac}"), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let modes = buckling::solve_linear_buckling_cases(
@@ -470,6 +478,7 @@ fn benchmark_j2_elastoplastic_uniaxial_exact_analytical() {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [true, false, false],
                 selection: None,
+                named_selection_id: None,
             },
             SolidBc {
                 id: 2,
@@ -478,6 +487,7 @@ fn benchmark_j2_elastoplastic_uniaxial_exact_analytical() {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [false, true, false],
                 selection: None,
+                named_selection_id: None,
             },
             SolidBc {
                 id: 3,
@@ -486,6 +496,7 @@ fn benchmark_j2_elastoplastic_uniaxial_exact_analytical() {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [false, false, true],
                 selection: None,
+                named_selection_id: None,
             },
             SolidBc {
                 id: 4,
@@ -494,6 +505,7 @@ fn benchmark_j2_elastoplastic_uniaxial_exact_analytical() {
                 values: [format!("{sigma}"), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let (res, stats, _) =
@@ -577,6 +589,7 @@ fn benchmark_poiseuille_duct_mass_conservation_and_viscosity_scaling() {
                 velocity: [format!("{u_in}"), "0".into(), "0".into()],
                 pressure: "0".into(),
                 selection: None,
+                named_selection_id: None,
             },
             FluidBc {
                 id: 2,
@@ -585,6 +598,7 @@ fn benchmark_poiseuille_duct_mass_conservation_and_viscosity_scaling() {
                 velocity: ["0".into(), "0".into(), "0".into()],
                 pressure: "0".into(),
                 selection: None,
+                named_selection_id: None,
             },
             FluidBc {
                 id: 3,
@@ -593,6 +607,7 @@ fn benchmark_poiseuille_duct_mass_conservation_and_viscosity_scaling() {
                 velocity: ["0".into(), "0".into(), "0".into()],
                 pressure: "0".into(),
                 selection: None,
+                named_selection_id: None,
             },
             FluidBc {
                 id: 4,
@@ -601,6 +616,7 @@ fn benchmark_poiseuille_duct_mass_conservation_and_viscosity_scaling() {
                 velocity: ["0".into(), "0".into(), "0".into()],
                 pressure: "0".into(),
                 selection: None,
+                named_selection_id: None,
             },
             FluidBc {
                 id: 5,
@@ -609,6 +625,7 @@ fn benchmark_poiseuille_duct_mass_conservation_and_viscosity_scaling() {
                 velocity: ["0".into(), "0".into(), "0".into()],
                 pressure: "0".into(),
                 selection: None,
+                named_selection_id: None,
             },
             FluidBc {
                 id: 6,
@@ -617,6 +634,7 @@ fn benchmark_poiseuille_duct_mass_conservation_and_viscosity_scaling() {
                 velocity: ["0".into(), "0".into(), "0".into()],
                 pressure: "0".into(),
                 selection: None,
+                named_selection_id: None,
             },
         ];
         // All other walls default to no-slip in laminar flow
@@ -711,6 +729,7 @@ fn benchmark_simp_topology_compliance_reduction_and_volume_balance() {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
         SolidBc {
             id: 2,
@@ -719,6 +738,7 @@ fn benchmark_simp_topology_compliance_reduction_and_volume_balance() {
             values: ["0".into(), "0".into(), "-1e5".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
     ];
 
@@ -807,6 +827,7 @@ fn benchmark_geometric_unit_scaling_m_vs_mm_invariance() {
                 h: "0".into(),
                 t_inf: "0".into(),
                 selection: None,
+                named_selection_id: None,
             },
             HeatBc {
                 id: 2,
@@ -816,6 +837,7 @@ fn benchmark_geometric_unit_scaling_m_vs_mm_invariance() {
                 h: "0".into(),
                 t_inf: "0".into(),
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let (res, stats, _) =
@@ -867,6 +889,7 @@ fn benchmark_geometric_unit_scaling_m_vs_mm_invariance() {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
             SolidBc {
                 id: 2,
@@ -875,6 +898,7 @@ fn benchmark_geometric_unit_scaling_m_vs_mm_invariance() {
                 values: ["1e7".into(), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let (res, stats, _) =

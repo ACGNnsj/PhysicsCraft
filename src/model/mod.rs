@@ -918,6 +918,9 @@ pub struct HeatBc {
     /// every geometry rebuild, so split / array / mirror cannot shift them.
     #[serde(default)]
     pub selection: Option<String>,
+    /// Optional reference to a project-level `NamedSelection` ID.
+    #[serde(default)]
+    pub named_selection_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -946,6 +949,9 @@ pub struct ElectroBc {
     pub value: String,
     #[serde(default)]
     pub selection: Option<String>,
+    /// Optional reference to a project-level `NamedSelection` ID.
+    #[serde(default)]
+    pub named_selection_id: Option<String>,
 }
 
 /// A COMSOL-style Box Selection: a world-space axis-aligned box plus the
@@ -1055,6 +1061,9 @@ pub struct CurrentBc {
     pub value: String,
     #[serde(default)]
     pub selection: Option<String>,
+    /// Optional reference to a project-level `NamedSelection` ID.
+    #[serde(default)]
+    pub named_selection_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1100,6 +1109,9 @@ pub struct SolidBc {
     pub mask: [bool; 3],
     #[serde(default)]
     pub selection: Option<String>,
+    /// Optional reference to a project-level `NamedSelection` ID.
+    #[serde(default)]
+    pub named_selection_id: Option<String>,
 }
 
 fn default_ref_temperature() -> String {
@@ -1212,6 +1224,9 @@ pub struct FluidBc {
     pub pressure: String,
     #[serde(default)]
     pub selection: Option<String>,
+    /// Optional reference to a project-level `NamedSelection` ID.
+    #[serde(default)]
+    pub named_selection_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
