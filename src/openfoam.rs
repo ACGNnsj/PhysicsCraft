@@ -1823,7 +1823,7 @@ pub fn spawn_openfoam_solver(
                 }
             }
 
-            if cancel.load(Ordering::Relaxed) {
+            if crate::external::is_cancel_requested(&cancel) {
                 let _ = tx.send(SolverMsg::Cancelled);
                 return;
             }
@@ -1844,7 +1844,7 @@ pub fn spawn_openfoam_solver(
                 step_budget as usize,
             ) {
                 Ok(cases) => {
-                    if cancel.load(Ordering::Relaxed) {
+                    if crate::external::is_cancel_requested(&cancel) {
                         let _ = tx.send(SolverMsg::Cancelled);
                         return;
                     }

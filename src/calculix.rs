@@ -2413,7 +2413,7 @@ pub fn spawn_calculix_solver(
             });
 
             let status = loop {
-                if cancel.load(Ordering::Relaxed) {
+                if crate::external::is_cancel_requested(&cancel) {
                     let _ = child.kill();
                     let _ = child.wait();
                     if let Some(h) = stdout_handle {
@@ -2442,6 +2442,10 @@ pub fn spawn_calculix_solver(
             let stderr_tail = stderr_handle
                 .and_then(|h| h.join().ok())
                 .unwrap_or_default();
+            if crate::external::is_cancel_requested(&cancel) {
+                let _ = tx.send(SolverMsg::Cancelled);
+                return;
+            }
             if !status.success() {
                 let detail = if stderr_tail.is_empty() {
                     String::new()
@@ -2502,7 +2506,7 @@ pub fn spawn_calculix_solver(
                     return;
                 }
             };
-            if cancel.load(Ordering::Relaxed) {
+            if crate::external::is_cancel_requested(&cancel) {
                 let _ = tx.send(SolverMsg::Cancelled);
                 return;
             }

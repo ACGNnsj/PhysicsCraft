@@ -2379,6 +2379,7 @@ struct ElmerPostContext {
     elapsed_ms: f64,
     converged: bool,
     max_iter: u32,
+    cancel: Arc<AtomicBool>,
 }
 
 impl ElmerPostContext {
@@ -2460,6 +2461,10 @@ fn emit_elmer_eigen_results(
         )));
     }
     for (idx, (mode_num, mut result, vtu_path)) in modes.into_iter().enumerate() {
+        if crate::external::is_cancel_requested(&ctx.cancel) {
+            let _ = tx.send(SolverMsg::Cancelled);
+            return;
+        }
         let freq_hz = run_stats
             .eigen_freqs_hz
             .iter()
@@ -2515,6 +2520,10 @@ fn emit_elmer_harmonic_results(
     }
     let n_cases = vtus.len();
     for (idx, (_vtu_idx, vtu_path)) in vtus.into_iter().enumerate() {
+        if crate::external::is_cancel_requested(&ctx.cancel) {
+            let _ = tx.send(SolverMsg::Cancelled);
+            return;
+        }
         let mut r = match load_elmer_harmonic_vtu_result_with_vtu_nodes(
             &vtu_path,
             ctx.vtu_nodes,
@@ -2588,6 +2597,10 @@ fn emit_elmer_transient_results(
     };
     let n_cases = selected.len();
     for (idx, vtu_path) in selected {
+        if crate::external::is_cancel_requested(&ctx.cancel) {
+            let _ = tx.send(SolverMsg::Cancelled);
+            return;
+        }
         let result = match load_elmer_vtu_result_with_vtu_nodes(
             &vtu_path,
             ctx.vtu_field,
@@ -2844,7 +2857,12 @@ pub fn spawn_elmer_solver_with_mpi_tools(
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
             converged,
             max_iter: ELMER_MAX_ITER,
+            cancel: cancel.clone(),
         };
+        if crate::external::is_cancel_requested(&ctx.cancel) {
+            let _ = tx.send(SolverMsg::Cancelled);
+            return;
+        }
         if study_kind == crate::model::StudyKind::Eigenfrequency {
             emit_elmer_eigen_results(&ctx, &run_stats, &tx);
         } else if study_kind == crate::model::StudyKind::FrequencyDomain {
