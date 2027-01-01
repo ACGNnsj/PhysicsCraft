@@ -930,6 +930,7 @@ mod tests {
             let opts = ElmerExportOptions {
                 mode,
                 time: transient,
+                ..Default::default()
             };
             let res = opts.validate(kind);
             assert_eq!(
@@ -964,6 +965,7 @@ mod tests {
         let ts_opts = ElmerExportOptions {
             mode: ElmerPhysicsMode::ThermalStress,
             time: transient,
+            ..Default::default()
         };
         let sif_path = write_elmer_case_with_options(&p, &params, &mesh, &dir, &ts_opts).unwrap();
         let sif = std::fs::read_to_string(&sif_path).unwrap();

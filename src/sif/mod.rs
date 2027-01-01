@@ -370,6 +370,7 @@ const BUILTIN_ELMER_SOLVER_KEYS: &[&str] = &[
     "linear system max iterations",
     "linear system convergence tolerance",
     "linear system preconditioning",
+    "linear system abort not converged",
     "apply mortar bcs",
     "exec solver",
     "calculate electric field",
