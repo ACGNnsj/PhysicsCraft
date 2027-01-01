@@ -70,6 +70,14 @@ pub fn point_to_segment_dist_sq(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     dx * dx + dy * dy
 }
 
+/// Result of a 3D viewport entity pick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PickedEntity {
+    pub id: u32,
+    pub boundary_id: u32,
+    pub domain: u32,
+}
+
 /// Ray-pick a `Domain` (returns persistent ID `domain + 1`) or `Face` (returns `boundary_id`).
 ///
 /// All visible triangles participate in the closest-hit `t` comparison BEFORE suppressing
@@ -81,7 +89,7 @@ pub fn pick_domain_or_face(
     tris: &[SurfaceTri],
     clip_plane: Option<(Vec3, f32)>,
     dim: EntityDim,
-) -> Option<(u32, u32, u32)> {
+) -> Option<PickedEntity> {
     if tris.is_empty() || !origin.is_finite() || !dir.is_finite() || dir.length_squared() < 0.25 {
         return None;
     }
@@ -97,19 +105,27 @@ pub fn pick_domain_or_face(
             }
         }
         if let Some(t) = ray_triangle(origin, dir, p0, p1, p2) {
-            if best.map(|(bt, _, _)| t < bt).unwrap_or(true) {
+            if best.is_none_or(|(bt, _, _)| t < bt) {
                 best = Some((t, tri.boundary_id, tri.domain));
             }
         }
     }
     let (_t, bid, dom) = best?;
     match dim {
-        EntityDim::Face => (bid > 0).then_some((bid, bid, dom)),
+        EntityDim::Face => (bid > 0).then_some(PickedEntity {
+            id: bid,
+            boundary_id: bid,
+            domain: dom,
+        }),
         EntityDim::Domain => {
             if bid == 0 && tris.iter().all(|tr| tr.domain != dom || tr.boundary_id == 0) {
                 None
             } else {
-                Some((dom + 1, bid, dom))
+                Some(PickedEntity {
+                    id: dom + 1,
+                    boundary_id: bid,
+                    domain: dom,
+                })
             }
         }
         _ => None,
@@ -123,7 +139,12 @@ pub fn pick_edge_screen(
     project_fn: impl Fn(Vec3) -> Option<[f32; 2]>,
     radius_px: f32,
 ) -> Option<u32> {
-    if mesh.nodes.is_empty() || mesh.topology.edge_segments.is_empty() || !radius_px.is_finite() {
+    if mesh.nodes.is_empty()
+        || mesh.topology.edge_segments.is_empty()
+        || !radius_px.is_finite()
+        || !cursor[0].is_finite()
+        || !cursor[1].is_finite()
+    {
         return None;
     }
     let max_d2 = radius_px.max(1.0).powi(2);
@@ -141,7 +162,7 @@ pub fn pick_edge_screen(
             continue;
         };
         let d2 = point_to_segment_dist_sq(cursor, sa, sb);
-        if d2 <= max_d2 && best.map(|(bd2, _)| d2 < bd2).unwrap_or(true) {
+        if d2 <= max_d2 && best.is_none_or(|(bd2, _)| d2 < bd2) {
             best = Some((d2, seg.edge_id));
         }
     }
@@ -155,7 +176,12 @@ pub fn pick_vertex_screen(
     project_fn: impl Fn(Vec3) -> Option<[f32; 2]>,
     radius_px: f32,
 ) -> Option<u32> {
-    if mesh.nodes.is_empty() || mesh.topology.vertices.is_empty() || !radius_px.is_finite() {
+    if mesh.nodes.is_empty()
+        || mesh.topology.vertices.is_empty()
+        || !radius_px.is_finite()
+        || !cursor[0].is_finite()
+        || !cursor[1].is_finite()
+    {
         return None;
     }
     let max_d2 = radius_px.max(1.0).powi(2);
@@ -174,7 +200,7 @@ pub fn pick_vertex_screen(
         let dx = cursor[0] - sp[0];
         let dy = cursor[1] - sp[1];
         let d2 = dx * dx + dy * dy;
-        if d2 <= max_d2 && best.map(|(bd2, _)| d2 < bd2).unwrap_or(true) {
+        if d2 <= max_d2 && best.is_none_or(|(bd2, _)| d2 < bd2) {
             best = Some((d2, v.id));
         }
     }
@@ -251,7 +277,7 @@ mod tests {
         assert!(hit.is_none(), "synthetic front triangle must occlude real face behind it");
 
         let hit_dom = pick_domain_or_face(origin, dir, &tris, None, EntityDim::Domain);
-        assert_eq!(hit_dom.map(|(id, _, _)| id), Some(1));
+        assert_eq!(hit_dom.map(|p| p.id), Some(1));
     }
 
     #[test]
@@ -271,11 +297,11 @@ mod tests {
         let tris = [t2, t1];
         assert_eq!(
             pick_domain_or_face(origin, dir, &tris, None, EntityDim::Face),
-            Some((3, 3, 1))
+            Some(PickedEntity { id: 3, boundary_id: 3, domain: 1 })
         );
         assert_eq!(
             pick_domain_or_face(origin, dir, &tris, None, EntityDim::Domain),
-            Some((2, 3, 1))
+            Some(PickedEntity { id: 2, boundary_id: 3, domain: 1 })
         );
     }
 

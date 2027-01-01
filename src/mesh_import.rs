@@ -19,6 +19,9 @@ struct ParsedPhysicalData {
     dom_native_tags: HashMap<u32, i64>,
     /// Maps canonical undirected edge `[min_n, max_n]` -> native physical curve tag (types 1 & 8).
     curve_edge_tags: HashMap<[u32; 2], i64>,
+    /// Sorted boundary triangles whose surface tag came from an untagged MSH v4 elementary entity
+    /// (must never collide with physical surface tags or inherit `$PhysicalNames`).
+    surf_untagged_elem: HashSet<[u32; 3]>,
 }
 
 /// Maps from elementary entity tags to their first physical group tag in MSH v4 `$Entities`.
@@ -66,7 +69,7 @@ fn parse_physical_names_lines<'a>(lines: impl Iterator<Item = &'a str>) -> HashM
         return out;
     };
     let declared_count = count_line.parse::<usize>().unwrap_or(0);
-    let max_entries = declared_count.min(1_000_000);
+    let max_entries = declared_count.min(65_536);
     for line in iter.take(max_entries) {
         let mut parts = line.splitn(3, |c: char| c.is_ascii_whitespace());
         let (Some(dim_s), Some(tag_s), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
@@ -108,7 +111,7 @@ fn parse_physical_names_bytes(bytes: &[u8]) -> HashMap<(u8, i64), String> {
             break;
         }
         lines.push(line);
-        if lines.len() > 1_000_001 {
+        if lines.len() > 65_537 {
             break;
         }
     }
@@ -1041,11 +1044,10 @@ fn parse_msh4_binary_elements(
             Some(&ptag) => (0u8, ptag),
             None => (1u8, etag),
         };
-        let surf_tag = entities
-            .surfaces
-            .get(&etag)
-            .copied()
-            .unwrap_or_else(|| etag.max(1));
+        let (surf_tag, surf_is_phys) = match entities.surfaces.get(&etag).copied() {
+            Some(ptag) => (ptag, true),
+            None => (etag.max(1), false),
+        };
         let curve_phys_tag = entities.curves.get(&etag).copied();
         for _ in 0..count {
             let _elem_tag = cur.read_size_t()?;
@@ -1065,8 +1067,14 @@ fn parse_msh4_binary_elements(
                     return Err("Gmsh v4 二进制二阶三角形单元（类型 9）引用了不存在的节点编号".to_owned());
                 }
                 if etag > 0 {
-                    if let Some(tri) = map_nodes_3(&node_buf[..3], id_to_idx) {
-                        surf_tags.insert(sorted_tri(tri), surf_tag as u32);
+                    if let (Some(tri), Ok(st_u32)) = (map_nodes_3(&node_buf[..3], id_to_idx), u32::try_from(surf_tag)) {
+                        let key = sorted_tri(tri);
+                        surf_tags.insert(key, st_u32);
+                        if surf_is_phys {
+                            phys.surf_untagged_elem.remove(&key);
+                        } else {
+                            phys.surf_untagged_elem.insert(key);
+                        }
                     }
                 }
             } else if elem_type == 1 || elem_type == 8 {
@@ -1074,9 +1082,9 @@ fn parse_msh4_binary_elements(
                     return Err("Gmsh v4 二进制二阶线段单元（类型 8）引用了不存在的节点编号".to_owned());
                 }
                 if let Some(ctag) = curve_phys_tag {
-                    if let Some(edge) = map_nodes_2(&node_buf[..2], id_to_idx) {
+                    if let (Some(edge), Ok(ctag_i64)) = (map_nodes_2(&node_buf[..2], id_to_idx), i64::try_from(ctag)) {
                         phys.curve_edge_tags
-                            .insert(canon_edge(edge[0], edge[1]), ctag as i64);
+                            .insert(canon_edge(edge[0], edge[1]), ctag_i64);
                     }
                 }
             }
@@ -1095,7 +1103,11 @@ fn parse_msh4_binary_elements(
         for k in distinct_phys {
             let next_id = dom_remap.len() as u32;
             dom_remap.insert(k, next_id);
-            phys.dom_native_tags.insert(next_id, k.1 as i64);
+            if k.0 == 0 {
+                if let Ok(tag_i64) = i64::try_from(k.1) {
+                    phys.dom_native_tags.insert(next_id, tag_i64);
+                }
+            }
         }
     }
     let mut tet_doms = Vec::with_capacity(tet_raw_keys.len());
@@ -1453,11 +1465,10 @@ fn parse_msh4_elements(
         if cursor.saturating_add(count) > lines.len() {
             return Err("Gmsh v4 单元块数据被截断".to_owned());
         }
-        let surf_tag = entities
-            .surfaces
-            .get(&entity_tag)
-            .copied()
-            .unwrap_or_else(|| entity_tag.max(1));
+        let (surf_tag, surf_is_phys) = match entities.surfaces.get(&entity_tag).copied() {
+            Some(ptag) => (ptag, true),
+            None => (entity_tag.max(1), false),
+        };
         let curve_phys_tag = entities.curves.get(&entity_tag).copied();
         for _ in 0..count {
             let nums: Vec<usize> = lines[cursor]
@@ -1490,8 +1501,14 @@ fn parse_msh4_elements(
                     tet_raw_keys.push(group_key);
                 }
             } else if elem_type == 2 && nums.len() >= 4 {
-                if let Some(tri) = map_nodes_3(&nums[1..4], id_to_idx) {
-                    surf_tags.insert(sorted_tri(tri), surf_tag as u32);
+                if let (Some(tri), Ok(st_u32)) = (map_nodes_3(&nums[1..4], id_to_idx), u32::try_from(surf_tag)) {
+                    let key = sorted_tri(tri);
+                    surf_tags.insert(key, st_u32);
+                    if surf_is_phys {
+                        phys.surf_untagged_elem.remove(&key);
+                    } else {
+                        phys.surf_untagged_elem.insert(key);
+                    }
                 }
             } else if elem_type == 9 {
                 if nums.len() < 7 {
@@ -1500,14 +1517,20 @@ fn parse_msh4_elements(
                 if nums[1..7].iter().any(|id| !id_to_idx.contains_key(id)) {
                     return Err("Gmsh v4 二阶三角形单元（类型 9）引用了不存在的节点编号".to_owned());
                 }
-                if let Some(tri) = map_nodes_3(&nums[1..4], id_to_idx) {
-                    surf_tags.insert(sorted_tri(tri), surf_tag as u32);
+                if let (Some(tri), Ok(st_u32)) = (map_nodes_3(&nums[1..4], id_to_idx), u32::try_from(surf_tag)) {
+                    let key = sorted_tri(tri);
+                    surf_tags.insert(key, st_u32);
+                    if surf_is_phys {
+                        phys.surf_untagged_elem.remove(&key);
+                    } else {
+                        phys.surf_untagged_elem.insert(key);
+                    }
                 }
             } else if elem_type == 1 && nums.len() >= 3 {
                 if let Some(ctag) = curve_phys_tag {
-                    if let Some(edge) = map_nodes_2(&nums[1..3], id_to_idx) {
+                    if let (Some(edge), Ok(ctag_i64)) = (map_nodes_2(&nums[1..3], id_to_idx), i64::try_from(ctag)) {
                         phys.curve_edge_tags
-                            .insert(canon_edge(edge[0], edge[1]), ctag as i64);
+                            .insert(canon_edge(edge[0], edge[1]), ctag_i64);
                     }
                 }
             } else if elem_type == 8 {
@@ -1518,9 +1541,9 @@ fn parse_msh4_elements(
                     return Err("Gmsh v4 二阶线段单元（类型 8）引用了不存在的节点编号".to_owned());
                 }
                 if let Some(ctag) = curve_phys_tag {
-                    if let Some(edge) = map_nodes_2(&nums[1..3], id_to_idx) {
+                    if let (Some(edge), Ok(ctag_i64)) = (map_nodes_2(&nums[1..3], id_to_idx), i64::try_from(ctag)) {
                         phys.curve_edge_tags
-                            .insert(canon_edge(edge[0], edge[1]), ctag as i64);
+                            .insert(canon_edge(edge[0], edge[1]), ctag_i64);
                     }
                 }
             }
@@ -1540,7 +1563,11 @@ fn parse_msh4_elements(
         for k in distinct_phys {
             let next_id = dom_remap.len() as u32;
             dom_remap.insert(k, next_id);
-            phys.dom_native_tags.insert(next_id, k.1 as i64);
+            if k.0 == 0 {
+                if let Ok(tag_i64) = i64::try_from(k.1) {
+                    phys.dom_native_tags.insert(next_id, tag_i64);
+                }
+            }
         }
     }
     let mut tet_doms = Vec::with_capacity(tet_raw_keys.len());
@@ -1811,42 +1838,55 @@ fn build_mesh_data(
             used[ni as usize] = true;
         }
     }
-    let (nodes, remapped_surf_tags_owned, remapped_curve_tags_owned) = if used.iter().all(|&u| u) {
-        (raw_nodes, None, None)
-    } else {
-        let mut old_to_new = vec![u32::MAX; raw_nodes.len()];
-        let mut compacted = Vec::with_capacity(raw_nodes.len());
-        for (old_i, (pt, is_used)) in raw_nodes.into_iter().zip(used).enumerate() {
-            if is_used {
-                old_to_new[old_i] = compacted.len() as u32;
-                compacted.push(pt);
+    let (nodes, remapped_surf_tags_owned, remapped_curve_tags_owned, remapped_untagged_owned) =
+        if used.iter().all(|&u| u) {
+            (raw_nodes, None, None, None)
+        } else {
+            let mut old_to_new = vec![u32::MAX; raw_nodes.len()];
+            let mut compacted = Vec::with_capacity(raw_nodes.len());
+            for (old_i, (pt, is_used)) in raw_nodes.into_iter().zip(used).enumerate() {
+                if is_used {
+                    old_to_new[old_i] = compacted.len() as u32;
+                    compacted.push(pt);
+                }
             }
-        }
-        for t in &mut clean_tets {
-            for ni in t.iter_mut() {
-                *ni = old_to_new[*ni as usize];
+            for t in &mut clean_tets {
+                for ni in t.iter_mut() {
+                    *ni = old_to_new[*ni as usize];
+                }
             }
-        }
-        let mut remapped = HashMap::with_capacity(surf_tri_tags.len());
-        for (&tri, &tag) in surf_tri_tags {
-            let a = old_to_new.get(tri[0] as usize).copied().unwrap_or(u32::MAX);
-            let b = old_to_new.get(tri[1] as usize).copied().unwrap_or(u32::MAX);
-            let c = old_to_new.get(tri[2] as usize).copied().unwrap_or(u32::MAX);
-            if a != u32::MAX && b != u32::MAX && c != u32::MAX {
-                remapped.insert(sorted_tri([a, b, c]), tag);
+            let mut remapped = HashMap::with_capacity(surf_tri_tags.len());
+            for (&tri, &tag) in surf_tri_tags {
+                let a = old_to_new.get(tri[0] as usize).copied().unwrap_or(u32::MAX);
+                let b = old_to_new.get(tri[1] as usize).copied().unwrap_or(u32::MAX);
+                let c = old_to_new.get(tri[2] as usize).copied().unwrap_or(u32::MAX);
+                if a != u32::MAX && b != u32::MAX && c != u32::MAX {
+                    remapped.insert(sorted_tri([a, b, c]), tag);
+                }
             }
-        }
-        let mut remapped_curves = HashMap::with_capacity(phys.curve_edge_tags.len());
-        for (&edge, &tag) in &phys.curve_edge_tags {
-            let a = old_to_new.get(edge[0] as usize).copied().unwrap_or(u32::MAX);
-            let b = old_to_new.get(edge[1] as usize).copied().unwrap_or(u32::MAX);
-            if a != u32::MAX && b != u32::MAX && a != b {
-                remapped_curves.insert(canon_edge(a, b), tag);
+            let mut remapped_untagged = HashSet::with_capacity(phys.surf_untagged_elem.len());
+            for &tri in &phys.surf_untagged_elem {
+                let a = old_to_new.get(tri[0] as usize).copied().unwrap_or(u32::MAX);
+                let b = old_to_new.get(tri[1] as usize).copied().unwrap_or(u32::MAX);
+                let c = old_to_new.get(tri[2] as usize).copied().unwrap_or(u32::MAX);
+                if a != u32::MAX && b != u32::MAX && c != u32::MAX {
+                    remapped_untagged.insert(sorted_tri([a, b, c]));
+                }
             }
-        }
-        (compacted, Some(remapped), Some(remapped_curves))
-    };
+            let mut remapped_curves = HashMap::with_capacity(phys.curve_edge_tags.len());
+            for (&edge, &tag) in &phys.curve_edge_tags {
+                let a = old_to_new.get(edge[0] as usize).copied().unwrap_or(u32::MAX);
+                let b = old_to_new.get(edge[1] as usize).copied().unwrap_or(u32::MAX);
+                if a != u32::MAX && b != u32::MAX && a != b {
+                    remapped_curves.insert(canon_edge(a, b), tag);
+                }
+            }
+            (compacted, Some(remapped), Some(remapped_curves), Some(remapped_untagged))
+        };
     let effective_surf_tags = remapped_surf_tags_owned.as_ref().unwrap_or(surf_tri_tags);
+    let effective_untagged_surfs = remapped_untagged_owned
+        .as_ref()
+        .unwrap_or(&phys.surf_untagged_elem);
     let effective_curve_tags = remapped_curve_tags_owned
         .as_ref()
         .unwrap_or(&phys.curve_edge_tags);
@@ -1868,7 +1908,13 @@ fn build_mesh_data(
             .iter()
             .all(|f| effective_surf_tags.contains_key(&sorted_tri(f.tri)))
     {
-        assign_physical_surface_tags(&nodes, &mut boundary_faces, effective_surf_tags, &phys.names)
+        assign_physical_surface_tags(
+            &nodes,
+            &mut boundary_faces,
+            effective_surf_tags,
+            effective_untagged_surfs,
+            &phys.names,
+        )
     } else {
         group_boundary_faces_by_feature_angle(&nodes, &mut boundary_faces, feature_angle_deg)
     };
@@ -2003,21 +2049,24 @@ fn assign_physical_surface_tags(
     nodes: &[[f64; 3]],
     faces: &mut [BoundaryFace],
     surf_tri_tags: &HashMap<[u32; 3], u32>,
+    surf_untagged_elem: &HashSet<[u32; 3]>,
     phys_names: &HashMap<(u8, i64), String>,
 ) -> Vec<BoundaryInfo> {
-    let mut tag_remap: HashMap<(u32, u32), u32> = HashMap::new();
-    let mut bid_to_raw_tag: HashMap<u32, u32> = HashMap::new();
+    let mut tag_remap: HashMap<(u32, bool, u32), u32> = HashMap::new();
+    let mut bid_to_meta: HashMap<u32, (bool, u32)> = HashMap::new();
     let mut stats: HashMap<u32, (usize, f64, DVec3)> = HashMap::new();
     let mut next_bid = 1u32;
 
     for f in faces.iter_mut() {
-        let raw_tag = surf_tri_tags.get(&sorted_tri(f.tri)).copied().unwrap_or(1);
-        let bid = *tag_remap.entry((f.domain, raw_tag)).or_insert_with(|| {
+        let key = sorted_tri(f.tri);
+        let raw_tag = surf_tri_tags.get(&key).copied().unwrap_or(1);
+        let is_untagged = surf_untagged_elem.contains(&key);
+        let bid = *tag_remap.entry((f.domain, is_untagged, raw_tag)).or_insert_with(|| {
             let id = next_bid;
             next_bid += 1;
             id
         });
-        bid_to_raw_tag.entry(bid).or_insert(raw_tag);
+        bid_to_meta.entry(bid).or_insert((is_untagged, raw_tag));
         f.boundary_id = bid;
         let a = face_area(nodes, f.tri);
         let n = face_unit_normal(nodes, f.tri);
@@ -2042,7 +2091,10 @@ fn assign_physical_surface_tags(
             };
             let bin = classify_normal(avg_n);
             let dir_lbl = BIN_LABELS[bin.min(5)];
-            let native_tag = bid_to_raw_tag.get(&bid).copied().map(i64::from);
+            let native_tag = bid_to_meta
+                .get(&bid)
+                .copied()
+                .and_then(|(is_untagged, raw_tag)| (!is_untagged).then_some(i64::from(raw_tag)));
             let native_name = native_tag.and_then(|tag| phys_names.get(&(2, tag)).cloned());
             let name = native_name
                 .clone()
@@ -2983,5 +3035,83 @@ $EndElements
         assert_eq!(msh.topology.vertices.len(), 8, "feature-angle fallback must extract 8 vertices");
         assert!(msh.boundaries.iter().all(|b| b.native_tag.is_none()));
         assert!(msh.topology.edges.iter().all(|e| e.signature.native_tag.is_none()));
+    }
+
+    #[test]
+    fn msh4_physical_and_untagged_elementary_same_tag_stay_distinct() {
+        // Volume 1 has Physical Volume 2 ("PhysVol2"), Volume 2 is untagged elementary tag 2.
+        // Surface 1 has Physical Surface 2 ("PhysSurf2"), Surface 2 is untagged elementary tag 2.
+        let msh = r#"$MeshFormat
+4.1 0 8
+$EndMeshFormat
+$PhysicalNames
+2
+2 2 "PhysSurf2"
+3 2 "PhysVol2"
+$EndPhysicalNames
+$Entities
+0 0 2 2
+1 0 0 0 1 1 1 1 2 0
+2 1 0 0 2 1 1 0 0
+1 0 0 0 1 1 1 1 2 0
+2 1 0 0 2 1 1 0 0
+$EndEntities
+$Nodes
+2 8 1 8
+3 1 0 4
+1
+2
+3
+4
+0 0 0
+1 0 0
+0 1 0
+0 0 1
+3 2 0 4
+5
+6
+7
+8
+2 0 0
+3 0 0
+2 1 0
+2 0 1
+$EndNodes
+$Elements
+4 10 1 10
+2 1 2 4
+1 1 2 3
+2 1 2 4
+3 1 3 4
+4 2 3 4
+2 2 2 4
+5 5 6 7
+6 5 6 8
+7 5 7 8
+8 6 7 8
+3 1 4 1
+9 1 2 3 4
+3 2 4 1
+10 5 6 7 8
+$EndElements
+"#;
+        let mesh = parse_gmsh_msh(msh, MeshPreset::Coarser, 35.0).expect("parse mixed msh4");
+        assert_eq!(mesh.domains.len(), 2, "physical vol 2 and untagged vol 2 must stay distinct");
+        let phys_doms: Vec<_> = mesh.domains.iter().filter(|d| d.native_tag.is_some()).collect();
+        let untagged_doms: Vec<_> = mesh.domains.iter().filter(|d| d.native_tag.is_none()).collect();
+        assert_eq!(phys_doms.len(), 1);
+        assert_eq!(untagged_doms.len(), 1);
+        assert_eq!(phys_doms[0].native_tag, Some(2));
+        assert_eq!(phys_doms[0].native_name.as_deref(), Some("PhysVol2"));
+        assert!(untagged_doms[0].native_name.is_none());
+
+        assert_eq!(mesh.boundaries.len(), 2, "physical surf 2 and untagged surf 2 must stay distinct");
+        let phys_bnds: Vec<_> = mesh.boundaries.iter().filter(|b| b.native_tag.is_some()).collect();
+        let untagged_bnds: Vec<_> = mesh.boundaries.iter().filter(|b| b.native_tag.is_none()).collect();
+        assert_eq!(phys_bnds.len(), 1);
+        assert_eq!(untagged_bnds.len(), 1);
+        assert_eq!(phys_bnds[0].native_tag, Some(2));
+        assert_eq!(phys_bnds[0].native_name.as_deref(), Some("PhysSurf2"));
+        assert!(untagged_bnds[0].native_name.is_none());
     }
 }

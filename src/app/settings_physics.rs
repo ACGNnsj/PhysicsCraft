@@ -613,77 +613,77 @@ impl WorkbenchApp {
         }
     }
 
-fn named_selection_picker(
-    ui: &mut egui::Ui,
-    pal: &Palette,
-    salt: (&str, u32, usize),
-    selections: &[crate::model::NamedSelection],
-    current_id: &mut Option<String>,
-) -> bool {
-    let mut changed = false;
-    let face_sels: Vec<&crate::model::NamedSelection> = selections
-        .iter()
-        .filter(|s| s.dim == crate::topology::EntityDim::Face)
-        .collect();
-    let active_sel = current_id
-        .as_deref()
-        .and_then(|id| selections.iter().find(|s| s.id == id));
-    let selected_text = match (current_id.as_deref(), active_sel) {
-        (None, _) | (Some(""), _) => "显式边界编号（兼容）".to_owned(),
-        (Some(_), Some(ns)) => {
-            let warn = if ns.status != crate::topology::RebindStatus::Resolved {
-                " ⚠"
-            } else {
-                ""
-            };
-            format!("{} ({}){}", ns.name, ns.resolved_ids.len(), warn)
-        }
-        (Some(missing), None) => format!("缺失: {missing} ⚠"),
-    };
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("选择集").size(11.5).color(pal.text_muted));
-        egui::ComboBox::from_id_salt(salt)
-            .selected_text(selected_text)
-            .width(175.0)
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(current_id.is_none(), "显式边界编号（兼容）").clicked()
-                    && current_id.is_some()
-                {
-                    *current_id = None;
-                    changed = true;
-                }
-                for ns in face_sels {
-                    let is_sel = current_id.as_deref() == Some(ns.id.as_str());
-                    let tag = match ns.status {
-                        crate::topology::RebindStatus::Resolved => "已解析",
-                        crate::topology::RebindStatus::Partial => "部分⚠",
-                        crate::topology::RebindStatus::Unresolved => "未解析⚠",
-                    };
-                    let lbl = format!("{} ({} 面 · {tag})", ns.name, ns.resolved_ids.len());
-                    if ui.selectable_label(is_sel, lbl).clicked() && !is_sel {
-                        *current_id = Some(ns.id.clone());
+    fn named_selection_picker(
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        salt: (&str, u32, usize),
+        selections: &[crate::model::NamedSelection],
+        current_id: &mut Option<String>,
+    ) -> bool {
+        let mut changed = false;
+        let face_sels: Vec<&crate::model::NamedSelection> = selections
+            .iter()
+            .filter(|s| s.dim == crate::topology::EntityDim::Face)
+            .collect();
+        let active_sel = current_id
+            .as_deref()
+            .and_then(|id| selections.iter().find(|s| s.id == id));
+        let selected_text = match (current_id.as_deref(), active_sel) {
+            (None, _) | (Some(""), _) => "显式边界编号（兼容）".to_owned(),
+            (Some(_), Some(ns)) => {
+                let warn = if ns.status != crate::topology::RebindStatus::Resolved {
+                    " ⚠"
+                } else {
+                    ""
+                };
+                format!("{} ({}){}", ns.name, ns.resolved_ids.len(), warn)
+            }
+            (Some(missing), None) => format!("缺失: {missing} ⚠"),
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("选择集").size(11.5).color(pal.text_muted));
+            egui::ComboBox::from_id_salt(salt)
+                .selected_text(selected_text)
+                .width(175.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(current_id.is_none(), "显式边界编号（兼容）").clicked()
+                        && current_id.is_some()
+                    {
+                        *current_id = None;
                         changed = true;
                     }
+                    for ns in face_sels {
+                        let is_sel = current_id.as_deref() == Some(ns.id.as_str());
+                        let tag = match ns.status {
+                            crate::topology::RebindStatus::Resolved => "已解析",
+                            crate::topology::RebindStatus::Partial => "部分⚠",
+                            crate::topology::RebindStatus::Unresolved => "未解析⚠",
+                        };
+                        let lbl = format!("{} ({} 面 · {tag})", ns.name, ns.resolved_ids.len());
+                        if ui.selectable_label(is_sel, lbl).clicked() && !is_sel {
+                            *current_id = Some(ns.id.clone());
+                            changed = true;
+                        }
+                    }
+                });
+        });
+        if let Some(id) = current_id.as_deref().filter(|s| !s.is_empty()) {
+            match active_sel {
+                Some(ns) if ns.status == crate::topology::RebindStatus::Resolved => {}
+                Some(ns) => {
+                    let diag = ns.status_message.as_deref().unwrap_or("无详细诊断");
+                    ui.colored_label(
+                        if ns.status == crate::topology::RebindStatus::Partial { pal.warning } else { pal.error },
+                        format!("⚠ 选择集「{}」{}：{diag}", ns.name, ns.status.label()),
+                    );
                 }
-            });
-    });
-    if let Some(id) = current_id.as_deref().filter(|s| !s.is_empty()) {
-        match active_sel {
-            Some(ns) if ns.status == crate::topology::RebindStatus::Resolved => {}
-            Some(ns) => {
-                let diag = ns.status_message.as_deref().unwrap_or("无详细诊断");
-                ui.colored_label(
-                    if ns.status == crate::topology::RebindStatus::Partial { pal.warning } else { pal.error },
-                    format!("⚠ 选择集「{}」{}：{diag}", ns.name, ns.status.label()),
-                );
-            }
-            None => {
-                ui.colored_label(pal.error, format!("⚠ 引用的命名选择集 '{id}' 不存在，求解将被阻止"));
+                None => {
+                    ui.colored_label(pal.error, format!("⚠ 引用的命名选择集 '{id}' 不存在，求解将被阻止"));
+                }
             }
         }
+        changed
     }
-    changed
-}
 
     pub(super) fn heat_bc_editor(
         &mut self,

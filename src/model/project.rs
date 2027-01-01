@@ -2,6 +2,8 @@
 
 use super::*;
 
+pub const MAX_NAMED_SELECTIONS: usize = 512;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExternalConfig {
@@ -450,7 +452,6 @@ impl Project {
         if p.schema_version <= 2 {
             p.migrate_legacy_selections();
         }
-        const MAX_NAMED_SELECTIONS: usize = 512;
         const MAX_SELECTION_ENTITIES: usize = 4096;
         if p.named_selections.len() > MAX_NAMED_SELECTIONS {
             return Err(format!(
@@ -526,6 +527,49 @@ impl Project {
         let cfg = crate::topology::RebindConfig::default();
         for ns in &mut self.named_selections {
             ns.resolve(topology, params, bbox_diag, &cfg);
+        }
+    }
+
+    /// Merge native physical groups from `topology.native_group_selections()` into
+    /// `self.named_selections` idempotently (skipping duplicates by ID or `(dim, tag, name)`)
+    /// without exceeding `MAX_NAMED_SELECTIONS`.
+    pub fn sync_native_group_selections(&mut self, topology: &crate::topology::TopologyTable) {
+        let incoming = topology.native_group_selections();
+        if incoming.is_empty() {
+            return;
+        }
+        let mut used_ids: std::collections::HashSet<String> = self
+            .named_selections
+            .iter()
+            .map(|n| n.id.clone())
+            .collect();
+        let mut existing_keys: std::collections::HashSet<(u8, Option<i64>, String)> = self
+            .named_selections
+            .iter()
+            .filter_map(|n| match &n.rule {
+                SelectionRule::NativeGroup { tag, name } => {
+                    Some((n.dim.as_u8(), *tag, name.trim().to_owned()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        for ns in incoming {
+            if self.named_selections.len() >= MAX_NAMED_SELECTIONS {
+                break;
+            }
+            if used_ids.contains(&ns.id) {
+                continue;
+            }
+            if let SelectionRule::NativeGroup { tag, name } = &ns.rule {
+                let key = (ns.dim.as_u8(), *tag, name.trim().to_owned());
+                if existing_keys.contains(&key) {
+                    continue;
+                }
+                existing_keys.insert(key);
+            }
+            used_ids.insert(ns.id.clone());
+            self.named_selections.push(ns);
         }
     }
 
@@ -1811,5 +1855,74 @@ mod schema_tests {
         let json = p_ns.to_json().unwrap();
         let reloaded = Project::from_json(&json).unwrap();
         assert!(reloaded.physics.heat.boundaries[0].named_selection_id.is_some());
+    }
+
+    #[test]
+    fn test_sync_native_group_selections_idempotent() {
+        let msh = r#"$MeshFormat
+4.1 0 8
+$EndMeshFormat
+$PhysicalNames
+2
+2 20 "InletFace"
+3 10 "SolidBody"
+$EndPhysicalNames
+$Entities
+0 0 1 1
+1 0 0 0 1 1 1 1 20 0
+1 0 0 0 1 1 1 1 10 0
+$EndEntities
+$Nodes
+1 4 1 4
+3 1 0 4
+1
+2
+3
+4
+0 0 0
+1 0 0
+0 1 0
+0 0 1
+$EndNodes
+$Elements
+2 5 1 5
+2 1 2 4
+1 1 2 3
+2 1 2 4
+3 1 3 4
+4 2 3 4
+3 1 4 1
+5 1 2 3 4
+$EndElements
+"#;
+        let mesh = crate::mesh_import::parse_gmsh_msh(msh, MeshPreset::Coarser, 35.0)
+            .expect("parse msh4");
+        let mut p = Project::demo();
+        p.named_selections.clear();
+        p.sync_native_group_selections(&mesh.topology);
+        let first_count = p.named_selections.len();
+        assert!(first_count >= 2, "expected native volume and surface selections, got {first_count}");
+        assert!(p.named_selections.iter().any(|n| n.name == "SolidBody"));
+        assert!(p.named_selections.iter().any(|n| n.name == "InletFace"));
+
+        // Calling again must be idempotent
+        p.sync_native_group_selections(&mesh.topology);
+        assert_eq!(p.named_selections.len(), first_count);
+
+        // Must never exceed MAX_NAMED_SELECTIONS
+        let mut p_full = Project::demo();
+        p_full.named_selections = (0..MAX_NAMED_SELECTIONS)
+            .map(|i| NamedSelection {
+                id: format!("existing_{i}"),
+                name: format!("E_{i}"),
+                dim: crate::topology::EntityDim::Face,
+                rule: SelectionRule::NativeGroup { tag: Some(i as i64 + 1000), name: format!("E_{i}") },
+                resolved_ids: Vec::new(),
+                status: crate::topology::RebindStatus::Unresolved,
+                status_message: None,
+            })
+            .collect();
+        p_full.sync_native_group_selections(&mesh.topology);
+        assert_eq!(p_full.named_selections.len(), MAX_NAMED_SELECTIONS);
     }
 }

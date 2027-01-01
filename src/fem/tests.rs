@@ -2015,3 +2015,38 @@ fn derived_surface_flux_simp_topology_satisfies_global_force_equilibrium() {
     let stripped_evals = evaluate_derived_values(&defs[..1], &p, &params, &stripped_case);
     assert!(stripped_evals[0].message.is_some());
 }
+
+#[test]
+fn topology_optimization_rejects_unresolved_named_selection_bc() {
+    let mut p = Project::demo_cantilever_frf();
+    p.mesh.preset = MeshPreset::ExtremelyCoarse;
+    p.study.kind = crate::model::StudyKind::TopologyOptimization;
+    p.study.topo_max_iter = 3;
+    p.named_selections.push(crate::model::NamedSelection {
+        id: "ns_topo_missing".into(),
+        name: "MissingTopoFace".into(),
+        dim: crate::topology::EntityDim::Face,
+        rule: crate::model::SelectionRule::BoundingBox {
+            min: ["100".into(), "100".into(), "100".into()],
+            max: ["101".into(), "101".into(), "101".into()],
+        },
+        resolved_ids: Vec::new(),
+        status: crate::topology::RebindStatus::Unresolved,
+        status_message: None,
+    });
+    assert!(!p.physics.solid.boundaries.is_empty());
+    p.physics.solid.boundaries[0].named_selection_id = Some("ns_topo_missing".into());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    run_study_with_mesh(p, None, tx, cancel);
+
+    let mut failed_msg = None;
+    while let Ok(msg) = rx.try_recv() {
+        if let SolverMsg::Failed { message } = msg {
+            failed_msg = Some(message);
+        }
+    }
+    let msg = failed_msg.expect("TopologyOptimization must fail closed on unresolved NamedSelection BC");
+    assert!(msg.contains("未解析"), "expected unresolved error, got: {msg}");
+}

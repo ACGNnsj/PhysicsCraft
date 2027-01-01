@@ -12,7 +12,7 @@ use glam::Vec3;
 
 use super::picking::{
     entity_ref_from_topology, pick_domain_or_face, pick_edge_screen, pick_vertex_screen,
-    toggle_entity_selection, EDGE_PICK_RADIUS_PX, VERTEX_PICK_RADIUS_PX,
+    toggle_entity_selection, PickedEntity, EDGE_PICK_RADIUS_PX, VERTEX_PICK_RADIUS_PX,
 };
 use crate::topology::{EntityDim, RebindStatus};
 use crate::model::{NamedSelection, SelectionRule};
@@ -197,17 +197,17 @@ impl WorkbenchApp {
                 let dragging = response.dragged_by(egui::PointerButton::Primary)
                     || response.dragged_by(egui::PointerButton::Middle)
                     || response.dragged_by(egui::PointerButton::Secondary);
-                if response.dragged_by(egui::PointerButton::Primary) && !pointer_pos.map(over_overlay).unwrap_or(false) {
+                if response.dragged_by(egui::PointerButton::Primary) && !pointer_pos.is_some_and(over_overlay) {
                     let d = response.drag_delta();
                     self.camera.orbit(d.x, d.y);
                 }
                 if (response.dragged_by(egui::PointerButton::Middle) || response.dragged_by(egui::PointerButton::Secondary))
-                    && !pointer_pos.map(over_overlay).unwrap_or(false)
+                    && !pointer_pos.is_some_and(over_overlay)
                 {
                     let d = response.drag_delta();
                     self.camera.pan(d.x, d.y, rect.height());
                 }
-                if response.hovered() && !pointer_pos.map(over_overlay).unwrap_or(false) {
+                if response.hovered() && !pointer_pos.is_some_and(over_overlay) {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.01 {
                         self.camera.zoom(scroll);
@@ -234,7 +234,7 @@ impl WorkbenchApp {
                         }
                     }
                 }
-                if response.double_clicked() && !pointer_pos.map(over_overlay).unwrap_or(false) {
+                if response.double_clicked() && !pointer_pos.is_some_and(over_overlay) {
                     self.fit_view();
                 }
                 if !ctx.egui_wants_keyboard_input() && response.hovered() {
@@ -271,7 +271,10 @@ impl WorkbenchApp {
             });
     }
 
-    fn pick_entity_at(&self, pos: Pos2, rect: Rect, aspect: f32) -> Option<(u32, u32, u32)> {
+    fn pick_entity_at(&self, pos: Pos2, rect: Rect, aspect: f32) -> Option<PickedEntity> {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return None;
+        }
         match self.pick_mode {
             EntityDim::Domain | EntityDim::Face => {
                 let ndc_x = 2.0 * (pos.x - rect.left()) / rect.width() - 1.0;
@@ -292,7 +295,7 @@ impl WorkbenchApp {
                     |w| self.camera.project(w, rect, aspect).map(|p| [p.x, p.y]),
                     EDGE_PICK_RADIUS_PX,
                 )?;
-                Some((id, 0, 0))
+                Some(PickedEntity { id, boundary_id: 0, domain: 0 })
             }
             EntityDim::Vertex => {
                 let mesh = self.mesh.as_ref()?;
@@ -303,20 +306,20 @@ impl WorkbenchApp {
                     |w| self.camera.project(w, rect, aspect).map(|p| [p.x, p.y]),
                     VERTEX_PICK_RADIUS_PX,
                 )?;
-                Some((id, 0, 0))
+                Some(PickedEntity { id, boundary_id: 0, domain: 0 })
             }
         }
     }
 
     fn update_hover_at(&mut self, pos: Pos2, rect: Rect, aspect: f32) {
-        self.hovered_entity = self.pick_entity_at(pos, rect, aspect).map(|(id, _, _)| id);
+        self.hovered_entity = self.pick_entity_at(pos, rect, aspect).map(|hit| hit.id);
     }
 
     fn pick_at(&mut self, pos: Pos2, rect: Rect, aspect: f32, multi: bool) {
         let hit = self.pick_entity_at(pos, rect, aspect);
-        toggle_entity_selection(&mut self.picked_entities, hit.map(|(id, _, _)| id), multi);
+        toggle_entity_selection(&mut self.picked_entities, hit.map(|h| h.id), multi);
         match (self.pick_mode, hit) {
-            (EntityDim::Face, Some((_id, bid, dom))) if bid > 0 => {
+            (EntityDim::Face, Some(PickedEntity { boundary_id: bid, domain: dom, .. })) if bid > 0 => {
                 self.selected_boundary = Some(bid);
                 self.selected_domain = Some(dom as usize);
                 let name = self
@@ -336,7 +339,7 @@ impl WorkbenchApp {
                 );
                 self.invalidate_results();
             }
-            (EntityDim::Domain, Some((id, _bid, dom))) => {
+            (EntityDim::Domain, Some(PickedEntity { id, domain: dom, .. })) => {
                 self.selected_domain = Some(dom as usize);
                 self.push_log(
                     LogLevel::Info,
@@ -344,13 +347,13 @@ impl WorkbenchApp {
                 );
                 self.invalidate_results();
             }
-            (EntityDim::Edge, Some((id, _, _))) => {
+            (EntityDim::Edge, Some(PickedEntity { id, .. })) => {
                 self.push_log(
                     LogLevel::Info,
                     format!("拾取边: #{id}（共选中 {} 个）", self.picked_entities.len()),
                 );
             }
-            (EntityDim::Vertex, Some((id, _, _))) => {
+            (EntityDim::Vertex, Some(PickedEntity { id, .. })) => {
                 self.push_log(
                     LogLevel::Info,
                     format!("拾取点: #{id}（共选中 {} 个）", self.picked_entities.len()),
@@ -457,7 +460,17 @@ impl WorkbenchApp {
                     }
                 }
             } else {
-                ns.rule = SelectionRule::ExplicitEntities { entities: new_refs.clone() };
+                let mut entities: Vec<_> = ns
+                    .resolved_ids
+                    .iter()
+                    .filter_map(|&id| entity_ref_from_topology(&topo, dim, id))
+                    .collect();
+                for r in new_refs.iter().cloned() {
+                    if !entities.iter().any(|e| e.entity_id == r.entity_id) {
+                        entities.push(r);
+                    }
+                }
+                ns.rule = SelectionRule::ExplicitEntities { entities };
             }
             for &id in &picked {
                 if !ns.resolved_ids.contains(&id) {
@@ -516,9 +529,14 @@ impl WorkbenchApp {
                 if active { pal.accent } else { pal.text },
             );
             if resp.clicked() && self.pick_mode != dim {
+                let leaving_face = self.pick_mode == EntityDim::Face;
                 self.pick_mode = dim;
                 self.picked_entities.clear();
                 self.hovered_entity = None;
+                if leaving_face && self.selected_boundary.is_some() {
+                    self.selected_boundary = None;
+                    self.invalidate_results();
+                }
             }
             x += 38.0;
         }

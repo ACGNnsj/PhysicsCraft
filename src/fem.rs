@@ -2204,6 +2204,13 @@ pub fn run_study_with_mesh(
         let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "拓扑优化网格", initial_mesh.as_ref(), &tx) else {
             return;
         };
+        let project = match project.with_resolved_selection_bcs(&mesh, &params) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+                return;
+            }
+        };
         let max_opt = project.study.topo_max_iter.clamp(3, 100);
         match topology::solve_topology_optimization(
             &project,

@@ -200,6 +200,32 @@ fn split_bface_across_edge(bf: &BoundaryFace, e: (u32, u32), mid: u32) -> Option
     ))
 }
 
+fn curve_meta_and_segs_into_groups(
+    curve_meta: Vec<(i64, Option<String>)>,
+    curve_segs: Vec<Option<(usize, [u32; 2])>>,
+) -> Vec<crate::topology::NativeCurveGroup> {
+    if curve_meta.is_empty() {
+        return Vec::new();
+    }
+    let mut grouped: Vec<Vec<[u32; 2]>> = vec![Vec::new(); curve_meta.len()];
+    for (gidx, seg) in curve_segs.into_iter().flatten() {
+        if let Some(bucket) = grouped.get_mut(gidx) {
+            bucket.push(seg);
+        }
+    }
+    curve_meta
+        .into_iter()
+        .zip(grouped)
+        .filter_map(|((tag, name), segments)| {
+            if segments.is_empty() {
+                None
+            } else {
+                Some(crate::topology::NativeCurveGroup { tag, name, segments })
+            }
+        })
+        .collect()
+}
+
 struct LebState {
     nodes: Vec<[f64; 3]>,
     tets: Vec<Option<[u32; 4]>>,
@@ -289,29 +315,6 @@ impl LebState {
             .entry(canon_edge(seg[0], seg[1]))
             .or_default()
             .push(idx);
-    }
-
-    fn into_native_curve_groups(self) -> Vec<crate::topology::NativeCurveGroup> {
-        if self.curve_meta.is_empty() {
-            return Vec::new();
-        }
-        let mut grouped: Vec<Vec<[u32; 2]>> = vec![Vec::new(); self.curve_meta.len()];
-        for (gidx, seg) in self.curve_segs.into_iter().flatten() {
-            if let Some(bucket) = grouped.get_mut(gidx) {
-                bucket.push(seg);
-            }
-        }
-        self.curve_meta
-            .into_iter()
-            .zip(grouped)
-            .filter_map(|((tag, name), segments)| {
-                if segments.is_empty() {
-                    None
-                } else {
-                    Some(crate::topology::NativeCurveGroup { tag, name, segments })
-                }
-            })
-            .collect()
     }
 
     /// Conforming Rivara longest-edge bisection starting from `seed_tet`.
@@ -455,21 +458,7 @@ pub fn refine_mesh_adaptive(
     }
     let out_bfaces: Vec<BoundaryFace> = out_bfaces_ref.into_iter().flatten().collect();
 
-    let native_curves = {
-        let tmp = LebState {
-            nodes: Vec::new(),
-            tets: Vec::new(),
-            tet_domain: Vec::new(),
-            bfaces: Vec::new(),
-            edge_tets: HashMap::new(),
-            edge_bfaces: HashMap::new(),
-            curve_segs: out_curve_segs,
-            curve_meta: out_curve_meta,
-            edge_curve_segs: HashMap::new(),
-            active_tets: 0,
-        };
-        tmp.into_native_curve_groups()
-    };
+    let native_curves = curve_meta_and_segs_into_groups(out_curve_meta, out_curve_segs);
 
     // Recompute boundary areas.
     let mut area_map: HashMap<u32, f64> = HashMap::new();

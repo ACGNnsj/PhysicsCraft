@@ -58,6 +58,9 @@ impl WorkbenchApp {
                     if let Some(ip) = &pairs {
                         p.sync_identity_pairs(ip.clone());
                     }
+                    if has_import {
+                        p.sync_native_group_selections(&mesh.topology);
+                    }
                     p.mesh.show_wireframe = true;
                     p.resolve_named_selections(&mesh.topology, mesh.bbox, &self.params);
                 });
@@ -628,6 +631,7 @@ impl WorkbenchApp {
                     } else {
                         // CAD-imported Gmsh mesh changes the user's active mesh path (kept undoable).
                         self.project.mesh.imported_mesh_path = msh_path.to_string_lossy().into_owned();
+                        self.project.sync_native_group_selections(&mesh.topology);
                         self.project.resolve_named_selections(&mesh.topology, mesh.bbox, &self.params);
                     }
                     self.set_mesh(mesh);

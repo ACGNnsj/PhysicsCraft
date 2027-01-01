@@ -1155,8 +1155,8 @@ fn extract_native_edges_and_vertices(
     let mut feat_segs: Vec<(EdgeKey, SeamLabel)> = Vec::new();
     let mut node_adj: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
 
-    for (idx, group) in native_curves.iter().enumerate() {
-        let edge_id = (idx as u32) + 1;
+    for group in native_curves {
+        let edge_id = (edge_entities.len() as u32) + 1;
         let mut valid_segs = Vec::with_capacity(group.segments.len());
         let mut len_sum = 0.0;
         let mut cent_sum = DVec3::ZERO;
@@ -1178,6 +1178,9 @@ fn extract_native_edges_and_vertices(
             let pb = vec3(pb_raw);
             let d = pb - pa;
             let l = d.length();
+            if !l.is_finite() {
+                continue;
+            }
             len_sum += l;
             cent_sum += (pa + pb) * 0.5 * l;
             dir_sum += d;

@@ -497,21 +497,21 @@ pc_vols[] = Volume{:};\n\
 If (#pc_vols[] > 0)\n\
   For pc_i In {0:#pc_vols[]-1}\n\
     pc_vt = pc_vols[pc_i];\n\
-    Physical Volume(Sprintf(\"Volume_%g\", pc_vt), pc_vt) = {pc_vt};\n\
+    Physical Volume(Sprintf(\"Volume_%.0f\", pc_vt), pc_vt) = {pc_vt};\n\
   EndFor\n\
 EndIf\n\
 pc_surfs[] = Surface{:};\n\
 If (#pc_surfs[] > 0)\n\
   For pc_i In {0:#pc_surfs[]-1}\n\
     pc_st = pc_surfs[pc_i];\n\
-    Physical Surface(Sprintf(\"Surface_%g\", pc_st), pc_st) = {pc_st};\n\
+    Physical Surface(Sprintf(\"Surface_%.0f\", pc_st), pc_st) = {pc_st};\n\
   EndFor\n\
 EndIf\n\
 pc_curves[] = Curve{:};\n\
 If (#pc_curves[] > 0)\n\
   For pc_i In {0:#pc_curves[]-1}\n\
     pc_ct = pc_curves[pc_i];\n\
-    Physical Curve(Sprintf(\"Curve_%g\", pc_ct), pc_ct) = {pc_ct};\n\
+    Physical Curve(Sprintf(\"Curve_%.0f\", pc_ct), pc_ct) = {pc_ct};\n\
   EndFor\n\
 EndIf\n",
     );
@@ -1239,11 +1239,11 @@ mod tests {
         assert!(geo.contains("vols[] = Volume{:};\nIf (#vols[] > 1)"));
         assert!(!geo.contains("Physical Volume(\"CAD_Domain\")"), "must not collapse all CAD volumes into one group");
         assert!(geo.contains("If (#pc_vols[] > 0)"), "must guard volume loop against empty list");
-        assert!(geo.contains("Physical Volume(Sprintf(\"Volume_%g\", pc_vt), pc_vt) = {pc_vt};"));
+        assert!(geo.contains("Physical Volume(Sprintf(\"Volume_%.0f\", pc_vt), pc_vt) = {pc_vt};"));
         assert!(geo.contains("If (#pc_surfs[] > 0)"), "must guard surface loop against empty list");
-        assert!(geo.contains("Physical Surface(Sprintf(\"Surface_%g\", pc_st), pc_st) = {pc_st};"));
+        assert!(geo.contains("Physical Surface(Sprintf(\"Surface_%.0f\", pc_st), pc_st) = {pc_st};"));
         assert!(geo.contains("If (#pc_curves[] > 0)"), "must guard curve loop against empty list");
-        assert!(geo.contains("Physical Curve(Sprintf(\"Curve_%g\", pc_ct), pc_ct) = {pc_ct};"));
+        assert!(geo.contains("Physical Curve(Sprintf(\"Curve_%.0f\", pc_ct), pc_ct) = {pc_ct};"));
         assert!(geo.contains("Mesh.CharacteristicLengthMax = 5.00000000e-3;"));
 
         let opts_brep = GmshOptions {
@@ -1252,8 +1252,8 @@ mod tests {
         };
         let geo_brep = build_gmsh_geo(&p, &params, &opts_brep).unwrap();
         assert!(geo_brep.contains("ShapeFromFile(\"/tmp/housing.brep\")"));
-        assert!(geo_brep.contains("Physical Surface(Sprintf(\"Surface_%g\", pc_st), pc_st) = {pc_st};"));
-        assert!(geo_brep.contains("Physical Curve(Sprintf(\"Curve_%g\", pc_ct), pc_ct) = {pc_ct};"));
+        assert!(geo_brep.contains("Physical Surface(Sprintf(\"Surface_%.0f\", pc_st), pc_st) = {pc_st};"));
+        assert!(geo_brep.contains("Physical Curve(Sprintf(\"Curve_%.0f\", pc_ct), pc_ct) = {pc_ct};"));
 
         let opts_bad = GmshOptions {
             source: GmshSource::CadFile(PathBuf::from("/tmp/model.obj")),
