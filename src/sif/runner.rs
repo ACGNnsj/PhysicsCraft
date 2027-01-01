@@ -1681,48 +1681,102 @@ pub(super) fn parse_sif_frequencies_hz(sif_path: &Path) -> Vec<f64> {
 
 /// Reconstruct physical output timestamps `t_k` [s] emitted by Elmer's `ResultOutputSolver`
 /// for both single-segment `Transient` and multi-segment `TransientMulti` schedules.
+///
+/// Matches `ElmerSolver.F90`: Elmer saves whenever `(global_step - 1) % output_interval == 0`
+/// (1-based global `Timestep` counter), and forces a final save on the last step if not
+/// already saved.
 pub fn compute_elmer_transient_output_times(time: &ElmerTimeMode) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut t = 0.0_f64;
+    let mut global_step: u64 = 0;
+    let mut last_saved = false;
+
+    let mut run_segment = |dt: f64, intervals: u32, output_interval: u32| {
+        if intervals == 0 || output_interval == 0 || !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let o = output_interval as u64;
+        for _ in 0..intervals {
+            global_step += 1;
+            t += dt;
+            if (global_step - 1) % o == 0 {
+                out.push(t);
+                last_saved = true;
+            } else {
+                last_saved = false;
+            }
+        }
+    };
+
     match time {
-        ElmerTimeMode::SteadyState => Vec::new(),
+        ElmerTimeMode::SteadyState => return out,
         ElmerTimeMode::Transient {
             timestep_size,
             timestep_intervals,
             output_interval,
             ..
         } => {
-            if *output_interval == 0 || !timestep_size.is_finite() || *timestep_size <= 0.0 {
-                return Vec::new();
-            }
-            let mut out = Vec::new();
-            let mut t = 0.0_f64;
-            for step in 1..=*timestep_intervals {
-                t += timestep_size;
-                if step % output_interval == 0 {
-                    out.push(t);
-                }
-            }
-            out
+            run_segment(*timestep_size, *timestep_intervals, *output_interval);
         }
         ElmerTimeMode::TransientMulti { segments, .. } => {
-            let mut out = Vec::new();
-            let mut t = 0.0_f64;
             for seg in segments {
-                if seg.output_interval == 0
-                    || !seg.timestep_size.is_finite()
-                    || seg.timestep_size <= 0.0
-                {
-                    continue;
-                }
-                for step in 1..=seg.timestep_intervals {
-                    t += seg.timestep_size;
-                    if step % seg.output_interval == 0 {
-                        out.push(t);
-                    }
-                }
+                run_segment(seg.timestep_size, seg.timestep_intervals, seg.output_interval);
             }
-            out
         }
     }
+
+    if global_step > 0 && !last_saved {
+        out.push(t);
+    }
+    out
+}
+
+/// O(segments) summary `(expected_output_frames, final_time_s)` for Elmer transient schedules,
+/// matching [`compute_elmer_transient_output_times`] without allocating a timestamp `Vec`.
+pub fn summarize_elmer_transient_schedule(time: &ElmerTimeMode) -> (usize, f64) {
+    let mut frames: u64 = 0;
+    let mut total_t = 0.0_f64;
+    let mut global_step: u64 = 0;
+    let mut last_saved = false;
+
+    let mut add_segment = |dt: f64, intervals: u32, output_interval: u32| {
+        if intervals == 0 || output_interval == 0 || !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let n = intervals as u64;
+        let o = output_interval as u64;
+        // Zero-based indices k = global_step - 1 in [a, b] where k % o == 0.
+        let a = global_step;
+        let b = global_step + n - 1;
+        let up_to_b = b / o + 1;
+        let before_a = if a == 0 { 0 } else { (a - 1) / o + 1 };
+        frames += up_to_b - before_a;
+        last_saved = b % o == 0;
+        global_step += n;
+        total_t += dt * (n as f64);
+    };
+
+    match time {
+        ElmerTimeMode::SteadyState => return (0, 0.0),
+        ElmerTimeMode::Transient {
+            timestep_size,
+            timestep_intervals,
+            output_interval,
+            ..
+        } => {
+            add_segment(*timestep_size, *timestep_intervals, *output_interval);
+        }
+        ElmerTimeMode::TransientMulti { segments, .. } => {
+            for seg in segments {
+                add_segment(seg.timestep_size, seg.timestep_intervals, seg.output_interval);
+            }
+        }
+    }
+
+    if global_step > 0 && !last_saved {
+        frames += 1;
+    }
+    (frames as usize, total_t)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2004,7 +2058,14 @@ pub fn spawn_elmer_solver(
                 return;
             }
             let freqs = parse_sif_frequencies_hz(&case_dir.join("case.sif"));
-            if freqs.len() > 1 && vtus.len() != freqs.len() {
+            if freqs.len() <= 1 {
+                // Single-frequency coupled steady-state runs (e.g. ThermalStress /
+                // ElectroThermalStress) may emit intermediate VTU snapshots across
+                // coupled outer iterations; keep only the final converged VTU.
+                if let Some(last) = vtus.pop() {
+                    vtus = vec![last];
+                }
+            } else if vtus.len() != freqs.len() {
                 let _ = tx.send(SolverMsg::Log(format!(
                     "[Elmer] 警告：case.sif 配置了 {} 个扫频频点，但 VTU 回读到 {} 个结果文件，请检查求解日志。",
                     freqs.len(),

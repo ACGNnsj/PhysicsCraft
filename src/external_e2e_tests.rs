@@ -1910,8 +1910,8 @@ fn e2e_elmer_multi_segment_transient_if_installed() {
     spawn_elmer_solver(
         &elmer_bin,
         &tmp.0,
-        mesh,
-        features,
+        mesh.clone(),
+        features.clone(),
         p.physics.kind,
         p.study.kind,
         opts,
@@ -1921,7 +1921,8 @@ fn e2e_elmer_multi_segment_transient_if_installed() {
     .expect("spawn_elmer_solver multi-segment transient failed");
     let cases = collect_cases(rx).expect("real ElmerSolver multi-segment transient failed");
     assert_eq!(cases.len(), 4, "expected 4 transient snapshot frames");
-    let expected_t = [0.10_f64, 0.20, 0.40, 0.60];
+    let expected_t = [0.05_f64, 0.15, 0.40, 0.60];
+    let mut prev_mean_t = 300.0_f64;
     for (idx, (c, exp_t)) in cases.iter().zip(expected_t.iter()).enumerate() {
         let t_got = c.param_value.expect("missing transient timestamp");
         assert!(
@@ -1929,6 +1930,60 @@ fn e2e_elmer_multi_segment_transient_if_installed() {
             "frame #{idx} expected t={exp_t} s, got {t_got} s"
         );
         assert!(c.result.max > 300.0 && c.result.max <= 400.5);
+        assert!(c.result.min >= 299.5, "frame #{idx} min temp below initial 300 K: {}", c.result.min);
+        let mean_t = c.result.values.iter().copied().sum::<f64>() / (c.result.values.len().max(1) as f64);
+        assert!(
+            mean_t > prev_mean_t,
+            "frame #{idx} mean temperature did not rise monotonically: prev={prev_mean_t:.3}, cur={mean_t:.3}"
+        );
+        prev_mean_t = mean_t;
+    }
+
+    // Uneven segment boundary: seg1 (3 steps, o=2) + seg2 (4 steps, o=2) -> [0.05, 0.15, 0.55, 0.95]
+    let tmp2 = TempDirGuard::new("elmer_multi_seg_uneven");
+    p.study.elmer_transient_segments = vec![
+        crate::model::ElmerTransientSegment {
+            timestep_size: "0.05".into(),
+            timestep_intervals: 3,
+            output_interval: 2,
+        },
+        crate::model::ElmerTransientSegment {
+            timestep_size: "0.2".into(),
+            timestep_intervals: 4,
+            output_interval: 2,
+        },
+    ];
+    let time2 = crate::sif::eval_elmer_transient_segments(&p.study.elmer_transient_segments, &params, 2)
+        .unwrap();
+    let opts2 = ElmerExportOptions {
+        mode: crate::sif::ElmerPhysicsMode::HeatTransfer,
+        time: time2,
+        ..Default::default()
+    };
+    write_elmer_case_with_options(&p, &params, &mesh, &tmp2.0, &opts2)
+        .expect("write_elmer_case uneven multi-segment failed");
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    spawn_elmer_solver(
+        &elmer_bin,
+        &tmp2.0,
+        mesh,
+        features,
+        p.physics.kind,
+        p.study.kind,
+        opts2,
+        tx2,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_elmer_solver uneven multi-segment failed");
+    let cases2 = collect_cases(rx2).expect("real ElmerSolver uneven multi-segment failed");
+    let expected_t2 = [0.05_f64, 0.15, 0.55, 0.95];
+    assert_eq!(cases2.len(), expected_t2.len(), "expected 4 uneven transient snapshot frames");
+    for (idx, (c, exp_t)) in cases2.iter().zip(expected_t2.iter()).enumerate() {
+        let t_got = c.param_value.expect("missing uneven transient timestamp");
+        assert!(
+            (t_got - exp_t).abs() < 1e-6,
+            "uneven frame #{idx} expected t={exp_t} s, got {t_got} s"
+        );
     }
 }
 

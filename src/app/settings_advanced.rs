@@ -269,7 +269,7 @@ impl WorkbenchApp {
             "Elmer 启用牛顿法与线搜索 (Newton + Linesearch)",
         )
         .on_hover_text(
-            "开启后写入 Nonlinear System Newton After Iterations = 3、Newton After Tolerance = 1.0e-3 与 Linesearch Iterations = 5。",
+            "开启后写入 Nonlinear System Newton After Iterations = 3、Newton After Tolerance = 1.0e-3、Linesearch = Logical True 与 Linesearch Iterations = 5。",
         );
         ui.horizontal(|ui| {
             ui.label(
@@ -277,11 +277,15 @@ impl WorkbenchApp {
                     .size(11.5)
                     .color(pal.text_muted),
             );
-            let mut tol_buf = self
-                .project
-                .study
-                .elmer_nonlinear_tol
-                .map_or_else(String::new, |v| format!("{v:.2e}"));
+            let tol_id = ui.make_persistent_id("elmer_nonlinear_tol_buf");
+            let mut tol_buf = ui.data_mut(|d| {
+                d.get_temp::<String>(tol_id).unwrap_or_else(|| {
+                    self.project
+                        .study
+                        .elmer_nonlinear_tol
+                        .map_or_else(String::default, |v| format!("{v:.2e}"))
+                })
+            });
             let tol_resp = ui.add(
                 egui::TextEdit::singleline(&mut tol_buf)
                     .id_salt("elmer_nonlinear_tol")
@@ -291,26 +295,45 @@ impl WorkbenchApp {
                     .text_color(pal.text)
                     .background_color(pal.input_bg),
             );
-            if tol_resp.changed() {
+            let tol_enter = tol_resp.has_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if tol_resp.lost_focus() || tol_enter {
                 let t = tol_buf.trim();
                 if t.is_empty() {
                     self.project.study.elmer_nonlinear_tol = None;
                 } else if let Ok(val) = t.parse::<f64>() {
-                    if val.is_finite() && val > 0.0 {
+                    if val.is_finite() && (1e-15..=1.0).contains(&val) {
                         self.project.study.elmer_nonlinear_tol = Some(val);
                     }
                 }
+                tol_buf = self
+                    .project
+                    .study
+                    .elmer_nonlinear_tol
+                    .map_or_else(String::default, |v| format!("{v:.2e}"));
+            } else if !tol_resp.has_focus() {
+                tol_buf = self
+                    .project
+                    .study
+                    .elmer_nonlinear_tol
+                    .map_or_else(String::default, |v| format!("{v:.2e}"));
             }
+            ui.data_mut(|d| d.insert_temp(tol_id, tol_buf));
+
             ui.label(
                 RichText::new("最大迭代")
                     .size(11.5)
                     .color(pal.text_muted),
             );
-            let mut iter_buf = self
-                .project
-                .study
-                .elmer_nonlinear_max_iter
-                .map_or_else(String::new, |v| v.to_string());
+            let iter_id = ui.make_persistent_id("elmer_nonlinear_max_iter_buf");
+            let mut iter_buf = ui.data_mut(|d| {
+                d.get_temp::<String>(iter_id).unwrap_or_else(|| {
+                    self.project
+                        .study
+                        .elmer_nonlinear_max_iter
+                        .map_or_else(String::default, |v| v.to_string())
+                })
+            });
             let iter_resp = ui.add(
                 egui::TextEdit::singleline(&mut iter_buf)
                     .id_salt("elmer_nonlinear_max_iter")
@@ -320,16 +343,30 @@ impl WorkbenchApp {
                     .text_color(pal.text)
                     .background_color(pal.input_bg),
             );
-            if iter_resp.changed() {
+            let iter_enter = iter_resp.has_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if iter_resp.lost_focus() || iter_enter {
                 let t = iter_buf.trim();
                 if t.is_empty() {
                     self.project.study.elmer_nonlinear_max_iter = None;
                 } else if let Ok(val) = t.parse::<usize>() {
-                    if val >= 1 {
+                    if (1..=10_000).contains(&val) {
                         self.project.study.elmer_nonlinear_max_iter = Some(val);
                     }
                 }
+                iter_buf = self
+                    .project
+                    .study
+                    .elmer_nonlinear_max_iter
+                    .map_or_else(String::default, |v| v.to_string());
+            } else if !iter_resp.has_focus() {
+                iter_buf = self
+                    .project
+                    .study
+                    .elmer_nonlinear_max_iter
+                    .map_or_else(String::default, |v| v.to_string());
             }
+            ui.data_mut(|d| d.insert_temp(iter_id, iter_buf));
         });
     }
 
@@ -1212,39 +1249,17 @@ impl WorkbenchApp {
                         .background_color(pal.input_bg),
                 );
                 ui.label(RichText::new("步数").size(11.0).color(pal.text_muted));
-                let mut n_str = seg.timestep_intervals.to_string();
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut n_str)
-                            .id_salt(("elmer_seg_n", idx))
-                            .font(egui::FontId::monospace(11.0))
-                            .desired_width(44.0)
-                            .text_color(pal.text)
-                            .background_color(pal.input_bg),
-                    )
-                    .changed()
-                {
-                    if let Ok(v) = n_str.trim().parse::<u32>() {
-                        seg.timestep_intervals = v;
-                    }
-                }
+                ui.add(
+                    egui::DragValue::new(&mut seg.timestep_intervals)
+                        .range(1..=100_000)
+                        .speed(1),
+                );
                 ui.label(RichText::new("输出间隔").size(11.0).color(pal.text_muted));
-                let mut o_str = seg.output_interval.to_string();
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut o_str)
-                            .id_salt(("elmer_seg_o", idx))
-                            .font(egui::FontId::monospace(11.0))
-                            .desired_width(36.0)
-                            .text_color(pal.text)
-                            .background_color(pal.input_bg),
-                    )
-                    .changed()
-                {
-                    if let Ok(v) = o_str.trim().parse::<u32>() {
-                        seg.output_interval = v;
-                    }
-                }
+                ui.add(
+                    egui::DragValue::new(&mut seg.output_interval)
+                        .range(1..=100_000)
+                        .speed(1),
+                );
                 if ui.small_button("删除").clicked() {
                     remove_idx = Some(idx);
                 }
@@ -1260,13 +1275,11 @@ impl WorkbenchApp {
                 self.elmer_bdf_order,
             ) {
                 Ok(mode) => {
-                    let times = crate::sif::compute_elmer_transient_output_times(&mode);
-                    let total_t = times.last().copied().unwrap_or(0.0);
+                    let (n_frames, total_t) = crate::sif::summarize_elmer_transient_schedule(&mode);
                     ui.label(
                         RichText::new(format!(
-                            "✓ {} 段有效（预期输出 {} 帧，末端 t ≈ {total_t:.4} s）",
+                            "✓ {} 段有效（预期输出 {n_frames} 帧，末端 t ≈ {total_t:.4} s）",
                             self.project.study.elmer_transient_segments.len(),
-                            times.len()
                         ))
                         .size(11.0)
                         .color(pal.success),

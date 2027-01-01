@@ -97,7 +97,7 @@ pub(super) fn emit_linear_solver_block(
             "  Linear System Solver = Direct\n  Linear System Direct Method = UMFPACK\n  Linear System Abort Not Converged = {abort_kw}\n"
         ),
     };
-    let mut nonlinear_kw = String::new();
+    let mut nonlinear_kw = String::default();
     if let Some(max_iter) = nonlinear_max_iter {
         nonlinear_kw.push_str(&format!(
             "  Nonlinear System Max Iterations = Integer {max_iter}\n"
@@ -111,10 +111,10 @@ pub(super) fn emit_linear_solver_block(
     }
     if newton_line_search {
         nonlinear_kw.push_str(
-            "  Nonlinear System Newton After Iterations = Integer 3\n  Nonlinear System Newton After Tolerance = Real 1.0e-3\n  Nonlinear System Linesearch Iterations = Integer 5\n",
+            "  Nonlinear System Newton After Iterations = Integer 3\n  Nonlinear System Newton After Tolerance = Real 1.0e-3\n  Nonlinear System Linesearch = Logical True\n  Nonlinear System Linesearch Iterations = Integer 5\n",
         );
     }
-    let mut user_kw = String::new();
+    let mut user_kw = String::default();
     for line in additional_lines {
         user_kw.push_str("  ");
         user_kw.push_str(line);
@@ -775,7 +775,7 @@ pub(super) fn build_sif_initial_clauses(
     resolved: ResolvedElmerPhysics,
 ) -> Result<(String, String), String> {
     let init_temp_clause = if !resolved.uses_heat() {
-        String::new()
+        String::default()
     } else if options.time.is_transient() {
         let t0 = crate::expr::eval(&project.study.initial_temp, params)
             .map_err(|e| format!("瞬态初始温度 '{}': {e}", project.study.initial_temp))?;
@@ -1401,7 +1401,7 @@ pub(super) fn emit_sif_solvers(
         } else {
             stress_extra.push_str("  Harmonic Analysis = Logical True\n  Frequency = Variable Time\n    Real\n");
             for (idx, &f_hz) in freqs.iter().enumerate() {
-                stress_extra.push_str(&format!("      {}.0 {}\n", idx + 1, fmt_sif(f_hz)));
+                stress_extra.push_str(&format!("      {}.0 {f_hz:.15e}\n", idx + 1));
             }
             stress_extra.push_str("    End\n");
         }
@@ -1740,7 +1740,7 @@ pub(super) fn build_sif_with_plan(
         None
     };
 
-    let mut s = String::new();
+    let mut s = String::with_capacity(4096);
     emit_sif_simulation_and_constants(
         &mut s,
         options,

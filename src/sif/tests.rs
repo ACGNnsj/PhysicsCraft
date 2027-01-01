@@ -3668,6 +3668,7 @@ fn elmer_sif_umfpack_newton_line_search_and_nonlinear_validation() {
     assert!(!sif_direct.contains("Linear System Convergence Tolerance"));
     assert!(sif_direct.contains("Nonlinear System Newton After Iterations = Integer 3"));
     assert!(sif_direct.contains("Nonlinear System Newton After Tolerance = Real 1.0e-3"));
+    assert!(sif_direct.contains("Nonlinear System Linesearch = Logical True"));
     assert!(sif_direct.contains("Nonlinear System Linesearch Iterations = Integer 5"));
     assert!(sif_direct.contains("Nonlinear System Max Iterations = Integer 35"));
     assert!(sif_direct.contains(&format!(
@@ -3691,8 +3692,8 @@ fn elmer_sif_umfpack_newton_line_search_and_nonlinear_validation() {
     );
     assert!(sif_flow.contains("Nonlinear System Max Iterations = Integer 35"));
 
-    // Invalid nonlinear tolerance and max iterations must be rejected honestly.
-    for bad_tol in [0.0, -1e-6, f64::NAN, f64::INFINITY] {
+    // Invalid nonlinear tolerance and max iterations (including out-of-range bounds) must be rejected honestly.
+    for bad_tol in [0.0, -1e-6, 1e-16, 1.5, f64::NAN, f64::INFINITY] {
         let opts = ElmerExportOptions {
             nonlinear_tol: Some(bad_tol),
             ..ElmerExportOptions::default()
@@ -3700,21 +3701,23 @@ fn elmer_sif_umfpack_newton_line_search_and_nonlinear_validation() {
         assert!(opts.validate(PhysicsKind::HeatTransfer).is_err());
         assert!(build_sif_with_options(&p, &params, &mesh, &opts).is_err());
     }
-    let bad_iter = ElmerExportOptions {
-        nonlinear_max_iter: Some(0),
-        ..ElmerExportOptions::default()
-    };
-    assert!(bad_iter.validate(PhysicsKind::HeatTransfer).is_err());
-    assert!(build_sif_with_options(&p, &params, &mesh, &bad_iter).is_err());
+    for bad_n in [0, 10_001] {
+        let bad_iter = ElmerExportOptions {
+            nonlinear_max_iter: Some(bad_n),
+            ..ElmerExportOptions::default()
+        };
+        assert!(bad_iter.validate(PhysicsKind::HeatTransfer).is_err());
+        assert!(build_sif_with_options(&p, &params, &mesh, &bad_iter).is_err());
+    }
 
     // Option-aware additional keyword validator warns on collisions with active UMFPACK/Newton keys.
     let warn_check = validate_additional_elmer_keywords_with_options(
-        "Linear System Direct Method = MUMPS\nNonlinear System Linesearch Iterations = Integer 8\n",
+        "Linear System Direct Method = MUMPS\nNonlinear System Linesearch = Logical False\nNonlinear System Linesearch Iterations = Integer 8\n",
         crate::model::ElmerLinearSolver::Umfpack,
         true,
     );
     assert!(warn_check.is_ok());
-    assert_eq!(warn_check.warnings.len(), 2);
+    assert_eq!(warn_check.warnings.len(), 3);
 }
 
 #[test]
@@ -3762,14 +3765,21 @@ fn elmer_multi_frequency_harmonic_sweep_export_parse_and_validate() {
     assert!(sif_lin.contains("Harmonic Analysis = Logical True"));
     assert!(sif_lin.contains("Frequency = Variable Time"));
 
-    let tmp_dir = std::env::temp_dir().join(format!("pc_elmer_freq_parse_{}", std::process::id()));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "pc_elmer_freq_parse_{}_{}",
+        std::process::id(),
+        nonce
+    ));
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let sif_path = tmp_dir.join("case.sif");
     std::fs::write(&sif_path, &sif_lin).unwrap();
     let parsed_lin = runner::parse_sif_frequencies_hz(&sif_path);
     assert_eq!(parsed_lin.len(), 4);
     for (a, b) in parsed_lin.iter().zip(freqs_lin.iter()) {
-        assert!((a - b).abs() < 1e-6);
+        assert!((a - b).abs() < 1e-9);
     }
 
     // Logarithmic sweep roundtrip
@@ -3783,7 +3793,20 @@ fn elmer_multi_frequency_harmonic_sweep_export_parse_and_validate() {
     std::fs::write(&sif_path, &sif_log).unwrap();
     let parsed_log = runner::parse_sif_frequencies_hz(&sif_path);
     assert_eq!(parsed_log.len(), 3);
-    assert!((parsed_log[1] - freqs_log[1]).abs() < 1e-6);
+    assert!((parsed_log[1] - freqs_log[1]).abs() < 1e-9);
+
+    // Closely-spaced frequencies must preserve full f64 precision in SIF roundtrip.
+    p.study.freq_log_scale = false;
+    p.study.freq_start_hz = "1.0".into();
+    p.study.freq_end_hz = "1.0000000004".into();
+    p.study.freq_steps = 2;
+    let sif_tight = build_sif(&p, &params, &mesh).unwrap();
+    std::fs::write(&sif_path, &sif_tight).unwrap();
+    let parsed_tight = runner::parse_sif_frequencies_hz(&sif_path);
+    assert_eq!(parsed_tight.len(), 2);
+    assert!((parsed_tight[0] - 1.0).abs() < 1e-12);
+    assert!((parsed_tight[1] - 1.0000000004).abs() < 1e-12);
+    assert!(parsed_tight[1] > parsed_tight[0]);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     // Invalid sequences rejected honestly
@@ -3822,7 +3845,7 @@ fn elmer_multi_segment_transient_export_timestamps_and_validation() {
         time: time.clone(),
         abort_not_converged: true,
         binary_vtu: false,
-        additional_keywords: String::new(),
+        additional_keywords: String::default(),
         ..ElmerExportOptions::default()
     };
     let sif = build_sif_text_with_options(&p, &params, &mesh, &opts).unwrap();
@@ -3836,14 +3859,66 @@ fn elmer_multi_segment_transient_export_timestamps_and_validation() {
     assert!(sif.contains("Timestep Intervals(2) = 4 3"));
     assert!(sif.contains("Output Intervals(2) = 2 1"));
 
-    // Verify exact physical timestamps: seg 1 outputs at step 2 (0.10s) and step 4 (0.20s);
-    // seg 2 outputs at step 1 (0.40s), step 2 (0.60s), step 3 (0.80s).
+    // Verify exact ElmerSolver.F90 cadence ((global_step - 1) % output_interval == 0):
+    // seg 1 outputs at global_step 1 (0.05s) and 3 (0.15s);
+    // seg 2 outputs at global_step 5 (0.40s), 6 (0.60s), 7 (0.80s).
     let times = compute_elmer_transient_output_times(&time);
-    let expected = [0.10, 0.20, 0.40, 0.60, 0.80];
+    let expected = [0.05, 0.15, 0.40, 0.60, 0.80];
     assert_eq!(times.len(), expected.len());
     for (a, b) in times.iter().zip(expected.iter()) {
         assert!((a - b).abs() < 1e-9, "expected t={b}, got t={a}");
     }
+    let (n_frames, total_t) = summarize_elmer_transient_schedule(&time);
+    assert_eq!(n_frames, expected.len());
+    assert!((total_t - 0.80).abs() < 1e-9);
+
+    // Uneven segment boundary: seg1 (3 steps, o=2) -> steps 1, 3; seg2 (4 steps, o=2) -> steps 5, 7.
+    let uneven_mode = ElmerTimeMode::TransientMulti {
+        segments: vec![
+            ElmerTimeSegment { timestep_size: 0.05, timestep_intervals: 3, output_interval: 2 },
+            ElmerTimeSegment { timestep_size: 0.20, timestep_intervals: 4, output_interval: 2 },
+        ],
+        bdf_order: 2,
+    };
+    let uneven_times = compute_elmer_transient_output_times(&uneven_mode);
+    let uneven_expected = [0.05, 0.15, 0.55, 0.95];
+    assert_eq!(uneven_times.len(), uneven_expected.len());
+    for (a, b) in uneven_times.iter().zip(uneven_expected.iter()) {
+        assert!((a - b).abs() < 1e-9, "uneven expected t={b}, got t={a}");
+    }
+    let (u_frames, u_total) = summarize_elmer_transient_schedule(&uneven_mode);
+    assert_eq!(u_frames, uneven_expected.len());
+    assert!((u_total - 0.95).abs() < 1e-9);
+
+    // Forced final save when last step is not saved by modulo (n=4, o=2 -> steps 1, 3, and forced 4).
+    let forced_last = ElmerTimeMode::Transient {
+        timestep_size: 0.1,
+        timestep_intervals: 4,
+        output_interval: 2,
+        bdf_order: 1,
+    };
+    let fl_times = compute_elmer_transient_output_times(&forced_last);
+    assert_eq!(fl_times.len(), 3);
+    assert!((fl_times[0] - 0.1).abs() < 1e-9);
+    assert!((fl_times[1] - 0.3).abs() < 1e-9);
+    assert!((fl_times[2] - 0.4).abs() < 1e-9);
+    assert_eq!(summarize_elmer_transient_schedule(&forced_last).0, 3);
+
+    // DoS / OOM bounds on segment count and cumulative steps
+    let too_many_segs: Vec<_> = (0..=MAX_ELMER_TRANSIENT_SEGMENTS)
+        .map(|_| crate::model::ElmerTransientSegment {
+            timestep_size: "0.1".into(),
+            timestep_intervals: 1,
+            output_interval: 1,
+        })
+        .collect();
+    assert!(eval_elmer_transient_segments(&too_many_segs, &params, 2).is_err());
+    let too_many_steps = vec![crate::model::ElmerTransientSegment {
+        timestep_size: "0.1".into(),
+        timestep_intervals: (MAX_ELMER_TRANSIENT_STEPS as u32) + 1,
+        output_interval: 1,
+    }];
+    assert!(eval_elmer_transient_segments(&too_many_steps, &params, 2).is_err());
 
     // Strict validation rejections
     assert!(eval_elmer_transient_segments(&[], &params, 2).is_err());

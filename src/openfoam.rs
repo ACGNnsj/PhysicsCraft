@@ -222,6 +222,8 @@ pub struct PolyMeshPatch {
     pub bc_kind: Option<FluidBcKind>,
     pub start_face: usize,
     pub n_faces: usize,
+    /// Per-face normal distance Δn_i = |(f_i - C_owner) · n_hat_i| [m] in patch face order.
+    pub face_normal_dists: Vec<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -320,7 +322,20 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
         bfaces.sort_unstable_by_key(|&(ow, _)| ow);
         let start_face = all_faces.len();
         let n_faces = bfaces.len();
+        let mut face_normal_dists = Vec::with_capacity(n_faces);
         for (ow, tri) in bfaces {
+            let p0 = DVec3::from_array(mesh.nodes[tri[0] as usize]);
+            let p1 = DVec3::from_array(mesh.nodes[tri[1] as usize]);
+            let p2 = DVec3::from_array(mesh.nodes[tri[2] as usize]);
+            let fc = (p0 + p1 + p2) / 3.0;
+            let n_vec = (p1 - p0).cross(p2 - p0);
+            let n_len = n_vec.length();
+            let delta_n = if n_len > 1e-30 {
+                ((fc - centroids[ow]).dot(n_vec / n_len)).abs().max(1e-12)
+            } else {
+                (fc - centroids[ow]).length().max(1e-12)
+            };
+            face_normal_dists.push(delta_n);
             all_faces.push(tri);
             owners.push(ow);
         }
@@ -349,6 +364,7 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
             bc_kind,
             start_face,
             n_faces,
+            face_normal_dists,
         });
     }
 
@@ -686,7 +702,7 @@ pub fn write_openfoam_case(
     };
 
     // Validate and build all case files in memory BEFORE touching disk or cleaning old time directories
-    let (u_file, p_file, p_rgh_file, t_file, u_ref, has_convection) =
+    let (u_file, p_file, p_rgh_file, t_file, u_ref) =
         build_initial_fields(project, params, &poly.patches, rho, k_cond, is_cht, t_init)?;
     let (control, max_steps) = build_control_dict(
         project,
@@ -694,7 +710,6 @@ pub fn write_openfoam_case(
         solver_name,
         is_transient,
         options.max_iterations,
-        has_convection,
     )?;
     let fv_schemes = build_fv_schemes(is_transient, is_cht, options.turbulence);
     let fv_solution = build_fv_solution(is_transient, is_cht, options.turbulence);
@@ -780,9 +795,6 @@ pub fn write_openfoam_case(
             write_file(&dir_0.join("p_rgh"), &p_rgh_file)?;
             write_file(&dir_0.join("T"), &t_file)?;
             write_alphat_field(&dir_0, &poly.patches, options.turbulence)?;
-            if has_convection {
-                write_kappa_field(&dir_0, &poly.patches, k_cond)?;
-            }
         }
         if let Some(ras_model) = options.turbulence.ras_model_name() {
             write_turbulence_fields(&dir_0, &poly.patches, u_ref, nu, ras_model)?;
@@ -845,7 +857,7 @@ fn build_initial_fields(
     k_cond: f64,
     is_cht: bool,
     t_init: f64,
-) -> Result<(String, String, String, String, f64, bool), String> {
+) -> Result<(String, String, String, String, f64), String> {
     let mut u_buf = foam_header("volVectorField", "0", "U");
     u_buf.push_str("dimensions      [0 1 -1 0 0 0 0];\n\ninternalField   uniform (0 0 0);\n\nboundaryField\n{\n");
 
@@ -862,15 +874,23 @@ fn build_initial_fields(
     );
 
     let mut u_ref = 1.0_f64;
-    let mut has_convection = false;
 
     for patch in patches {
         let fluid_bc = patch
             .boundary_id
             .and_then(|bid| project.physics.fluid.boundaries.iter().find(|b| b.boundary == bid));
-        let heat_bc = patch
+        let heat_bcs: Vec<&crate::model::HeatBc> = patch
             .boundary_id
-            .and_then(|bid| project.physics.heat.boundaries.iter().find(|b| b.boundary == bid));
+            .map(|bid| {
+                project
+                    .physics
+                    .heat
+                    .boundaries
+                    .iter()
+                    .filter(|b| b.boundary == bid)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         match fluid_bc {
             Some(bc) if bc.kind == FluidBcKind::Inlet => {
@@ -946,62 +966,93 @@ fn build_initial_fields(
         }
 
         if is_cht {
-            match heat_bc {
-                Some(hbc) if hbc.kind == HeatBcKind::Temperature => {
-                    let tv = eval_f64(&hbc.value, params, &format!("边界 #{} 温度", hbc.boundary))?;
-                    let _ = writeln!(
-                        t_buf,
-                        "    {}\n    {{\n        type            fixedValue;\n        value           uniform {tv:.6};\n    }}",
-                        patch.name
-                    );
-                }
-                Some(hbc) if hbc.kind == HeatBcKind::HeatFlux => {
-                    let qv = eval_f64(&hbc.value, params, &format!("边界 #{} 热通量", hbc.boundary))?;
-                    let grad_t = qv / k_cond;
-                    let _ = writeln!(
-                        t_buf,
-                        "    {}\n    {{\n        type            fixedGradient;\n        gradient        uniform {grad_t:.8e};\n    }}",
-                        patch.name
-                    );
-                }
-                Some(hbc) if hbc.kind == HeatBcKind::Convection => {
-                    let hv = eval_f64(&hbc.h, params, &format!("边界 #{} 对流系数 h", hbc.boundary))?;
-                    if !hv.is_finite() || hv < 0.0 {
-                        return Err(format!(
-                            "OpenFOAM 导出边界 #{} 对流系数 h 必须为非负有限数值（当前 {hv}）",
-                            hbc.boundary
-                        ));
+            let mut fixed_temp: Option<f64> = None;
+            let mut q_total = 0.0_f64;
+            let mut has_flux = false;
+            let mut h_total = 0.0_f64;
+            let mut h_t_inf_sum = 0.0_f64;
+            for hbc in &heat_bcs {
+                match hbc.kind {
+                    HeatBcKind::Temperature => {
+                        let tv = eval_f64(&hbc.value, params, &format!("边界 #{} 温度", hbc.boundary))?;
+                        if fixed_temp.is_none() {
+                            fixed_temp = Some(tv);
+                        }
                     }
-                    let t_inf = eval_f64(
-                        &hbc.t_inf,
-                        params,
-                        &format!("边界 #{} 环境温度 T∞", hbc.boundary),
-                    )?;
-                    if !t_inf.is_finite() || t_inf <= 0.0 {
-                        return Err(format!(
-                            "OpenFOAM 导出边界 #{} 环境温度 T∞ 必须为正的有限开尔文温度（当前 {t_inf} K）",
-                            hbc.boundary
-                        ));
+                    HeatBcKind::HeatFlux => {
+                        let qv = eval_f64(&hbc.value, params, &format!("边界 #{} 热通量", hbc.boundary))?;
+                        q_total += qv;
+                        has_flux = true;
                     }
-                    has_convection = true;
-                    let _ = writeln!(
-                        t_buf,
-                        "    {}\n    {{\n        type            externalWallHeatFluxTemperature;\n        mode            coefficient;\n        h               uniform {hv:.8e};\n        Ta              uniform {t_inf:.6};\n        kappaMethod     lookup;\n        kappa           kappa;\n        value           uniform {t_init:.6};\n    }}",
-                        patch.name
-                    );
+                    HeatBcKind::Convection => {
+                        let hv = eval_f64(&hbc.h, params, &format!("边界 #{} 对流系数 h", hbc.boundary))?;
+                        if !hv.is_finite() || hv < 0.0 {
+                            return Err(format!(
+                                "OpenFOAM 导出边界 #{} 对流系数 h 必须为非负有限数值（当前 {hv}）",
+                                hbc.boundary
+                            ));
+                        }
+                        let t_inf = eval_f64(
+                            &hbc.t_inf,
+                            params,
+                            &format!("边界 #{} 环境温度 T∞", hbc.boundary),
+                        )?;
+                        if !t_inf.is_finite() || t_inf <= 0.0 {
+                            return Err(format!(
+                                "OpenFOAM 导出边界 #{} 环境温度 T∞ 必须为正的有限开尔文温度（当前 {t_inf} K）",
+                                hbc.boundary
+                            ));
+                        }
+                        h_total += hv;
+                        h_t_inf_sum += hv * t_inf;
+                    }
                 }
-                _ => {
-                    let t_type = if patch.patch_type == "symmetry" {
-                        "symmetry"
-                    } else {
-                        "zeroGradient"
-                    };
-                    let _ = writeln!(
-                        t_buf,
-                        "    {}\n    {{\n        type            {t_type};\n    }}",
-                        patch.name
-                    );
+            }
+            if let Some(tv) = fixed_temp {
+                let _ = writeln!(
+                    t_buf,
+                    "    {}\n    {{\n        type            fixedValue;\n        value           uniform {tv:.6};\n    }}",
+                    patch.name
+                );
+            } else if h_total > 0.0 {
+                // Built-in OpenFOAM `mixed` BC for exact Robin + optional heat-flux condition:
+                //   k*(T_f - T_c)/Δn = q - h*(T_f - T_inf)
+                // => T_f = w * T_inf + (1 - w) * (T_c + Δn * q/k), w = (h*Δn/k)/(1 + h*Δn/k).
+                let t_inf_eff = h_t_inf_sum / h_total;
+                let grad_t = q_total / k_cond;
+                let _ = writeln!(
+                    t_buf,
+                    "    {}\n    {{\n        type            mixed;\n        refValue        uniform {t_inf_eff:.6};\n        refGradient     uniform {grad_t:.8e};\n        valueFraction   nonuniform List<scalar>\n{}\n(",
+                    patch.name,
+                    patch.face_normal_dists.len()
+                );
+                for &dn in &patch.face_normal_dists {
+                    let bi_local = h_total * dn / k_cond;
+                    let w = (bi_local / (1.0 + bi_local)).clamp(0.0, 1.0);
+                    let _ = writeln!(t_buf, "{w:.10e}");
                 }
+                let _ = writeln!(
+                    t_buf,
+                    ");\n        value           uniform {t_init:.6};\n    }}"
+                );
+            } else if has_flux {
+                let grad_t = q_total / k_cond;
+                let _ = writeln!(
+                    t_buf,
+                    "    {}\n    {{\n        type            fixedGradient;\n        gradient        uniform {grad_t:.8e};\n    }}",
+                    patch.name
+                );
+            } else {
+                let t_type = if patch.patch_type == "symmetry" {
+                    "symmetry"
+                } else {
+                    "zeroGradient"
+                };
+                let _ = writeln!(
+                    t_buf,
+                    "    {}\n    {{\n        type            {t_type};\n    }}",
+                    patch.name
+                );
             }
         }
     }
@@ -1010,26 +1061,7 @@ fn build_initial_fields(
     p_buf.push_str("}\n");
     prgh_buf.push_str("}\n");
     t_buf.push_str("}\n");
-    Ok((u_buf, p_buf, prgh_buf, t_buf, u_ref, has_convection))
-}
-
-/// Write `0/kappa` thermal conductivity field [W/(m·K)] looked up by `externalWallHeatFluxTemperature`.
-fn write_kappa_field(dir_0: &Path, patches: &[PolyMeshPatch], k_cond: f64) -> Result<(), String> {
-    let mut buf = foam_header("volScalarField", "0", "kappa");
-    let _ = writeln!(
-        buf,
-        "dimensions      [1 1 -3 -1 0 0 0];\n\ninternalField   uniform {k_cond:.8e};\n\nboundaryField\n{{"
-    );
-    for p in patches {
-        let entry = if p.patch_type == "symmetry" {
-            "type            symmetry;".to_owned()
-        } else {
-            format!("type            calculated;\n        value           uniform {k_cond:.8e};")
-        };
-        let _ = writeln!(buf, "    {}\n    {{\n        {entry}\n    }}", p.name);
-    }
-    buf.push_str("}\n");
-    write_file(&dir_0.join("kappa"), &buf)
+    Ok((u_buf, p_buf, prgh_buf, t_buf, u_ref))
 }
 
 /// Write `0/alphat` required unconditionally by `buoyantBoussinesqSimpleFoam` / `buoyantBoussinesqPimpleFoam`.
@@ -1107,7 +1139,6 @@ fn build_control_dict(
     solver_name: &str,
     is_transient: bool,
     max_iter: u32,
-    include_kappa_reader: bool,
 ) -> Result<(String, u32), String> {
     let (end_time, delta_t, write_interval, max_steps) = if is_transient {
         let dt = eval_f64(&project.study.time_step, params, "时间步长 Δt")?;
@@ -1142,11 +1173,6 @@ fn build_control_dict(
     buf.push_str("writeControl    timeStep;\n");
     let _ = writeln!(buf, "writeInterval   {write_interval};");
     buf.push_str("purgeWrite      0;\nwriteFormat     ascii;\nwritePrecision  8;\nwriteCompression off;\ntimeFormat      general;\ntimePrecision   6;\nrunTimeModifiable true;\n");
-    if include_kappa_reader {
-        buf.push_str(
-            "\nlibs            (\"libfieldFunctionObjects.so\");\n\nfunctions\n{\n    readKappa\n    {\n        type            readFields;\n        libs            (fieldFunctionObjects);\n        fields          (kappa);\n        executeControl  timeStep;\n        executeInterval 1;\n        writeControl    none;\n    }\n}\n",
-        );
-    }
     Ok((buf, max_steps))
 }
 
@@ -2094,12 +2120,12 @@ mod tests {
         p.study.time_step = "0.01".into();
         p.study.time_steps = 200_000;
         let params = p.param_map();
-        let err_steps = build_control_dict(&p, &params, "pimpleFoam", true, 400, false).unwrap_err();
+        let err_steps = build_control_dict(&p, &params, "pimpleFoam", true, 400).unwrap_err();
         assert!(err_steps.contains("步数"), "expected excessive time_steps error, got: {err_steps}");
 
         p.study.time_step = "1e305".into();
         p.study.time_steps = 10_000;
-        let err = build_control_dict(&p, &params, "pimpleFoam", true, 400, false).unwrap_err();
+        let err = build_control_dict(&p, &params, "pimpleFoam", true, 400).unwrap_err();
         assert!(err.contains("溢出"), "expected transient t_end overflow error, got: {err}");
     }
 
@@ -2133,28 +2159,51 @@ mod tests {
         ];
         let params = p.param_map();
         let mesh = generate_mesh(&p, &params).unwrap();
-        let tmp = std::env::temp_dir().join(format!("physiccraft_of_robin_{}", std::process::id()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "physiccraft_of_robin_{}_{}",
+            std::process::id(),
+            nonce
+        ));
         let _ = std::fs::remove_dir_all(&tmp);
 
         let sum = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap();
         assert_eq!(sum.solver_name, "buoyantBoussinesqSimpleFoam");
 
         let t_txt = std::fs::read_to_string(tmp.join("0/T")).unwrap();
-        assert!(t_txt.contains("externalWallHeatFluxTemperature;"), "0/T missing BC type:\n{t_txt}");
-        assert!(t_txt.contains("mode            coefficient;"), "0/T missing coefficient mode:\n{t_txt}");
-        assert!(t_txt.contains("h               uniform 4.25000000e1;") || t_txt.contains("h               uniform 4.25000000e+01;"), "0/T missing exact h:\n{t_txt}");
-        assert!(t_txt.contains("Ta              uniform 295.150000;"), "0/T missing exact Ta:\n{t_txt}");
-        assert!(t_txt.contains("kappaMethod     lookup;"), "0/T must use kappaMethod lookup:\n{t_txt}");
-        assert!(t_txt.contains("kappa           kappa;"), "0/T must look up kappa field:\n{t_txt}");
+        assert!(t_txt.contains("type            mixed;"), "0/T missing mixed Robin BC:\n{t_txt}");
+        assert!(t_txt.contains("refValue        uniform 295.150000;"), "0/T missing exact T_inf:\n{t_txt}");
+        assert!(t_txt.contains("valueFraction   nonuniform List<scalar>"), "0/T missing per-face valueFraction:\n{t_txt}");
         assert!(t_txt.contains("value           uniform 300.000000;"), "0/T missing initial value:\n{t_txt}");
-
-        let kappa_txt = std::fs::read_to_string(tmp.join("0/kappa")).unwrap();
-        assert!(kappa_txt.contains("dimensions      [1 1 -3 -1 0 0 0];"), "0/kappa dims wrong:\n{kappa_txt}");
-        assert!(kappa_txt.contains("internalField   uniform "), "0/kappa missing internalField:\n{kappa_txt}");
+        assert!(!tmp.join("0/kappa").exists(), "0/kappa must not be generated for built-in mixed BC");
 
         let ctrl_txt = std::fs::read_to_string(tmp.join("system/controlDict")).unwrap();
-        assert!(ctrl_txt.contains("readKappa"), "controlDict missing readKappa functionObject:\n{ctrl_txt}");
-        assert!(ctrl_txt.contains("type            readFields;"), "controlDict missing readFields:\n{ctrl_txt}");
+        assert!(!ctrl_txt.contains("readKappa"), "controlDict must not use v1912-crashing readFields");
+
+        // Zero convection (h = 0) exports as insulated zeroGradient (no 0/0 NaN).
+        p.physics.heat.boundaries[1].h = "0".into();
+        write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap();
+        let t_zero = std::fs::read_to_string(tmp.join("0/T")).unwrap();
+        assert!(!t_zero.contains("type            mixed;"), "h=0 should export zeroGradient, not mixed");
+        assert!(t_zero.contains("zeroGradient;"));
+
+        // Combined HeatFlux + Convection on the same boundary preserves both via refGradient != 0.
+        p.physics.heat.boundaries[1].h = "42.5".into();
+        p.physics.heat.boundaries.push(HeatBc {
+            id: 3,
+            boundary: 2,
+            kind: HeatBcKind::HeatFlux,
+            value: "500.0".into(),
+            h: "0".into(),
+            t_inf: "300".into(),
+            selection: None,
+        });
+        write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap();
+        let t_comb = std::fs::read_to_string(tmp.join("0/T")).unwrap();
+        assert!(t_comb.contains("type            mixed;"));
+        assert!(!t_comb.contains("refGradient     uniform 0.00000000e0;"), "combined flux+convection must emit non-zero refGradient");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -2169,7 +2218,14 @@ mod tests {
         p.physics.heat.domain_sources.clear();
         let params = p.param_map();
         let mesh = generate_mesh(&p, &params).unwrap();
-        let tmp = std::env::temp_dir().join(format!("physiccraft_of_robin_bad_{}", std::process::id()));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "physiccraft_of_robin_bad_{}_{}",
+            std::process::id(),
+            nonce
+        ));
         let _ = std::fs::remove_dir_all(&tmp);
 
         let bad_cases = [

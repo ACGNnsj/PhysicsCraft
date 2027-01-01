@@ -407,6 +407,12 @@ pub fn parse_elmer_frequency_sweep(
     Ok(freqs)
 }
 
+/// Upper bound on multi-segment Elmer transient segment count (prevents malformed project DoS).
+pub const MAX_ELMER_TRANSIENT_SEGMENTS: usize = 64;
+
+/// Upper bound on total Elmer transient timesteps across all segments (prevents OOM / runaway VTU output).
+pub const MAX_ELMER_TRANSIENT_STEPS: u64 = 100_000;
+
 /// Evaluate user-configured `elmer_transient_segments` into `ElmerTimeMode::TransientMulti`.
 pub fn eval_elmer_transient_segments(
     segments: &[crate::model::ElmerTransientSegment],
@@ -416,8 +422,15 @@ pub fn eval_elmer_transient_segments(
     if segments.is_empty() {
         return Err("多段瞬态时间步列表不能为空，请至少添加 1 个时间段或切回统一时间步模式".to_owned());
     }
+    if segments.len() > MAX_ELMER_TRANSIENT_SEGMENTS {
+        return Err(format!(
+            "多段瞬态时间段数超过上限（最多 {MAX_ELMER_TRANSIENT_SEGMENTS} 段，当前 {} 段）",
+            segments.len()
+        ));
+    }
     let mut evaluated = Vec::with_capacity(segments.len());
     let mut total_time = 0.0_f64;
+    let mut total_steps: u64 = 0;
     for (idx, seg) in segments.iter().enumerate() {
         let k = idx + 1;
         let dt = crate::expr::eval(seg.timestep_size.trim(), params)
@@ -432,6 +445,12 @@ pub fn eval_elmer_transient_segments(
         }
         if seg.output_interval == 0 {
             return Err(format!("第 {k} 段瞬态输出间隔必须至少为 1"));
+        }
+        total_steps = total_steps.saturating_add(seg.timestep_intervals as u64);
+        if total_steps > MAX_ELMER_TRANSIENT_STEPS {
+            return Err(format!(
+                "多段瞬态累计总步数超过上限（最多 {MAX_ELMER_TRANSIENT_STEPS} 步，第 {k} 段累计 {total_steps} 步）"
+            ));
         }
         let seg_dur = dt * seg.timestep_intervals as f64;
         total_time += seg_dur;
@@ -640,6 +659,7 @@ pub fn validate_additional_elmer_keywords_with_options(
                     norm_key.as_str(),
                     "nonlinear system newton after iterations"
                         | "nonlinear system newton after tolerance"
+                        | "nonlinear system linesearch"
                         | "nonlinear system linesearch iterations"
                 ));
         if BUILTIN_ELMER_SOLVER_KEYS.contains(&norm_key.as_str()) || active_extra_builtin {
@@ -694,37 +714,44 @@ impl Default for ElmerExportOptions {
 }
 
 impl ElmerExportOptions {
-    pub fn validate(&self, project_kind: PhysicsKind) -> Result<ResolvedElmerPhysics, String> {
-        let resolved = self.mode.resolve(project_kind);
+    fn validate_transient_mode(&self, resolved: ResolvedElmerPhysics) -> Result<(), String> {
+        if !self.time.is_transient() {
+            return Ok(());
+        }
+        if !resolved.supports_transient() {
+            let supported = ResolvedElmerPhysics::transient_supported_labels().join("、");
+            let alts = crate::external::supporting_backends_for(
+                resolved.as_physics_kind(),
+                crate::model::StudyKind::Transient,
+                Some(crate::external::ExternalBackend::Elmer),
+            );
+            return Err(crate::external::format_unsupported_error(
+                crate::external::ExternalBackend::Elmer,
+                &format!(
+                    "「{}」的瞬态时间步导出（瞬态时间步仅支持包含传热的模式：{supported}）",
+                    resolved.short_label()
+                ),
+                &alts,
+            ));
+        }
         match &self.time {
-            ElmerTimeMode::SteadyState => {}
+            ElmerTimeMode::SteadyState => Ok(()),
             ElmerTimeMode::Transient {
                 timestep_size,
                 timestep_intervals,
                 output_interval,
                 bdf_order,
             } => {
-                if !resolved.supports_transient() {
-                    let supported = ResolvedElmerPhysics::transient_supported_labels().join("、");
-                    let alts = crate::external::supporting_backends_for(
-                        resolved.as_physics_kind(),
-                        crate::model::StudyKind::Transient,
-                        Some(crate::external::ExternalBackend::Elmer),
-                    );
-                    return Err(crate::external::format_unsupported_error(
-                        crate::external::ExternalBackend::Elmer,
-                        &format!(
-                            "「{}」的瞬态时间步导出（瞬态时间步仅支持包含传热的模式：{supported}）",
-                            resolved.short_label()
-                        ),
-                        &alts,
-                    ));
-                }
                 if !timestep_size.is_finite() || *timestep_size <= 0.0 {
                     return Err("瞬态时间步长 Δt 必须为大于 0 的有限数值".to_owned());
                 }
                 if *timestep_intervals == 0 {
                     return Err("瞬态总步数必须至少为 1".to_owned());
+                }
+                if (*timestep_intervals as u64) > MAX_ELMER_TRANSIENT_STEPS {
+                    return Err(format!(
+                        "瞬态总步数超过上限（最多 {MAX_ELMER_TRANSIENT_STEPS} 步，当前 {timestep_intervals} 步）"
+                    ));
                 }
                 if *output_interval == 0 {
                     return Err("瞬态输出间隔必须至少为 1".to_owned());
@@ -732,34 +759,26 @@ impl ElmerExportOptions {
                 if !(1..=5).contains(bdf_order) {
                     return Err("BDF 阶数必须在 1 到 5 之间".to_owned());
                 }
+                Ok(())
             }
             ElmerTimeMode::TransientMulti {
                 segments,
                 bdf_order,
             } => {
-                if !resolved.supports_transient() {
-                    let supported = ResolvedElmerPhysics::transient_supported_labels().join("、");
-                    let alts = crate::external::supporting_backends_for(
-                        resolved.as_physics_kind(),
-                        crate::model::StudyKind::Transient,
-                        Some(crate::external::ExternalBackend::Elmer),
-                    );
-                    return Err(crate::external::format_unsupported_error(
-                        crate::external::ExternalBackend::Elmer,
-                        &format!(
-                            "「{}」的瞬态时间步导出（瞬态时间步仅支持包含传热的模式：{supported}）",
-                            resolved.short_label()
-                        ),
-                        &alts,
-                    ));
-                }
                 if segments.is_empty() {
                     return Err("多段瞬态时间步列表不能为空".to_owned());
+                }
+                if segments.len() > MAX_ELMER_TRANSIENT_SEGMENTS {
+                    return Err(format!(
+                        "多段瞬态时间段数超过上限（最多 {MAX_ELMER_TRANSIENT_SEGMENTS} 段，当前 {} 段）",
+                        segments.len()
+                    ));
                 }
                 if !(1..=5).contains(bdf_order) {
                     return Err("BDF 阶数必须在 1 到 5 之间".to_owned());
                 }
                 let mut total_time = 0.0_f64;
+                let mut total_steps: u64 = 0;
                 for (idx, seg) in segments.iter().enumerate() {
                     let k = idx + 1;
                     if !seg.timestep_size.is_finite() || seg.timestep_size <= 0.0 {
@@ -774,24 +793,38 @@ impl ElmerExportOptions {
                     if seg.output_interval == 0 {
                         return Err(format!("第 {k} 段瞬态输出间隔必须至少为 1"));
                     }
+                    total_steps = total_steps.saturating_add(seg.timestep_intervals as u64);
+                    if total_steps > MAX_ELMER_TRANSIENT_STEPS {
+                        return Err(format!(
+                            "多段瞬态累计总步数超过上限（最多 {MAX_ELMER_TRANSIENT_STEPS} 步，第 {k} 段累计 {total_steps} 步）"
+                        ));
+                    }
                     let seg_dur = seg.timestep_size * seg.timestep_intervals as f64;
                     total_time += seg_dur;
                     if !seg_dur.is_finite() || !total_time.is_finite() {
                         return Err(format!("第 {k} 段瞬态总时长溢出或为非有限数值"));
                     }
                 }
+                Ok(())
             }
         }
+    }
+
+    pub fn validate(&self, project_kind: PhysicsKind) -> Result<ResolvedElmerPhysics, String> {
+        let resolved = self.mode.resolve(project_kind);
+        self.validate_transient_mode(resolved)?;
         if let Some(tol) = self.nonlinear_tol {
-            if !tol.is_finite() || tol <= 0.0 {
+            if !tol.is_finite() || !(1e-15..=1.0).contains(&tol) {
                 return Err(format!(
-                    "Elmer 非线性收敛容差必须为大于 0 的有限数值（当前为 {tol}）"
+                    "Elmer 非线性收敛容差必须在 1e-15 到 1.0 之间（当前为 {tol}）"
                 ));
             }
         }
         if let Some(max_iter) = self.nonlinear_max_iter {
-            if max_iter == 0 {
-                return Err("Elmer 非线性最大迭代次数必须至少为 1".to_owned());
+            if !(1..=10_000).contains(&max_iter) {
+                return Err(format!(
+                    "Elmer 非线性最大迭代次数必须在 1 到 10000 之间（当前为 {max_iter}）"
+                ));
             }
         }
         let kw_check = validate_additional_elmer_keywords_with_options(
@@ -1790,7 +1823,7 @@ pub use runner::{
     detect_elmer_non_convergence, find_latest_vtu, parse_elmer_line, parse_elmer_scalar_results,
     read_vtu_scalar, read_vtu_vector3, spawn_elmer_solver, ElmerLine,
 };
-pub use runner::compute_elmer_transient_output_times;
+pub use runner::{compute_elmer_transient_output_times, summarize_elmer_transient_schedule};
 #[cfg(test)]
 #[allow(unused_imports)]
 use runner::*;
