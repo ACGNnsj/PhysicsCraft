@@ -940,7 +940,7 @@ mod tests {
             let resolved: ResolvedElmerPhysics = mode.resolve(kind);
             let opts = ElmerExportOptions {
                 mode,
-                time: transient,
+                time: transient.clone(),
                 ..Default::default()
             };
             let res = opts.validate(kind);

@@ -1326,7 +1326,11 @@ fn elmer_export_laminar_flow_conjugate_heat_and_frequency_domain() {
         SolidBc { id: 1, boundary: bx0, selection: None, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
         SolidBc { id: 2, boundary: bx1, selection: None, kind: SolidBcKind::BoundaryLoad, values: ["1e5".into(), "0".into(), "0".into()], mask: [true; 3] },
     ];
-    assert!(build_sif(&p, &params, mesh.as_ref()).is_err(), "multi-point freq sweep should error on Elmer export");
+    let deck_sweep = build_sif(&p, &params, mesh.as_ref()).expect("multi-point freq sweep should export Scanning SIF");
+    assert!(deck_sweep.contains("Simulation Type = Scanning"));
+    assert!(deck_sweep.contains("Timestep Intervals(1) = 5"));
+    assert!(deck_sweep.contains("Harmonic Analysis = Logical True"));
+    assert!(deck_sweep.contains("Frequency = Variable Time"));
     p.study.freq_steps = 1;
     let deck_freq = build_sif(&p, &params, mesh.as_ref()).unwrap();
     assert!(deck_freq.contains("Harmonic Analysis = Logical True"));
@@ -1786,9 +1790,12 @@ fn elmer_export_supports_coupled_thermal_frequency_domain() {
     assert!(sif_ets.contains("Harmonic Analysis = Logical True"));
     assert!(sif_ets.contains("Eigen Vector Component = String \"complex\""));
 
-    // Multi-frequency sweep remains explicitly rejected for single-point Elmer export
+    // Multi-frequency sweep exports Scanning SIF with Variable Time frequency table
     p.study.freq_steps = 5;
-    assert!(build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).is_err());
+    let sif_ets_sweep =
+        build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    assert!(sif_ets_sweep.contains("Simulation Type = Scanning"));
+    assert!(sif_ets_sweep.contains("Frequency = Variable Time"));
     p.study.freq_steps = 1;
 
     // 3. Pure SolidMechanics FrequencyDomain remains supported
@@ -3708,5 +3715,198 @@ fn elmer_sif_umfpack_newton_line_search_and_nonlinear_validation() {
     );
     assert!(warn_check.is_ok());
     assert_eq!(warn_check.warnings.len(), 2);
+}
+
+#[test]
+fn elmer_multi_frequency_harmonic_sweep_export_parse_and_validate() {
+    use crate::model::{SolidBc, SolidBcKind, StudyKind};
+    let (mut p, params, mesh) = demo_case();
+    p.physics.kind = PhysicsKind::SolidMechanics;
+    p.study.kind = StudyKind::FrequencyDomain;
+    p.study.freq_start_hz = "10".into();
+    p.study.freq_end_hz = "100".into();
+    p.study.freq_steps = 4;
+    p.study.freq_log_scale = false;
+    let bx0 = mesh.boundaries.iter().find(|b| b.name.contains("-X")).unwrap().id;
+    let bx1 = mesh.boundaries.iter().find(|b| b.name.contains("+X")).unwrap().id;
+    p.physics.solid.boundaries = vec![
+        SolidBc {
+            id: 1,
+            boundary: bx0,
+            selection: None,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true; 3],
+        },
+        SolidBc {
+            id: 2,
+            boundary: bx1,
+            selection: None,
+            kind: SolidBcKind::BoundaryLoad,
+            values: ["1e5".into(), "0".into(), "0".into()],
+            mask: [true; 3],
+        },
+    ];
+
+    let freqs_lin = parse_elmer_frequency_sweep(&p, &params).unwrap();
+    assert_eq!(freqs_lin.len(), 4);
+    assert!((freqs_lin[0] - 10.0).abs() < 1e-9);
+    assert!((freqs_lin[1] - 40.0).abs() < 1e-9);
+    assert!((freqs_lin[2] - 70.0).abs() < 1e-9);
+    assert!((freqs_lin[3] - 100.0).abs() < 1e-9);
+
+    let sif_lin = build_sif(&p, &params, &mesh).unwrap();
+    assert!(sif_lin.contains("Simulation Type = Scanning"));
+    assert!(sif_lin.contains("Timestep Intervals(1) = 4"));
+    assert!(sif_lin.contains("Timestep Sizes(1) = 1.0"));
+    assert!(sif_lin.contains("Harmonic Analysis = Logical True"));
+    assert!(sif_lin.contains("Frequency = Variable Time"));
+
+    let tmp_dir = std::env::temp_dir().join(format!("pc_elmer_freq_parse_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let sif_path = tmp_dir.join("case.sif");
+    std::fs::write(&sif_path, &sif_lin).unwrap();
+    let parsed_lin = runner::parse_sif_frequencies_hz(&sif_path);
+    assert_eq!(parsed_lin.len(), 4);
+    for (a, b) in parsed_lin.iter().zip(freqs_lin.iter()) {
+        assert!((a - b).abs() < 1e-6);
+    }
+
+    // Logarithmic sweep roundtrip
+    p.study.freq_log_scale = true;
+    p.study.freq_steps = 3;
+    let freqs_log = parse_elmer_frequency_sweep(&p, &params).unwrap();
+    assert!((freqs_log[0] - 10.0).abs() < 1e-9);
+    assert!((freqs_log[1] - 10.0_f64 * 10.0_f64.sqrt()).abs() < 1e-6);
+    assert!((freqs_log[2] - 100.0).abs() < 1e-9);
+    let sif_log = build_sif(&p, &params, &mesh).unwrap();
+    std::fs::write(&sif_path, &sif_log).unwrap();
+    let parsed_log = runner::parse_sif_frequencies_hz(&sif_path);
+    assert_eq!(parsed_log.len(), 3);
+    assert!((parsed_log[1] - freqs_log[1]).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // Invalid sequences rejected honestly
+    p.study.freq_steps = 0;
+    assert!(parse_elmer_frequency_sweep(&p, &params).is_err());
+    p.study.freq_steps = 3;
+    p.study.freq_start_hz = "0".into();
+    assert!(parse_elmer_frequency_sweep(&p, &params).is_err());
+    p.study.freq_start_hz = "-5".into();
+    assert!(parse_elmer_frequency_sweep(&p, &params).is_err());
+    p.study.freq_start_hz = "200".into();
+    p.study.freq_end_hz = "100".into();
+    assert!(parse_elmer_frequency_sweep(&p, &params).is_err());
+}
+
+#[test]
+fn elmer_multi_segment_transient_export_timestamps_and_validation() {
+    use crate::model::StudyKind;
+    let (mut p, params, mesh) = demo_case();
+    p.study.kind = StudyKind::Transient;
+    let segs = vec![
+        crate::model::ElmerTransientSegment {
+            timestep_size: "0.05".into(),
+            timestep_intervals: 4,
+            output_interval: 2,
+        },
+        crate::model::ElmerTransientSegment {
+            timestep_size: "0.2".into(),
+            timestep_intervals: 3,
+            output_interval: 1,
+        },
+    ];
+    let time = eval_elmer_transient_segments(&segs, &params, 2).unwrap();
+    let opts = ElmerExportOptions {
+        mode: ElmerPhysicsMode::HeatTransfer,
+        time: time.clone(),
+        abort_not_converged: true,
+        binary_vtu: false,
+        additional_keywords: String::new(),
+        ..ElmerExportOptions::default()
+    };
+    let sif = build_sif_text_with_options(&p, &params, &mesh, &opts).unwrap();
+    assert!(sif.contains("Simulation Type = Transient"));
+    assert!(sif.contains("Timestepping Method = BDF"));
+    assert!(sif.contains("BDF Order = 2"));
+    assert!(
+        sif.contains(&format!("Timestep Sizes(2) = {} {}", fmt_sif(0.05), fmt_sif(0.2))),
+        "unexpected Timestep Sizes line in SIF:\n{sif}"
+    );
+    assert!(sif.contains("Timestep Intervals(2) = 4 3"));
+    assert!(sif.contains("Output Intervals(2) = 2 1"));
+
+    // Verify exact physical timestamps: seg 1 outputs at step 2 (0.10s) and step 4 (0.20s);
+    // seg 2 outputs at step 1 (0.40s), step 2 (0.60s), step 3 (0.80s).
+    let times = compute_elmer_transient_output_times(&time);
+    let expected = [0.10, 0.20, 0.40, 0.60, 0.80];
+    assert_eq!(times.len(), expected.len());
+    for (a, b) in times.iter().zip(expected.iter()) {
+        assert!((a - b).abs() < 1e-9, "expected t={b}, got t={a}");
+    }
+
+    // Strict validation rejections
+    assert!(eval_elmer_transient_segments(&[], &params, 2).is_err());
+    assert!(eval_elmer_transient_segments(
+        &[crate::model::ElmerTransientSegment {
+            timestep_size: "0".into(),
+            timestep_intervals: 2,
+            output_interval: 1,
+        }],
+        &params,
+        2,
+    )
+    .is_err());
+    assert!(eval_elmer_transient_segments(
+        &[crate::model::ElmerTransientSegment {
+            timestep_size: "-0.1".into(),
+            timestep_intervals: 2,
+            output_interval: 1,
+        }],
+        &params,
+        2,
+    )
+    .is_err());
+    assert!(eval_elmer_transient_segments(
+        &[crate::model::ElmerTransientSegment {
+            timestep_size: "0.1".into(),
+            timestep_intervals: 0,
+            output_interval: 1,
+        }],
+        &params,
+        2,
+    )
+    .is_err());
+    assert!(eval_elmer_transient_segments(
+        &[crate::model::ElmerTransientSegment {
+            timestep_size: "0.1".into(),
+            timestep_intervals: 2,
+            output_interval: 0,
+        }],
+        &params,
+        2,
+    )
+    .is_err());
+    assert!(eval_elmer_transient_segments(
+        &[crate::model::ElmerTransientSegment {
+            timestep_size: "1e308".into(),
+            timestep_intervals: 10,
+            output_interval: 1,
+        }],
+        &params,
+        2,
+    )
+    .is_err());
+
+    // Empty TransientMulti directly in ElmerExportOptions also rejected
+    let empty_opts = ElmerExportOptions {
+        mode: ElmerPhysicsMode::HeatTransfer,
+        time: ElmerTimeMode::TransientMulti {
+            segments: Vec::new(),
+            bdf_order: 2,
+        },
+        ..ElmerExportOptions::default()
+    };
+    assert!(build_sif_text_with_options(&p, &params, &mesh, &empty_opts).is_err());
 }
 

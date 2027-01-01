@@ -357,7 +357,7 @@ pub(super) fn validate_elmer_export_constraints(
     resolved: ResolvedElmerPhysics,
     mortar_plan: &ElmerMortarPlan,
     remaining_bnds: &std::collections::HashSet<u32>,
-    time: ElmerTimeMode,
+    time: &ElmerTimeMode,
 ) -> Result<(), String> {
     let n = mesh.nodes.len();
     if n == 0 || mesh.tets.is_empty() {
@@ -776,7 +776,7 @@ pub(super) fn build_sif_initial_clauses(
 ) -> Result<(String, String), String> {
     let init_temp_clause = if !resolved.uses_heat() {
         String::new()
-    } else if matches!(options.time, ElmerTimeMode::Transient { .. }) {
+    } else if options.time.is_transient() {
         let t0 = crate::expr::eval(&project.study.initial_temp, params)
             .map_err(|e| format!("瞬态初始温度 '{}': {e}", project.study.initial_temp))?;
         if !t0.is_finite() {
@@ -848,26 +848,58 @@ pub(super) fn emit_sif_simulation_and_constants(
     s: &mut String,
     options: &ElmerExportOptions,
     resolved: ResolvedElmerPhysics,
+    harmonic_sweep_len: Option<usize>,
 ) {
     s.push_str("Header\n  CHECK KEYWORDS Warn\n  Mesh DB \".\" \"mesh\"\nEnd\n\n");
     s.push_str("Simulation\n  Coordinate System = Cartesian\n");
-    match options.time {
-        ElmerTimeMode::SteadyState => {
-            s.push_str(
-                "  Simulation Type = Steady state\n  Steady State Max Iterations = 30\n  Output Intervals = 1\n",
-            );
-        }
-        ElmerTimeMode::Transient {
-            timestep_size,
-            timestep_intervals,
-            output_interval,
-            bdf_order,
-        } => {
-            let ss_max = if resolved == ResolvedElmerPhysics::JouleHeating { 30 } else { 1 };
-            s.push_str(&format!(
-                "  Simulation Type = Transient\n  Timestepping Method = BDF\n  BDF Order = {bdf_order}\n  Timestep Sizes(1) = {}\n  Timestep Intervals(1) = {timestep_intervals}\n  Output Intervals(1) = {output_interval}\n  Steady State Max Iterations = {ss_max}\n",
-                fmt_sif(timestep_size)
-            ));
+    if let Some(n_freq) = harmonic_sweep_len.filter(|&n| n > 1) {
+        s.push_str(&format!(
+            "  Simulation Type = Scanning\n  Timestep Intervals(1) = {n_freq}\n  Timestep Sizes(1) = 1.0\n  Output Intervals(1) = 1\n  Steady State Max Iterations = 1\n"
+        ));
+    } else {
+        match &options.time {
+            ElmerTimeMode::SteadyState => {
+                s.push_str(
+                    "  Simulation Type = Steady state\n  Steady State Max Iterations = 30\n  Output Intervals = 1\n",
+                );
+            }
+            ElmerTimeMode::Transient {
+                timestep_size,
+                timestep_intervals,
+                output_interval,
+                bdf_order,
+            } => {
+                let ss_max = if resolved == ResolvedElmerPhysics::JouleHeating { 30 } else { 1 };
+                s.push_str(&format!(
+                    "  Simulation Type = Transient\n  Timestepping Method = BDF\n  BDF Order = {bdf_order}\n  Timestep Sizes(1) = {}\n  Timestep Intervals(1) = {timestep_intervals}\n  Output Intervals(1) = {output_interval}\n  Steady State Max Iterations = {ss_max}\n",
+                    fmt_sif(*timestep_size)
+                ));
+            }
+            ElmerTimeMode::TransientMulti {
+                segments,
+                bdf_order,
+            } => {
+                let k = segments.len();
+                let sizes = segments
+                    .iter()
+                    .map(|seg| fmt_sif(seg.timestep_size))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let intervals = segments
+                    .iter()
+                    .map(|seg| seg.timestep_intervals.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let out_intervals = segments
+                    .iter()
+                    .map(|seg| seg.output_interval.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let ss_max = if resolved == ResolvedElmerPhysics::JouleHeating { 30 } else { 1 };
+                s.push_str(&format!(
+                    "  Simulation Type = Transient\n  Timestepping Method = BDF\n  BDF Order = {bdf_order}\n  Timestep Sizes({k}) = {sizes}\n  Timestep Intervals({k}) = {intervals}\n  Output Intervals({k}) = {out_intervals}\n  Steady State Max Iterations = {ss_max}\n"
+                ));
+            }
         }
     }
     s.push_str("End\n\n");
@@ -1273,7 +1305,8 @@ pub(super) fn emit_sif_solvers(
     project: &Project,
     params: &HashMap<String, f64>,
     resolved: ResolvedElmerPhysics,
-    time: ElmerTimeMode,
+    time: &ElmerTimeMode,
+    harmonic_freqs: Option<&[f64]>,
     has_mortar: bool,
     options: &ElmerExportOptions,
 ) -> Result<(), String> {
@@ -1352,30 +1385,27 @@ pub(super) fn emit_sif_solvers(
             stress_extra.push_str(&format!("  Eigen System Shift = Real {}\n", fmt_sif(sigma)));
         }
     } else if project.study.kind == crate::model::StudyKind::FrequencyDomain && resolved.uses_solid() {
-        if project.study.freq_steps > 1 {
-            let mut alts = vec!["内置求解器"];
-            if project.physics.kind == PhysicsKind::SolidMechanics {
-                alts.push(crate::external::ExternalBackend::CalculiX.label());
+        let owned_freqs;
+        let freqs = match harmonic_freqs {
+            Some(f) => f,
+            None => {
+                owned_freqs = parse_elmer_frequency_sweep(project, params)?;
+                &owned_freqs
             }
-            return Err(crate::external::format_unsupported_error(
-                crate::external::ExternalBackend::Elmer,
-                &format!(
-                    "多频点谐响应扫频（当前设置了 {} 个频点，当前仅支持单频点；可将频点数设为 1）",
-                    project.study.freq_steps
-                ),
-                &alts,
+        };
+        if freqs.len() == 1 {
+            stress_extra.push_str(&format!(
+                "  Harmonic Analysis = Logical True\n  Frequency = Real {}\n",
+                fmt_sif(freqs[0])
             ));
+        } else {
+            stress_extra.push_str("  Harmonic Analysis = Logical True\n  Frequency = Variable Time\n    Real\n");
+            for (idx, &f_hz) in freqs.iter().enumerate() {
+                stress_extra.push_str(&format!("      {}.0 {}\n", idx + 1, fmt_sif(f_hz)));
+            }
+            stress_extra.push_str("    End\n");
         }
-        let f_hz = crate::expr::eval(&project.study.freq_start_hz, params)
-            .map_err(|e| format!("频域起始频率 '{}': {e}", project.study.freq_start_hz))?;
-        if !(f_hz > 0.0 && f_hz.is_finite()) {
-            return Err(format!("频域起始频率必须为正有限数值（当前 {f_hz}）"));
-        }
-        stress_extra.push_str(&format!(
-            "  Harmonic Analysis = Logical True\n  Frequency = Real {}\n",
-            fmt_sif(f_hz)
-        ));
-    } else if matches!(time, ElmerTimeMode::Transient { .. }) && resolved.uses_solid() {
+    } else if time.is_transient() && resolved.uses_solid() {
         stress_extra.push_str("  Quasi Stationary = Logical True\n");
     }
     let mut flow_extra = "  Stabilize = Logical True\n".to_owned();
@@ -1675,7 +1705,7 @@ pub(super) fn emit_sif_boundaries_and_mortar(
                 .to_owned(),
         );
     }
-    validate_elmer_export_constraints(project, params, mesh, resolved, mortar_plan, &remaining_bnds, options.time)?;
+    validate_elmer_export_constraints(project, params, mesh, resolved, mortar_plan, &remaining_bnds, &options.time)?;
     for &(pair_id, src_bid, dst_bid) in &mortar_plan.pairs {
         let dest_bc_no = bc_no;
         s.push_str(&format!(
@@ -1702,8 +1732,21 @@ pub(super) fn build_sif_with_plan(
     let (init_temp_clause, init_pot_clause) =
         build_sif_initial_clauses(project, params, options, resolved)?;
 
+    let harmonic_freqs = if project.study.kind == crate::model::StudyKind::FrequencyDomain
+        && resolved.uses_solid()
+    {
+        Some(parse_elmer_frequency_sweep(project, params)?)
+    } else {
+        None
+    };
+
     let mut s = String::new();
-    emit_sif_simulation_and_constants(&mut s, options, resolved);
+    emit_sif_simulation_and_constants(
+        &mut s,
+        options,
+        resolved,
+        harmonic_freqs.as_deref().map(<[f64]>::len),
+    );
     let (mat_ids, mat_rho) = emit_sif_materials(&mut s, project, params, mesh, resolved)?;
 
     let n_domains = mesh.domains.len().max(1);
@@ -1770,7 +1813,8 @@ pub(super) fn build_sif_with_plan(
         project,
         params,
         resolved,
-        options.time,
+        &options.time,
+        harmonic_freqs.as_deref(),
         !mortar_plan.pairs.is_empty(),
         options,
     )?;

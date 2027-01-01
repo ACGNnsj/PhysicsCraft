@@ -1796,3 +1796,139 @@ fn e2e_elmer_umfpack_matches_internal_if_installed() {
     );
 }
 
+#[test]
+fn e2e_elmer_multi_frequency_harmonic_sweep_if_installed() {
+    let Some(elmer_bin) = resolve_solver_or_skip("ElmerSolver", find_elmer_solver()) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("elmer_freq_sweep");
+    let mut p = box_project("0.10", "0.02", "0.02", PhysicsKind::SolidMechanics, MeshPreset::Coarser);
+    p.study.kind = StudyKind::FrequencyDomain;
+    p.study.freq_start_hz = "10.0".into();
+    p.study.freq_end_hz = "50.0".into();
+    p.study.freq_steps = 3;
+    p.study.freq_log_scale = false;
+    p.study.damping_alpha = "0.0".into();
+    p.study.damping_beta = "0.0".into();
+    let params = evaluate_project_parameters(&p).0;
+    let features = resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    let bx1 = bnd_by_tag(&mesh, "+X");
+    p.physics.solid.boundaries = vec![
+        SolidBc {
+            id: 1,
+            boundary: bx0,
+            selection: None,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true; 3],
+        },
+        SolidBc {
+            id: 2,
+            boundary: bx1,
+            selection: None,
+            kind: SolidBcKind::BoundaryLoad,
+            values: ["1e5".into(), "0".into(), "0".into()],
+            mask: [true; 3],
+        },
+    ];
+    let opts = ElmerExportOptions::default();
+    write_elmer_case_with_options(&p, &params, &mesh, &tmp.0, &opts)
+        .expect("write_elmer_case multi-frequency failed");
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(
+        &elmer_bin,
+        &tmp.0,
+        mesh,
+        features,
+        p.physics.kind,
+        p.study.kind,
+        opts,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_elmer_solver multi-frequency failed");
+    let cases = collect_cases(rx).expect("real ElmerSolver multi-frequency sweep failed");
+    assert_eq!(cases.len(), 3, "expected 3 harmonic frequency sweep cases");
+    let expected = [10.0_f64, 30.0, 50.0];
+    for (idx, (c, exp_f)) in cases.iter().zip(expected.iter()).enumerate() {
+        let f_got = c.param_value.expect("missing frequency param_value");
+        assert!(
+            (f_got - exp_f).abs() < 1e-3,
+            "case #{idx} expected f={exp_f} Hz, got {f_got} Hz"
+        );
+        assert!(c.result.max > 0.0 && c.result.max.is_finite());
+    }
+}
+
+#[test]
+fn e2e_elmer_multi_segment_transient_if_installed() {
+    let Some(elmer_bin) = resolve_solver_or_skip("ElmerSolver", find_elmer_solver()) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("elmer_multi_seg_tr");
+    let mut p = box_project("0.05", "0.02", "0.02", PhysicsKind::HeatTransfer, MeshPreset::Coarser);
+    p.physics.heat.domain_sources.clear();
+    p.study.kind = StudyKind::Transient;
+    p.study.initial_temp = "300.0".into();
+    p.study.elmer_transient_segments = vec![
+        crate::model::ElmerTransientSegment {
+            timestep_size: "0.05".into(),
+            timestep_intervals: 4,
+            output_interval: 2,
+        },
+        crate::model::ElmerTransientSegment {
+            timestep_size: "0.2".into(),
+            timestep_intervals: 2,
+            output_interval: 1,
+        },
+    ];
+    let params = evaluate_project_parameters(&p).0;
+    let features = resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    p.physics.heat.boundaries = vec![HeatBc {
+        id: 1,
+        boundary: bx0,
+        kind: HeatBcKind::Temperature,
+        value: "400".into(),
+        h: "0".into(),
+        t_inf: "0".into(),
+        selection: None,
+    }];
+    let time = crate::sif::eval_elmer_transient_segments(&p.study.elmer_transient_segments, &params, 2)
+        .unwrap();
+    let opts = ElmerExportOptions {
+        mode: crate::sif::ElmerPhysicsMode::HeatTransfer,
+        time,
+        ..Default::default()
+    };
+    write_elmer_case_with_options(&p, &params, &mesh, &tmp.0, &opts)
+        .expect("write_elmer_case multi-segment transient failed");
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(
+        &elmer_bin,
+        &tmp.0,
+        mesh,
+        features,
+        p.physics.kind,
+        p.study.kind,
+        opts,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_elmer_solver multi-segment transient failed");
+    let cases = collect_cases(rx).expect("real ElmerSolver multi-segment transient failed");
+    assert_eq!(cases.len(), 4, "expected 4 transient snapshot frames");
+    let expected_t = [0.10_f64, 0.20, 0.40, 0.60];
+    for (idx, (c, exp_t)) in cases.iter().zip(expected_t.iter()).enumerate() {
+        let t_got = c.param_value.expect("missing transient timestamp");
+        assert!(
+            (t_got - exp_t).abs() < 1e-6,
+            "frame #{idx} expected t={exp_t} s, got {t_got} s"
+        );
+        assert!(c.result.max > 300.0 && c.result.max <= 400.5);
+    }
+}
+
