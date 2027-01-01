@@ -232,7 +232,7 @@ pub(super) fn is_generated_elmer_vtu_file(name: &str, stem: &str) -> bool {
         let n_end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
         if n_end > 0
             && after_us.len() >= n_end + 3
-            && after_us[n_end..n_end + 2].eq_ignore_ascii_case("np")
+            && bytes[n_end..n_end + 2].eq_ignore_ascii_case(b"np")
         {
             let p_start = n_end + 2;
             let p_end = p_start
@@ -1433,7 +1433,7 @@ impl ElmerVtuSource {
         let total_parts = rel_pieces
             .iter()
             .find_map(|rel| parse_elmer_vtu_partition_info(rel).map(|(n, _)| n))
-            .unwrap_or(rel_pieces.len());
+            .unwrap_or_else(|| rel_pieces.len());
         let pvtu_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let part_dir_direct = pvtu_dir.join(format!("partitioning.{total_parts}"));
         let part_dir_mesh = pvtu_dir.join("mesh").join(format!("partitioning.{total_parts}"));

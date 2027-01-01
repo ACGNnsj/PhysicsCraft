@@ -114,10 +114,16 @@ fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+        use std::os::unix::ffi::OsStrExt;
+        const X_OK: i32 = 1;
+        extern "C" {
+            fn access(path: *const std::ffi::c_char, amode: i32) -> i32;
+        }
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated C string; `access` only reads it.
+        unsafe { access(c_path.as_ptr(), X_OK) == 0 }
     }
     #[cfg(not(unix))]
     {

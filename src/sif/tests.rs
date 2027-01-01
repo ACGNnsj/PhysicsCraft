@@ -4427,6 +4427,8 @@ fn clear_stale_vtu_only_removes_generated_elmer_files() {
         "case_backup_t0001.pvtu",
         "case_notes.vtu",
         "case_user_2np1_extra.vtu",
+        "case_1结果.vtu",
+        "case_2np1结果.vtu",
         "other_t0001.pvtu",
     ];
     for f in should_remove.iter().chain(should_keep.iter()) {

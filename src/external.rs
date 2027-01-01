@@ -503,6 +503,78 @@ pub(crate) fn spawn_stderr_forwarder(
     })
 }
 
+#[cfg(unix)]
+static SIGINT_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+static SIGINT_GUARD_STATE: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
+
+#[cfg(unix)]
+extern "C" fn handle_cli_sigint(_sig: i32) {
+    SIGINT_CANCELLED.store(true, Ordering::SeqCst);
+}
+
+/// RAII guard for headless CLI solves on Unix: converts terminal `SIGINT` (Ctrl+C)
+/// into cooperative cancellation so isolated child process groups are terminated
+/// cleanly instead of orphaned in the background.
+pub(crate) struct SigintCancelGuard;
+
+impl SigintCancelGuard {
+    pub(crate) fn install() -> Self {
+        #[cfg(unix)]
+        {
+            const SIGINT: i32 = 2;
+            extern "C" {
+                fn signal(sig: i32, handler: usize) -> usize;
+            }
+            if let Ok(mut state) = SIGINT_GUARD_STATE.lock() {
+                if state.0 == 0 {
+                    SIGINT_CANCELLED.store(false, Ordering::SeqCst);
+                    // SAFETY: `handle_cli_sigint` performs only an async-signal-safe atomic store.
+                    let prev = unsafe { signal(SIGINT, handle_cli_sigint as *const () as usize) };
+                    state.1 = prev;
+                }
+                state.0 += 1;
+            }
+        }
+        Self
+    }
+}
+
+impl Drop for SigintCancelGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            const SIGINT: i32 = 2;
+            extern "C" {
+                fn signal(sig: i32, handler: usize) -> usize;
+            }
+            if let Ok(mut state) = SIGINT_GUARD_STATE.lock() {
+                state.0 = state.0.saturating_sub(1);
+                if state.0 == 0 {
+                    let prev = state.1;
+                    // SAFETY: Restores the previous SIGINT disposition saved in `install`.
+                    unsafe {
+                        let _ = signal(SIGINT, prev);
+                    }
+                    SIGINT_CANCELLED.store(false, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+}
+
+fn is_cancel_requested(cancel: &AtomicBool) -> bool {
+    #[cfg(unix)]
+    {
+        cancel.load(Ordering::Relaxed) || SIGINT_CANCELLED.load(Ordering::Relaxed)
+    }
+    #[cfg(not(unix))]
+    {
+        cancel.load(Ordering::Relaxed)
+    }
+}
+
 /// Poll `child.try_wait()` until exit, cancellation, or error; always reaps the
 /// child and joins both reader threads before returning.
 pub(crate) fn wait_child_cancellable(
@@ -515,7 +587,7 @@ pub(crate) fn wait_child_cancellable(
         match child.try_wait() {
             Ok(Some(status)) => break ChildOutcome::Exited(status),
             Ok(None) => {
-                if cancel.load(Ordering::Relaxed) {
+                if is_cancel_requested(cancel) {
                     kill_process_tree(&mut child);
                     break ChildOutcome::Cancelled;
                 }

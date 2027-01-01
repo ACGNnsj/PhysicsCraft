@@ -807,6 +807,7 @@ fn run_external_solve(
     let (features, mesh) = prepare_params_and_mesh(project, params)?;
     let mesh_nodes = mesh.nodes.len();
     let mesh_tets = mesh.tets.len();
+    let _sigint_guard = crate::external::SigintCancelGuard::install();
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
 
