@@ -1415,6 +1415,25 @@ impl LinearSolverKind {
     }
 }
 
+/// Linear solver strategy for Elmer external backend (`Linear System Solver`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ElmerLinearSolver {
+    /// Iterative BiCGStab + ILU0 (default, backward compatible).
+    #[default]
+    Iterative,
+    /// Serial direct sparse LU solver (UMFPACK).
+    Umfpack,
+}
+
+impl ElmerLinearSolver {
+    pub fn label(self) -> &'static str {
+        match self {
+            ElmerLinearSolver::Iterative => "迭代法 (BiCGStab + ILU0)",
+            ElmerLinearSolver::Umfpack => "串行直接求解器 (UMFPACK)",
+        }
+    }
+}
+
 fn default_topo_vol_frac() -> String {
     "0.4".into()
 }
@@ -1567,6 +1586,18 @@ pub struct StudyConfig {
     /// Optional user-supplied Elmer solver keywords (`Key = Value` per line) appended to solver sections.
     #[serde(default)]
     pub elmer_additional_keywords: String,
+    /// Linear solver strategy for Elmer SIF solver blocks (Iterative BiCGStab+ILU0 vs Direct UMFPACK).
+    #[serde(default)]
+    pub elmer_linear_solver: ElmerLinearSolver,
+    /// Enable Newton-Raphson with line search controls in Elmer nonlinear solver blocks.
+    #[serde(default)]
+    pub elmer_newton_line_search: bool,
+    /// Optional nonlinear convergence tolerance override for Elmer (`Nonlinear System Convergence Tolerance`).
+    #[serde(default)]
+    pub elmer_nonlinear_tol: Option<f64>,
+    /// Optional nonlinear max iterations override for Elmer (`Nonlinear System Max Iterations`).
+    #[serde(default)]
+    pub elmer_nonlinear_max_iter: Option<usize>,
 }
 
 impl Default for StudyConfig {
@@ -1600,6 +1631,10 @@ impl Default for StudyConfig {
             elmer_abort_not_converged: true,
             elmer_binary_vtu: false,
             elmer_additional_keywords: String::default(),
+            elmer_linear_solver: ElmerLinearSolver::Iterative,
+            elmer_newton_line_search: false,
+            elmer_nonlinear_tol: None,
+            elmer_nonlinear_max_iter: None,
         }
     }
 }

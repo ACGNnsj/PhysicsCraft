@@ -77,6 +77,10 @@ pub(super) fn emit_linear_solver_block(
     extra_keywords: &str,
     has_mortar: bool,
     abort_not_converged: bool,
+    linear_solver: crate::model::ElmerLinearSolver,
+    newton_line_search: bool,
+    nonlinear_tol: Option<f64>,
+    nonlinear_max_iter: Option<usize>,
     additional_lines: &[String],
 ) {
     let mortar_kw = if has_mortar {
@@ -85,6 +89,31 @@ pub(super) fn emit_linear_solver_block(
         ""
     };
     let abort_kw = if abort_not_converged { "True" } else { "False" };
+    let linear_kw = match linear_solver {
+        crate::model::ElmerLinearSolver::Iterative => format!(
+            "  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n  Linear System Abort Not Converged = {abort_kw}\n"
+        ),
+        crate::model::ElmerLinearSolver::Umfpack => format!(
+            "  Linear System Solver = Direct\n  Linear System Direct Method = UMFPACK\n  Linear System Abort Not Converged = {abort_kw}\n"
+        ),
+    };
+    let mut nonlinear_kw = String::new();
+    if let Some(max_iter) = nonlinear_max_iter {
+        nonlinear_kw.push_str(&format!(
+            "  Nonlinear System Max Iterations = Integer {max_iter}\n"
+        ));
+    }
+    if let Some(tol) = nonlinear_tol {
+        nonlinear_kw.push_str(&format!(
+            "  Nonlinear System Convergence Tolerance = Real {}\n",
+            fmt_sif(tol)
+        ));
+    }
+    if newton_line_search {
+        nonlinear_kw.push_str(
+            "  Nonlinear System Newton After Iterations = Integer 3\n  Nonlinear System Newton After Tolerance = Real 1.0e-3\n  Nonlinear System Linesearch Iterations = Integer 5\n",
+        );
+    }
     let mut user_kw = String::new();
     for line in additional_lines {
         user_kw.push_str("  ");
@@ -92,7 +121,7 @@ pub(super) fn emit_linear_solver_block(
         user_kw.push('\n');
     }
     s.push_str(&format!(
-        "Solver {solver_id}\n  Equation = {equation}\n  Procedure = \"{module}\" \"{procedure}\"\n  Variable = {variable}\n  Variable DOFs = {dofs}\n{extra_keywords}  Steady State Convergence Tolerance = 1.0e-6\n  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n  Linear System Abort Not Converged = {abort_kw}\n{mortar_kw}  Exec Solver = Always\n{user_kw}End\n\n" 
+        "Solver {solver_id}\n  Equation = {equation}\n  Procedure = \"{module}\" \"{procedure}\"\n  Variable = {variable}\n  Variable DOFs = {dofs}\n{extra_keywords}  Steady State Convergence Tolerance = 1.0e-6\n{nonlinear_kw}{linear_kw}{mortar_kw}  Exec Solver = Always\n{user_kw}End\n\n"
     ));
 }
 
@@ -1246,17 +1275,33 @@ pub(super) fn emit_sif_solvers(
     resolved: ResolvedElmerPhysics,
     time: ElmerTimeMode,
     has_mortar: bool,
-    abort_not_converged: bool,
-    binary_vtu: bool,
-    additional_keywords: &str,
+    options: &ElmerExportOptions,
 ) -> Result<(), String> {
-    let kw_check = validate_additional_elmer_keywords(additional_keywords);
+    if let Some(tol) = options.nonlinear_tol {
+        if !tol.is_finite() || tol <= 0.0 {
+            return Err(format!(
+                "Elmer 非线性收敛容差必须为大于 0 的有限数值（当前为 {tol}）"
+            ));
+        }
+    }
+    if let Some(max_iter) = options.nonlinear_max_iter {
+        if max_iter == 0 {
+            return Err("Elmer 非线性最大迭代次数必须至少为 1".to_owned());
+        }
+    }
+    let kw_check = validate_additional_elmer_keywords_with_options(
+        &options.additional_keywords,
+        options.linear_solver,
+        options.newton_line_search,
+    );
     if !kw_check.is_ok() {
         return Err(format!(
             "附加 Elmer 求解器关键字校验失败：\n{}",
             kw_check.errors.join("\n")
         ));
     }
+    let abort_not_converged = options.abort_not_converged;
+    let binary_vtu = options.binary_vtu;
     let result_solver_id = match resolved {
         ResolvedElmerPhysics::JouleHeating
         | ResolvedElmerPhysics::ThermalStress
@@ -1333,7 +1378,14 @@ pub(super) fn emit_sif_solvers(
     } else if matches!(time, ElmerTimeMode::Transient { .. }) && resolved.uses_solid() {
         stress_extra.push_str("  Quasi Stationary = Logical True\n");
     }
-    let flow_extra = "  Stabilize = Logical True\n  Nonlinear System Max Iterations = Integer 25\n  Nonlinear System Convergence Tolerance = Real 1.0e-5\n";
+    let mut flow_extra = "  Stabilize = Logical True\n".to_owned();
+    if options.nonlinear_max_iter.is_none() {
+        flow_extra.push_str("  Nonlinear System Max Iterations = Integer 25\n");
+    }
+    if options.nonlinear_tol.is_none() {
+        flow_extra.push_str("  Nonlinear System Convergence Tolerance = Real 1.0e-5\n");
+    }
+    let flow_extra = flow_extra.as_str();
     let se = stress_extra.as_str();
     let specs: Vec<(u32, &str, &str, &str, &str, u8, &str)> = match resolved {
         ResolvedElmerPhysics::HeatTransfer => vec![(1, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, "")],
@@ -1373,6 +1425,10 @@ pub(super) fn emit_sif_solvers(
             extra,
             has_mortar,
             abort_not_converged,
+            options.linear_solver,
+            options.newton_line_search,
+            options.nonlinear_tol,
+            options.nonlinear_max_iter,
             &kw_check.valid_lines,
         );
     }
@@ -1716,9 +1772,7 @@ pub(super) fn build_sif_with_plan(
         resolved,
         options.time,
         !mortar_plan.pairs.is_empty(),
-        options.abort_not_converged,
-        options.binary_vtu,
-        &options.additional_keywords,
+        options,
     )?;
     emit_sif_boundaries_and_mortar(&mut s, project, params, mesh, mortar_plan, options, resolved)?;
     Ok(s)

@@ -3626,3 +3626,87 @@ fn elmer_calculix_filtered_alts_respects_study_kind() {
     tr_heat.study.adaptive_time_step = true;
     assert_eq!(elmer_calculix_filtered_alts(&tr_heat), vec!["内置求解器"]);
 }
+
+#[test]
+fn elmer_sif_umfpack_newton_line_search_and_nonlinear_validation() {
+    let p = Project::demo();
+    let (params, _) = crate::model::evaluate_project_parameters(&p);
+    let mesh = generate_mesh(&p, &params).unwrap();
+
+    // Default Iterative mode preserves exact BiCGStab + ILU0 output.
+    let sif_iter = build_sif_with_options(&p, &params, &mesh, &ElmerExportOptions::default()).unwrap();
+    assert!(sif_iter.contains("Linear System Solver = Iterative"));
+    assert!(sif_iter.contains("Linear System Iterative Method = BiCGStab"));
+    assert!(sif_iter.contains("Linear System Preconditioning = ILU0"));
+    assert!(sif_iter.contains("Linear System Max Iterations = 1000"));
+    assert!(sif_iter.contains("Linear System Convergence Tolerance = 1.0e-10"));
+    assert!(!sif_iter.contains("Linear System Direct Method = UMFPACK"));
+    assert!(!sif_iter.contains("Nonlinear System Linesearch Iterations"));
+
+    // UMFPACK + Newton line search + custom nonlinear controls.
+    let umfpack_opts = ElmerExportOptions {
+        linear_solver: crate::model::ElmerLinearSolver::Umfpack,
+        newton_line_search: true,
+        nonlinear_tol: Some(1e-7),
+        nonlinear_max_iter: Some(35),
+        ..ElmerExportOptions::default()
+    };
+    let sif_direct = build_sif_with_options(&p, &params, &mesh, &umfpack_opts).unwrap();
+    assert!(sif_direct.contains("Linear System Solver = Direct"));
+    assert!(sif_direct.contains("Linear System Direct Method = UMFPACK"));
+    assert!(sif_direct.contains("Linear System Abort Not Converged = True"));
+    assert!(!sif_direct.contains("Linear System Iterative Method"));
+    assert!(!sif_direct.contains("Linear System Preconditioning"));
+    assert!(!sif_direct.contains("Linear System Max Iterations"));
+    assert!(!sif_direct.contains("Linear System Convergence Tolerance"));
+    assert!(sif_direct.contains("Nonlinear System Newton After Iterations = Integer 3"));
+    assert!(sif_direct.contains("Nonlinear System Newton After Tolerance = Real 1.0e-3"));
+    assert!(sif_direct.contains("Nonlinear System Linesearch Iterations = Integer 5"));
+    assert!(sif_direct.contains("Nonlinear System Max Iterations = Integer 35"));
+    assert!(sif_direct.contains(&format!(
+        "Nonlinear System Convergence Tolerance = Real {}",
+        fmt_sif(1e-7)
+    )));
+
+    // LaminarFlow with overridden nonlinear tol/max_iter must not duplicate default 25 / 1.0e-5.
+    let mut p_flow = p.clone();
+    p_flow.physics.kind = PhysicsKind::LaminarFlow;
+    let sif_flow = build_sif_with_options(&p_flow, &params, &mesh, &umfpack_opts).unwrap();
+    assert_eq!(
+        sif_flow.matches("Nonlinear System Max Iterations").count(),
+        1,
+        "LaminarFlow must emit Nonlinear System Max Iterations once"
+    );
+    assert_eq!(
+        sif_flow.matches("Nonlinear System Convergence Tolerance").count(),
+        1,
+        "LaminarFlow must emit Nonlinear System Convergence Tolerance once"
+    );
+    assert!(sif_flow.contains("Nonlinear System Max Iterations = Integer 35"));
+
+    // Invalid nonlinear tolerance and max iterations must be rejected honestly.
+    for bad_tol in [0.0, -1e-6, f64::NAN, f64::INFINITY] {
+        let opts = ElmerExportOptions {
+            nonlinear_tol: Some(bad_tol),
+            ..ElmerExportOptions::default()
+        };
+        assert!(opts.validate(PhysicsKind::HeatTransfer).is_err());
+        assert!(build_sif_with_options(&p, &params, &mesh, &opts).is_err());
+    }
+    let bad_iter = ElmerExportOptions {
+        nonlinear_max_iter: Some(0),
+        ..ElmerExportOptions::default()
+    };
+    assert!(bad_iter.validate(PhysicsKind::HeatTransfer).is_err());
+    assert!(build_sif_with_options(&p, &params, &mesh, &bad_iter).is_err());
+
+    // Option-aware additional keyword validator warns on collisions with active UMFPACK/Newton keys.
+    let warn_check = validate_additional_elmer_keywords_with_options(
+        "Linear System Direct Method = MUMPS\nNonlinear System Linesearch Iterations = Integer 8\n",
+        crate::model::ElmerLinearSolver::Umfpack,
+        true,
+    );
+    assert!(warn_check.is_ok());
+    assert_eq!(warn_check.warnings.len(), 2);
+}
+

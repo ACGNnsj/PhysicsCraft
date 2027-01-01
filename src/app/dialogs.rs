@@ -314,6 +314,10 @@ impl WorkbenchApp {
             abort_not_converged: self.project.study.elmer_abort_not_converged,
             binary_vtu: self.project.study.elmer_binary_vtu,
             additional_keywords: self.project.study.elmer_additional_keywords.clone(),
+            linear_solver: self.project.study.elmer_linear_solver,
+            newton_line_search: self.project.study.elmer_newton_line_search,
+            nonlinear_tol: self.project.study.elmer_nonlinear_tol,
+            nonlinear_max_iter: self.project.study.elmer_nonlinear_max_iter,
         };
         opts.validate(self.project.physics.kind)?;
         Ok(opts)
@@ -430,6 +434,8 @@ impl WorkbenchApp {
                     "线性不收敛即中止 (Linear System Abort Not Converged)",
                 )
                 .on_hover_text("导出或运行 ElmerSolver 时写入 Linear System Abort Not Converged = True/False，避免未收敛结果被静默接受。");
+                ui.add_space(4.0);
+                self.ui_elmer_solver_controls(ui, &pal);
                 ui.add_space(4.0);
                 self.ui_elmer_binary_vtu_toggle(ui, &pal);
                 ui.add_space(6.0);
