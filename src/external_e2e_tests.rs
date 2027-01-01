@@ -762,7 +762,7 @@ fn e2e_elmer_nonlinear_k_matc_joule_and_coupled_harmonic() {
     let opts = ElmerExportOptions::default();
     write_elmer_case_with_options(&p_k, &params_k, &mesh_k, &dir_k, &opts).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    spawn_elmer_solver(&elmer_bin, &dir_k, mesh_k.clone(), features_k.clone(), p_k.physics.kind, p_k.study.kind, opts, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    spawn_elmer_solver(&elmer_bin, &dir_k, mesh_k.clone(), features_k.clone(), p_k.physics.kind, p_k.study.kind, opts.clone(), tx, Arc::new(AtomicBool::new(false))).unwrap();
     let elmer_k = collect_cases(rx).expect("Elmer nonlinear k(T) failed");
     let (int_k, _, _) = solve_case(&p_k, &params_k, &mesh_k, &features_k, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
     let max_k_diff = max_scalar_diff_strict(&elmer_k[0].result.values, &int_k.values, mesh_k.nodes.len(), "elmer_nl_k");
@@ -795,7 +795,7 @@ fn e2e_elmer_nonlinear_k_matc_joule_and_coupled_harmonic() {
         "expected MATC Electric Conductivity expression in JouleHeating case.sif"
     );
     let (tx, rx) = std::sync::mpsc::channel();
-    spawn_elmer_solver(&elmer_bin, &dir_jh, mesh_jh.clone(), features_jh.clone(), p_jh.physics.kind, p_jh.study.kind, opts, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    spawn_elmer_solver(&elmer_bin, &dir_jh, mesh_jh.clone(), features_jh.clone(), p_jh.physics.kind, p_jh.study.kind, opts.clone(), tx, Arc::new(AtomicBool::new(false))).unwrap();
     let elmer_jh = collect_cases(rx).expect("Elmer MATC sigma(T) JouleHeating failed");
     let (int_jh, _, _) = solve_case(&p_jh, &params_jh, &mesh_jh, &features_jh, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
     let max_jh_diff = max_scalar_diff_strict(&elmer_jh[0].result.values, &int_jh.values, mesh_jh.nodes.len(), "elmer_matc_jh");
@@ -1112,7 +1112,7 @@ fn e2e_elmer_mortar_assembly_and_electrostatics_matches_internal() {
     let sif_m = std::fs::read_to_string(dir_m.join("case.sif")).unwrap();
     assert!(sif_m.contains("Mortar BC"), "expected Mortar BC in FormAssembly case.sif");
     let (tx, rx) = std::sync::mpsc::channel();
-    spawn_elmer_solver(&elmer_bin, &dir_m, mesh_m.clone(), features_m.clone(), p_m.physics.kind, p_m.study.kind, opts, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    spawn_elmer_solver(&elmer_bin, &dir_m, mesh_m.clone(), features_m.clone(), p_m.physics.kind, p_m.study.kind, opts.clone(), tx, Arc::new(AtomicBool::new(false))).unwrap();
     let elmer_m = collect_cases(rx).expect("Elmer Mortar BC assembly solve failed");
     let (int_m, _, _) = solve_case(&p_m, &params_m, &mesh_m, &features_m, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
     let max_m_diff = max_scalar_diff_strict(&elmer_m[0].result.values, &int_m.values, mesh_m.nodes.len(), "elmer_mortar");

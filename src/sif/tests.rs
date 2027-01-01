@@ -328,6 +328,7 @@ fn elmer_export_joule_heating_couples_solvers_and_merges_bcs() {
     let opts = ElmerExportOptions {
         mode: ElmerPhysicsMode::JouleHeating,
         time: ElmerTimeMode::SteadyState,
+        ..Default::default()
     };
     let deck = build_sif_with_options(&project, &params, &mesh, &opts).unwrap();
     assert!(deck.contains("Active Solvers(2) = 1 2"));
@@ -359,6 +360,7 @@ fn elmer_export_transient_bdf_and_validation() {
             output_interval: 2,
             bdf_order: 2,
         },
+        ..Default::default()
     };
     let deck = build_sif_with_options(&project, &params, &mesh, &transient_heat).unwrap();
     assert!(deck.contains("Simulation Type = Transient"));
@@ -373,6 +375,7 @@ fn elmer_export_transient_bdf_and_validation() {
     let transient_es = ElmerExportOptions {
         mode: ElmerPhysicsMode::Electrostatics,
         time: transient_heat.time,
+        ..Default::default()
     };
     assert!(build_sif_with_options(&project, &params, &mesh, &transient_es).is_err());
 
@@ -385,6 +388,7 @@ fn elmer_export_transient_bdf_and_validation() {
             output_interval: 1,
             bdf_order: 2,
         },
+        ..Default::default()
     };
     assert!(build_sif_with_options(&project, &params, &mesh, &bad_dt).is_err());
 
@@ -393,6 +397,7 @@ fn elmer_export_transient_bdf_and_validation() {
     let jh = ElmerExportOptions {
         mode: ElmerPhysicsMode::JouleHeating,
         time: ElmerTimeMode::SteadyState,
+        ..Default::default()
     };
     assert!(build_sif_with_options(&project, &params, &mesh, &jh).is_err());
 }
@@ -482,6 +487,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
         &ElmerExportOptions {
             mode: ElmerPhysicsMode::Electrostatics,
             time: ElmerTimeMode::SteadyState,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -495,6 +501,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
         &ElmerExportOptions {
             mode: ElmerPhysicsMode::JouleHeating,
             time: ElmerTimeMode::SteadyState,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -520,6 +527,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
         &ElmerExportOptions {
             mode: ElmerPhysicsMode::JouleHeating,
             time: ElmerTimeMode::SteadyState,
+            ..Default::default()
         },
     )
     .is_err());
@@ -1026,6 +1034,7 @@ fn joule_heating_physics_auto_emits_coupled_elmer_solvers() {
             output_interval: 1,
             bdf_order: 1,
         },
+        ..Default::default()
     };
     let trans_sif = build_sif_with_options(&p, &params, mesh.as_ref(), &trans_opts).unwrap();
     assert!(trans_sif.contains("Temperature = Real 315.500000000"), "transient SIF must use study.initial_temp");
@@ -1256,6 +1265,7 @@ fn elmer_export_thermal_stress_electro_thermal_and_eigenfrequency() {
             output_interval: 1,
             bdf_order: 2,
         },
+        ..Default::default()
     };
     let deck_tr = build_sif_with_options(&p, &params, mesh.as_ref(), &transient_opts).unwrap();
     assert!(deck_tr.contains("Quasi Stationary = Logical True"));
@@ -2345,3 +2355,102 @@ fn elmer_p2_510_306_mesh_export_and_vtu_corner_projection() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn validate_additional_elmer_keywords_catches_errors_and_duplicate_warnings() {
+    // Empty / whitespace / comments only -> valid with no errors or warnings
+    let empty = validate_additional_elmer_keywords("  \n! comment line\n\t\n");
+    assert!(empty.is_ok());
+    assert!(empty.valid_lines.is_empty());
+    assert!(empty.warnings.is_empty());
+
+    // Valid custom keywords -> accepted without warnings
+    let valid = validate_additional_elmer_keywords(
+        "! custom solver tuning\nLinear System Direct Method = UMFPACK\nLinear System Symmetric = Logical True\n",
+    );
+    assert!(valid.is_ok(), "unexpected errors: {:?}", valid.errors);
+    assert_eq!(valid.valid_lines.len(), 2);
+    assert!(valid.warnings.is_empty());
+
+    // Empty key (`= val`) -> blocked
+    let empty_key = validate_additional_elmer_keywords("= UMFPACK");
+    assert!(!empty_key.is_ok());
+    assert!(empty_key.errors.iter().any(|e| e.contains("键为空")));
+
+    // Missing `=` on non-comment line -> blocked
+    let no_eq = validate_additional_elmer_keywords("Linear System Symmetric");
+    assert!(!no_eq.is_ok());
+    assert!(no_eq.errors.iter().any(|e| e.contains("缺少 '='")));
+
+    // Empty value (`Key =`) -> blocked
+    let empty_val = validate_additional_elmer_keywords("Linear System Direct Method =   ");
+    assert!(!empty_val.is_ok());
+    assert!(empty_val.errors.iter().any(|e| e.contains("值为空")));
+
+    // Control character (NUL) -> blocked
+    let nul_err = validate_additional_elmer_keywords("Linear System Direct Method = UMFPACK\0");
+    assert!(!nul_err.is_ok());
+    assert!(nul_err.errors.iter().any(|e| e.contains("控制字符")));
+
+    // `End` block closure / section injection -> blocked
+    let end_bare = validate_additional_elmer_keywords("End");
+    assert!(!end_bare.is_ok());
+    assert!(end_bare.errors.iter().any(|e| e.contains("End")));
+
+    let end_kv = validate_additional_elmer_keywords("End = Logical True");
+    assert!(!end_kv.is_ok());
+    assert!(end_kv.errors.iter().any(|e| e.contains("End")));
+
+    let end_solver = validate_additional_elmer_keywords("End Solver = 1");
+    assert!(!end_solver.is_ok());
+    assert!(end_solver.errors.iter().any(|e| e.contains("End")));
+
+    // Duplicate of built-in solver keywords -> non-blocking warnings
+    let dup = validate_additional_elmer_keywords(
+        "linear system solver = Direct\nEquation = CustomEq\nProcedure = \"Foo\" \"Bar\"\n",
+    );
+    assert!(dup.is_ok(), "duplicate warnings must be non-blocking: {:?}", dup.errors);
+    assert_eq!(dup.warnings.len(), 3, "expected 3 warnings, got: {:?}", dup.warnings);
+
+    // Duplicate user key within additional keywords -> non-blocking warning
+    let self_dup = validate_additional_elmer_keywords(
+        "Linear System Direct Method = UMFPACK\nlinear system direct method = MUMPS\n",
+    );
+    assert!(self_dup.is_ok());
+    assert_eq!(self_dup.warnings.len(), 1);
+}
+
+#[test]
+fn additional_elmer_keywords_append_into_solver_block_and_reject_invalid() {
+    let p = Project::demo();
+    let params = crate::model::evaluate_project_parameters(&p).0;
+    let mesh = crate::mesh::generate_mesh(&p, &params).unwrap();
+
+    let opts = ElmerExportOptions {
+        mode: ElmerPhysicsMode::HeatTransfer,
+        time: ElmerTimeMode::SteadyState,
+        additional_keywords: "Linear System Direct Method = UMFPACK\nLinear System Symmetric = Logical True\n".into(),
+    };
+    let sif = build_sif_text_with_options(&p, &params, &mesh, &opts).unwrap();
+    let solver_start = sif.find("Solver 1\n").expect("Solver 1 block missing");
+    let solver_tail = &sif[solver_start..];
+    let solver_end = solver_tail.find("\nEnd\n").expect("Solver 1 End missing");
+    let solver_block = &solver_tail[..=solver_end];
+    assert!(
+        solver_block.contains("  Linear System Direct Method = UMFPACK\n"),
+        "custom keyword missing inside Solver 1:\n{solver_block}"
+    );
+    assert!(
+        solver_block.contains("  Linear System Symmetric = Logical True\n"),
+        "second custom keyword missing inside Solver 1:\n{solver_block}"
+    );
+
+    // Invalid keywords must fail SIF generation
+    let bad_opts = ElmerExportOptions {
+        mode: ElmerPhysicsMode::HeatTransfer,
+        time: ElmerTimeMode::SteadyState,
+        additional_keywords: "End\nSolver 99\n".into(),
+    };
+    assert!(build_sif_text_with_options(&p, &params, &mesh, &bad_opts).is_err());
+}
+

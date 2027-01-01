@@ -848,6 +848,7 @@ fn build_elmer_options(
     Ok(crate::sif::ElmerExportOptions {
         mode: crate::sif::ElmerPhysicsMode::Auto,
         time,
+        additional_keywords: project.study.elmer_additional_keywords.clone(),
     })
 }
 

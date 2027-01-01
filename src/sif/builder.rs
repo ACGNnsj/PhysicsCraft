@@ -76,14 +76,21 @@ pub(super) fn emit_linear_solver_block(
     dofs: u8,
     extra_keywords: &str,
     has_mortar: bool,
+    additional_lines: &[String],
 ) {
     let mortar_kw = if has_mortar {
         "  Apply Mortar BCs = Logical True\n"
     } else {
         ""
     };
+    let mut user_kw = String::new();
+    for line in additional_lines {
+        user_kw.push_str("  ");
+        user_kw.push_str(line);
+        user_kw.push('\n');
+    }
     s.push_str(&format!(
-        "Solver {solver_id}\n  Equation = {equation}\n  Procedure = \"{module}\" \"{procedure}\"\n  Variable = {variable}\n  Variable DOFs = {dofs}\n{extra_keywords}  Steady State Convergence Tolerance = 1.0e-6\n  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n{mortar_kw}  Exec Solver = Always\nEnd\n\n"
+        "Solver {solver_id}\n  Equation = {equation}\n  Procedure = \"{module}\" \"{procedure}\"\n  Variable = {variable}\n  Variable DOFs = {dofs}\n{extra_keywords}  Steady State Convergence Tolerance = 1.0e-6\n  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n{mortar_kw}  Exec Solver = Always\n{user_kw}End\n\n"
     ));
 }
 
@@ -1237,7 +1244,15 @@ pub(super) fn emit_sif_solvers(
     resolved: ResolvedElmerPhysics,
     time: ElmerTimeMode,
     has_mortar: bool,
+    additional_keywords: &str,
 ) -> Result<(), String> {
+    let kw_check = validate_additional_elmer_keywords(additional_keywords);
+    if !kw_check.is_ok() {
+        return Err(format!(
+            "附加 Elmer 求解器关键字校验失败：\n{}",
+            kw_check.errors.join("\n")
+        ));
+    }
     let result_solver_id = match resolved {
         ResolvedElmerPhysics::JouleHeating
         | ResolvedElmerPhysics::ThermalStress
@@ -1330,7 +1345,18 @@ pub(super) fn emit_sif_solvers(
         ],
     };
     for (id, eq, module, proc_name, var, dofs, extra) in specs {
-        emit_linear_solver_block(s, id, eq, module, proc_name, var, dofs, extra, has_mortar);
+        emit_linear_solver_block(
+            s,
+            id,
+            eq,
+            module,
+            proc_name,
+            var,
+            dofs,
+            extra,
+            has_mortar,
+            &kw_check.valid_lines,
+        );
     }
     Ok(())
 }
@@ -1665,7 +1691,15 @@ pub(super) fn build_sif_with_plan(
         s.push_str("End\n\n");
     }
 
-    emit_sif_solvers(&mut s, project, params, resolved, options.time, !mortar_plan.pairs.is_empty())?;
+    emit_sif_solvers(
+        &mut s,
+        project,
+        params,
+        resolved,
+        options.time,
+        !mortar_plan.pairs.is_empty(),
+        &options.additional_keywords,
+    )?;
     emit_sif_boundaries_and_mortar(&mut s, project, params, mesh, mortar_plan, options, resolved)?;
     Ok(s)
 }

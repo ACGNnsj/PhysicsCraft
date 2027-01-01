@@ -306,11 +306,162 @@ pub enum ElmerTimeMode {
     },
 }
 
+/// Result of statically validating user-supplied Elmer solver keywords.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ElmerKeywordValidation {
+    /// Sanitized `Key = Value` lines ready to emit inside a SIF `Solver` block.
+    pub valid_lines: Vec<String>,
+    /// Blocking syntax/safety errors (empty key, missing `=`, control chars, `End`/section injection).
+    pub errors: Vec<String>,
+    /// Non-blocking warnings (e.g. overriding built-in solver keywords or duplicate user keys).
+    pub warnings: Vec<String>,
+}
+
+impl ElmerKeywordValidation {
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Built-in Elmer solver keyword keys emitted by `emit_linear_solver_block` and `emit_sif_solvers`
+/// (lowercased with single-space separators) used for non-blocking duplicate-override warnings.
+const BUILTIN_ELMER_SOLVER_KEYS: &[&str] = &[
+    "equation",
+    "procedure",
+    "variable",
+    "variable dofs",
+    "steady state convergence tolerance",
+    "linear system solver",
+    "linear system iterative method",
+    "linear system max iterations",
+    "linear system convergence tolerance",
+    "linear system preconditioning",
+    "apply mortar bcs",
+    "exec solver",
+    "calculate electric field",
+    "calculate electric flux",
+    "calculate electric energy",
+    "calculate volume current",
+    "calculate joule heating",
+    "calculate stresses",
+    "eigen analysis",
+    "eigen system values",
+    "eigen system select",
+    "eigen system shift",
+    "harmonic analysis",
+    "frequency",
+    "quasi stationary",
+    "stabilize",
+    "nonlinear system max iterations",
+    "nonlinear system convergence tolerance",
+];
+
+const FORBIDDEN_SIF_SECTION_KEYS: &[&str] = &[
+    "end",
+    "header",
+    "simulation",
+    "constants",
+    "material",
+    "body",
+    "body force",
+    "initial condition",
+    "boundary condition",
+    "solver",
+];
+
+fn normalize_sif_key(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|part| part.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Statically validate user-supplied additional Elmer solver keywords (`Key = Value` per line).
+///
+/// Rejects:
+/// - Dangerous control characters (NUL and any control character except tab)
+/// - Non-empty, non-comment lines missing `=`
+/// - Empty keys (`= value`) or empty values (`Key =`)
+/// - Block-closing / section-injecting keywords such as `End`, `End Solver = ...`, or section headers
+///
+/// Emits non-blocking warnings when a key duplicates a built-in generated solver keyword
+/// or repeats an earlier user-supplied key.
+pub fn validate_additional_elmer_keywords(raw: &str) -> ElmerKeywordValidation {
+    let mut out = ElmerKeywordValidation::default();
+    let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for (idx, line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        if let Some(ch) = line.chars().find(|c| c.is_control() && *c != '\t') {
+            out.errors.push(format!(
+                "第 {line_no} 行包含非法控制字符 (U+{:04X})，已拦截",
+                ch as u32
+            ));
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('!') {
+            continue;
+        }
+        let norm_whole = normalize_sif_key(trimmed);
+        if norm_whole == "end" || norm_whole.starts_with("end ") {
+            out.errors.push(format!(
+                "第 {line_no} 行禁止包含 'End' 块闭合指令，防止破坏 SIF 结构"
+            ));
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            out.errors.push(format!(
+                "第 {line_no} 行缺少 '=' 分隔符（期望格式：Key = Value）：{trimmed}"
+            ));
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key.is_empty() {
+            out.errors.push(format!("第 {line_no} 行键为空（'= {val}'）"));
+            continue;
+        }
+        if val.is_empty() {
+            out.errors.push(format!("第 {line_no} 行关键字 '{key}' 的值为空"));
+            continue;
+        }
+        let norm_key = normalize_sif_key(key);
+        if norm_key == "end" || norm_key.starts_with("end ") {
+            out.errors.push(format!(
+                "第 {line_no} 行禁止使用 'End' 关键字（'{key}'），防止闭合 Solver 区块"
+            ));
+            continue;
+        }
+        if FORBIDDEN_SIF_SECTION_KEYS.contains(&norm_key.as_str()) {
+            out.errors.push(format!(
+                "第 {line_no} 行禁止注入 SIF 顶级区块关键字 '{key}'"
+            ));
+            continue;
+        }
+        if BUILTIN_ELMER_SOLVER_KEYS.contains(&norm_key.as_str()) {
+            out.warnings.push(format!(
+                "第 {line_no} 行关键字 '{key}' 与内置生成的求解器关键字重复，可能会覆盖默认行为"
+            ));
+        } else if !seen_keys.insert(norm_key.clone()) {
+            out.warnings.push(format!(
+                "第 {line_no} 行关键字 '{key}' 在附加关键字中重复出现"
+            ));
+        }
+        seen_keys.insert(norm_key);
+        out.valid_lines.push(format!("{key} = {val}"));
+    }
+
+    out
+}
+
 /// Complete options for Elmer SIF export and execution.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ElmerExportOptions {
     pub mode: ElmerPhysicsMode,
     pub time: ElmerTimeMode,
+    /// Optional user-supplied `Key = Value` lines appended to each generated `Solver` section.
+    pub additional_keywords: String,
 }
 
 impl ElmerExportOptions {
@@ -341,6 +492,13 @@ impl ElmerExportOptions {
             if !(1..=5).contains(&bdf_order) {
                 return Err("BDF 阶数必须在 1 到 5 之间".to_owned());
             }
+        }
+        let kw_check = validate_additional_elmer_keywords(&self.additional_keywords);
+        if !kw_check.is_ok() {
+            return Err(format!(
+                "附加 Elmer 求解器关键字校验失败：\n{}",
+                kw_check.errors.join("\n")
+            ));
         }
         Ok(resolved)
     }
@@ -470,6 +628,27 @@ pub fn write_elmer_case(
     dir: &Path,
 ) -> Result<PathBuf, String> {
     write_elmer_case_with_options(project, params, mesh, dir, &ElmerExportOptions::default())
+}
+
+/// Validate the project/mesh/options and return the generated `case.sif` text
+/// without writing files to disk. Reused by both file export and in-app preview.
+pub fn build_sif_text_with_options(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    options: &ElmerExportOptions,
+) -> Result<String, String> {
+    let resolved = options.resolve_for_study(project.physics.kind, project.study.kind)?;
+    if (resolved.uses_solid() && project.physics.solid.formulation.is_2d())
+        || project.physics.is_axisymmetric_active()
+    {
+        return Err("Elmer 外部导出当前仅支持 3D 笛卡尔模型；2D 平面应力/应变或 2D 轴对称模型请使用内置求解器求解".to_owned());
+    }
+    if mesh.nodes.is_empty() || mesh.tets.is_empty() {
+        return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
+    }
+    let mortar_plan = plan_elmer_mortar(project, mesh, resolved)?;
+    build_sif_with_plan(project, params, mesh, &mortar_plan, options, resolved)
 }
 
 /// Write `case.sif`, `ELMERSOLVER_STARTINFO`, and the native Elmer mesh into
