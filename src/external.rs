@@ -4,7 +4,7 @@
 use crate::fem::{CaseSolution, FieldResult, SolveStats, SolverMsg};
 use crate::geometry::ResolvedFeature;
 use crate::mesh::{mesh_from_external, MeshData};
-use crate::model::{PhysicsKind, Project};
+use crate::model::{PhysicsKind, Project, StudyKind};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
@@ -17,6 +17,88 @@ use std::time::{Duration, Instant};
 
 pub const JOB_FORMAT: &str = "multifield-workbench-job";
 pub const RESULT_FORMAT: &str = "physiccraft-field-v1";
+
+/// External solver backends participating in the unified honest-rejection contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalBackend {
+    Elmer,
+    CalculiX,
+    OpenFoam,
+}
+
+impl ExternalBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExternalBackend::Elmer => "Elmer",
+            ExternalBackend::CalculiX => "CalculiX",
+            ExternalBackend::OpenFoam => "OpenFOAM",
+        }
+    }
+}
+
+/// Return the ordered list of solver backend labels (always including `内置求解器`)
+/// that support the given `(physics, study)` combination, optionally excluding
+/// the backend that is rejecting the request.
+pub fn supporting_backends_for(
+    physics: PhysicsKind,
+    study: StudyKind,
+    exclude: Option<ExternalBackend>,
+) -> Vec<&'static str> {
+    let mut alts = vec!["内置求解器"];
+    let elmer_ok = match study {
+        StudyKind::Stationary => true,
+        StudyKind::Transient => physics.uses_heat(),
+        StudyKind::Eigenfrequency | StudyKind::FrequencyDomain => physics.is_structural(),
+        StudyKind::Parametric | StudyKind::LinearBuckling | StudyKind::TopologyOptimization => {
+            false
+        }
+    };
+    let calculix_ok = match study {
+        StudyKind::Stationary | StudyKind::Transient => matches!(
+            physics,
+            PhysicsKind::HeatTransfer | PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress
+        ),
+        StudyKind::Eigenfrequency | StudyKind::FrequencyDomain | StudyKind::LinearBuckling => {
+            physics == PhysicsKind::SolidMechanics
+        }
+        StudyKind::Parametric | StudyKind::TopologyOptimization => false,
+    };
+    let openfoam_ok = matches!(
+        (physics, study),
+        (PhysicsKind::LaminarFlow, StudyKind::Stationary)
+            | (PhysicsKind::LaminarFlow, StudyKind::Transient)
+            | (PhysicsKind::ConjugateHeatTransfer, StudyKind::Stationary)
+            | (PhysicsKind::ConjugateHeatTransfer, StudyKind::Transient)
+    );
+    if elmer_ok && exclude != Some(ExternalBackend::Elmer) {
+        alts.push(ExternalBackend::Elmer.label());
+    }
+    if calculix_ok && exclude != Some(ExternalBackend::CalculiX) {
+        alts.push(ExternalBackend::CalculiX.label());
+    }
+    if openfoam_ok && exclude != Some(ExternalBackend::OpenFoam) {
+        alts.push(ExternalBackend::OpenFoam.label());
+    }
+    alts
+}
+
+/// Format a unified honest-rejection error message naming the rejecting backend,
+/// the unsupported reason/combination, and concrete alternative backends.
+pub fn format_unsupported_error(
+    backend: ExternalBackend,
+    reason: &str,
+    alternatives: &[&str],
+) -> String {
+    if alternatives.is_empty() {
+        format!("{} 暂不支持{reason}。", backend.label())
+    } else {
+        format!(
+            "{} 暂不支持{reason}；可改用：{}。",
+            backend.label(),
+            alternatives.join("、")
+        )
+    }
+}
 
 fn ensure_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -791,5 +873,276 @@ mod tests {
         assert_eq!(sol.result.values.len(), 4);
         assert_eq!(sol.result.max, 330.0);
         assert_eq!(sol.result.min, 300.0);
+    }
+
+    fn contract_test_dir(name: &str) -> std::path::PathBuf {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("target"));
+        let dir = base.join("tmp_ticket_59").join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn elmer_transient_support_matches_error_message_and_export() {
+        use crate::mesh::generate_mesh;
+        use crate::model::{MeshPreset, Project, StudyKind};
+        use crate::sif::{
+            write_elmer_case_with_options, ElmerExportOptions, ElmerPhysicsMode, ElmerTimeMode,
+            ResolvedElmerPhysics,
+        };
+
+        let mut p = Project::demo();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.study.kind = StudyKind::Stationary;
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let dir = contract_test_dir("elmer_transient");
+
+        let transient = ElmerTimeMode::Transient {
+            timestep_size: 1.0,
+            timestep_intervals: 3,
+            output_interval: 1,
+            bdf_order: 2,
+        };
+
+        let all_modes = [
+            (ElmerPhysicsMode::HeatTransfer, PhysicsKind::HeatTransfer),
+            (ElmerPhysicsMode::Electrostatics, PhysicsKind::Electrostatics),
+            (ElmerPhysicsMode::ElectricCurrents, PhysicsKind::ElectricCurrents),
+            (ElmerPhysicsMode::JouleHeating, PhysicsKind::JouleHeating),
+            (ElmerPhysicsMode::SolidMechanics, PhysicsKind::SolidMechanics),
+            (ElmerPhysicsMode::ThermalStress, PhysicsKind::ThermalStress),
+            (
+                ElmerPhysicsMode::ElectroThermalStress,
+                PhysicsKind::ElectroThermalStress,
+            ),
+            (ElmerPhysicsMode::LaminarFlow, PhysicsKind::LaminarFlow),
+            (
+                ElmerPhysicsMode::ConjugateHeatTransfer,
+                PhysicsKind::ConjugateHeatTransfer,
+            ),
+        ];
+
+        for (mode, kind) in all_modes {
+            let resolved: ResolvedElmerPhysics = mode.resolve(kind);
+            let opts = ElmerExportOptions {
+                mode,
+                time: transient,
+            };
+            let res = opts.validate(kind);
+            assert_eq!(
+                res.is_ok(),
+                resolved.supports_transient(),
+                "validate() mismatch for {resolved:?}"
+            );
+            if let Err(err) = res {
+                // Must honestly list all 5 heat-coupled transient-capable modes, not just 2.
+                for label in ["固体传热", "焦耳热耦合", "热应力耦合", "电热力耦合", "共轭传热"]
+                {
+                    assert!(
+                        err.contains(label),
+                        "Elmer transient error for {resolved:?} missing '{label}': {err}"
+                    );
+                }
+                assert!(
+                    err.contains("内置求解器"),
+                    "Elmer transient error missing 内置求解器: {err}"
+                );
+                if resolved == ResolvedElmerPhysics::LaminarFlow {
+                    assert!(
+                        err.contains("OpenFOAM"),
+                        "Elmer LaminarFlow transient error should recommend OpenFOAM: {err}"
+                    );
+                }
+            }
+        }
+
+        // Verify actual export succeeds for ThermalStress transient (heat-coupled)
+        p.physics.kind = PhysicsKind::ThermalStress;
+        let ts_opts = ElmerExportOptions {
+            mode: ElmerPhysicsMode::ThermalStress,
+            time: transient,
+        };
+        let sif_path = write_elmer_case_with_options(&p, &params, &mesh, &dir, &ts_opts).unwrap();
+        let sif = std::fs::read_to_string(&sif_path).unwrap();
+        assert!(sif.contains("Simulation Type = Transient"));
+        assert!(sif.contains("Quasi Stationary = Logical True"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_backends_reject_unsupported_combos_with_alternatives() {
+        use crate::calculix::validate_calculix_project;
+        use crate::mesh::generate_mesh;
+        use crate::model::{
+            HeatBcKind, MeshPreset, Project, SolidFormulation, StudyKind, TimeStepperKind,
+        };
+        use crate::openfoam::{openfoam_solver_name, validate_openfoam_project};
+        use crate::sif::{write_elmer_case_with_options, ElmerExportOptions};
+
+        let all_physics = [
+            PhysicsKind::HeatTransfer,
+            PhysicsKind::Electrostatics,
+            PhysicsKind::ElectricCurrents,
+            PhysicsKind::JouleHeating,
+            PhysicsKind::SolidMechanics,
+            PhysicsKind::ThermalStress,
+            PhysicsKind::ElectroThermalStress,
+            PhysicsKind::LaminarFlow,
+            PhysicsKind::ConjugateHeatTransfer,
+        ];
+        let all_studies = [
+            StudyKind::Stationary,
+            StudyKind::Parametric,
+            StudyKind::Transient,
+            StudyKind::Eigenfrequency,
+            StudyKind::FrequencyDomain,
+            StudyKind::LinearBuckling,
+            StudyKind::TopologyOptimization,
+        ];
+
+        // 1. CalculiX matrix
+        for &phys in &all_physics {
+            for &study in &all_studies {
+                let mut p = Project::demo();
+                p.physics.kind = phys;
+                p.study.kind = study;
+                p.study.adaptive_time_step = false;
+                p.study.time_stepper = TimeStepperKind::Bdf1;
+                if let Err(err) = validate_calculix_project(&p) {
+                    assert!(
+                        err.contains("内置求解器"),
+                        "CalculiX rejection for ({phys:?}, {study:?}) missing 内置求解器: {err}"
+                    );
+                    if study == StudyKind::LinearBuckling && phys == PhysicsKind::SolidMechanics {
+                        unreachable!();
+                    }
+                    if matches!(
+                        (phys, study),
+                        (PhysicsKind::LaminarFlow, StudyKind::Stationary)
+                            | (PhysicsKind::LaminarFlow, StudyKind::Transient)
+                            | (PhysicsKind::ConjugateHeatTransfer, StudyKind::Stationary)
+                            | (PhysicsKind::ConjugateHeatTransfer, StudyKind::Transient)
+                    ) {
+                        assert!(
+                            err.contains("OpenFOAM"),
+                            "CalculiX rejection for ({phys:?}, {study:?}) should list OpenFOAM: {err}"
+                        );
+                    }
+                    if matches!(
+                        (phys, study),
+                        (PhysicsKind::Electrostatics, StudyKind::Stationary)
+                            | (PhysicsKind::ElectricCurrents, StudyKind::Stationary)
+                            | (PhysicsKind::JouleHeating, StudyKind::Stationary)
+                            | (PhysicsKind::JouleHeating, StudyKind::Transient)
+                            | (PhysicsKind::ThermalStress, StudyKind::Eigenfrequency)
+                    ) {
+                        assert!(
+                            err.contains("Elmer"),
+                            "CalculiX rejection for ({phys:?}, {study:?}) should list Elmer: {err}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. OpenFOAM matrix
+        for &phys in &all_physics {
+            for &study in &all_studies {
+                if let Err(err) = openfoam_solver_name(phys, study) {
+                    assert!(
+                        err.contains("内置求解器"),
+                        "OpenFOAM rejection for ({phys:?}, {study:?}) missing 内置求解器: {err}"
+                    );
+                    if matches!(
+                        (phys, study),
+                        (PhysicsKind::HeatTransfer, StudyKind::Stationary)
+                            | (PhysicsKind::SolidMechanics, StudyKind::Stationary)
+                            | (PhysicsKind::ThermalStress, StudyKind::Stationary)
+                            | (PhysicsKind::SolidMechanics, StudyKind::Eigenfrequency)
+                    ) {
+                        assert!(
+                            err.contains("CalculiX") && err.contains("Elmer"),
+                            "OpenFOAM rejection for ({phys:?}, {study:?}) should list Elmer and CalculiX: {err}"
+                        );
+                    }
+                    if (phys, study) == (PhysicsKind::SolidMechanics, StudyKind::LinearBuckling) {
+                        assert!(
+                            err.contains("CalculiX"),
+                            "OpenFOAM rejection for ({phys:?}, {study:?}) should list CalculiX: {err}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // OpenFOAM CHT Convection BC
+        let mut p_cht = Project::demo();
+        p_cht.physics.kind = PhysicsKind::ConjugateHeatTransfer;
+        p_cht.study.kind = StudyKind::Stationary;
+        p_cht.physics.heat.boundaries[0].kind = HeatBcKind::Convection;
+        let err_conv = validate_openfoam_project(&p_cht).unwrap_err();
+        assert!(err_conv.contains("内置求解器") && err_conv.contains("Elmer"), "{err_conv}");
+
+        // 3. Elmer write_elmer_case_with_options rejections
+        let mut p_el = Project::demo();
+        p_el.mesh.preset = MeshPreset::Coarser;
+        let params = p_el.param_map();
+        let mesh = generate_mesh(&p_el, &params).unwrap();
+        let dir = contract_test_dir("elmer_rejects");
+
+        // 2D formulation -> recommends 内置求解器 + CalculiX
+        p_el.physics.kind = PhysicsKind::SolidMechanics;
+        p_el.physics.solid.formulation = SolidFormulation::PlaneStress;
+        let err_2d = write_elmer_case_with_options(
+            &p_el,
+            &params,
+            &mesh,
+            &dir,
+            &ElmerExportOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err_2d.contains("内置求解器") && err_2d.contains("CalculiX"),
+            "Elmer 2D error should recommend 内置求解器 & CalculiX: {err_2d}"
+        );
+
+        // J2 plasticity -> recommends 内置求解器 + CalculiX
+        p_el.physics.solid.formulation = SolidFormulation::Full3D;
+        let mid = mesh.domains[0].material;
+        p_el.materials[mid].yield_stress = "250e6".into();
+        let err_j2 = write_elmer_case_with_options(
+            &p_el,
+            &params,
+            &mesh,
+            &dir,
+            &ElmerExportOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err_j2.contains("内置求解器") && err_j2.contains("CalculiX"),
+            "Elmer J2 error should recommend 内置求解器 & CalculiX: {err_j2}"
+        );
+
+        // LinearBuckling -> recommends 内置求解器 + CalculiX
+        p_el.materials[mid].yield_stress.clear();
+        p_el.study.kind = StudyKind::LinearBuckling;
+        let err_buck = write_elmer_case_with_options(
+            &p_el,
+            &params,
+            &mesh,
+            &dir,
+            &ElmerExportOptions::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err_buck.contains("内置求解器") && err_buck.contains("CalculiX"),
+            "Elmer buckling error should recommend 内置求解器 & CalculiX: {err_buck}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
