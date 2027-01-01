@@ -404,6 +404,8 @@ pub fn refine_mesh_adaptive(
             bin: bi.bin,
             name: bi.name.clone(),
             area: *area_map.get(&bi.id).unwrap_or(&0.0),
+            native_tag: bi.native_tag,
+            native_name: bi.native_name.clone(),
         })
         .collect();
 
@@ -433,6 +435,8 @@ pub fn refine_mesh_adaptive(
                 node_count,
                 nodes: nodes_vec,
                 bbox: dom.bbox,
+                native_tag: dom.native_tag,
+                native_name: dom.native_name.clone(),
             }
         })
         .collect();
@@ -458,6 +462,15 @@ pub fn refine_mesh_adaptive(
         mean_indicator,
     };
 
+    let topology = crate::topology::TopologyTable::extract(
+        &state.nodes,
+        &out_tets,
+        &out_doms,
+        &out_bfaces,
+        &out_boundaries,
+        &out_domains,
+        mesh.topology.feature_angle_deg,
+    );
     let refined = MeshData {
         nodes: state.nodes,
         tets: out_tets,
@@ -472,6 +485,7 @@ pub fn refine_mesh_adaptive(
         preset: mesh.preset,
         identity_pairs: mesh.identity_pairs.clone(),
         contact_tol: mesh.contact_tol,
+        topology,
     };
     Ok((Arc::new(refined), stats))
 }

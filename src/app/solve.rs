@@ -7,6 +7,26 @@ impl WorkbenchApp {
     // Mesh / solver / external actions
     // -----------------------------------------------------------------------
 
+    fn log_selection_warnings(&mut self) {
+        let mut warnings = Vec::new();
+        for ns in &self.project.named_selections {
+            match ns.status {
+                crate::topology::RebindStatus::Resolved => {}
+                crate::topology::RebindStatus::Partial => {
+                    let detail = ns.status_message.as_deref().unwrap_or("部分实体未匹配");
+                    warnings.push(format!("命名选择「{}」部分解析：{detail}", ns.name));
+                }
+                crate::topology::RebindStatus::Unresolved => {
+                    let detail = ns.status_message.as_deref().unwrap_or("未找到匹配实体");
+                    warnings.push(format!("命名选择「{}」解析失败：{detail}", ns.name));
+                }
+            }
+        }
+        for w in warnings {
+            self.push_log(LogLevel::Warn, w);
+        }
+    }
+
     pub fn do_generate_mesh(&mut self) -> bool {
         self.cancel_gmsh_background();
         self.project_rev = self.project_rev.wrapping_add(1);
@@ -39,8 +59,11 @@ impl WorkbenchApp {
                         p.sync_identity_pairs(ip.clone());
                     }
                     p.mesh.show_wireframe = true;
+                    p.resolve_named_selections(&mesh.topology, mesh.bbox, &self.params);
                 });
-                self.mesh = Some(mesh);
+                let q_report = crate::mesh_quality::evaluate_mesh(&mesh);
+                self.set_mesh(mesh);
+                self.mesh_quality.set_report(q_report);
                 self.amr_mesh_override = None;
                 self.mesh_stale = false;
                 self.solution = None;
@@ -58,6 +81,7 @@ impl WorkbenchApp {
                     LogLevel::Success,
                     format!("网格生成完成（{preset}）：{nodes} 节点，{tets} 四面体单元，{faces} 边界三角形{pair_note}，耗时 {ms:.1} ms"),
                 );
+                self.log_selection_warnings();
                 true
             }
             Err(e) => {
@@ -541,8 +565,8 @@ impl WorkbenchApp {
         self.project_rev = self.project_rev.wrapping_add(1);
         self.gmsh_bnds_need_review = false;
         self.project.mesh.imported_mesh_path.clear();
-        self.mesh = None;
-            self.amr_mesh_override = None;
+        self.clear_mesh();
+        self.amr_mesh_override = None;
         self.mesh_stale = true;
         self.solution = None;
         self.invalidate_results();
@@ -599,12 +623,14 @@ impl WorkbenchApp {
                             }
                             // Keep parametric geometry authoritative so subsequent geometry edits do not reload stale `.msh`
                             p.mesh.imported_mesh_path.clear();
+                            p.resolve_named_selections(&mesh.topology, mesh.bbox, &self.params);
                         });
                     } else {
                         // CAD-imported Gmsh mesh changes the user's active mesh path (kept undoable).
                         self.project.mesh.imported_mesh_path = msh_path.to_string_lossy().into_owned();
+                        self.project.resolve_named_selections(&mesh.topology, mesh.bbox, &self.params);
                     }
-                    self.mesh = Some(mesh);
+                    self.set_mesh(mesh);
                     self.mesh_stale = false;
                     self.amr_mesh_override = None;
                     self.solution = None;
@@ -617,6 +643,7 @@ impl WorkbenchApp {
                         LogLevel::Success,
                         format!("Gmsh 网格划分完成并加载: {n_nodes} 节点 / {n_tets} 四面体"),
                     );
+                    self.log_selection_warnings();
                     let bad_bnds = self.out_of_range_boundary_ids(n_bnds as u32);
                     if !bad_bnds.is_empty() {
                         self.gmsh_bnds_need_review = true;
@@ -727,23 +754,32 @@ impl WorkbenchApp {
                 sol.external = external;
                 let case_count = sol.cases.len();
                 self.solution = Some(sol);
+                let is_sweep = self.active_solve_sweep_param.is_some() || solution.param_value.is_some();
+                let current_non_sweep = !is_sweep && self.scene_rev == self.solve_scene_rev;
                 let sync_pairs = if external || case_count <= 1 {
-                    let is_sweep = self.active_solve_sweep_param.is_some() || solution.param_value.is_some();
-                    let pairs = if !external && !is_sweep && self.scene_rev == self.solve_scene_rev {
+                    let pairs = if !external && current_non_sweep {
                         Some(solution.mesh.identity_pairs.clone())
                     } else {
                         None
                     };
-                    self.mesh = Some(solution.mesh.clone());
+                    self.set_mesh(solution.mesh.clone());
                     self.mesh_stale = false;
                     pairs
                 } else {
                     None
                 };
                 let clear_secondary = solution.result.secondary_values.is_none();
+                let rebind_mesh = if (external || case_count <= 1) && current_non_sweep {
+                    Some(solution.mesh.clone())
+                } else {
+                    None
+                };
                 self.history.apply_system_mutation(&mut self.project, |p| {
                     if let Some(ip) = &sync_pairs {
                         p.sync_identity_pairs(ip.clone());
+                    }
+                    if let Some(m) = &rebind_mesh {
+                        p.resolve_named_selections(&m.topology, m.bbox, &self.params);
                     }
                     p.results.set_legacy_case(index);
                     if p.results.plot_quantity == PlotQuantity::ElectricPotential && clear_secondary {
@@ -753,6 +789,9 @@ impl WorkbenchApp {
                         p.results.mode = DisplayMode::SurfaceContour;
                     }
                 });
+                if rebind_mesh.is_some() {
+                    self.log_selection_warnings();
+                }
                 self.invalidate_results();
                 if self.screenshot.is_some() && !external {
                     self.selection = Selection::Results(if self.project.results.mode == DisplayMode::SliceContour {
@@ -818,7 +857,10 @@ impl WorkbenchApp {
             100_000,
         ) {
             Ok((refined, stats)) => {
-                self.mesh = Some(refined.clone());
+                self.project.resolve_named_selections(&refined.topology, refined.bbox, &self.params);
+                let q_report = crate::mesh_quality::evaluate_mesh(&refined);
+                self.set_mesh(refined.clone());
+                self.mesh_quality.set_report(q_report);
                 self.amr_mesh_override = Some(refined);
                 self.solution = None;
                 self.mesh_stale = false;
@@ -835,6 +877,7 @@ impl WorkbenchApp {
                         stats.max_indicator
                     ),
                 );
+                self.log_selection_warnings();
             }
             Err(e) => {
                 self.push_log(LogLevel::Warn, format!("AMR 加密未执行：{e}"));

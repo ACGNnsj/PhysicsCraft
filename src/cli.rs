@@ -106,6 +106,14 @@ impl Default for SolveArgs {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ValidateArgs {
+    pub project_file: Option<PathBuf>,
+    pub library_id: Option<String>,
+    pub params: Vec<(String, String)>,
+    pub json: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DoctorArgs {
     pub json: bool,
     pub gmsh_bin: String,
@@ -125,6 +133,7 @@ pub enum CliCommand {
     Gui(StartupOptions),
     Help,
     Solve(SolveArgs),
+    Validate(ValidateArgs),
     Doctor(DoctorArgs),
     Library(LibraryCommand),
 }
@@ -135,6 +144,7 @@ pub fn usage_text() -> &'static str {
 用法:
   physiccraft [--open <project.json>] [--screenshot <file.png>]
   physiccraft solve (<project.json> | --library <id>) [选项]
+  physiccraft validate (<project.json> | --library <id>) [--param <NAME=EXPR>] [--json]
   physiccraft doctor [--json] [--gmsh <path>] [--elmer <path>] [--calculix <path>] [--openfoam <path>]
   physiccraft library list [--json]
   physiccraft library export <id> <output.json>
@@ -181,6 +191,13 @@ where
                 Ok(CliCommand::Help)
             } else {
                 parse_solve_args(&args[1..]).map(CliCommand::Solve)
+            }
+        }
+        "validate" => {
+            if args[1..].iter().any(|a| a == "-h" || a == "--help") {
+                Ok(CliCommand::Help)
+            } else {
+                parse_validate_args(&args[1..]).map(CliCommand::Validate)
             }
         }
         "doctor" => {
@@ -347,6 +364,51 @@ fn parse_solve_args(args: &[String]) -> Result<SolveArgs, String> {
     Ok(out)
 }
 
+fn parse_validate_args(args: &[String]) -> Result<ValidateArgs, String> {
+    let mut out = ValidateArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline_val) = split_flag(&args[i]);
+        let mut take_val = |name: &str| -> Result<String, String> {
+            match inline_val {
+                Some(v) => Ok(v.to_owned()),
+                None => next_flag_value(args, &mut i, name),
+            }
+        };
+        match flag {
+            "--library" => out.library_id = Some(take_val("--library")?),
+            "--param" => out.params.push(parse_param_assignment(&take_val("--param")?)?),
+            "--json" => {
+                if inline_val.is_some() {
+                    return Err("`--json` 为开关选项，不接受 `=` 取值".to_owned());
+                }
+                out.json = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("validate 子命令不支持选项 `{other}`"));
+            }
+            positional => {
+                if out.project_file.is_some() {
+                    return Err(format!("多余的位置参数 `{positional}`"));
+                }
+                out.project_file = Some(PathBuf::from(positional));
+            }
+        }
+        i += 1;
+    }
+
+    match (&out.project_file, &out.library_id) {
+        (None, None) => {
+            return Err("validate 需要指定 <project.pcraft> 或 `--library <id>`".to_owned());
+        }
+        (Some(_), Some(_)) => {
+            return Err("不能同时指定工程文件路径和 `--library <id>`".to_owned());
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
 fn parse_doctor_args(args: &[String]) -> Result<DoctorArgs, String> {
     let mut out = DoctorArgs::default();
     let mut i = 0;
@@ -442,6 +504,26 @@ pub fn run_headless(cmd: CliCommand) -> i32 {
                 EXIT_RUNTIME_ERROR
             }
         },
+        CliCommand::Validate(args) => match execute_validate(&args) {
+            Ok(report) => {
+                if args.json {
+                    match serde_json::to_string_pretty(&report) {
+                        Ok(text) => println!("{text}"),
+                        Err(e) => {
+                            eprintln!("序列化校验报告 JSON 失败: {e}");
+                            return EXIT_RUNTIME_ERROR;
+                        }
+                    }
+                } else {
+                    print_validate_summary(&report);
+                }
+                EXIT_OK
+            }
+            Err(e) => {
+                eprintln!("错误: {e}");
+                EXIT_RUNTIME_ERROR
+            }
+        },
         CliCommand::Doctor(args) => match execute_doctor(&args) {
             Ok(text) => {
                 println!("{text}");
@@ -471,6 +553,18 @@ pub fn run_headless(cmd: CliCommand) -> i32 {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Serialize)]
+pub struct ValidateSummaryJson {
+    pub project_name: String,
+    pub physics: String,
+    pub study: String,
+    pub nodes: usize,
+    pub tets: usize,
+    pub mesh_quality: crate::mesh_quality::MeshQualitySummaryJson,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selection_warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct SolveSummaryJson {
     pub project_name: String,
     pub physics: String,
@@ -483,6 +577,10 @@ pub struct SolveSummaryJson {
     pub all_converged: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub convergence_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selection_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_quality: Option<crate::mesh_quality::MeshQualitySummaryJson>,
     pub cases: Vec<CaseSummaryJson>,
     pub exports: Vec<ExportRecordJson>,
 }
@@ -642,15 +740,43 @@ enum CollectOutcome {
     },
 }
 
+fn collect_selection_warnings(project: &Project) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for ns in &project.named_selections {
+        match ns.status {
+            crate::topology::RebindStatus::Resolved => {}
+            crate::topology::RebindStatus::Partial => {
+                let detail = ns.status_message.as_deref().unwrap_or("部分实体未匹配");
+                warnings.push(format!("命名选择「{}」部分解析：{detail}", ns.name));
+            }
+            crate::topology::RebindStatus::Unresolved => {
+                let detail = ns.status_message.as_deref().unwrap_or("未找到匹配实体");
+                warnings.push(format!("命名选择「{}」解析失败：{detail}", ns.name));
+            }
+        }
+    }
+    warnings
+}
+
 fn finalize_non_converged_abort(
     project: &Project,
     args: &SolveArgs,
     fallback_nodes: usize,
     fallback_tets: usize,
+    mesh_quality: Option<crate::mesh_quality::MeshQualitySummaryJson>,
     exports: Vec<ExportRecordJson>,
     message: String,
     warnings: Vec<String>,
 ) -> Result<SolveSummaryJson, String> {
+    let selection_warnings = collect_selection_warnings(project);
+    if let Some(mq) = &mesh_quality {
+        for w in &mq.warnings {
+            eprintln!("网格质量告警: {w}");
+        }
+    }
+    for w in &selection_warnings {
+        eprintln!("命名选择告警: {w}");
+    }
     if args.strict_converge || args.summary_json.is_some() {
         let summary = SolveSummaryJson {
             project_name: project.name.clone(),
@@ -663,6 +789,8 @@ fn finalize_non_converged_abort(
             selected_case: 0,
             all_converged: false,
             convergence_warnings: warnings,
+            selection_warnings,
+            mesh_quality,
             cases: Vec::new(),
             exports,
         };
@@ -706,7 +834,10 @@ fn collect_solver_cases(
                 break;
             }
             SolverMsg::Failed { message } => {
-                if !warnings.is_empty() && message.contains("未收敛") {
+                if message.contains("未收敛") {
+                    if !warnings.contains(&message) && warnings.len() < 12 {
+                        warnings.push(message.clone());
+                    }
                     return Ok(CollectOutcome::NonConvergedAbort { message, warnings });
                 }
                 return Err(message);
@@ -771,7 +902,7 @@ fn validate_project_params(project: &Project) -> Result<HashMap<String, f64>, St
 }
 
 fn prepare_params_and_mesh(
-    project: &Project,
+    project: &mut Project,
     params: &HashMap<String, f64>,
 ) -> Result<(Vec<geometry::ResolvedFeature>, Arc<mesh::MeshData>), String> {
     let has_import = !project.mesh.imported_mesh_path.trim().is_empty();
@@ -781,6 +912,7 @@ fn prepare_params_and_mesh(
         geometry::resolve_features(project, params)?
     };
     let mesh = mesh::generate_mesh(project, params)?;
+    project.resolve_named_selections(&mesh.topology, mesh.bbox, params);
     if has_import && features.len() < mesh.domains.len() {
         for dom in &mesh.domains[features.len()..] {
             let ext = dom.bbox.extents().max(glam::DVec3::splat(1e-6));
@@ -800,13 +932,12 @@ fn prepare_params_and_mesh(
 }
 
 fn run_external_solve(
-    project: &Project,
+    project: &mut Project,
     params: &HashMap<String, f64>,
     args: &SolveArgs,
-) -> Result<(CollectOutcome, usize, usize), String> {
+) -> Result<(CollectOutcome, Arc<mesh::MeshData>), String> {
     let (features, mesh) = prepare_params_and_mesh(project, params)?;
-    let mesh_nodes = mesh.nodes.len();
-    let mesh_tets = mesh.tets.len();
+    let mesh_for_summary = mesh.clone();
     let _sigint_guard = crate::external::SigintCancelGuard::install();
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -884,7 +1015,7 @@ fn run_external_solve(
     if crate::external::is_sigint_cancelled() {
         return Err("求解已取消".to_owned());
     }
-    Ok((outcome, mesh_nodes, mesh_tets))
+    Ok((outcome, mesh_for_summary))
 }
 
 fn build_elmer_options(
@@ -952,8 +1083,74 @@ fn build_elmer_options(
     Ok(opts)
 }
 
+fn build_case_params(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    case: &CaseSolution,
+) -> HashMap<String, f64> {
+    let mut case_params = params.clone();
+    if let Some(pv) = case.param_value {
+        let sweep_name = project.study.sweep_parameter.trim();
+        if !sweep_name.is_empty() && project.study.kind == StudyKind::Parametric {
+            case_params.insert(sweep_name.to_owned(), pv);
+        }
+    }
+    case_params
+}
+
+fn dispatch_cli_solve(
+    project: &mut Project,
+    params: &HashMap<String, f64>,
+    args: &SolveArgs,
+) -> Result<(CollectOutcome, Option<Arc<mesh::MeshData>>), String> {
+    if args.backend == SolverBackend::Internal {
+        let pregen_mesh = if !project.named_selections.is_empty() {
+            mesh::generate_mesh(project, params).ok()
+        } else {
+            None
+        };
+        if let Some(m) = &pregen_mesh {
+            project.resolve_named_selections(&m.topology, m.bbox, params);
+        }
+        let initial_mesh = if project.study.kind != StudyKind::Parametric {
+            pregen_mesh.clone()
+        } else {
+            None
+        };
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let project_for_thread = project.clone();
+        let handle = std::thread::Builder::new()
+            .name("cli-internal-solver".to_owned())
+            .spawn(move || fem::run_study_with_mesh(project_for_thread, initial_mesh, tx, cancel))
+            .map_err(|e| format!("启动求解线程失败: {e}"))?;
+        let collected = collect_solver_cases(rx, args);
+        handle
+            .join()
+            .map_err(|_| "内置求解线程发生异常崩溃 (panic)".to_owned())?;
+        Ok((collected?, pregen_mesh))
+    } else {
+        let (o, m) = run_external_solve(project, params, args)?;
+        Ok((o, Some(m)))
+    }
+}
+
+fn select_active_case_index(args: &SolveArgs, case_len: usize) -> Result<usize, String> {
+    if case_len == 0 {
+        return Err("求解未产生任何工况".to_owned());
+    }
+    match args.case_index {
+        Some(idx) if idx < case_len => Ok(idx),
+        Some(idx) => Err(format!(
+            "--case {idx} 超出范围（本次求解共产生 {case_len} 个工况，合法范围 0..={}）",
+            case_len - 1
+        )),
+        None => Ok(case_len - 1),
+    }
+}
+
 pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
-    let project = load_solve_project(args)?;
+    let mut project = load_solve_project(args)?;
     let params = validate_project_params(&project)?;
     let mut exports = Vec::new();
 
@@ -968,32 +1165,25 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         });
     }
 
-    let (outcome, fallback_nodes, fallback_tets) = match args.backend {
-        SolverBackend::Internal => {
-            let (tx, rx) = channel();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let project_for_thread = project.clone();
-            let handle = std::thread::Builder::new()
-                .name("cli-internal-solver".to_owned())
-                .spawn(move || fem::run_study(project_for_thread, tx, cancel))
-                .map_err(|e| format!("启动求解线程失败: {e}"))?;
-            let collected = collect_solver_cases(rx, args);
-            handle
-                .join()
-                .map_err(|_| "内置求解线程发生异常崩溃 (panic)".to_owned())?;
-            (collected?, 0, 0)
-        }
-        _ => run_external_solve(&project, &params, args)?,
-    };
+    let (outcome, fallback_mesh) = dispatch_cli_solve(&mut project, &params, args)?;
 
     let (cases, convergence_warnings) = match outcome {
         CollectOutcome::Solved { cases, warnings } => (cases, warnings),
         CollectOutcome::NonConvergedAbort { message, warnings } => {
+            let abort_mesh = fallback_mesh.or_else(|| mesh::generate_mesh(&project, &params).ok());
+            let (nodes, tets, mq) = abort_mesh.as_deref().map_or((0, 0, None), |m| {
+                (
+                    m.nodes.len(),
+                    m.tets.len(),
+                    Some(crate::mesh_quality::evaluate_mesh(m).to_summary_json()),
+                )
+            });
             return finalize_non_converged_abort(
                 &project,
                 args,
-                fallback_nodes,
-                fallback_tets,
+                nodes,
+                tets,
+                mq,
                 exports,
                 message,
                 warnings,
@@ -1001,18 +1191,17 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         }
     };
 
-    let selected_case = match args.case_index {
-        Some(idx) if idx < cases.len() => idx,
-        Some(idx) => {
-            return Err(format!(
-                "--case {idx} 超出范围（本次求解共产生 {} 个工况，合法范围 0..={}）",
-                cases.len(),
-                cases.len() - 1
-            ));
-        }
-        None => cases.len() - 1,
-    };
+    let selected_case = select_active_case_index(args, cases.len())?;
     let active_case = &cases[selected_case];
+    if !project.named_selections.is_empty() {
+        let case_params = build_case_params(&project, &params, active_case);
+        project.resolve_named_selections(
+            &active_case.mesh.topology,
+            active_case.mesh.bbox,
+            &case_params,
+        );
+    }
+    let selection_warnings = collect_selection_warnings(&project);
 
     run_exports(args, &project, &params, &cases, active_case, &mut exports)?;
 
@@ -1022,6 +1211,8 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         .map(|(index, case)| summarize_case(index, &project, &params, case))
         .collect();
     let all_converged = case_summaries.iter().all(|c| c.converged);
+
+    let mesh_quality = crate::mesh_quality::evaluate_mesh(&active_case.mesh).to_summary_json();
 
     let summary = SolveSummaryJson {
         project_name: project.name.clone(),
@@ -1034,6 +1225,8 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         selected_case,
         all_converged,
         convergence_warnings,
+        selection_warnings,
+        mesh_quality: Some(mesh_quality),
         cases: case_summaries,
         exports,
     };
@@ -1123,13 +1316,7 @@ fn summarize_case(
     params: &HashMap<String, f64>,
     case: &CaseSolution,
 ) -> CaseSummaryJson {
-    let mut case_params = params.clone();
-    if let Some(pv) = case.param_value {
-        let sweep_name = project.study.sweep_parameter.trim();
-        if !sweep_name.is_empty() && project.study.kind == StudyKind::Parametric {
-            case_params.insert(sweep_name.to_owned(), pv);
-        }
-    }
+    let case_params = build_case_params(project, params, case);
     let probes = results::evaluate_probes(
         &project.results.probes,
         &case_params,
@@ -1198,6 +1385,12 @@ fn print_solve_summary(summary: &SolveSummaryJson) {
         summary.case_count,
         if summary.all_converged { "是" } else { "否" }
     );
+    if let Some(mq) = &summary.mesh_quality {
+        println!("{}", mq.short_summary_line());
+        for w in &mq.warnings {
+            eprintln!("网格质量告警: {w}");
+        }
+    }
     if let Some(c) = summary.cases.get(summary.selected_case) {
         println!(
             "工况 [{}] {}: {} ({}) min={} avg={} max={} | iter={} | converged={}",
@@ -1227,8 +1420,53 @@ fn print_solve_summary(summary: &SolveSummaryJson) {
             println!("收敛告警: {w}");
         }
     }
+    for w in &summary.selection_warnings {
+        eprintln!("命名选择告警: {w}");
+    }
     for exp in &summary.exports {
         println!("已导出 [{}]: {}", exp.kind, exp.path);
+    }
+}
+
+pub fn execute_validate(args: &ValidateArgs) -> Result<ValidateSummaryJson, String> {
+    let load_args = SolveArgs {
+        project_file: args.project_file.clone(),
+        library_id: args.library_id.clone(),
+        params: args.params.clone(),
+        ..Default::default()
+    };
+    let mut project = load_solve_project(&load_args)?;
+    let params = validate_project_params(&project)?;
+    let mesh = mesh::generate_mesh(&project, &params)?;
+    project.resolve_named_selections(&mesh.topology, mesh.bbox, &params);
+    let selection_warnings = collect_selection_warnings(&project);
+    let mesh_quality = crate::mesh_quality::evaluate_mesh(&mesh).to_summary_json();
+    Ok(ValidateSummaryJson {
+        project_name: project.name,
+        physics: project.physics.kind.label().to_owned(),
+        study: project.study.kind.label().to_owned(),
+        nodes: mesh.nodes.len(),
+        tets: mesh.tets.len(),
+        mesh_quality,
+        selection_warnings,
+    })
+}
+
+fn print_validate_summary(report: &ValidateSummaryJson) {
+    println!(
+        "校验完成: {} | {} · {} | {} 节点 / {} 四面体 | 网格健康: {}",
+        report.project_name,
+        report.physics,
+        report.study,
+        report.nodes,
+        report.tets,
+        report.mesh_quality.health,
+    );
+    for w in &report.mesh_quality.warnings {
+        eprintln!("网格质量告警: {w}");
+    }
+    for w in &report.selection_warnings {
+        eprintln!("命名选择告警: {w}");
     }
 }
 
@@ -1652,6 +1890,7 @@ mod tests {
             &non_strict_args,
             12,
             24,
+            None,
             Vec::new(),
             "ElmerSolver 非零退出（未收敛）".to_owned(),
             warnings.clone(),
@@ -1674,11 +1913,13 @@ mod tests {
             quiet: true,
             ..Default::default()
         };
+        let mq = crate::mesh_quality::evaluate_raw(&[], &[]).to_summary_json();
         let summary = finalize_non_converged_abort(
             &proj,
             &strict_args,
             12,
             24,
+            Some(mq),
             Vec::new(),
             "ElmerSolver 非零退出（未收敛）".to_owned(),
             warnings,
@@ -1686,12 +1927,73 @@ mod tests {
         .unwrap();
         assert!(!summary.all_converged);
         assert_eq!(summary.case_count, 0);
+        assert!(summary.mesh_quality.is_some());
         let parsed_strict: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&json_strict).unwrap()).unwrap();
         assert!(!parsed_strict["all_converged"].as_bool().unwrap_or(true));
         assert_eq!(parsed_strict["case_count"], 0);
+        assert!(parsed_strict["mesh_quality"].is_object());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_subcommand_parses_and_runs_without_solver() {
+        let cmd = parse_cli_args(["validate", "--library", "heat-block", "--json"]).unwrap();
+        let CliCommand::Validate(args) = cmd else {
+            panic!("expected CliCommand::Validate");
+        };
+        assert_eq!(args.library_id.as_deref(), Some("heat-block"));
+        assert!(args.json);
+
+        let report = execute_validate(&args).unwrap();
+        assert!(report.nodes > 0);
+        assert!(report.tets > 0);
+        assert!(!report.mesh_quality.health.is_empty());
+
+        let dir = test_scratch_dir("validate_sel_warn");
+        let mut proj = crate::model::Project::demo();
+        proj.named_selections.push(crate::model::NamedSelection {
+            id: "ns_missing".to_owned(),
+            name: "missing_group".to_owned(),
+            dim: crate::topology::EntityDim::Face,
+            rule: crate::model::SelectionRule::NativeGroup {
+                tag: Some(9999),
+                name: String::default(),
+            },
+            resolved_ids: Vec::new(),
+            status: crate::topology::RebindStatus::Unresolved,
+            status_message: None,
+        });
+        let ppath = dir.join("proj.pcraft");
+        fs::write(&ppath, proj.to_json().unwrap()).unwrap();
+        let file_args = ValidateArgs {
+            project_file: Some(ppath),
+            ..Default::default()
+        };
+        let file_report = execute_validate(&file_args).unwrap();
+        assert_eq!(file_report.selection_warnings.len(), 1);
+        assert!(file_report.selection_warnings[0].contains("missing_group"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_non_convergence_without_prior_log_produces_abort_outcome() {
+        let (tx, rx) = channel();
+        tx.send(SolverMsg::Failed {
+            message: "牛顿迭代未收敛".to_owned(),
+        })
+        .unwrap();
+        drop(tx);
+        let outcome =
+            collect_solver_cases(rx, &SolveArgs { quiet: true, ..Default::default() }).unwrap();
+        match outcome {
+            CollectOutcome::NonConvergedAbort { message, warnings } => {
+                assert!(message.contains("未收敛"));
+                assert_eq!(warnings, vec!["牛顿迭代未收敛".to_owned()]);
+            }
+            CollectOutcome::Solved { .. } => panic!("expected NonConvergedAbort"),
+        }
     }
 
 }

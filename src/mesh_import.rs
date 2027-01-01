@@ -236,6 +236,8 @@ pub fn group_boundary_faces_by_feature_angle(
             bin,
             name: format!("导入面 {bid} ({dir_lbl})"),
             area: area_sum,
+            native_tag: None,
+            native_name: None,
         });
     }
     infos
@@ -1620,6 +1622,15 @@ fn build_mesh_data(
     let locator = TetLocator::build(&nodes, &clean_tets, bbox);
     let contact_tol = ((bbox.max - bbox.min).length() * 1e-4).max(1e-7);
 
+    let topology = crate::topology::TopologyTable::extract(
+        &nodes,
+        &clean_tets,
+        &clean_doms,
+        &boundary_faces,
+        &boundaries,
+        &domains,
+        feature_angle_deg,
+    );
     Ok(MeshData {
         nodes,
         tets: clean_tets,
@@ -1634,6 +1645,7 @@ fn build_mesh_data(
         preset,
         identity_pairs: Vec::new(),
         contact_tol,
+        topology,
     })
 }
 
@@ -1674,6 +1686,8 @@ fn build_domain_infos(
                 node_count: dnodes.len() as u32,
                 nodes: dnodes,
                 bbox: db,
+                native_tag: None,
+                native_name: None,
             }
         })
         .collect()
@@ -1728,6 +1742,7 @@ fn assign_physical_surface_tags(
     surf_tri_tags: &HashMap<[u32; 3], u32>,
 ) -> Vec<BoundaryInfo> {
     let mut tag_remap: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut bid_to_raw_tag: HashMap<u32, u32> = HashMap::new();
     let mut stats: HashMap<u32, (usize, f64, DVec3)> = HashMap::new();
     let mut next_bid = 1u32;
 
@@ -1738,6 +1753,7 @@ fn assign_physical_surface_tags(
             next_bid += 1;
             id
         });
+        bid_to_raw_tag.entry(bid).or_insert(raw_tag);
         f.boundary_id = bid;
         let a = face_area(nodes, f.tri);
         let n = face_unit_normal(nodes, f.tri);
@@ -1762,12 +1778,15 @@ fn assign_physical_surface_tags(
             };
             let bin = classify_normal(avg_n);
             let dir_lbl = BIN_LABELS[bin.min(5)];
+            let native_tag = bid_to_raw_tag.get(&bid).copied().map(i64::from);
             BoundaryInfo {
                 id: bid,
                 domain: dom,
                 bin,
                 name: format!("物理面 {bid} ({dir_lbl})"),
                 area,
+                native_tag,
+                native_name: None,
             }
         })
         .collect()
@@ -2367,5 +2386,51 @@ $EndElements
             usize::MAX - 5
         );
         assert!(parse_gmsh_msh_bytes(huge_tags.as_bytes(), MeshPreset::Coarser, 35.0).is_err());
+    }
+
+    #[test]
+    fn gmsh_v2_physical_surface_tag_resolves_native_group() {
+        let msh = "\
+$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$Nodes
+4
+1 0.0 0.0 0.0
+2 1.0 0.0 0.0
+3 0.0 1.0 0.0
+4 0.0 0.0 1.0
+$EndNodes
+$Elements
+5
+1 2 2 42 1 1 2 3
+2 2 2 10 2 1 2 4
+3 2 2 10 3 1 3 4
+4 2 2 10 4 2 3 4
+5 4 2 7 1 1 2 3 4
+$EndElements
+";
+        let mesh = parse_gmsh_msh(msh, MeshPreset::Coarser, 35.0).expect("parse v2 msh");
+        let mut ns = crate::model::NamedSelection {
+            id: "ns_tag42".into(),
+            name: "Phys42".into(),
+            dim: crate::topology::EntityDim::Face,
+            rule: crate::model::SelectionRule::NativeGroup {
+                tag: Some(42),
+                name: String::default(),
+            },
+            resolved_ids: Vec::new(),
+            status: crate::topology::RebindStatus::Unresolved,
+            status_message: None,
+        };
+        let diag = mesh.topology.bbox_diagonal(mesh.bbox);
+        ns.resolve(
+            &mesh.topology,
+            &HashMap::new(),
+            diag,
+            &crate::topology::RebindConfig::default(),
+        );
+        assert_eq!(ns.status, crate::topology::RebindStatus::Resolved);
+        assert_eq!(ns.resolved_ids.len(), 1);
     }
 }

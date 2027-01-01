@@ -330,7 +330,22 @@ impl WorkbenchApp {
             }
             (s, Icon::Surface)
         } else if let Some(m) = &self.mesh {
-            let s = if self.mesh_stale {
+            let s = if self.mesh_quality.view_enabled {
+                if self.mesh_quality.filter_enabled {
+                    format!(
+                        "网格质量 · {} · 过滤 {} / {} 四面体",
+                        self.mesh_quality.metric.short_label(),
+                        self.mesh_quality.filtered_count,
+                        m.tets.len()
+                    )
+                } else {
+                    format!(
+                        "网格质量 · {} · {} 四面体",
+                        self.mesh_quality.metric.short_label(),
+                        m.tets.len()
+                    )
+                }
+            } else if self.mesh_stale {
                 format!("网格视图 · {} 节点 · 需重建", m.nodes.len())
             } else {
                 format!("网格视图 · {} 节点 · {} 四面体 · 预设“{}”", m.nodes.len(), m.tets.len(), m.preset.label())
@@ -345,10 +360,19 @@ impl WorkbenchApp {
     fn paint_mode_and_error_pills(&self, painter: &egui::Painter, rect: Rect) {
         let pal = self.pal;
         if self.scene_cache.tris.is_empty() && !self.solving {
+            let empty_msg = if self.mesh.is_some()
+                && !self.solution_active()
+                && self.mesh_quality.view_enabled
+                && self.mesh_quality.filter_enabled
+            {
+                "当前过滤阈值下无匹配四面体"
+            } else {
+                "暂无几何\n在左侧“几何”中添加长方体 / 圆柱体 / 球体，或加载演示案例"
+            };
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "暂无几何\n在左侧“几何”中添加长方体 / 圆柱体 / 球体，或加载演示案例",
+                empty_msg,
                 FontId::proportional(15.0),
                 pal.text_muted,
             );
@@ -446,13 +470,27 @@ impl WorkbenchApp {
     }
 
     fn paint_colorbar_overlay(&self, painter: &egui::Painter, rect: Rect) {
-        if !(self.scene_cache.contour && self.project.results.colorbar && self.solution_active()) {
+        let quality_mode = self.mesh_quality.view_enabled && !self.solution_active() && self.mesh.is_some();
+        if !(self.scene_cache.contour && (self.project.results.colorbar && self.solution_active() || quality_mode)) {
             return;
         }
-        let Some(case) = self.active_case() else { return };
+        let (symbol, unit) = if quality_mode {
+            (self.scene_cache.field_symbol.as_str(), self.scene_cache.field_unit.as_str())
+        } else {
+            let Some(case) = self.active_case() else { return };
+            let unit = if self.scene_cache.field_unit.is_empty() {
+                case.result.unit.as_str()
+            } else {
+                self.scene_cache.field_unit.as_str()
+            };
+            let symbol = if self.scene_cache.field_symbol.is_empty() {
+                case.result.field.as_str()
+            } else {
+                self.scene_cache.field_symbol.as_str()
+            };
+            (symbol, unit)
+        };
         let pal = self.pal;
-        let unit = if self.scene_cache.field_unit.is_empty() { &case.result.unit } else { &self.scene_cache.field_unit };
-        let symbol = if self.scene_cache.field_symbol.is_empty() { &case.result.field } else { &self.scene_cache.field_symbol };
         let (vmin, vmax, cm) = (self.scene_cache.vmin, self.scene_cache.vmax, self.project.results.colormap);
         let panel_w = 116.0f32;
         let bar_h = (rect.height() - 176.0).clamp(130.0, 300.0);

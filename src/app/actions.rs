@@ -11,7 +11,7 @@ impl WorkbenchApp {
         project.results.ensure_defaults();
         self.project = project;
         self.project_path = path;
-        self.mesh = None;
+        self.clear_mesh();
             self.amr_mesh_override = None;
         self.mesh_stale = false;
         self.solution = None;

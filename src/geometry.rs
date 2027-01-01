@@ -174,6 +174,8 @@ pub struct BoundaryInfo {
     pub bin: usize,
     pub name: String,
     pub area: f64,
+    pub native_tag: Option<i64>,
+    pub native_name: Option<String>,
 }
 
 /// Triangle ready for rendering and CPU ray casting.
@@ -1250,6 +1252,8 @@ pub fn boundaries_from_tris(features: &[ResolvedFeature], tris: &[SurfaceTri]) -
                 bin,
                 name: boundary_name(&feat.shape, d, bin),
                 area: *areas.get(&id).unwrap_or(&0.0),
+                native_tag: None,
+                native_name: None,
             });
         }
     }
