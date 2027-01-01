@@ -383,9 +383,10 @@ pub(crate) fn spawn_piped_command(
         && Path::new(program).is_relative()
         && (program.contains(std::path::MAIN_SEPARATOR) || program.contains('/'))
     {
-        std::env::current_dir()
-            .map(|d| std::borrow::Cow::Owned(d.join(program)))
-            .unwrap_or_else(|_| std::borrow::Cow::Borrowed(Path::new(program)))
+        std::env::current_dir().map_or_else(
+            |_| std::borrow::Cow::Borrowed(Path::new(program)),
+            |d| std::borrow::Cow::Owned(d.join(program)),
+        )
     } else {
         std::borrow::Cow::Borrowed(Path::new(program))
     };

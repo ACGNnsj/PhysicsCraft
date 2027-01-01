@@ -3516,6 +3516,36 @@ fn cli_elmer_strict_converge_nonzero_abort_emits_json_and_exit_code_3() {
     assert!(!json["all_converged"].as_bool().unwrap_or(true));
     assert!(!json["convergence_warnings"].as_array().unwrap().is_empty());
 
+    // Same diagnosed non-convergence abort with --summary-json but WITHOUT --strict-converge
+    // must still write the diagnostic JSON AND exit non-zero (1), never EXIT_OK (0).
+    let non_strict_summary = dir.join("summary_abort_non_strict.json");
+    let non_strict_work = dir.join("work_abort_non_strict");
+    let non_strict_args = vec![
+        "solve".to_owned(),
+        "--library".to_owned(),
+        "heat-block".to_owned(),
+        "--backend".to_owned(),
+        "elmer".to_owned(),
+        "--solver-bin".to_owned(),
+        stub.to_string_lossy().into_owned(),
+        "--work-dir".to_owned(),
+        non_strict_work.to_string_lossy().into_owned(),
+        "--summary-json".to_owned(),
+        non_strict_summary.to_string_lossy().into_owned(),
+        "--quiet".to_owned(),
+    ];
+    let non_strict_parsed =
+        crate::cli::parse_cli_args(non_strict_args.iter().map(|s| s.as_str())).unwrap();
+    let non_strict_code = crate::cli::run_headless(non_strict_parsed);
+    assert_eq!(
+        non_strict_code, 1,
+        "expected EXIT_RUNTIME_ERROR (1) when --summary-json is used without --strict-converge on non-convergence abort"
+    );
+    let non_strict_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&non_strict_summary).unwrap()).unwrap();
+    assert!(!non_strict_json["all_converged"].as_bool().unwrap_or(true));
+    assert_eq!(non_strict_json["case_count"].as_u64(), Some(0));
+
     // Unrelated crash (exit 1, no convergence diagnostic) must remain distinct (exit code 1, no summary_json).
     let crash_stub = dir.join("fake_elmer_crash.sh");
     let crash_summary = dir.join("summary_crash.json");
@@ -3542,4 +3572,30 @@ fn cli_elmer_strict_converge_nonzero_abort_emits_json_and_exit_code_3() {
     assert!(!crash_summary.exists(), "unrelated crash should not emit summary JSON");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn elmer_calculix_filtered_alts_respects_study_kind() {
+    use crate::model::StudyKind;
+
+    let ccx = crate::external::ExternalBackend::CalculiX.label();
+    let stat_solid =
+        elmer_calculix_filtered_alts(PhysicsKind::SolidMechanics, StudyKind::Stationary);
+    assert!(stat_solid.contains(&ccx));
+
+    let eig_ts =
+        elmer_calculix_filtered_alts(PhysicsKind::ThermalStress, StudyKind::Eigenfrequency);
+    assert_eq!(eig_ts, vec!["内置求解器"]);
+
+    let freq_ts =
+        elmer_calculix_filtered_alts(PhysicsKind::ThermalStress, StudyKind::FrequencyDomain);
+    assert_eq!(freq_ts, vec!["内置求解器"]);
+
+    let eig_solid =
+        elmer_calculix_filtered_alts(PhysicsKind::SolidMechanics, StudyKind::Eigenfrequency);
+    assert!(eig_solid.contains(&ccx));
+
+    let flow_stat =
+        elmer_calculix_filtered_alts(PhysicsKind::LaminarFlow, StudyKind::Stationary);
+    assert_eq!(flow_stat, vec!["内置求解器"]);
 }

@@ -430,6 +430,9 @@ pub fn run_headless(cmd: CliCommand) -> i32 {
                 if args.strict_converge && !report.all_converged {
                     eprintln!("严格收敛检查未通过：至少有一个求解工况未收敛");
                     EXIT_UNCONVERGED
+                } else if !report.all_converged && report.case_count == 0 {
+                    eprintln!("求解未收敛且未产出任何工况结果");
+                    EXIT_RUNTIME_ERROR
                 } else {
                     EXIT_OK
                 }
@@ -637,6 +640,44 @@ enum CollectOutcome {
         message: String,
         warnings: Vec<String>,
     },
+}
+
+fn finalize_non_converged_abort(
+    project: &Project,
+    args: &SolveArgs,
+    fallback_nodes: usize,
+    fallback_tets: usize,
+    exports: Vec<ExportRecordJson>,
+    message: String,
+    warnings: Vec<String>,
+) -> Result<SolveSummaryJson, String> {
+    if args.strict_converge || args.summary_json.is_some() {
+        let summary = SolveSummaryJson {
+            project_name: project.name.clone(),
+            physics: project.physics.kind.label().to_owned(),
+            study: project.study.kind.label().to_owned(),
+            backend: args.backend.as_str().to_owned(),
+            nodes: fallback_nodes,
+            tets: fallback_tets,
+            case_count: 0,
+            selected_case: 0,
+            all_converged: false,
+            convergence_warnings: warnings,
+            cases: Vec::new(),
+            exports,
+        };
+        if let Some(json_path) = &args.summary_json {
+            ensure_parent_dir(json_path)?;
+            let text = serde_json::to_string_pretty(&summary)
+                .map_err(|e| format!("序列化求解摘要 JSON 失败: {e}"))?;
+            fs::write(json_path, text)
+                .map_err(|e| format!("写入摘要 JSON 失败 ({}): {e}", json_path.display()))?;
+        }
+        if args.strict_converge {
+            return Ok(summary);
+        }
+    }
+    Err(message)
 }
 
 fn collect_solver_cases(
@@ -925,31 +966,15 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     let (cases, convergence_warnings) = match outcome {
         CollectOutcome::Solved { cases, warnings } => (cases, warnings),
         CollectOutcome::NonConvergedAbort { message, warnings } => {
-            if args.strict_converge || args.summary_json.is_some() {
-                let summary = SolveSummaryJson {
-                    project_name: project.name.clone(),
-                    physics: project.physics.kind.label().to_owned(),
-                    study: project.study.kind.label().to_owned(),
-                    backend: args.backend.as_str().to_owned(),
-                    nodes: fallback_nodes,
-                    tets: fallback_tets,
-                    case_count: 0,
-                    selected_case: 0,
-                    all_converged: false,
-                    convergence_warnings: warnings,
-                    cases: Vec::new(),
-                    exports,
-                };
-                if let Some(json_path) = &args.summary_json {
-                    ensure_parent_dir(json_path)?;
-                    let text = serde_json::to_string_pretty(&summary)
-                        .map_err(|e| format!("序列化求解摘要 JSON 失败: {e}"))?;
-                    fs::write(json_path, text)
-                        .map_err(|e| format!("写入摘要 JSON 失败 ({}): {e}", json_path.display()))?;
-                }
-                return Ok(summary);
-            }
-            return Err(message);
+            return finalize_non_converged_abort(
+                &project,
+                args,
+                fallback_nodes,
+                fallback_tets,
+                exports,
+                message,
+                warnings,
+            );
         }
     };
 
@@ -1578,4 +1603,66 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn non_converged_abort_with_summary_json_without_strict_converge_still_errors() {
+        let dir = test_scratch_dir("non_conv_abort");
+        let proj = crate::model::Project::demo();
+        let warnings = vec!["Elmer 检测到未收敛: NONLINEAR ITERATION DID NOT CONVERGE".to_owned()];
+
+        // 1. --summary-json WITHOUT --strict-converge: writes diagnostic JSON AND returns Err
+        let json_non_strict = dir.join("abort_non_strict.json");
+        let non_strict_args = SolveArgs {
+            backend: SolverBackend::Elmer,
+            summary_json: Some(json_non_strict.clone()),
+            strict_converge: false,
+            quiet: true,
+            ..Default::default()
+        };
+        let err = finalize_non_converged_abort(
+            &proj,
+            &non_strict_args,
+            12,
+            24,
+            Vec::new(),
+            "ElmerSolver 非零退出（未收敛）".to_owned(),
+            warnings.clone(),
+        )
+        .unwrap_err();
+        assert!(err.contains("未收敛"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json_non_strict).unwrap()).unwrap();
+        assert_eq!(parsed["all_converged"], false);
+        assert_eq!(parsed["case_count"], 0);
+        assert_eq!(parsed["convergence_warnings"].as_array().map(Vec::len), Some(1));
+
+        // 2. --summary-json WITH --strict-converge: writes diagnostic JSON AND returns Ok(summary)
+        //    so run_headless maps !all_converged to EXIT_UNCONVERGED (3).
+        let json_strict = dir.join("abort_strict.json");
+        let strict_args = SolveArgs {
+            backend: SolverBackend::Elmer,
+            summary_json: Some(json_strict.clone()),
+            strict_converge: true,
+            quiet: true,
+            ..Default::default()
+        };
+        let summary = finalize_non_converged_abort(
+            &proj,
+            &strict_args,
+            12,
+            24,
+            Vec::new(),
+            "ElmerSolver 非零退出（未收敛）".to_owned(),
+            warnings,
+        )
+        .unwrap();
+        assert!(!summary.all_converged);
+        assert_eq!(summary.case_count, 0);
+        let parsed_strict: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json_strict).unwrap()).unwrap();
+        assert_eq!(parsed_strict["all_converged"], false);
+        assert_eq!(parsed_strict["case_count"], 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }
