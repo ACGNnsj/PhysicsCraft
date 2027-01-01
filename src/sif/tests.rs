@@ -3220,3 +3220,66 @@ fn additional_elmer_keywords_append_into_solver_block_and_reject_invalid() {
     assert!(build_sif_text_with_options(&p, &params, &mesh, &bad_opts).is_err());
 }
 
+
+
+#[test]
+fn vtu_binary_uncompressed_two_chunk_padded_base64_decodes_cleanly() {
+    let dir = ticket61_temp_dir("two_chunk_b64");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let temps = [300.25_f64, 345.75_f64, 399.5_f64];
+    let mut payload = Vec::new();
+    for v in temps {
+        payload.extend_from_slice(&v.to_le_bytes());
+    }
+    let header_bytes = (payload.len() as u32).to_le_bytes();
+    // Standard VTK uncompressed inline binary encodes header and payload as two separate padded Base64 blocks.
+    let two_chunk_b64 = format!("{}{}", test_b64_encode(&header_bytes), test_b64_encode(&payload));
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian" header_type="UInt32">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="3" NumberOfCells="0">
+      <PointData>
+        <DataArray type="Float64" Name="temperature" NumberOfComponents="1" format="binary">
+          {two_chunk_b64}
+        </DataArray>
+      </PointData>
+    </Piece>
+  </UnstructuredGrid>
+</VTKFile>"#
+    );
+    let p = dir.join("two_chunk.vtu");
+    std::fs::write(&p, xml).unwrap();
+    let got = read_vtu_scalar(&p, "temperature", temps.len()).expect("two-chunk b64 decode");
+    for (a, b) in got.iter().zip(temps.iter()) {
+        assert!((a - b).abs() < 1e-12, "mismatch: {a} vs {b}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_sif_text_preview_enforces_same_validation_as_export() {
+    let mut project = Project::demo();
+    project.physics.kind = PhysicsKind::SolidMechanics;
+    project.physics.solid.formulation = crate::model::SolidFormulation::PlaneStress;
+    let params = crate::model::evaluate_project_parameters(&project).0;
+    let mesh = crate::mesh::generate_mesh(&project, &params).unwrap();
+    let opts = ElmerExportOptions::default();
+
+    let err_2d = build_sif_text_with_options(&project, &params, &mesh, &opts).unwrap_err();
+    assert!(
+        err_2d.contains("不支持") && err_2d.contains("CalculiX"),
+        "preview 2D rejection should use unified contract: {err_2d}"
+    );
+
+    project.physics.solid.formulation = crate::model::SolidFormulation::default();
+    let mat_idx = mesh.domains[0].material;
+    project.materials[mat_idx].yield_stress = "250e6".to_owned();
+    let err_j2 = build_sif_text_with_options(&project, &params, &mesh, &opts).unwrap_err();
+    assert!(
+        err_j2.contains("J2") && err_j2.contains("CalculiX"),
+        "preview J2 plasticity rejection should match export: {err_j2}"
+    );
+}

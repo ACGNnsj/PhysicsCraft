@@ -1308,9 +1308,13 @@ pub(super) fn emit_sif_solvers(
         }
     } else if project.study.kind == crate::model::StudyKind::FrequencyDomain && resolved.uses_solid() {
         if project.study.freq_steps > 1 {
-            return Err(format!(
-                "Elmer 外部导出当前仅支持单频点谐响应（当前设置了 {} 个频点）；请将频点数设为 1 或改用内置频域求解器执行扫频。",
-                project.study.freq_steps
+            return Err(crate::external::format_unsupported_error(
+                crate::external::ExternalBackend::Elmer,
+                &format!(
+                    "多频点谐响应扫频（当前设置了 {} 个频点，当前仅支持单频点；可将频点数设为 1）",
+                    project.study.freq_steps
+                ),
+                &["内置求解器", "CalculiX"],
             ));
         }
         let f_hz = crate::expr::eval(&project.study.freq_start_hz, params)

@@ -478,12 +478,11 @@ pub fn validate_additional_elmer_keywords(raw: &str) -> ElmerKeywordValidation {
             out.warnings.push(format!(
                 "第 {line_no} 行关键字 '{key}' 与内置生成的求解器关键字重复，可能会覆盖默认行为"
             ));
-        } else if !seen_keys.insert(norm_key.clone()) {
+        } else if !seen_keys.insert(norm_key) {
             out.warnings.push(format!(
                 "第 {line_no} 行关键字 '{key}' 在附加关键字中重复出现"
             ));
         }
-        seen_keys.insert(norm_key);
         out.valid_lines.push(format!("{key} = {val}"));
     }
 
@@ -718,37 +717,12 @@ pub fn write_elmer_case(
     write_elmer_case_with_options(project, params, mesh, dir, &ElmerExportOptions::default())
 }
 
-/// Validate the project/mesh/options and return the generated `case.sif` text
-/// without writing files to disk. Reused by both file export and in-app preview.
-pub fn build_sif_text_with_options(
+fn validate_and_prepare_elmer_case(
     project: &Project,
     params: &HashMap<String, f64>,
     mesh: &MeshData,
     options: &ElmerExportOptions,
-) -> Result<String, String> {
-    let resolved = options.resolve_for_study(project.physics.kind, project.study.kind)?;
-    if (resolved.uses_solid() && project.physics.solid.formulation.is_2d())
-        || project.physics.is_axisymmetric_active()
-    {
-        return Err("Elmer 外部导出当前仅支持 3D 笛卡尔模型；2D 平面应力/应变或 2D 轴对称模型请使用内置求解器求解".to_owned());
-    }
-    if mesh.nodes.is_empty() || mesh.tets.is_empty() {
-        return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
-    }
-    let mortar_plan = plan_elmer_mortar(project, mesh, resolved)?;
-    build_sif_with_plan(project, params, mesh, &mortar_plan, options, resolved)
-}
-
-/// Write `case.sif`, `ELMERSOLVER_STARTINFO`, and the native Elmer mesh into
-/// `dir` with explicit multiphysics and time-stepping options; returns the path
-/// to `case.sif`.
-pub fn write_elmer_case_with_options(
-    project: &Project,
-    params: &HashMap<String, f64>,
-    mesh: &MeshData,
-    dir: &Path,
-    options: &ElmerExportOptions,
-) -> Result<PathBuf, String> {
+) -> Result<(ResolvedElmerPhysics, ElmerMortarPlan, String), String> {
     let resolved = options.resolve_for_study(project.physics.kind, project.study.kind)?;
     if (resolved.uses_solid() && project.physics.solid.formulation.is_2d())
         || project.physics.is_axisymmetric_active()
@@ -829,6 +803,32 @@ pub fn write_elmer_case_with_options(
     }
     let mortar_plan = plan_elmer_mortar(project, mesh, resolved)?;
     let sif = build_sif_with_plan(project, params, mesh, &mortar_plan, options, resolved)?;
+    Ok((resolved, mortar_plan, sif))
+}
+
+/// Validate the project/mesh/options and return the generated `case.sif` text
+/// without writing files to disk. Reused by both file export and in-app preview.
+pub fn build_sif_text_with_options(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    options: &ElmerExportOptions,
+) -> Result<String, String> {
+    let (_, _, sif) = validate_and_prepare_elmer_case(project, params, mesh, options)?;
+    Ok(sif)
+}
+
+/// Write `case.sif`, `ELMERSOLVER_STARTINFO`, and the native Elmer mesh into
+/// `dir` with explicit multiphysics and time-stepping options; returns the path
+/// to `case.sif`.
+pub fn write_elmer_case_with_options(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    dir: &Path,
+    options: &ElmerExportOptions,
+) -> Result<PathBuf, String> {
+    let (resolved, mortar_plan, sif) = validate_and_prepare_elmer_case(project, params, mesh, options)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("无法创建导出目录: {e}"))?;
     let use_p2 = resolved.uses_solid() && project.mesh.element_order == crate::model::ElementOrder::QuadraticP2;
     write_elmer_mesh(mesh, &mortar_plan, dir, use_p2)?;
@@ -1504,6 +1504,7 @@ mod builder;
 mod runner;
 #[allow(unused_imports)]
 use builder::*;
+#[allow(unused_imports)]
 pub use runner::{
     detect_elmer_non_convergence, find_latest_vtu, parse_elmer_line, parse_elmer_scalar_results,
     read_vtu_scalar, read_vtu_vector3, spawn_elmer_solver, ElmerLine,

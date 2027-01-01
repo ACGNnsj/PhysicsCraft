@@ -425,6 +425,12 @@ impl WorkbenchApp {
                     }
                 }
                 ui.add_space(4.0);
+                ui.checkbox(
+                    &mut self.project.study.elmer_abort_not_converged,
+                    "线性不收敛即中止 (Linear System Abort Not Converged)",
+                )
+                .on_hover_text("导出或运行 ElmerSolver 时写入 Linear System Abort Not Converged = True/False，避免未收敛结果被静默接受。");
+                ui.add_space(4.0);
                 self.ui_elmer_binary_vtu_toggle(ui, &pal);
                 ui.add_space(6.0);
                 self.ui_elmer_advanced_keywords_card(ui, &pal);
