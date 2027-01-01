@@ -286,7 +286,7 @@ impl WorkbenchApp {
         };
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let elmer_is_transient = matches!(elmer_options.time, crate::sif::ElmerTimeMode::Transient { .. });
+        let elmer_is_transient = elmer_options.time.is_transient();
         match crate::sif::spawn_elmer_solver(
             &solver,
             &abs_dir,

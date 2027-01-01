@@ -976,6 +976,73 @@ fn e2e_openfoam_kepsilon_rans_and_symmetry_bc() {
 }
 
 #[test]
+fn e2e_openfoam_cht_robin_convection_roundtrip() {
+    let solver_cht = openfoam_solver_name(PhysicsKind::ConjugateHeatTransfer, StudyKind::Stationary).unwrap();
+    let Some(cht_bin) = resolve_solver_or_skip(solver_cht, find_openfoam_solver(solver_cht, "")) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("openfoam_cht_robin");
+
+    // 1D steady conduction + Robin convection limit (stagnant fluid, zero thermal expansion):
+    // T(-X) = 350 K, -k dT/dx = h (T - 290 K) at +X, adiabatic on Y/Z.
+    // Analytical: Bi = h * L / k = 20 * 0.10 / 1.0 = 2.0 => T(+X) = (350 + 2*290)/3 = 310 K.
+    let mut p = box_project("0.10", "0.04", "0.04", PhysicsKind::ConjugateHeatTransfer, MeshPreset::Coarser);
+    p.study.initial_temp = "320".into();
+    p.materials[0].rho = "1000".into();
+    p.materials[0].mu = "0.01".into();
+    p.materials[0].k = "1.0".into();
+    p.materials[0].cp = "1000".into();
+    p.materials[0].thermal_expansion = "0".into();
+    p.physics.heat.domain_sources.clear();
+    let params = evaluate_project_parameters(&p).0;
+    let features = Arc::new(resolve_features(&p, &params).unwrap());
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    let bx1 = bnd_by_tag(&mesh, "+X");
+    p.physics.fluid.boundaries = vec![
+        FluidBc { id: 1, boundary: bx0, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 2, boundary: bx1, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 3, boundary: bnd_by_tag(&mesh, "-Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 4, boundary: bnd_by_tag(&mesh, "+Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 5, boundary: bnd_by_tag(&mesh, "-Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 6, boundary: bnd_by_tag(&mesh, "+Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+    ];
+    p.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "350".into(), h: "0".into(), t_inf: "290".into(), selection: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Convection, value: "0".into(), h: "20".into(), t_inf: "290".into(), selection: None },
+    ];
+    let opts = OpenFoamOptions {
+        max_iterations: 200,
+        ..OpenFoamOptions::default()
+    };
+    let case_dir = tmp.0.join("cht_robin");
+    let cases = run_openfoam_e2e(&cht_bin, &case_dir, &p, &params, &mesh, features, &opts, "cht_robin");
+    assert_eq!(cases.len(), 1);
+    let t_txt = std::fs::read_to_string(case_dir.join("0").join("T")).unwrap();
+    assert!(t_txt.contains("type            mixed;"));
+    assert!(t_txt.contains("valueFraction   nonuniform List<scalar>"));
+    assert!(!case_dir.join("0").join("kappa").exists());
+
+    let temp = &cases[0].result.values;
+    assert_eq!(temp.len(), mesh.nodes.len());
+    assert!(temp.iter().all(|v| v.is_finite()), "OpenFOAM CHT Robin temperatures must be finite");
+    let (mut t_robin_sum, mut n_robin) = (0.0f64, 0usize);
+    for (i, pt) in mesh.nodes.iter().enumerate() {
+        if pt[0] > 0.045 {
+            t_robin_sum += temp[i];
+            n_robin += 1;
+        }
+    }
+    assert!(n_robin > 0, "expected nodes near +X Robin boundary");
+    let t_robin_avg = t_robin_sum / n_robin as f64;
+    let t_exact = 310.0;
+    assert!(
+        (t_robin_avg - t_exact).abs() < 6.0,
+        "OpenFOAM CHT Robin +X mean T ({t_robin_avg:.2} K) should match analytical {t_exact:.2} K"
+    );
+}
+
+#[test]
 fn e2e_calculix_buckling_and_j2_plasticity_matches_internal() {
     let Some(ccx_bin) = resolve_solver_or_skip("ccx", find_calculix_solver("")) else {
         return;
@@ -1670,3 +1737,254 @@ fn e2e_elmer_binary_vtu_matches_internal_if_installed() {
         "Elmer binary VTU temperature diverged from internal solver: max_diff={max_diff}"
     );
 }
+
+#[test]
+fn e2e_elmer_umfpack_matches_internal_if_installed() {
+    let Some(elmer_bin) = resolve_solver_or_skip("ElmerSolver", find_elmer_solver()) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("elmer_umfpack");
+    let mut p = box_project("0.10", "0.04", "0.04", PhysicsKind::HeatTransfer, MeshPreset::Coarser);
+    p.physics.heat.domain_sources.clear();
+    p.materials[0].k = "100.0".into();
+    let params = evaluate_project_parameters(&p).0;
+    let features = resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    let bx1 = bnd_by_tag(&mesh, "+X");
+    p.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+    ];
+    let opts = ElmerExportOptions {
+        linear_solver: crate::model::ElmerLinearSolver::Umfpack,
+        ..Default::default()
+    };
+    let sif_path = write_elmer_case_with_options(&p, &params, &mesh, &tmp.0, &opts)
+        .expect("write_elmer_case umfpack failed");
+    let sif = std::fs::read_to_string(&sif_path).unwrap();
+    assert!(sif.contains("Linear System Solver = Direct"));
+    assert!(sif.contains("Linear System Direct Method = UMFPACK"));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(
+        &elmer_bin,
+        &tmp.0,
+        mesh.clone(),
+        features.clone(),
+        p.physics.kind,
+        p.study.kind,
+        opts,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_elmer_solver umfpack failed");
+    let cases = collect_cases(rx).expect("real ElmerSolver UMFPACK heat solve failed");
+    assert_eq!(cases.len(), 1);
+    let (internal_res, ..) =
+        solve_case(&p, &params, &mesh, &features, &AtomicBool::new(false), &mut |_, _, _| {})
+            .unwrap();
+    let max_diff = cases[0]
+        .result
+        .values
+        .iter()
+        .zip(internal_res.values.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff < 1e-2,
+        "Elmer UMFPACK temperature diverged from internal solver: max_diff={max_diff}"
+    );
+}
+
+#[test]
+fn e2e_elmer_multi_frequency_harmonic_sweep_if_installed() {
+    let Some(elmer_bin) = resolve_solver_or_skip("ElmerSolver", find_elmer_solver()) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("elmer_freq_sweep");
+    let mut p = box_project("0.10", "0.02", "0.02", PhysicsKind::SolidMechanics, MeshPreset::Coarser);
+    p.study.kind = StudyKind::FrequencyDomain;
+    p.study.freq_start_hz = "10.0".into();
+    p.study.freq_end_hz = "50.0".into();
+    p.study.freq_steps = 3;
+    p.study.freq_log_scale = false;
+    p.study.damping_alpha = "0.0".into();
+    p.study.damping_beta = "0.0".into();
+    let params = evaluate_project_parameters(&p).0;
+    let features = resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    let bx1 = bnd_by_tag(&mesh, "+X");
+    p.physics.solid.boundaries = vec![
+        SolidBc {
+            id: 1,
+            boundary: bx0,
+            selection: None,
+            kind: SolidBcKind::FixedConstraint,
+            values: ["0".into(), "0".into(), "0".into()],
+            mask: [true; 3],
+        },
+        SolidBc {
+            id: 2,
+            boundary: bx1,
+            selection: None,
+            kind: SolidBcKind::BoundaryLoad,
+            values: ["1e5".into(), "0".into(), "0".into()],
+            mask: [true; 3],
+        },
+    ];
+    let opts = ElmerExportOptions::default();
+    write_elmer_case_with_options(&p, &params, &mesh, &tmp.0, &opts)
+        .expect("write_elmer_case multi-frequency failed");
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(
+        &elmer_bin,
+        &tmp.0,
+        mesh,
+        features,
+        p.physics.kind,
+        p.study.kind,
+        opts,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_elmer_solver multi-frequency failed");
+    let cases = collect_cases(rx).expect("real ElmerSolver multi-frequency sweep failed");
+    assert_eq!(cases.len(), 3, "expected 3 harmonic frequency sweep cases");
+    let expected = [10.0_f64, 30.0, 50.0];
+    for (idx, (c, exp_f)) in cases.iter().zip(expected.iter()).enumerate() {
+        let f_got = c.param_value.expect("missing frequency param_value");
+        assert!(
+            (f_got - exp_f).abs() < 1e-3,
+            "case #{idx} expected f={exp_f} Hz, got {f_got} Hz"
+        );
+        assert!(c.result.max > 0.0 && c.result.max.is_finite());
+    }
+}
+
+#[test]
+fn e2e_elmer_multi_segment_transient_if_installed() {
+    let Some(elmer_bin) = resolve_solver_or_skip("ElmerSolver", find_elmer_solver()) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("elmer_multi_seg_tr");
+    let mut p = box_project("0.05", "0.02", "0.02", PhysicsKind::HeatTransfer, MeshPreset::Coarser);
+    p.physics.heat.domain_sources.clear();
+    p.study.kind = StudyKind::Transient;
+    p.study.initial_temp = "300.0".into();
+    p.study.elmer_transient_segments = vec![
+        crate::model::ElmerTransientSegment {
+            timestep_size: "0.05".into(),
+            timestep_intervals: 4,
+            output_interval: 2,
+        },
+        crate::model::ElmerTransientSegment {
+            timestep_size: "0.2".into(),
+            timestep_intervals: 2,
+            output_interval: 1,
+        },
+    ];
+    let params = evaluate_project_parameters(&p).0;
+    let features = resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    p.physics.heat.boundaries = vec![HeatBc {
+        id: 1,
+        boundary: bx0,
+        kind: HeatBcKind::Temperature,
+        value: "400".into(),
+        h: "0".into(),
+        t_inf: "0".into(),
+        selection: None,
+    }];
+    let time = crate::sif::eval_elmer_transient_segments(&p.study.elmer_transient_segments, &params, 2)
+        .unwrap();
+    let opts = ElmerExportOptions {
+        mode: crate::sif::ElmerPhysicsMode::HeatTransfer,
+        time,
+        ..Default::default()
+    };
+    write_elmer_case_with_options(&p, &params, &mesh, &tmp.0, &opts)
+        .expect("write_elmer_case multi-segment transient failed");
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(
+        &elmer_bin,
+        &tmp.0,
+        mesh.clone(),
+        features.clone(),
+        p.physics.kind,
+        p.study.kind,
+        opts,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_elmer_solver multi-segment transient failed");
+    let cases = collect_cases(rx).expect("real ElmerSolver multi-segment transient failed");
+    assert_eq!(cases.len(), 4, "expected 4 transient snapshot frames");
+    let expected_t = [0.05_f64, 0.15, 0.40, 0.60];
+    let mut prev_mean_t = 300.0_f64;
+    for (idx, (c, exp_t)) in cases.iter().zip(expected_t.iter()).enumerate() {
+        let t_got = c.param_value.expect("missing transient timestamp");
+        assert!(
+            (t_got - exp_t).abs() < 1e-6,
+            "frame #{idx} expected t={exp_t} s, got {t_got} s"
+        );
+        assert!(c.result.max > 300.0 && c.result.max <= 400.5);
+        assert!(c.result.min >= 299.5, "frame #{idx} min temp below initial 300 K: {}", c.result.min);
+        let mean_t = c.result.values.iter().copied().sum::<f64>() / (c.result.values.len().max(1) as f64);
+        assert!(
+            mean_t > prev_mean_t,
+            "frame #{idx} mean temperature did not rise monotonically: prev={prev_mean_t:.3}, cur={mean_t:.3}"
+        );
+        prev_mean_t = mean_t;
+    }
+
+    // Uneven segment boundary (per-segment reset): seg1 (3 steps, o=2) + seg2 (4 steps, o=2) -> [0.05, 0.15, 0.35, 0.75, 0.95]
+    let tmp2 = TempDirGuard::new("elmer_multi_seg_uneven");
+    p.study.elmer_transient_segments = vec![
+        crate::model::ElmerTransientSegment {
+            timestep_size: "0.05".into(),
+            timestep_intervals: 3,
+            output_interval: 2,
+        },
+        crate::model::ElmerTransientSegment {
+            timestep_size: "0.2".into(),
+            timestep_intervals: 4,
+            output_interval: 2,
+        },
+    ];
+    let time2 = crate::sif::eval_elmer_transient_segments(&p.study.elmer_transient_segments, &params, 2)
+        .unwrap();
+    let opts2 = ElmerExportOptions {
+        mode: crate::sif::ElmerPhysicsMode::HeatTransfer,
+        time: time2,
+        ..Default::default()
+    };
+    write_elmer_case_with_options(&p, &params, &mesh, &tmp2.0, &opts2)
+        .expect("write_elmer_case uneven multi-segment failed");
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    spawn_elmer_solver(
+        &elmer_bin,
+        &tmp2.0,
+        mesh,
+        features,
+        p.physics.kind,
+        p.study.kind,
+        opts2,
+        tx2,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_elmer_solver uneven multi-segment failed");
+    let cases2 = collect_cases(rx2).expect("real ElmerSolver uneven multi-segment failed");
+    let expected_t2 = [0.05_f64, 0.15, 0.35, 0.75, 0.95];
+    assert_eq!(cases2.len(), expected_t2.len(), "expected 5 uneven transient snapshot frames");
+    for (idx, (c, exp_t)) in cases2.iter().zip(expected_t2.iter()).enumerate() {
+        let t_got = c.param_value.expect("missing uneven transient timestamp");
+        assert!(
+            (t_got - exp_t).abs() < 1e-6,
+            "uneven frame #{idx} expected t={exp_t} s, got {t_got} s"
+        );
+    }
+}
+

@@ -940,7 +940,7 @@ mod tests {
             let resolved: ResolvedElmerPhysics = mode.resolve(kind);
             let opts = ElmerExportOptions {
                 mode,
-                time: transient,
+                time: transient.clone(),
                 ..Default::default()
             };
             let res = opts.validate(kind);
@@ -1092,13 +1092,12 @@ mod tests {
             }
         }
 
-        // OpenFOAM CHT Convection BC
+        // OpenFOAM CHT Convection BC is now supported via externalWallHeatFluxTemperature
         let mut p_cht = Project::demo();
         p_cht.physics.kind = PhysicsKind::ConjugateHeatTransfer;
         p_cht.study.kind = StudyKind::Stationary;
         p_cht.physics.heat.boundaries[0].kind = HeatBcKind::Convection;
-        let err_conv = validate_openfoam_project(&p_cht).unwrap_err();
-        assert!(err_conv.contains("内置求解器") && err_conv.contains("Elmer"), "{err_conv}");
+        assert!(validate_openfoam_project(&p_cht).is_ok());
 
         // 3. Elmer write_elmer_case_with_options rejections
         let mut p_el = Project::demo();

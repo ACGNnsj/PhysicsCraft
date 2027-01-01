@@ -287,23 +287,31 @@ impl WorkbenchApp {
     pub(super) fn build_elmer_options(&self) -> Result<crate::sif::ElmerExportOptions, String> {
         let resolved = self.elmer_mode.resolve(self.project.physics.kind);
         let time = if self.elmer_transient && resolved.supports_transient() {
-            let dt = crate::expr::eval(self.elmer_dt.trim(), &self.params)
-                .map_err(|e| format!("时间步长 Δt 解析失败: {e}"))?;
-            let steps: u32 = self
-                .elmer_steps
-                .trim()
-                .parse()
-                .map_err(|_| "瞬态总步数必须为正整数".to_owned())?;
-            let out_iv: u32 = self
-                .elmer_out_interval
-                .trim()
-                .parse()
-                .map_err(|_| "瞬态输出间隔必须为正整数".to_owned())?;
-            crate::sif::ElmerTimeMode::Transient {
-                timestep_size: dt,
-                timestep_intervals: steps,
-                output_interval: out_iv,
-                bdf_order: self.elmer_bdf_order,
+            if !self.project.study.elmer_transient_segments.is_empty() {
+                crate::sif::eval_elmer_transient_segments(
+                    &self.project.study.elmer_transient_segments,
+                    &self.params,
+                    self.elmer_bdf_order,
+                )?
+            } else {
+                let dt = crate::expr::eval(self.elmer_dt.trim(), &self.params)
+                    .map_err(|e| format!("时间步长 Δt 解析失败: {e}"))?;
+                let steps: u32 = self
+                    .elmer_steps
+                    .trim()
+                    .parse()
+                    .map_err(|_| "瞬态总步数必须为正整数".to_owned())?;
+                let out_iv: u32 = self
+                    .elmer_out_interval
+                    .trim()
+                    .parse()
+                    .map_err(|_| "瞬态输出间隔必须为正整数".to_owned())?;
+                crate::sif::ElmerTimeMode::Transient {
+                    timestep_size: dt,
+                    timestep_intervals: steps,
+                    output_interval: out_iv,
+                    bdf_order: self.elmer_bdf_order,
+                }
             }
         } else {
             crate::sif::ElmerTimeMode::SteadyState
@@ -314,6 +322,10 @@ impl WorkbenchApp {
             abort_not_converged: self.project.study.elmer_abort_not_converged,
             binary_vtu: self.project.study.elmer_binary_vtu,
             additional_keywords: self.project.study.elmer_additional_keywords.clone(),
+            linear_solver: self.project.study.elmer_linear_solver,
+            newton_line_search: self.project.study.elmer_newton_line_search,
+            nonlinear_tol: self.project.study.elmer_nonlinear_tol,
+            nonlinear_max_iter: self.project.study.elmer_nonlinear_max_iter,
         };
         opts.validate(self.project.physics.kind)?;
         Ok(opts)
@@ -422,6 +434,7 @@ impl WorkbenchApp {
                                 ui.selectable_value(&mut self.elmer_bdf_order, order, order.to_string());
                             }
                         });
+                        self.ui_elmer_transient_segments_card(ui, &pal);
                     }
                 }
                 ui.add_space(4.0);
@@ -430,6 +443,8 @@ impl WorkbenchApp {
                     "线性不收敛即中止 (Linear System Abort Not Converged)",
                 )
                 .on_hover_text("导出或运行 ElmerSolver 时写入 Linear System Abort Not Converged = True/False，避免未收敛结果被静默接受。");
+                ui.add_space(4.0);
+                self.ui_elmer_solver_controls(ui, &pal);
                 ui.add_space(4.0);
                 self.ui_elmer_binary_vtu_toggle(ui, &pal);
                 ui.add_space(6.0);

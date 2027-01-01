@@ -237,6 +237,149 @@ impl WorkbenchApp {
             "Elmer 线性不收敛即中止 (Abort Not Converged)",
         )
         .on_hover_text("导出或运行 ElmerSolver 时写入 Linear System Abort Not Converged = True/False，避免未收敛结果被静默接受。");
+        self.ui_elmer_solver_controls(ui, pal);
+    }
+
+    /// Render Elmer linear solver strategy (BiCGStab+ILU0 vs UMFPACK) and Newton line search controls.
+    pub(super) fn ui_elmer_solver_controls(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Elmer 线性求解器")
+                    .size(11.5)
+                    .color(pal.text_muted),
+            );
+            egui::ComboBox::from_id_salt("elmer_linear_solver_combo")
+                .selected_text(self.project.study.elmer_linear_solver.label())
+                .width(208.0)
+                .show_ui(ui, |ui| {
+                    for kind in [
+                        crate::model::ElmerLinearSolver::Iterative,
+                        crate::model::ElmerLinearSolver::Umfpack,
+                    ] {
+                        ui.selectable_value(
+                            &mut self.project.study.elmer_linear_solver,
+                            kind,
+                            kind.label(),
+                        );
+                    }
+                });
+        });
+        ui.checkbox(
+            &mut self.project.study.elmer_newton_line_search,
+            "Elmer 启用牛顿法与线搜索 (Newton + Linesearch)",
+        )
+        .on_hover_text(
+            "开启后写入 Nonlinear System Newton After Iterations = 3、Newton After Tolerance = 1.0e-3、Linesearch = Logical True 与 Linesearch Iterations = 5。",
+        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("非线性容差")
+                    .size(11.5)
+                    .color(pal.text_muted),
+            );
+            let tol_id = ui.make_persistent_id("elmer_nonlinear_tol_buf");
+            let tol_dirty_id = ui.make_persistent_id("elmer_nonlinear_tol_dirty");
+            let mut tol_buf = ui.data_mut(|d| {
+                d.get_temp::<String>(tol_id).unwrap_or_else(|| {
+                    self.project
+                        .study
+                        .elmer_nonlinear_tol
+                        .map_or_else(String::default, |v| format!("{v:.2e}"))
+                })
+            });
+            let mut tol_dirty = ui.data_mut(|d| d.get_temp::<bool>(tol_dirty_id).unwrap_or(false));
+            let tol_resp = ui.add(
+                egui::TextEdit::singleline(&mut tol_buf)
+                    .id_salt("elmer_nonlinear_tol")
+                    .hint_text("默认")
+                    .desired_width(86.0)
+                    .font(egui::FontId::monospace(11.5))
+                    .text_color(pal.text)
+                    .background_color(pal.input_bg),
+            );
+            if tol_resp.changed() {
+                tol_dirty = true;
+            }
+            let tol_enter = tol_resp.has_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if tol_resp.lost_focus() || tol_enter {
+                if tol_dirty {
+                    let t = tol_buf.trim();
+                    if t.is_empty() {
+                        self.project.study.elmer_nonlinear_tol = None;
+                    } else if let Ok(val) = t.parse::<f64>() {
+                        if val.is_finite() && (1e-15..=1.0).contains(&val) {
+                            self.project.study.elmer_nonlinear_tol = Some(val);
+                        }
+                    }
+                    tol_dirty = false;
+                }
+                tol_buf = self
+                    .project
+                    .study
+                    .elmer_nonlinear_tol
+                    .map_or_else(String::default, |v| format!("{v:.2e}"));
+            } else if !tol_resp.has_focus() {
+                tol_dirty = false;
+                tol_buf = self
+                    .project
+                    .study
+                    .elmer_nonlinear_tol
+                    .map_or_else(String::default, |v| format!("{v:.2e}"));
+            }
+            ui.data_mut(|d| {
+                d.insert_temp(tol_id, tol_buf);
+                d.insert_temp(tol_dirty_id, tol_dirty);
+            });
+
+            ui.label(
+                RichText::new("最大迭代")
+                    .size(11.5)
+                    .color(pal.text_muted),
+            );
+            let iter_id = ui.make_persistent_id("elmer_nonlinear_max_iter_buf");
+            let mut iter_buf = ui.data_mut(|d| {
+                d.get_temp::<String>(iter_id).unwrap_or_else(|| {
+                    self.project
+                        .study
+                        .elmer_nonlinear_max_iter
+                        .map_or_else(String::default, |v| v.to_string())
+                })
+            });
+            let iter_resp = ui.add(
+                egui::TextEdit::singleline(&mut iter_buf)
+                    .id_salt("elmer_nonlinear_max_iter")
+                    .hint_text("默认")
+                    .desired_width(60.0)
+                    .font(egui::FontId::monospace(11.5))
+                    .text_color(pal.text)
+                    .background_color(pal.input_bg),
+            );
+            let iter_enter = iter_resp.has_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if iter_resp.lost_focus() || iter_enter {
+                let t = iter_buf.trim();
+                if t.is_empty() {
+                    self.project.study.elmer_nonlinear_max_iter = None;
+                } else if let Ok(val) = t.parse::<usize>() {
+                    if (1..=10_000).contains(&val) {
+                        self.project.study.elmer_nonlinear_max_iter = Some(val);
+                    }
+                }
+                iter_buf = self
+                    .project
+                    .study
+                    .elmer_nonlinear_max_iter
+                    .map_or_else(String::default, |v| v.to_string());
+            } else if !iter_resp.has_focus() {
+                iter_buf = self
+                    .project
+                    .study
+                    .elmer_nonlinear_max_iter
+                    .map_or_else(String::default, |v| v.to_string());
+            }
+            ui.data_mut(|d| d.insert_temp(iter_id, iter_buf));
+        });
     }
 
     /// Render the Elmer binary VTU output format toggle.
@@ -1028,8 +1171,10 @@ impl WorkbenchApp {
                     .background_color(pal.input_bg),
             );
 
-            let check = crate::sif::validate_additional_elmer_keywords(
+            let check = crate::sif::validate_additional_elmer_keywords_with_options(
                 &self.project.study.elmer_additional_keywords,
+                self.project.study.elmer_linear_solver,
+                self.project.study.elmer_newton_line_search,
             );
             for err in &check.errors {
                 ui.label(RichText::new(format!("× {err}")).size(11.0).color(pal.error));
@@ -1060,6 +1205,103 @@ impl WorkbenchApp {
                 }
             });
         });
+    }
+
+    /// Render the multi-segment variable-step transient schedule editor for Elmer exports.
+    pub(super) fn ui_elmer_transient_segments_card(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("多段变步长时间表（可选，留空则使用上方统一时间步）")
+                    .size(11.0)
+                    .color(pal.text_muted),
+            );
+            if ui.small_button("+ 添加段").clicked() {
+                let default_dt = if self.elmer_dt.trim().is_empty() {
+                    "0.1".to_owned()
+                } else {
+                    self.elmer_dt.trim().to_owned()
+                };
+                self.project
+                    .study
+                    .elmer_transient_segments
+                    .push(crate::model::ElmerTransientSegment {
+                        timestep_size: default_dt,
+                        timestep_intervals: 5,
+                        output_interval: 1,
+                    });
+            }
+            if !self.project.study.elmer_transient_segments.is_empty()
+                && ui.small_button("清空").clicked()
+            {
+                self.project.study.elmer_transient_segments.clear();
+            }
+        });
+        let mut remove_idx: Option<usize> = None;
+        for (idx, seg) in self
+            .project
+            .study
+            .elmer_transient_segments
+            .iter_mut()
+            .enumerate()
+        {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("段 #{}", idx + 1))
+                        .size(11.0)
+                        .color(pal.text_faint),
+                );
+                ui.label(RichText::new("Δt [s]").size(11.0).color(pal.text_muted));
+                ui.add(
+                    egui::TextEdit::singleline(&mut seg.timestep_size)
+                        .id_salt(("elmer_seg_dt", idx))
+                        .font(egui::FontId::monospace(11.0))
+                        .desired_width(60.0)
+                        .text_color(pal.text)
+                        .background_color(pal.input_bg),
+                );
+                ui.label(RichText::new("步数").size(11.0).color(pal.text_muted));
+                ui.add(
+                    egui::DragValue::new(&mut seg.timestep_intervals)
+                        .range(1..=100_000)
+                        .speed(1),
+                );
+                ui.label(RichText::new("输出间隔").size(11.0).color(pal.text_muted));
+                ui.add(
+                    egui::DragValue::new(&mut seg.output_interval)
+                        .range(1..=100_000)
+                        .speed(1),
+                );
+                if ui.small_button("删除").clicked() {
+                    remove_idx = Some(idx);
+                }
+            });
+        }
+        if let Some(idx) = remove_idx {
+            self.project.study.elmer_transient_segments.remove(idx);
+        }
+        if !self.project.study.elmer_transient_segments.is_empty() {
+            match crate::sif::eval_elmer_transient_segments(
+                &self.project.study.elmer_transient_segments,
+                &self.params,
+                self.elmer_bdf_order,
+            ) {
+                Ok(mode) => {
+                    let (n_frames, total_t) = crate::sif::summarize_elmer_transient_schedule(&mode);
+                    ui.label(
+                        RichText::new(format!(
+                            "✓ {} 段有效（预期输出 {n_frames} 帧，末端 t ≈ {total_t:.4} s）",
+                            self.project.study.elmer_transient_segments.len(),
+                        ))
+                        .size(11.0)
+                        .color(pal.success),
+                    );
+                }
+                Err(e) => {
+                    ui.label(RichText::new(format!("× {e}")).size(11.0).color(pal.error));
+                }
+            }
+        }
     }
 
     /// Render the read-only Elmer SIF preview & export modal window.

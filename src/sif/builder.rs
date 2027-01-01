@@ -77,6 +77,10 @@ pub(super) fn emit_linear_solver_block(
     extra_keywords: &str,
     has_mortar: bool,
     abort_not_converged: bool,
+    linear_solver: crate::model::ElmerLinearSolver,
+    newton_line_search: bool,
+    nonlinear_tol: Option<f64>,
+    nonlinear_max_iter: Option<usize>,
     additional_lines: &[String],
 ) {
     let mortar_kw = if has_mortar {
@@ -85,14 +89,39 @@ pub(super) fn emit_linear_solver_block(
         ""
     };
     let abort_kw = if abort_not_converged { "True" } else { "False" };
-    let mut user_kw = String::new();
+    let linear_kw = match linear_solver {
+        crate::model::ElmerLinearSolver::Iterative => format!(
+            "  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n  Linear System Abort Not Converged = {abort_kw}\n"
+        ),
+        crate::model::ElmerLinearSolver::Umfpack => format!(
+            "  Linear System Solver = Direct\n  Linear System Direct Method = UMFPACK\n  Linear System Abort Not Converged = {abort_kw}\n"
+        ),
+    };
+    let mut nonlinear_kw = String::default();
+    if let Some(max_iter) = nonlinear_max_iter {
+        nonlinear_kw.push_str(&format!(
+            "  Nonlinear System Max Iterations = Integer {max_iter}\n"
+        ));
+    }
+    if let Some(tol) = nonlinear_tol {
+        nonlinear_kw.push_str(&format!(
+            "  Nonlinear System Convergence Tolerance = Real {}\n",
+            fmt_sif(tol)
+        ));
+    }
+    if newton_line_search {
+        nonlinear_kw.push_str(
+            "  Nonlinear System Newton After Iterations = Integer 3\n  Nonlinear System Newton After Tolerance = Real 1.0e-3\n  Nonlinear System Linesearch = Logical True\n  Nonlinear System Linesearch Iterations = Integer 5\n",
+        );
+    }
+    let mut user_kw = String::default();
     for line in additional_lines {
         user_kw.push_str("  ");
         user_kw.push_str(line);
         user_kw.push('\n');
     }
     s.push_str(&format!(
-        "Solver {solver_id}\n  Equation = {equation}\n  Procedure = \"{module}\" \"{procedure}\"\n  Variable = {variable}\n  Variable DOFs = {dofs}\n{extra_keywords}  Steady State Convergence Tolerance = 1.0e-6\n  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n  Linear System Abort Not Converged = {abort_kw}\n{mortar_kw}  Exec Solver = Always\n{user_kw}End\n\n" 
+        "Solver {solver_id}\n  Equation = {equation}\n  Procedure = \"{module}\" \"{procedure}\"\n  Variable = {variable}\n  Variable DOFs = {dofs}\n{extra_keywords}  Steady State Convergence Tolerance = 1.0e-6\n{nonlinear_kw}{linear_kw}{mortar_kw}  Exec Solver = Always\n{user_kw}End\n\n"
     ));
 }
 
@@ -328,7 +357,7 @@ pub(super) fn validate_elmer_export_constraints(
     resolved: ResolvedElmerPhysics,
     mortar_plan: &ElmerMortarPlan,
     remaining_bnds: &std::collections::HashSet<u32>,
-    time: ElmerTimeMode,
+    time: &ElmerTimeMode,
 ) -> Result<(), String> {
     let n = mesh.nodes.len();
     if n == 0 || mesh.tets.is_empty() {
@@ -746,8 +775,8 @@ pub(super) fn build_sif_initial_clauses(
     resolved: ResolvedElmerPhysics,
 ) -> Result<(String, String), String> {
     let init_temp_clause = if !resolved.uses_heat() {
-        String::new()
-    } else if matches!(options.time, ElmerTimeMode::Transient { .. }) {
+        String::default()
+    } else if options.time.is_transient() {
         let t0 = crate::expr::eval(&project.study.initial_temp, params)
             .map_err(|e| format!("瞬态初始温度 '{}': {e}", project.study.initial_temp))?;
         if !t0.is_finite() {
@@ -819,26 +848,58 @@ pub(super) fn emit_sif_simulation_and_constants(
     s: &mut String,
     options: &ElmerExportOptions,
     resolved: ResolvedElmerPhysics,
+    harmonic_sweep_len: Option<usize>,
 ) {
     s.push_str("Header\n  CHECK KEYWORDS Warn\n  Mesh DB \".\" \"mesh\"\nEnd\n\n");
     s.push_str("Simulation\n  Coordinate System = Cartesian\n");
-    match options.time {
-        ElmerTimeMode::SteadyState => {
-            s.push_str(
-                "  Simulation Type = Steady state\n  Steady State Max Iterations = 30\n  Output Intervals = 1\n",
-            );
-        }
-        ElmerTimeMode::Transient {
-            timestep_size,
-            timestep_intervals,
-            output_interval,
-            bdf_order,
-        } => {
-            let ss_max = if resolved == ResolvedElmerPhysics::JouleHeating { 30 } else { 1 };
-            s.push_str(&format!(
-                "  Simulation Type = Transient\n  Timestepping Method = BDF\n  BDF Order = {bdf_order}\n  Timestep Sizes(1) = {}\n  Timestep Intervals(1) = {timestep_intervals}\n  Output Intervals(1) = {output_interval}\n  Steady State Max Iterations = {ss_max}\n",
-                fmt_sif(timestep_size)
-            ));
+    if let Some(n_freq) = harmonic_sweep_len.filter(|&n| n > 1) {
+        s.push_str(&format!(
+            "  Simulation Type = Scanning\n  Timestep Intervals(1) = {n_freq}\n  Timestep Sizes(1) = 1.0\n  Output Intervals(1) = 1\n  Steady State Max Iterations = 1\n"
+        ));
+    } else {
+        match &options.time {
+            ElmerTimeMode::SteadyState => {
+                s.push_str(
+                    "  Simulation Type = Steady state\n  Steady State Max Iterations = 30\n  Output Intervals = 1\n",
+                );
+            }
+            ElmerTimeMode::Transient {
+                timestep_size,
+                timestep_intervals,
+                output_interval,
+                bdf_order,
+            } => {
+                let ss_max = if resolved == ResolvedElmerPhysics::JouleHeating { 30 } else { 1 };
+                s.push_str(&format!(
+                    "  Simulation Type = Transient\n  Timestepping Method = BDF\n  BDF Order = {bdf_order}\n  Timestep Sizes(1) = {}\n  Timestep Intervals(1) = {timestep_intervals}\n  Output Intervals(1) = {output_interval}\n  Steady State Max Iterations = {ss_max}\n",
+                    fmt_sif(*timestep_size)
+                ));
+            }
+            ElmerTimeMode::TransientMulti {
+                segments,
+                bdf_order,
+            } => {
+                let k = segments.len();
+                let sizes = segments
+                    .iter()
+                    .map(|seg| fmt_sif(seg.timestep_size))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let intervals = segments
+                    .iter()
+                    .map(|seg| seg.timestep_intervals.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let out_intervals = segments
+                    .iter()
+                    .map(|seg| seg.output_interval.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let ss_max = if resolved == ResolvedElmerPhysics::JouleHeating { 30 } else { 1 };
+                s.push_str(&format!(
+                    "  Simulation Type = Transient\n  Timestepping Method = BDF\n  BDF Order = {bdf_order}\n  Timestep Sizes({k}) = {sizes}\n  Timestep Intervals({k}) = {intervals}\n  Output Intervals({k}) = {out_intervals}\n  Steady State Max Iterations = {ss_max}\n"
+                ));
+            }
         }
     }
     s.push_str("End\n\n");
@@ -989,7 +1050,7 @@ pub(super) fn emit_sif_materials(
                 s.push_str(&format!("  Heat Conductivity = Real {}\n", fmt_sif(k_scalar)));
             }
             s.push_str(&format!(
-                "  Density = Real {}\n  Specific Heat = Real {}\n",
+                "  Density = Real {}\n  Heat Capacity = Real {}\n",
                 fmt_sif(rho),
                 fmt_sif(cp)
             ));
@@ -1244,19 +1305,36 @@ pub(super) fn emit_sif_solvers(
     project: &Project,
     params: &HashMap<String, f64>,
     resolved: ResolvedElmerPhysics,
-    time: ElmerTimeMode,
+    time: &ElmerTimeMode,
+    harmonic_freqs: Option<&[f64]>,
     has_mortar: bool,
-    abort_not_converged: bool,
-    binary_vtu: bool,
-    additional_keywords: &str,
+    options: &ElmerExportOptions,
 ) -> Result<(), String> {
-    let kw_check = validate_additional_elmer_keywords(additional_keywords);
+    if let Some(tol) = options.nonlinear_tol {
+        if !tol.is_finite() || tol <= 0.0 {
+            return Err(format!(
+                "Elmer 非线性收敛容差必须为大于 0 的有限数值（当前为 {tol}）"
+            ));
+        }
+    }
+    if let Some(max_iter) = options.nonlinear_max_iter {
+        if max_iter == 0 {
+            return Err("Elmer 非线性最大迭代次数必须至少为 1".to_owned());
+        }
+    }
+    let kw_check = validate_additional_elmer_keywords_with_options(
+        &options.additional_keywords,
+        options.linear_solver,
+        options.newton_line_search,
+    );
     if !kw_check.is_ok() {
         return Err(format!(
             "附加 Elmer 求解器关键字校验失败：\n{}",
             kw_check.errors.join("\n")
         ));
     }
+    let abort_not_converged = options.abort_not_converged;
+    let binary_vtu = options.binary_vtu;
     let result_solver_id = match resolved {
         ResolvedElmerPhysics::JouleHeating
         | ResolvedElmerPhysics::ThermalStress
@@ -1307,33 +1385,45 @@ pub(super) fn emit_sif_solvers(
             stress_extra.push_str(&format!("  Eigen System Shift = Real {}\n", fmt_sif(sigma)));
         }
     } else if project.study.kind == crate::model::StudyKind::FrequencyDomain && resolved.uses_solid() {
-        if project.study.freq_steps > 1 {
-            let mut alts = vec!["内置求解器"];
-            if project.physics.kind == PhysicsKind::SolidMechanics {
-                alts.push(crate::external::ExternalBackend::CalculiX.label());
+        let owned_freqs;
+        let freqs = match harmonic_freqs {
+            Some(f) => f,
+            None => {
+                owned_freqs = parse_elmer_frequency_sweep(project, params)?;
+                &owned_freqs
             }
-            return Err(crate::external::format_unsupported_error(
-                crate::external::ExternalBackend::Elmer,
-                &format!(
-                    "多频点谐响应扫频（当前设置了 {} 个频点，当前仅支持单频点；可将频点数设为 1）",
-                    project.study.freq_steps
-                ),
-                &alts,
+        };
+        let fmt_freq = |f: f64| -> String {
+            let s = format!("{f}");
+            if s.contains('.') || s.contains('e') || s.contains('E') {
+                s
+            } else {
+                format!("{s}.0")
+            }
+        };
+        if freqs.len() == 1 {
+            stress_extra.push_str(&format!(
+                "  Harmonic Analysis = Logical True\n  Frequency = Real {}\n",
+                fmt_freq(freqs[0])
             ));
+        } else {
+            stress_extra.push_str("  Harmonic Analysis = Logical True\n  Frequency = Variable Time\n    Real\n");
+            for (idx, &f_hz) in freqs.iter().enumerate() {
+                stress_extra.push_str(&format!("      {}.0 {}\n", idx + 1, fmt_freq(f_hz)));
+            }
+            stress_extra.push_str("    End\n");
         }
-        let f_hz = crate::expr::eval(&project.study.freq_start_hz, params)
-            .map_err(|e| format!("频域起始频率 '{}': {e}", project.study.freq_start_hz))?;
-        if !(f_hz > 0.0 && f_hz.is_finite()) {
-            return Err(format!("频域起始频率必须为正有限数值（当前 {f_hz}）"));
-        }
-        stress_extra.push_str(&format!(
-            "  Harmonic Analysis = Logical True\n  Frequency = Real {}\n",
-            fmt_sif(f_hz)
-        ));
-    } else if matches!(time, ElmerTimeMode::Transient { .. }) && resolved.uses_solid() {
+    } else if time.is_transient() && resolved.uses_solid() {
         stress_extra.push_str("  Quasi Stationary = Logical True\n");
     }
-    let flow_extra = "  Stabilize = Logical True\n  Nonlinear System Max Iterations = Integer 25\n  Nonlinear System Convergence Tolerance = Real 1.0e-5\n";
+    let mut flow_extra = "  Stabilize = Logical True\n".to_owned();
+    if options.nonlinear_max_iter.is_none() {
+        flow_extra.push_str("  Nonlinear System Max Iterations = Integer 25\n");
+    }
+    if options.nonlinear_tol.is_none() {
+        flow_extra.push_str("  Nonlinear System Convergence Tolerance = Real 1.0e-5\n");
+    }
+    let flow_extra = flow_extra.as_str();
     let se = stress_extra.as_str();
     let specs: Vec<(u32, &str, &str, &str, &str, u8, &str)> = match resolved {
         ResolvedElmerPhysics::HeatTransfer => vec![(1, "Heat", "HeatSolve", "HeatSolver", "Temperature", 1, "")],
@@ -1373,6 +1463,10 @@ pub(super) fn emit_sif_solvers(
             extra,
             has_mortar,
             abort_not_converged,
+            options.linear_solver,
+            options.newton_line_search,
+            options.nonlinear_tol,
+            options.nonlinear_max_iter,
             &kw_check.valid_lines,
         );
     }
@@ -1619,7 +1713,7 @@ pub(super) fn emit_sif_boundaries_and_mortar(
                 .to_owned(),
         );
     }
-    validate_elmer_export_constraints(project, params, mesh, resolved, mortar_plan, &remaining_bnds, options.time)?;
+    validate_elmer_export_constraints(project, params, mesh, resolved, mortar_plan, &remaining_bnds, &options.time)?;
     for &(pair_id, src_bid, dst_bid) in &mortar_plan.pairs {
         let dest_bc_no = bc_no;
         s.push_str(&format!(
@@ -1646,8 +1740,21 @@ pub(super) fn build_sif_with_plan(
     let (init_temp_clause, init_pot_clause) =
         build_sif_initial_clauses(project, params, options, resolved)?;
 
-    let mut s = String::new();
-    emit_sif_simulation_and_constants(&mut s, options, resolved);
+    let harmonic_freqs = if project.study.kind == crate::model::StudyKind::FrequencyDomain
+        && resolved.uses_solid()
+    {
+        Some(parse_elmer_frequency_sweep(project, params)?)
+    } else {
+        None
+    };
+
+    let mut s = String::with_capacity(4096);
+    emit_sif_simulation_and_constants(
+        &mut s,
+        options,
+        resolved,
+        harmonic_freqs.as_deref().map(<[f64]>::len),
+    );
     let (mat_ids, mat_rho) = emit_sif_materials(&mut s, project, params, mesh, resolved)?;
 
     let n_domains = mesh.domains.len().max(1);
@@ -1714,11 +1821,10 @@ pub(super) fn build_sif_with_plan(
         project,
         params,
         resolved,
-        options.time,
+        &options.time,
+        harmonic_freqs.as_deref(),
         !mortar_plan.pairs.is_empty(),
-        options.abort_not_converged,
-        options.binary_vtu,
-        &options.additional_keywords,
+        options,
     )?;
     emit_sif_boundaries_and_mortar(&mut s, project, params, mesh, mortar_plan, options, resolved)?;
     Ok(s)

@@ -1415,6 +1415,25 @@ impl LinearSolverKind {
     }
 }
 
+/// Linear solver strategy for Elmer external backend (`Linear System Solver`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ElmerLinearSolver {
+    /// Iterative BiCGStab + ILU0 (default, backward compatible).
+    #[default]
+    Iterative,
+    /// Serial direct sparse LU solver (UMFPACK).
+    Umfpack,
+}
+
+impl ElmerLinearSolver {
+    pub fn label(self) -> &'static str {
+        match self {
+            ElmerLinearSolver::Iterative => "迭代法 (BiCGStab + ILU0)",
+            ElmerLinearSolver::Umfpack => "串行直接求解器 (UMFPACK)",
+        }
+    }
+}
+
 fn default_topo_vol_frac() -> String {
     "0.4".into()
 }
@@ -1493,6 +1512,22 @@ fn default_damping_beta() -> String {
     "1e-4".into()
 }
 
+fn default_elmer_segment_output_interval() -> u32 {
+    1
+}
+
+/// A single time-step segment for Elmer multi-segment variable-step transient simulations.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ElmerTransientSegment {
+    /// Time step size Δt [s] expression (evaluated against project parameters).
+    pub timestep_size: String,
+    /// Number of time steps in this segment (`Timestep Intervals(k)`).
+    pub timestep_intervals: u32,
+    /// Output interval within this segment (`Output Intervals(k)`).
+    #[serde(default = "default_elmer_segment_output_interval")]
+    pub output_interval: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StudyConfig {
@@ -1567,6 +1602,22 @@ pub struct StudyConfig {
     /// Optional user-supplied Elmer solver keywords (`Key = Value` per line) appended to solver sections.
     #[serde(default)]
     pub elmer_additional_keywords: String,
+    /// Linear solver strategy for Elmer SIF solver blocks (Iterative BiCGStab+ILU0 vs Direct UMFPACK).
+    #[serde(default)]
+    pub elmer_linear_solver: ElmerLinearSolver,
+    /// Enable Newton-Raphson with line search controls in Elmer nonlinear solver blocks.
+    #[serde(default)]
+    pub elmer_newton_line_search: bool,
+    /// Optional nonlinear convergence tolerance override for Elmer (`Nonlinear System Convergence Tolerance`).
+    #[serde(default)]
+    pub elmer_nonlinear_tol: Option<f64>,
+    /// Optional nonlinear max iterations override for Elmer (`Nonlinear System Max Iterations`).
+    #[serde(default)]
+    pub elmer_nonlinear_max_iter: Option<usize>,
+    /// Optional multi-segment variable time-step schedule for Elmer transient simulations.
+    /// Empty (default) preserves the legacy single uniform time-step behavior.
+    #[serde(default)]
+    pub elmer_transient_segments: Vec<ElmerTransientSegment>,
 }
 
 impl Default for StudyConfig {
@@ -1600,6 +1651,11 @@ impl Default for StudyConfig {
             elmer_abort_not_converged: true,
             elmer_binary_vtu: false,
             elmer_additional_keywords: String::default(),
+            elmer_linear_solver: ElmerLinearSolver::Iterative,
+            elmer_newton_line_search: false,
+            elmer_nonlinear_tol: None,
+            elmer_nonlinear_max_iter: None,
+            elmer_transient_segments: Vec::new(),
         }
     }
 }

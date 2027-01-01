@@ -190,20 +190,6 @@ pub fn validate_openfoam_project(project: &Project) -> Result<(), String> {
             ));
         }
     }
-    if project.physics.kind == PhysicsKind::ConjugateHeatTransfer
-        && project
-            .physics
-            .heat
-            .boundaries
-            .iter()
-            .any(|b| b.kind == HeatBcKind::Convection)
-    {
-        return Err(format_unsupported_error(
-            ExternalBackend::OpenFoam,
-            "共轭传热中的对流换热 Robin 边界（不可压缩 Boussinesq 求解器无 kappaEff 注册表项，也可改用固定温度/热通量）",
-            &["内置求解器", "Elmer"],
-        ));
-    }
     Ok(())
 }
 
@@ -236,6 +222,8 @@ pub struct PolyMeshPatch {
     pub bc_kind: Option<FluidBcKind>,
     pub start_face: usize,
     pub n_faces: usize,
+    /// Per-face normal distance Δn_i = |(f_i - C_owner) · n_hat_i| [m] in patch face order.
+    pub face_normal_dists: Vec<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -334,7 +322,20 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
         bfaces.sort_unstable_by_key(|&(ow, _)| ow);
         let start_face = all_faces.len();
         let n_faces = bfaces.len();
+        let mut face_normal_dists = Vec::with_capacity(n_faces);
         for (ow, tri) in bfaces {
+            let p0 = DVec3::from_array(mesh.nodes[tri[0] as usize]);
+            let p1 = DVec3::from_array(mesh.nodes[tri[1] as usize]);
+            let p2 = DVec3::from_array(mesh.nodes[tri[2] as usize]);
+            let fc = (p0 + p1 + p2) / 3.0;
+            let n_vec = (p1 - p0).cross(p2 - p0);
+            let n_len = n_vec.length();
+            let delta_n = if n_len > 1e-30 {
+                ((fc - centroids[ow]).dot(n_vec / n_len)).abs().max(1e-12)
+            } else {
+                (fc - centroids[ow]).length().max(1e-12)
+            };
+            face_normal_dists.push(delta_n);
             all_faces.push(tri);
             owners.push(ow);
         }
@@ -363,6 +364,7 @@ pub fn build_polymesh(mesh: &MeshData, project: &Project) -> Result<PolyMeshFile
             bc_kind,
             start_face,
             n_faces,
+            face_normal_dists,
         });
     }
 
@@ -702,8 +704,13 @@ pub fn write_openfoam_case(
     // Validate and build all case files in memory BEFORE touching disk or cleaning old time directories
     let (u_file, p_file, p_rgh_file, t_file, u_ref) =
         build_initial_fields(project, params, &poly.patches, rho, k_cond, is_cht, t_init)?;
-    let (control, max_steps) =
-        build_control_dict(project, params, solver_name, is_transient, options.max_iterations)?;
+    let (control, max_steps) = build_control_dict(
+        project,
+        params,
+        solver_name,
+        is_transient,
+        options.max_iterations,
+    )?;
     let fv_schemes = build_fv_schemes(is_transient, is_cht, options.turbulence);
     let fv_solution = build_fv_solution(is_transient, is_cht, options.turbulence);
 
@@ -796,7 +803,11 @@ pub fn write_openfoam_case(
         write_file(&dir_const.join("turbulenceProperties"), &turb)?;
         if is_cht {
             let mut g_file = foam_header("uniformDimensionedVectorField", "constant", "g");
-            g_file.push_str("dimensions      [0 1 -2 0 0 0 0];\nvalue           (0 0 -9.81);\n");
+            // When thermal expansion beta == 0, Boussinesq buoyancy vanishes identically;
+            // setting g = (0 0 0) avoids needless hydrostatic gh shifts that inject roundoff
+            // into p_rgh on stagnant pure-conduction cavities.
+            let g_vec = if beta.abs() <= 1e-15 { "(0 0 0)" } else { "(0 0 -9.81)" };
+            let _ = writeln!(g_file, "dimensions      [0 1 -2 0 0 0 0];\nvalue           {g_vec};");
             write_file(&dir_const.join("g"), &g_file)?;
         }
         write_file(&dir_sys.join("controlDict"), &control)?;
@@ -872,9 +883,18 @@ fn build_initial_fields(
         let fluid_bc = patch
             .boundary_id
             .and_then(|bid| project.physics.fluid.boundaries.iter().find(|b| b.boundary == bid));
-        let heat_bc = patch
+        let heat_bcs: Vec<&crate::model::HeatBc> = patch
             .boundary_id
-            .and_then(|bid| project.physics.heat.boundaries.iter().find(|b| b.boundary == bid));
+            .map(|bid| {
+                project
+                    .physics
+                    .heat
+                    .boundaries
+                    .iter()
+                    .filter(|b| b.boundary == bid)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         match fluid_bc {
             Some(bc) if bc.kind == FluidBcKind::Inlet => {
@@ -950,36 +970,115 @@ fn build_initial_fields(
         }
 
         if is_cht {
-            match heat_bc {
-                Some(hbc) if hbc.kind == HeatBcKind::Temperature => {
-                    let tv = eval_f64(&hbc.value, params, &format!("边界 #{} 温度", hbc.boundary))?;
-                    let _ = writeln!(
-                        t_buf,
-                        "    {}\n    {{\n        type            fixedValue;\n        value           uniform {tv:.6};\n    }}",
-                        patch.name
-                    );
+            let mut fixed_temp: Option<f64> = None;
+            let mut q_total = 0.0_f64;
+            let mut has_flux = false;
+            let mut h_total = 0.0_f64;
+            let mut h_t_inf_sum = 0.0_f64;
+            for hbc in &heat_bcs {
+                match hbc.kind {
+                    HeatBcKind::Temperature => {
+                        let tv = eval_f64(&hbc.value, params, &format!("边界 #{} 温度", hbc.boundary))?;
+                        if let Some(prev) = fixed_temp {
+                            let tol = 1e-9 * (1.0 + prev.abs().max(tv.abs()));
+                            if (prev - tv).abs() > tol {
+                                return Err(format!(
+                                    "OpenFOAM 导出失败：边界 '{}'（#{}）存在冲突的定温条件（{prev} K 与 {tv} K），请移除重复或冲突的温度边界。",
+                                    patch.name, hbc.boundary
+                                ));
+                            }
+                        } else {
+                            fixed_temp = Some(tv);
+                        }
+                    }
+                    HeatBcKind::HeatFlux => {
+                        let qv = eval_f64(&hbc.value, params, &format!("边界 #{} 热通量", hbc.boundary))?;
+                        q_total += qv;
+                        has_flux = true;
+                    }
+                    HeatBcKind::Convection => {
+                        let hv = eval_f64(&hbc.h, params, &format!("边界 #{} 对流系数 h", hbc.boundary))?;
+                        if !hv.is_finite() || hv < 0.0 {
+                            return Err(format!(
+                                "OpenFOAM 导出边界 #{} 对流系数 h 必须为非负有限数值（当前 {hv}）",
+                                hbc.boundary
+                            ));
+                        }
+                        let t_inf = eval_f64(
+                            &hbc.t_inf,
+                            params,
+                            &format!("边界 #{} 环境温度 T∞", hbc.boundary),
+                        )?;
+                        if !t_inf.is_finite() || t_inf <= 0.0 {
+                            return Err(format!(
+                                "OpenFOAM 导出边界 #{} 环境温度 T∞ 必须为正的有限开尔文温度（当前 {t_inf} K）",
+                                hbc.boundary
+                            ));
+                        }
+                        h_total += hv;
+                        h_t_inf_sum += hv * t_inf;
+                    }
                 }
-                Some(hbc) if hbc.kind == HeatBcKind::HeatFlux => {
-                    let qv = eval_f64(&hbc.value, params, &format!("边界 #{} 热通量", hbc.boundary))?;
-                    let grad_t = qv / k_cond;
-                    let _ = writeln!(
-                        t_buf,
-                        "    {}\n    {{\n        type            fixedGradient;\n        gradient        uniform {grad_t:.8e};\n    }}",
-                        patch.name
-                    );
+            }
+            if patch.patch_type == "symmetry" {
+                if fixed_temp.is_some() || h_total > 0.0 || has_flux {
+                    return Err(format!(
+                        "OpenFOAM 导出失败：对称边界 '{}'（#{}）不支持叠加显式传热边界条件（对称面在 OpenFOAM 中必须保持 symmetry 约束，请移除该边界上的传热条件或改用壁面）。",
+                        patch.name, patch.boundary_id.unwrap_or(0)
+                    ));
                 }
-                _ => {
-                    let t_type = if patch.patch_type == "symmetry" {
-                        "symmetry"
-                    } else {
-                        "zeroGradient"
-                    };
-                    let _ = writeln!(
-                        t_buf,
-                        "    {}\n    {{\n        type            {t_type};\n    }}",
-                        patch.name
-                    );
+                let _ = writeln!(
+                    t_buf,
+                    "    {}\n    {{\n        type            symmetry;\n    }}",
+                    patch.name
+                );
+            } else if let Some(tv) = fixed_temp {
+                let _ = writeln!(
+                    t_buf,
+                    "    {}\n    {{\n        type            fixedValue;\n        value           uniform {tv:.6};\n    }}",
+                    patch.name
+                );
+            } else if h_total > 0.0 {
+                // Built-in OpenFOAM `mixed` BC for exact Robin + optional heat-flux condition:
+                //   k*(T_f - T_c)/Δn = q - h*(T_f - T_inf)
+                // => T_f = w * T_inf + (1 - w) * (T_c + Δn * q/k), w = (h*Δn/k)/(1 + h*Δn/k).
+                // Note: uses static laminar `k_cond`; under turbulent RANS (kOmegaSST/kEpsilon),
+                // effective wall conductivity k_eff = rho*cp*(alpha + alphat) is not dynamically folded into `valueFraction`.
+                let t_inf_eff = h_t_inf_sum / h_total;
+                let grad_t = q_total / k_cond;
+                let _ = writeln!(
+                    t_buf,
+                    "    {}\n    {{\n        type            mixed;\n        refValue        uniform {t_inf_eff:.6};\n        refGradient     uniform {grad_t:.8e};\n        valueFraction   nonuniform List<scalar>\n{}\n(",
+                    patch.name,
+                    patch.face_normal_dists.len()
+                );
+                for &dn in &patch.face_normal_dists {
+                    let bi_local = h_total * dn / k_cond;
+                    let w = (bi_local / (1.0 + bi_local)).clamp(0.0, 1.0);
+                    let _ = writeln!(t_buf, "{w:.10e}");
                 }
+                let _ = writeln!(
+                    t_buf,
+                    ");\n        value           uniform {t_init:.6};\n    }}"
+                );
+            } else if has_flux {
+                let grad_t = q_total / k_cond;
+                let _ = writeln!(
+                    t_buf,
+                    "    {}\n    {{\n        type            fixedGradient;\n        gradient        uniform {grad_t:.8e};\n    }}",
+                    patch.name
+                );
+            } else {
+                let t_type = if patch.patch_type == "symmetry" {
+                    "symmetry"
+                } else {
+                    "zeroGradient"
+                };
+                let _ = writeln!(
+                    t_buf,
+                    "    {}\n    {{\n        type            {t_type};\n    }}",
+                    patch.name
+                );
             }
         }
     }
@@ -1117,7 +1216,11 @@ fn build_fv_schemes(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) 
         buf.push_str("    div(phi,k)      bounded Gauss upwind;\n    div(phi,epsilon) bounded Gauss upwind;\n");
     }
     buf.push_str("    div((nuEff*dev2(T(grad(U))))) Gauss linear;\n}\n\n");
-    buf.push_str("laplacianSchemes\n{\n    default         Gauss linear limited 0.5;\n}\n\ninterpolationSchemes\n{\n    default         linear;\n}\n\nsnGradSchemes\n{\n    default         limited 0.5;\n}\n");
+    let non_orth_limit = if is_cht { "0.33" } else { "0.5" };
+    let _ = writeln!(
+        buf,
+        "laplacianSchemes\n{{\n    default         Gauss linear limited {non_orth_limit};\n}}\n\ninterpolationSchemes\n{{\n    default         linear;\n}}\n\nsnGradSchemes\n{{\n    default         limited {non_orth_limit};\n}}"
+    );
     if turb == OpenFoamTurbulence::KOmegaSst {
         buf.push_str("\nwallDist\n{\n    method          meshWave;\n}\n");
     }
@@ -1126,23 +1229,35 @@ fn build_fv_schemes(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) 
 
 fn build_fv_solution(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) -> String {
     let mut buf = foam_header("dictionary", "system", "fvSolution");
-    buf.push_str(
-        "solvers\n{\n    \"(p|p_rgh)\"\n    {\n        solver          GAMG;\n        tolerance       1e-06;\n        relTol          0.05;\n        smoother        GaussSeidel;\n    }\n    \"(p|p_rgh)Final\"\n    {\n        solver          GAMG;\n        tolerance       1e-06;\n        relTol          0;\n        smoother        GaussSeidel;\n    }\n    \"(U|T|k|omega|epsilon)\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0.1;\n    }\n    \"(U|T|k|omega|epsilon)Final\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0;\n    }\n}\n\n",
+    // Tighten CHT pressure relTol so continuity errors do not amplify div(phi, U)
+    // on coarse non-orthogonal tet cavities in buoyantBoussinesqSimpleFoam.
+    let p_rel_tol = if is_cht { "0.01" } else { "0.05" };
+    let _ = writeln!(
+        buf,
+        "solvers\n{{\n    \"(p|p_rgh)\"\n    {{\n        solver          PCG;\n        preconditioner  diagonal;\n        tolerance       1e-06;\n        relTol          {p_rel_tol};\n    }}\n    \"(p|p_rgh)Final\"\n    {{\n        solver          PCG;\n        preconditioner  diagonal;\n        tolerance       1e-06;\n        relTol          0;\n    }}\n    \"(U|T|k|omega|epsilon)\"\n    {{\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0.1;\n    }}\n    \"(U|T|k|omega|epsilon)Final\"\n    {{\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0;\n    }}\n}}"
     );
+    buf.push('\n');
     if is_transient {
         buf.push_str(
             "PIMPLE\n{\n    nOuterCorrectors 2;\n    nCorrectors     2;\n    nNonOrthogonalCorrectors 1;\n    pRefCell        0;\n    pRefValue       0;\n}\n",
         );
     } else {
         let p_key = if is_cht { "p_rgh" } else { "p" };
+        // Standard SIMPLE (`consistent no`) avoids `rAtU = 1/(UEqn.A() - UEqn.H1()) = 1/0`
+        // SIGFPE on stagnant / pure-conduction CHT cavities where U=0 and beta=0.
+        let consistent = if is_cht { "no" } else { "yes" };
         let _ = writeln!(
             buf,
-            "SIMPLE\n{{\n    nNonOrthogonalCorrectors 1;\n    consistent      yes;\n    pRefCell        0;\n    pRefValue       0;\n    residualControl\n    {{\n        {p_key}           1e-4;\n        U               1e-4;"
+            "SIMPLE\n{{\n    nNonOrthogonalCorrectors 1;\n    consistent      {consistent};\n    pRefCell        0;\n    pRefValue       0;\n    residualControl\n    {{\n        {p_key}           1e-4;\n        U               1e-4;"
         );
         if is_cht {
             buf.push_str("        T               1e-4;\n");
         }
-        buf.push_str("    }\n}\n\nrelaxationFactors\n{\n    fields\n    {\n        p               0.3;\n        p_rgh           0.3;\n    }\n    equations\n    {\n        U               0.7;\n        T               0.7;\n");
+        let u_relax = if is_cht { "0.3" } else { "0.7" };
+        let _ = writeln!(
+            buf,
+            "    }}\n}}\n\nrelaxationFactors\n{{\n    fields\n    {{\n        p               0.3;\n        p_rgh           0.3;\n    }}\n    equations\n    {{\n        U               {u_relax};\n        T               0.7;"
+        );
         if turb != OpenFoamTurbulence::Laminar {
             buf.push_str("        k               0.7;\n        omega           0.7;\n        epsilon         0.7;\n");
         }
@@ -1533,8 +1648,18 @@ pub fn spawn_openfoam_solver(
         .name("openfoam-solver".into())
         .spawn(move || {
             let started = Instant::now();
+            #[cfg(unix)]
+            let mut cmd = if Path::new("/usr/bin/stdbuf").is_file() {
+                let mut c = Command::new("/usr/bin/stdbuf");
+                c.args(["-oL", "-eL", "--", &bin]);
+                c
+            } else {
+                Command::new(&bin)
+            };
+            #[cfg(not(unix))]
             let mut cmd = Command::new(&bin);
             cmd.current_dir(&dir)
+                .env("PWD", &dir)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             let has_foam_etc = std::env::var_os("FOAM_ETC").is_some_and(|v| !v.is_empty());
@@ -1562,11 +1687,16 @@ pub fn spawn_openfoam_solver(
 
             let stdout_handle = child.stdout.take().map(|out| {
                 let tx_log = tx.clone();
-                std::thread::spawn(move || -> (bool, f64, usize) {
+                std::thread::spawn(move || -> (bool, f64, usize, String) {
                     let reader = BufReader::new(out);
                     let mut step_count = 0usize;
                     let mut last_res = 1.0_f64;
                     let mut simple_converged = false;
+                    let mut iter_started = false;
+                    let mut pre = Vec::new();
+                    let mut head = Vec::new();
+                    let mut tail = Vec::new();
+                    let mut truncated = false;
                     for line in reader.lines().map_while(Result::ok) {
                         if line.contains("SIMPLE solution converged") {
                             simple_converged = true;
@@ -1575,6 +1705,12 @@ pub fn spawn_openfoam_solver(
                             last_res = res;
                         }
                         if let Some(t_val) = parse_openfoam_time_line(&line) {
+                            if !iter_started {
+                                iter_started = true;
+                                let keep = tail.len().saturating_sub(15);
+                                pre.extend(tail.drain(keep..));
+                                tail.clear();
+                            }
                             step_count = step_count.saturating_add(1);
                             let _ = tx_log.send(SolverMsg::Progress {
                                 case: 0,
@@ -1586,8 +1722,33 @@ pub fn spawn_openfoam_solver(
                                 param_value: Some(t_val),
                             });
                         }
+                        if iter_started && head.len() < 25 {
+                            head.push(line);
+                        } else {
+                            if tail.len() >= 30 {
+                                tail.remove(0);
+                                if iter_started {
+                                    truncated = true;
+                                }
+                            }
+                            tail.push(line);
+                        }
                     }
-                    (simple_converged, last_res, step_count)
+                    let mut sections = Vec::new();
+                    if !pre.is_empty() {
+                        sections.push(pre.join("\n"));
+                    }
+                    if !head.is_empty() {
+                        sections.push(head.join("\n"));
+                    }
+                    if truncated && !tail.is_empty() {
+                        sections.push("... (truncated) ...".to_owned());
+                    }
+                    if !tail.is_empty() {
+                        sections.push(tail.join("\n"));
+                    }
+                    let log_excerpt = sections.join("\n");
+                    (simple_converged, last_res, step_count, log_excerpt)
                 })
             });
 
@@ -1595,7 +1756,7 @@ pub fn spawn_openfoam_solver(
                 std::thread::spawn(move || {
                     let mut tail = Vec::new();
                     for line in BufReader::new(err).lines().map_while(Result::ok) {
-                        if tail.len() >= 12 {
+                        if tail.len() >= 30 {
                             tail.remove(0);
                         }
                         tail.push(line);
@@ -1634,19 +1795,23 @@ pub fn spawn_openfoam_solver(
                 }
             };
 
-            let (simple_converged, final_res, step_count) = stdout_handle
+            let (simple_converged, final_res, step_count, stdout_tail) = stdout_handle
                 .and_then(|h| h.join().ok())
-                .unwrap_or((false, 0.0, 0));
+                .unwrap_or_default();
             let stderr_tail = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
             match exit_status {
                 Ok(st) if st.success() => {}
                 Ok(st) => {
-                    let msg = if stderr_tail.trim().is_empty() {
-                        format!("OpenFOAM 求解器异常退出 (code {:?})", st.code())
-                    } else {
-                        format!("OpenFOAM 求解器异常退出 (code {:?}):\n{stderr_tail}", st.code())
-                    };
+                    let mut msg = format!("OpenFOAM 求解器异常退出 (code {:?})", st.code());
+                    if !stderr_tail.trim().is_empty() {
+                        msg.push_str("\n[stderr]\n");
+                        msg.push_str(&stderr_tail);
+                    }
+                    if !stdout_tail.trim().is_empty() {
+                        msg.push_str("\n[stdout]\n");
+                        msg.push_str(&stdout_tail);
+                    }
                     let _ = tx.send(SolverMsg::Failed { message: msg });
                     return;
                 }
@@ -1879,9 +2044,9 @@ mod tests {
         let ctrl_txt = std::fs::read_to_string(tmp_cht.join("system/controlDict")).unwrap();
         assert!(ctrl_txt.contains("writeInterval   2;"));
 
-        // 3. Reject Convection BC in CHT, nonzero body force, adaptive stepping, and unsupported physics
+        // 3. Accept Convection BC in CHT; reject nonzero body force, adaptive stepping, and unsupported physics
         p.physics.heat.boundaries[0].kind = HeatBcKind::Convection;
-        assert!(validate_openfoam_project(&p).is_err());
+        assert!(validate_openfoam_project(&p).is_ok());
         p.physics.heat.boundaries[0].kind = HeatBcKind::Temperature;
 
         p.physics.fluid.domain_sources = vec![DomainCondition {
@@ -2054,5 +2219,172 @@ mod tests {
         p.study.time_steps = 10_000;
         let err = build_control_dict(&p, &params, "pimpleFoam", true, 400).unwrap_err();
         assert!(err.contains("溢出"), "expected transient t_end overflow error, got: {err}");
+    }
+
+    #[test]
+    fn openfoam_cht_robin_convection_exports_valid_patch_and_kappa_reader() {
+        let mut p = Project::demo();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
+        p.study.kind = StudyKind::Stationary;
+        p.study.initial_temp = "300".into();
+        p.physics.heat.domain_sources.clear();
+        p.physics.heat.boundaries = vec![
+            HeatBc {
+                id: 1,
+                boundary: 1,
+                kind: HeatBcKind::Temperature,
+                value: "360".into(),
+                h: "0".into(),
+                t_inf: "300".into(),
+                selection: None,
+            },
+            HeatBc {
+                id: 2,
+                boundary: 2,
+                kind: HeatBcKind::Convection,
+                value: "0".into(),
+                h: "42.5".into(),
+                t_inf: "295.15".into(),
+                selection: None,
+            },
+        ];
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "physiccraft_of_robin_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let sum = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap();
+        assert_eq!(sum.solver_name, "buoyantBoussinesqSimpleFoam");
+
+        let t_txt = std::fs::read_to_string(tmp.join("0/T")).unwrap();
+        assert!(t_txt.contains("type            mixed;"), "0/T missing mixed Robin BC:\n{t_txt}");
+        assert!(t_txt.contains("refValue        uniform 295.150000;"), "0/T missing exact T_inf:\n{t_txt}");
+        assert!(t_txt.contains("valueFraction   nonuniform List<scalar>"), "0/T missing per-face valueFraction:\n{t_txt}");
+        assert!(t_txt.contains("value           uniform 300.000000;"), "0/T missing initial value:\n{t_txt}");
+        assert!(!tmp.join("0/kappa").exists(), "0/kappa must not be generated for built-in mixed BC");
+
+        let ctrl_txt = std::fs::read_to_string(tmp.join("system/controlDict")).unwrap();
+        assert!(!ctrl_txt.contains("readKappa"), "controlDict must not use v1912-crashing readFields");
+        let g_pos = std::fs::read_to_string(tmp.join("constant/g")).unwrap();
+        assert!(g_pos.contains("(0 0 -9.81)"), "beta > 0 must keep standard gravity in constant/g:\n{g_pos}");
+
+        // Zero thermal expansion (beta = 0) sets constant/g to (0 0 0) to avoid stagnant hydrostatic roundoff.
+        let orig_betas: Vec<String> = p.materials.iter().map(|m| m.thermal_expansion.clone()).collect();
+        for m in &mut p.materials {
+            m.thermal_expansion = "0".into();
+        }
+        write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap();
+        let g_zero = std::fs::read_to_string(tmp.join("constant/g")).unwrap();
+        assert!(g_zero.contains("(0 0 0)"), "beta = 0 must emit zero gravity in constant/g:\n{g_zero}");
+        for (m, orig) in p.materials.iter_mut().zip(orig_betas) {
+            m.thermal_expansion = orig;
+        }
+
+        // Zero convection (h = 0) exports as insulated zeroGradient (no 0/0 NaN).
+        p.physics.heat.boundaries[1].h = "0".into();
+        write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap();
+        let t_zero = std::fs::read_to_string(tmp.join("0/T")).unwrap();
+        assert!(!t_zero.contains("type            mixed;"), "h=0 should export zeroGradient, not mixed");
+        assert!(t_zero.contains("zeroGradient;"));
+
+        // Combined HeatFlux + Convection on the same boundary preserves both via refGradient != 0.
+        p.physics.heat.boundaries[1].h = "42.5".into();
+        p.physics.heat.boundaries.push(HeatBc {
+            id: 3,
+            boundary: 2,
+            kind: HeatBcKind::HeatFlux,
+            value: "500.0".into(),
+            h: "0".into(),
+            t_inf: "300".into(),
+            selection: None,
+        });
+        write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap();
+        let t_comb = std::fs::read_to_string(tmp.join("0/T")).unwrap();
+        assert!(t_comb.contains("type            mixed;"));
+        assert!(!t_comb.contains("refGradient     uniform 0.00000000e0;"), "combined flux+convection must emit non-zero refGradient");
+
+        // Heat BC on a symmetry patch must be rejected rather than emitting invalid non-symmetry T type.
+        p.physics.fluid.boundaries = vec![crate::model::FluidBc {
+            id: 10,
+            boundary: 2,
+            kind: crate::model::FluidBcKind::Symmetry,
+            velocity: ["0".into(), "0".into(), "0".into()],
+            pressure: "0".into(),
+            selection: None,
+        }];
+        let sym_err = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap_err();
+        assert!(sym_err.contains("对称边界"), "expected symmetry conflict error, got: {sym_err}");
+
+        // Conflicting fixed temperatures on the same boundary must be rejected (matching internal FEM).
+        p.physics.fluid.boundaries.clear();
+        p.physics.heat.boundaries = vec![
+            HeatBc { id: 1, boundary: 1, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into(), selection: None },
+            HeatBc { id: 2, boundary: 1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "300".into(), selection: None },
+        ];
+        let dup_err = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap_err();
+        assert!(dup_err.contains("冲突的定温条件"), "expected conflicting Temperature error, got: {dup_err}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn openfoam_cht_robin_convection_rejects_invalid_params_before_touching_disk() {
+        let mut p = Project::demo();
+        p.mesh.preset = MeshPreset::Coarser;
+        p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
+        p.study.kind = StudyKind::Stationary;
+        p.study.initial_temp = "300".into();
+        p.physics.heat.domain_sources.clear();
+        let params = p.param_map();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = std::env::temp_dir().join(format!(
+            "physiccraft_of_robin_bad_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let bad_cases = [
+            ("-5.0", "300", "非负"),
+            ("1/0", "300", "除数为零"),
+            ("1e308*10", "300", "有限"),
+            ("10", "1e308*10", "有限"),
+            ("10", "0", "正的有限开尔文温度"),
+            ("10", "-10", "正的有限开尔文温度"),
+            ("bad_expr(", "300", "求值失败"),
+            ("10", "bad_expr(", "求值失败"),
+        ];
+        for (h_expr, t_expr, expected_substr) in bad_cases {
+            p.physics.heat.boundaries = vec![HeatBc {
+                id: 1,
+                boundary: 1,
+                kind: HeatBcKind::Convection,
+                value: "0".into(),
+                h: h_expr.into(),
+                t_inf: t_expr.into(),
+                selection: None,
+            }];
+            let err = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default())
+                .unwrap_err();
+            assert!(
+                err.contains(expected_substr),
+                "case (h={h_expr}, T_inf={t_expr}) expected '{expected_substr}', got: {err}"
+            );
+            assert!(
+                !tmp.exists(),
+                "invalid case (h={h_expr}, T_inf={t_expr}) must not create directory on disk"
+            );
+        }
     }
 }
