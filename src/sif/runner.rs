@@ -1805,6 +1805,17 @@ pub(super) fn load_elmer_eigen_vtu_results_with_vtu_nodes(
     corner_nodes: usize,
     display_physics: PhysicsKind,
 ) -> Result<Vec<(usize, FieldResult, PathBuf)>, String> {
+    load_elmer_eigen_vtu_results_cancellable(vtus, vtu_nodes, corner_nodes, display_physics, None)?
+        .ok_or_else(|| "求解已取消".to_owned())
+}
+
+fn load_elmer_eigen_vtu_results_cancellable(
+    vtus: &[(u64, PathBuf)],
+    vtu_nodes: usize,
+    corner_nodes: usize,
+    display_physics: PhysicsKind,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Vec<(usize, FieldResult, PathBuf)>>, String> {
     if vtus.is_empty() {
         return Err("未找到 Elmer 模态 VTU 结果文件".to_owned());
     }
@@ -1841,6 +1852,9 @@ pub(super) fn load_elmer_eigen_vtu_results_with_vtu_nodes(
         let doc = ElmerVtuSource::open(vtu, vtu_nodes)?;
         let mut modes = Vec::new();
         for m in 1..=20 {
+            if cancel.is_some_and(crate::external::is_cancel_requested) {
+                return Ok(None);
+            }
             let compact = format!("displacement eigenmode{m}");
             let spaced = format!("displacement eigenmode {m}");
             let disp_opt = if let Some(d) =
@@ -1855,21 +1869,24 @@ pub(super) fn load_elmer_eigen_vtu_results_with_vtu_nodes(
             }
         }
         if !modes.is_empty() {
-            return Ok(modes);
+            return Ok(Some(modes));
         }
         let disp = doc
             .read_vector3_projected("displacement", vtu_nodes, corner_nodes)
             .map_err(VtuArrayError::into_string)?;
         let mode_num = (*file_idx).max(1) as usize;
-        return Ok(vec![(
+        return Ok(Some(vec![(
             mode_num,
             build_mode_from_pd(disp, &doc, mode_num)?,
             vtu.clone(),
-        )]);
+        )]));
     }
 
     let mut modes = Vec::with_capacity(vtus.len());
     for (idx, (file_idx, vtu)) in vtus.iter().enumerate() {
+        if cancel.is_some_and(crate::external::is_cancel_requested) {
+            return Ok(None);
+        }
         let mode_num = if *file_idx > 0 { *file_idx as usize } else { idx + 1 };
         let doc = ElmerVtuSource::open(vtu, vtu_nodes)?;
         let compact = format!("displacement eigenmode{mode_num}");
@@ -1888,7 +1905,7 @@ pub(super) fn load_elmer_eigen_vtu_results_with_vtu_nodes(
         };
         modes.push((mode_num, build_mode_from_pd(disp, &doc, mode_num)?, vtu.clone()));
     }
-    Ok(modes)
+    Ok(Some(modes))
 }
 
 /// Parse `Frequency = Variable Time / Real ... End` table or single `Frequency = Real <val>`
@@ -2440,13 +2457,18 @@ fn emit_elmer_eigen_results(
         });
         return;
     }
-    let modes = match load_elmer_eigen_vtu_results_with_vtu_nodes(
+    let modes = match load_elmer_eigen_vtu_results_cancellable(
         &vtus,
         ctx.vtu_nodes,
         ctx.mesh.nodes.len(),
         ctx.display_physics,
+        Some(&ctx.cancel),
     ) {
-        Ok(m) => m,
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            let _ = tx.send(SolverMsg::Cancelled);
+            return;
+        }
         Err(e) => {
             let _ = tx.send(SolverMsg::Failed { message: e });
             return;
@@ -2775,7 +2797,7 @@ pub fn spawn_elmer_solver_with_mpi_tools(
         None
     };
 
-    let worker = std::thread::spawn(move || {
+    let _worker = std::thread::spawn(move || {
         let (child, stdout_handle, stderr_handle) = if let Some(pre) = pre_spawned {
             pre
         } else {
@@ -2873,6 +2895,5 @@ pub fn spawn_elmer_solver_with_mpi_tools(
             emit_elmer_steady_result(&ctx, &run_stats, &tx);
         }
     });
-    drop(worker);
     Ok(())
 }

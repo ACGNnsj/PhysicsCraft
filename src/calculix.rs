@@ -2448,7 +2448,7 @@ pub fn spawn_calculix_solver(
             }
             if !status.success() {
                 let detail = if stderr_tail.is_empty() {
-                    String::new()
+                    String::default()
                 } else {
                     format!(" | {}", stderr_tail.join(" ; "))
                 };
