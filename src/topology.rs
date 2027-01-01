@@ -101,6 +101,14 @@ pub struct TopologyEdgeSegment {
     pub edge_id: u32,
 }
 
+/// Native 1D curve physical group imported from STEP/BREP/Gmsh MSH (element types 1 and 8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeCurveGroup {
+    pub tag: i64,
+    pub name: Option<String>,
+    pub segments: Vec<[u32; 2]>,
+}
+
 /// Complete 4-level persistent topology table for a mesh.
 #[derive(Clone, Debug, Default)]
 pub struct TopologyTable {
@@ -261,6 +269,31 @@ impl TopologyTable {
         domains: &[DomainInfo],
         feature_angle_deg: f64,
     ) -> Self {
+        Self::extract_with_native_curves(
+            nodes,
+            tets,
+            tet_domain,
+            boundary_faces,
+            boundaries,
+            domains,
+            feature_angle_deg,
+            &[],
+        )
+    }
+
+    /// Extract a deterministic 4-level topology table, preserving imported native 1D curve
+    /// physical groups verbatim instead of overwriting them via feature-angle heuristics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_with_native_curves(
+        nodes: &[[f64; 3]],
+        tets: &[[u32; 4]],
+        tet_domain: &[u32],
+        boundary_faces: &[BoundaryFace],
+        boundaries: &[BoundaryInfo],
+        domains: &[DomainInfo],
+        feature_angle_deg: f64,
+        native_curves: &[NativeCurveGroup],
+    ) -> Self {
         let angle_deg = if feature_angle_deg.is_finite() {
             feature_angle_deg.clamp(1.0, 89.0)
         } else {
@@ -270,8 +303,11 @@ impl TopologyTable {
 
         let dom_entities = extract_domains(nodes, tets, tet_domain, domains);
         let face_entities = extract_faces(nodes, boundary_faces, boundaries);
-        let (edge_entities, edge_segments, vertex_entities) =
-            extract_edges_and_vertices(nodes, boundary_faces, angle_rad);
+        let (edge_entities, edge_segments, vertex_entities) = if native_curves.is_empty() {
+            extract_edges_and_vertices(nodes, boundary_faces, angle_rad)
+        } else {
+            extract_native_edges_and_vertices(nodes, native_curves, angle_rad)
+        };
 
         Self {
             feature_angle_deg: angle_deg,
@@ -281,6 +317,74 @@ impl TopologyTable {
             vertices: vertex_entities,
             edge_segments,
         }
+    }
+
+    /// Build initial `NamedSelection` (`SelectionRule::NativeGroup`) entries for every persistent
+    /// entity carrying a native CAD/physical group tag or name.
+    pub fn native_group_selections(&self) -> Vec<crate::model::NamedSelection> {
+        let mut out = Vec::new();
+        let groups: [(&str, &[PersistentEntity]); 4] = [
+            ("vol", &self.domains),
+            ("surf", &self.faces),
+            ("curve", &self.edges),
+            ("pt", &self.vertices),
+        ];
+        for (prefix, entities) in groups {
+            for e in entities {
+                let has_tag = e.signature.native_tag.is_some();
+                let clean_name = e
+                    .signature
+                    .native_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if !has_tag && clean_name.is_none() {
+                    continue;
+                }
+                let suffix = e
+                    .signature
+                    .native_tag
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| e.id.to_string());
+                let group_name = clean_name.unwrap_or(e.name.as_str()).to_owned();
+                out.push(crate::model::NamedSelection {
+                    id: format!("ns_native_{prefix}_{suffix}"),
+                    name: group_name.clone(),
+                    dim: e.dim,
+                    rule: crate::model::SelectionRule::NativeGroup {
+                        tag: e.signature.native_tag,
+                        name: group_name,
+                    },
+                    resolved_ids: vec![e.id],
+                    status: RebindStatus::Resolved,
+                    status_message: None,
+                });
+            }
+        }
+        out
+    }
+
+    /// Export any native 1D curve groups currently preserved in this table (used by AMR).
+    pub(crate) fn native_curve_groups(&self) -> Vec<NativeCurveGroup> {
+        let mut out = Vec::new();
+        for e in &self.edges {
+            let Some(tag) = e.signature.native_tag else {
+                continue;
+            };
+            let segments: Vec<[u32; 2]> = e
+                .members
+                .iter()
+                .filter_map(|&si| self.edge_segments.get(si as usize).map(|seg| seg.nodes))
+                .collect();
+            if !segments.is_empty() {
+                out.push(NativeCurveGroup {
+                    tag,
+                    name: e.signature.native_name.clone(),
+                    segments,
+                });
+            }
+        }
+        out
     }
 
     pub fn entities_of_dim(&self, dim: EntityDim) -> &[PersistentEntity] {
@@ -1009,6 +1113,136 @@ fn extract_edges_and_vertices(
         }
     }
 
+    let mut vertex_entities = Vec::with_capacity(vertex_nodes.len());
+    for ni in vertex_nodes {
+        let Some(&p) = nodes.get(ni as usize) else {
+            continue;
+        };
+        if !is_finite_arr3(p) {
+            continue;
+        }
+        let vid = (vertex_entities.len() as u32) + 1;
+        vertex_entities.push(PersistentEntity {
+            id: vid,
+            dim: EntityDim::Vertex,
+            name: format!("点 {vid}"),
+            signature: GeometricSignature {
+                dim: EntityDim::Vertex,
+                measure: 0.0,
+                centroid: p,
+                direction: None,
+                bbox_min: p,
+                bbox_max: p,
+                native_tag: None,
+                native_name: None,
+                invalid_geometry: false,
+            },
+            members: vec![ni],
+        });
+    }
+
+    (edge_entities, edge_segments, vertex_entities)
+}
+
+fn extract_native_edges_and_vertices(
+    nodes: &[[f64; 3]],
+    native_curves: &[NativeCurveGroup],
+    feature_angle_rad: f64,
+) -> (Vec<PersistentEntity>, Vec<TopologyEdgeSegment>, Vec<PersistentEntity>) {
+    let cos_thresh = feature_angle_rad.cos();
+    let mut edge_entities = Vec::with_capacity(native_curves.len());
+    let mut edge_segments = Vec::new();
+    let mut feat_segs: Vec<(EdgeKey, SeamLabel)> = Vec::new();
+    let mut node_adj: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+
+    for (idx, group) in native_curves.iter().enumerate() {
+        let edge_id = (idx as u32) + 1;
+        let mut valid_segs = Vec::with_capacity(group.segments.len());
+        let mut len_sum = 0.0;
+        let mut cent_sum = DVec3::ZERO;
+        let mut dir_sum = DVec3::ZERO;
+        let mut bmin = DVec3::splat(f64::INFINITY);
+        let mut bmax = DVec3::splat(f64::NEG_INFINITY);
+        let mut members = Vec::with_capacity(group.segments.len());
+
+        for &seg in &group.segments {
+            let (Some(&pa_raw), Some(&pb_raw)) =
+                (nodes.get(seg[0] as usize), nodes.get(seg[1] as usize))
+            else {
+                continue;
+            };
+            if !is_finite_arr3(pa_raw) || !is_finite_arr3(pb_raw) {
+                continue;
+            }
+            let pa = vec3(pa_raw);
+            let pb = vec3(pb_raw);
+            let d = pb - pa;
+            let l = d.length();
+            len_sum += l;
+            cent_sum += (pa + pb) * 0.5 * l;
+            dir_sum += d;
+            bmin = bmin.min(pa).min(pb);
+            bmax = bmax.max(pa).max(pb);
+            members.push(edge_segments.len() as u32);
+            edge_segments.push(TopologyEdgeSegment { nodes: seg, edge_id });
+            valid_segs.push(seg);
+
+            let key = EdgeKey::new(seg[0], seg[1]);
+            let si = feat_segs.len();
+            feat_segs.push((key, SeamLabel { sides: vec![(0, edge_id)] }));
+            node_adj.entry(key.a).or_default().push(si);
+            node_adj.entry(key.b).or_default().push(si);
+        }
+
+        if members.is_empty() {
+            continue;
+        }
+        let centroid = if len_sum > 1e-18 {
+            cent_sum / len_sum
+        } else if bmin.x.is_finite() {
+            (bmin + bmax) * 0.5
+        } else {
+            DVec3::ZERO
+        };
+        let direction = valid_segs
+            .first()
+            .zip(valid_segs.last())
+            .and_then(|(s, e)| {
+                let p0 = vec3(*nodes.get(s[0] as usize)?);
+                let p1 = vec3(*nodes.get(e[1] as usize)?);
+                unit_or_none(p1 - p0)
+            })
+            .or_else(|| unit_or_none(dir_sum));
+        let clean_name = group
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let display_name = clean_name
+            .clone()
+            .unwrap_or_else(|| format!("物理边 {}", group.tag));
+
+        edge_entities.push(PersistentEntity {
+            id: edge_id,
+            dim: EntityDim::Edge,
+            name: display_name,
+            signature: GeometricSignature {
+                dim: EntityDim::Edge,
+                measure: len_sum,
+                centroid: arr3(centroid),
+                direction,
+                bbox_min: arr3(if bmin.x.is_finite() { bmin } else { DVec3::ZERO }),
+                bbox_max: arr3(if bmax.x.is_finite() { bmax } else { DVec3::ZERO }),
+                native_tag: Some(group.tag),
+                native_name: clean_name,
+                invalid_geometry: false,
+            },
+            members,
+        });
+    }
+
+    let vertex_nodes = find_vertex_nodes(nodes, &feat_segs, &node_adj, cos_thresh);
     let mut vertex_entities = Vec::with_capacity(vertex_nodes.len());
     for ni in vertex_nodes {
         let Some(&p) = nodes.get(ni as usize) else {

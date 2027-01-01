@@ -256,6 +256,75 @@ fn e2e_gmsh_parametric_meshing_step_cad_units_and_fem_solve() {
     );
 }
 
+#[test]
+fn e2e_gmsh_step_preserves_native_volume_surface_curve_groups() {
+    let Some(gmsh_bin) = resolve_solver_or_skip("gmsh", find_gmsh_binary("")) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("gmsh_step_topo");
+    let step_geo = tmp.0.join("split_box.geo");
+    let step_file = tmp.0.join("split_box.step");
+    std::fs::write(
+        &step_geo,
+        format!(
+            "SetFactory(\"OpenCASCADE\");\n\
+             Geometry.OCCTargetUnit = \"M\";\n\
+             Box(1) = {{0, 0, 0, 0.05, 0.04, 0.03}};\n\
+             Box(2) = {{0.05, 0, 0, 0.05, 0.04, 0.03}};\n\
+             Coherence;\n\
+             Save \"{}\";\n",
+            step_file.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let st = std::process::Command::new(&gmsh_bin)
+        .args(["-0", step_geo.to_str().unwrap()])
+        .output()
+        .expect("run gmsh to create split-box STEP");
+    assert!(
+        st.status.success() && step_file.exists(),
+        "failed to create split-box STEP fixture: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    let p = box_project("0.10", "0.04", "0.03", PhysicsKind::HeatTransfer, MeshPreset::Coarser);
+    let params = evaluate_project_parameters(&p).0;
+    let cad_dir = tmp.0.join("cad_out");
+    std::fs::create_dir_all(&cad_dir).unwrap();
+    let cad_opts = GmshOptions {
+        gmsh_bin_override: gmsh_bin,
+        source: GmshSource::CadFile(step_file),
+        target_size: Some(0.02),
+        ..GmshOptions::default()
+    };
+    let (cad_mesh, _, _) =
+        run_gmsh_mesher(&p, &params, &cad_dir, &cad_opts).expect("real gmsh split STEP meshing failed");
+
+    let vols = cad_mesh.topology.entities_of_dim(crate::topology::EntityDim::Domain);
+    let surfs = cad_mesh.topology.entities_of_dim(crate::topology::EntityDim::Face);
+    let curves = cad_mesh.topology.entities_of_dim(crate::topology::EntityDim::Edge);
+    assert!(
+        vols.len() >= 2 && vols.iter().all(|v| v.signature.native_tag.is_some()),
+        "expected >= 2 native volumes from split STEP, got {}",
+        vols.len()
+    );
+    assert!(
+        surfs.len() >= 10 && surfs.iter().all(|s| s.signature.native_tag.is_some()),
+        "expected >= 10 native surfaces (including coplanar split faces), got {}",
+        surfs.len()
+    );
+    assert!(
+        !curves.is_empty() && curves.iter().all(|c| c.signature.native_tag.is_some()),
+        "expected native 1D curves from split STEP, got {}",
+        curves.len()
+    );
+    let sels = cad_mesh.topology.native_group_selections();
+    assert!(
+        !sels.is_empty(),
+        "native_group_selections should emit initial SelectionRule::NativeGroup entries"
+    );
+}
+
 fn run_calculix_e2e(
     ccx_bin: &str,
     case_dir: &std::path::Path,
