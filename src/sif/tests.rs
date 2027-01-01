@@ -3576,26 +3576,53 @@ fn cli_elmer_strict_converge_nonzero_abort_emits_json_and_exit_code_3() {
 
 #[test]
 fn elmer_calculix_filtered_alts_respects_study_kind() {
-    use crate::model::StudyKind;
+    use crate::model::{StudyKind, TimeStepperKind};
 
     let ccx = crate::external::ExternalBackend::CalculiX.label();
-    let stat_solid =
-        elmer_calculix_filtered_alts(PhysicsKind::SolidMechanics, StudyKind::Stationary);
-    assert!(stat_solid.contains(&ccx));
+    let make_proj = |physics: PhysicsKind, study: StudyKind| {
+        let mut p = Project::demo();
+        p.physics.kind = physics;
+        p.study.kind = study;
+        p.study.time_stepper = TimeStepperKind::Bdf1;
+        p.study.adaptive_time_step = false;
+        p
+    };
 
-    let eig_ts =
-        elmer_calculix_filtered_alts(PhysicsKind::ThermalStress, StudyKind::Eigenfrequency);
-    assert_eq!(eig_ts, vec!["内置求解器"]);
+    assert!(elmer_calculix_filtered_alts(&make_proj(
+        PhysicsKind::SolidMechanics,
+        StudyKind::Stationary
+    ))
+    .contains(&ccx));
+    assert_eq!(
+        elmer_calculix_filtered_alts(&make_proj(
+            PhysicsKind::ThermalStress,
+            StudyKind::Eigenfrequency
+        )),
+        vec!["内置求解器"]
+    );
+    assert_eq!(
+        elmer_calculix_filtered_alts(&make_proj(
+            PhysicsKind::ThermalStress,
+            StudyKind::FrequencyDomain
+        )),
+        vec!["内置求解器"]
+    );
+    assert!(elmer_calculix_filtered_alts(&make_proj(
+        PhysicsKind::SolidMechanics,
+        StudyKind::Eigenfrequency
+    ))
+    .contains(&ccx));
+    assert_eq!(
+        elmer_calculix_filtered_alts(&make_proj(PhysicsKind::LaminarFlow, StudyKind::Stationary)),
+        vec!["内置求解器"]
+    );
 
-    let freq_ts =
-        elmer_calculix_filtered_alts(PhysicsKind::ThermalStress, StudyKind::FrequencyDomain);
-    assert_eq!(freq_ts, vec!["内置求解器"]);
-
-    let eig_solid =
-        elmer_calculix_filtered_alts(PhysicsKind::SolidMechanics, StudyKind::Eigenfrequency);
-    assert!(eig_solid.contains(&ccx));
-
-    let flow_stat =
-        elmer_calculix_filtered_alts(PhysicsKind::LaminarFlow, StudyKind::Stationary);
-    assert_eq!(flow_stat, vec!["内置求解器"]);
+    // Transient HeatTransfer: BDF1 fixed step allows CalculiX, BDF2 or adaptive blocks it.
+    let mut tr_heat = make_proj(PhysicsKind::HeatTransfer, StudyKind::Transient);
+    assert!(elmer_calculix_filtered_alts(&tr_heat).contains(&ccx));
+    tr_heat.study.time_stepper = TimeStepperKind::Bdf2;
+    assert_eq!(elmer_calculix_filtered_alts(&tr_heat), vec!["内置求解器"]);
+    tr_heat.study.time_stepper = TimeStepperKind::Bdf1;
+    tr_heat.study.adaptive_time_step = true;
+    assert_eq!(elmer_calculix_filtered_alts(&tr_heat), vec!["内置求解器"]);
 }

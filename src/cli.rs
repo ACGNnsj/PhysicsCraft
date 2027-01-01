@@ -1631,7 +1631,7 @@ mod tests {
         assert!(err.contains("未收敛"));
         let parsed: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&json_non_strict).unwrap()).unwrap();
-        assert_eq!(parsed["all_converged"], false);
+        assert!(!parsed["all_converged"].as_bool().unwrap_or(true));
         assert_eq!(parsed["case_count"], 0);
         assert_eq!(parsed["convergence_warnings"].as_array().map(Vec::len), Some(1));
 
@@ -1659,7 +1659,7 @@ mod tests {
         assert_eq!(summary.case_count, 0);
         let parsed_strict: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&json_strict).unwrap()).unwrap();
-        assert_eq!(parsed_strict["all_converged"], false);
+        assert!(!parsed_strict["all_converged"].as_bool().unwrap_or(true));
         assert_eq!(parsed_strict["case_count"], 0);
 
         let _ = fs::remove_dir_all(&dir);

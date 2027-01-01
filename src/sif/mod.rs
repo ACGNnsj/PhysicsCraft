@@ -751,14 +751,21 @@ pub fn write_elmer_case(
     write_elmer_case_with_options(project, params, mesh, dir, &ElmerExportOptions::default())
 }
 
-fn elmer_calculix_filtered_alts(kind: PhysicsKind, study: crate::model::StudyKind) -> Vec<&'static str> {
+fn elmer_calculix_filtered_alts(project: &Project) -> Vec<&'static str> {
+    let calculix_transient_blocked = project.study.kind == crate::model::StudyKind::Transient
+        && (project.study.adaptive_time_step
+            || project.study.time_stepper != crate::model::TimeStepperKind::Bdf1);
     crate::external::supporting_backends_for(
-        kind,
-        study,
+        project.physics.kind,
+        project.study.kind,
         Some(crate::external::ExternalBackend::Elmer),
     )
     .into_iter()
-    .filter(|&label| label != crate::external::ExternalBackend::OpenFoam.label())
+    .filter(|&label| {
+        label != crate::external::ExternalBackend::OpenFoam.label()
+            && !(calculix_transient_blocked
+                && label == crate::external::ExternalBackend::CalculiX.label())
+    })
     .collect()
 }
 
@@ -800,7 +807,7 @@ fn validate_elmer_materials(
                 ));
             }
             if sy > 0.0 {
-                let alts = elmer_calculix_filtered_alts(project.physics.kind, project.study.kind);
+                let alts = elmer_calculix_filtered_alts(project);
                 return Err(crate::external::format_unsupported_error(
                     crate::external::ExternalBackend::Elmer,
                     &format!(
@@ -851,7 +858,7 @@ fn validate_and_prepare_elmer_case(
     if (resolved.uses_solid() && project.physics.solid.formulation.is_2d())
         || project.physics.is_axisymmetric_active()
     {
-        let alts = elmer_calculix_filtered_alts(project.physics.kind, project.study.kind);
+        let alts = elmer_calculix_filtered_alts(project);
         return Err(crate::external::format_unsupported_error(
             crate::external::ExternalBackend::Elmer,
             "2D 平面应力/应变或 2D 轴对称模型导出（当前仅支持 3D 笛卡尔模型）",
