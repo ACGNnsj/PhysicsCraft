@@ -507,7 +507,8 @@ pub(crate) fn spawn_stderr_forwarder(
 static SIGINT_CANCELLED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
-static SIGINT_GUARD_STATE: std::sync::Mutex<(usize, usize)> = std::sync::Mutex::new((0, 0));
+static SIGINT_GUARD_STATE: std::sync::Mutex<(usize, Option<usize>)> =
+    std::sync::Mutex::new((0, None));
 
 #[cfg(unix)]
 extern "C" fn handle_cli_sigint(_sig: i32) {
@@ -524,6 +525,7 @@ impl SigintCancelGuard {
         #[cfg(unix)]
         {
             const SIGINT: i32 = 2;
+            const SIG_ERR: usize = usize::MAX;
             extern "C" {
                 fn signal(sig: i32, handler: usize) -> usize;
             }
@@ -532,7 +534,7 @@ impl SigintCancelGuard {
                     SIGINT_CANCELLED.store(false, Ordering::SeqCst);
                     // SAFETY: `handle_cli_sigint` performs only an async-signal-safe atomic store.
                     let prev = unsafe { signal(SIGINT, handle_cli_sigint as *const () as usize) };
-                    state.1 = prev;
+                    state.1 = (prev != SIG_ERR).then_some(prev);
                 }
                 state.0 += 1;
             }
@@ -552,10 +554,11 @@ impl Drop for SigintCancelGuard {
             if let Ok(mut state) = SIGINT_GUARD_STATE.lock() {
                 state.0 = state.0.saturating_sub(1);
                 if state.0 == 0 {
-                    let prev = state.1;
-                    // SAFETY: Restores the previous SIGINT disposition saved in `install`.
-                    unsafe {
-                        let _ = signal(SIGINT, prev);
+                    if let Some(prev) = state.1.take() {
+                        // SAFETY: Restores the previous valid SIGINT disposition saved in `install`.
+                        unsafe {
+                            let _ = signal(SIGINT, prev);
+                        }
                     }
                     SIGINT_CANCELLED.store(false, Ordering::SeqCst);
                 }
