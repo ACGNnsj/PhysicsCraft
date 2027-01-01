@@ -102,6 +102,8 @@ pub struct MeshData {
     pub identity_pairs: Vec<IdentityPair>,
     /// Geometry-based coincidence tolerance used consistently for contact detection and coupling.
     pub contact_tol: f64,
+    /// Four-level persistent topological entities (Domain/Face/Edge/Vertex) and geometric signatures.
+    pub topology: crate::topology::TopologyTable,
 }
 
 impl MeshData {
@@ -320,6 +322,15 @@ pub fn mesh_from_external(nodes: Vec<[f64; 3]>, tets: Vec<[u32; 4]>) -> Result<M
         nodes: (0..nodes.len() as u32).collect(),
         bbox,
     }];
+    let topology = crate::topology::TopologyTable::extract(
+        &nodes,
+        &tets,
+        &tet_domain,
+        &boundary_faces,
+        &[],
+        &domains,
+        35.0,
+    );
     Ok(MeshData {
         nodes,
         tets,
@@ -334,6 +345,7 @@ pub fn mesh_from_external(nodes: Vec<[f64; 3]>, tets: Vec<[u32; 4]>) -> Result<M
         preset: MeshPreset::Normal,
         identity_pairs: Vec::new(),
         contact_tol: (bbox.extents().max_element() * 1e-6).max(1e-9),
+        topology,
     })
 }
 
@@ -573,6 +585,15 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
     };
 
     let locator = TetLocator::build(&b.nodes, &b.tets, bbox);
+    let topology = crate::topology::TopologyTable::extract(
+        &b.nodes,
+        &b.tets,
+        &b.tet_domain,
+        &b.boundary_faces,
+        &boundaries,
+        &b.domains,
+        project.mesh.feature_angle_deg as f64,
+    );
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok(Arc::new(MeshData {
         nodes: b.nodes,
@@ -588,6 +609,7 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
         preset,
         identity_pairs,
         contact_tol,
+        topology,
     }))
 }
 

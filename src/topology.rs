@@ -1,0 +1,1225 @@
+//! Persistent 4-level topological entity extraction, geometric signatures,
+//! and deterministic rebinding engine.
+//!
+//! Extracts:
+//! - **Domains (3D)**: tetrahedral volumes grouped by domain index
+//! - **Faces (2D)**: boundary surfaces grouped by `boundary_id`
+//! - **Edges (1D)**: sharp feature creases (dihedral angle > `feature_angle_deg`),
+//!   domain-interface seams, and boundary-group seams
+//! - **Vertices (0D)**: edge junctions (degree != 2) and sharp edge corners
+
+use crate::geometry::{Bounds, BoundaryInfo};
+use crate::mesh::{BoundaryFace, DomainInfo};
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+/// Topological entity dimension (0D vertex .. 3D domain).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum EntityDim {
+    Domain,
+    Face,
+    Edge,
+    Vertex,
+}
+
+impl EntityDim {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            EntityDim::Vertex => 0,
+            EntityDim::Edge => 1,
+            EntityDim::Face => 2,
+            EntityDim::Domain => 3,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EntityDim::Domain => "域 (3D)",
+            EntityDim::Face => "面 (2D)",
+            EntityDim::Edge => "边 (1D)",
+            EntityDim::Vertex => "点 (0D)",
+        }
+    }
+}
+
+/// Deterministic geometric signature attached to every persistent entity.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeometricSignature {
+    pub dim: EntityDim,
+    /// Volume [m³] for Domain, area [m²] for Face, length [m] for Edge, 0 for Vertex.
+    pub measure: f64,
+    /// Measure-weighted centroid [x, y, z].
+    pub centroid: [f64; 3],
+    /// Unit average normal for Face, unit tangent for Edge, None for Domain/Vertex.
+    #[serde(default)]
+    pub direction: Option<[f64; 3]>,
+    pub bbox_min: [f64; 3],
+    pub bbox_max: [f64; 3],
+    /// Optional native CAD / physical group tag (e.g. from STEP/BREP/Gmsh).
+    #[serde(default)]
+    pub native_tag: Option<i64>,
+    /// Optional native CAD / physical group name.
+    #[serde(default)]
+    pub native_name: Option<String>,
+}
+
+/// Reference to a persistent entity stored in a `NamedSelection`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EntityRef {
+    #[serde(default)]
+    pub entity_id: Option<u32>,
+    pub signature: GeometricSignature,
+}
+
+/// Persistent topological entity across one of the four dimensions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PersistentEntity {
+    pub id: u32,
+    pub dim: EntityDim,
+    pub name: String,
+    pub signature: GeometricSignature,
+    /// Member indices:
+    /// - Domain: `domain.index as u32`
+    /// - Face: indices into `MeshData::boundary_faces`
+    /// - Edge: indices into `TopologyTable::edge_segments`
+    /// - Vertex: node index in `MeshData::nodes`
+    pub members: Vec<u32>,
+}
+
+/// A single mesh segment belonging to a topological 1D edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopologyEdgeSegment {
+    pub nodes: [u32; 2],
+    pub edge_id: u32,
+}
+
+/// Complete 4-level persistent topology table for a mesh.
+#[derive(Clone, Debug, Default)]
+pub struct TopologyTable {
+    pub feature_angle_deg: f64,
+    pub domains: Vec<PersistentEntity>,
+    pub faces: Vec<PersistentEntity>,
+    pub edges: Vec<PersistentEntity>,
+    pub vertices: Vec<PersistentEntity>,
+    pub edge_segments: Vec<TopologyEdgeSegment>,
+}
+
+/// Runtime resolution / rebinding status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RebindStatus {
+    Resolved,
+    Partial,
+    #[default]
+    Unresolved,
+}
+
+impl RebindStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            RebindStatus::Resolved => "已解析",
+            RebindStatus::Partial => "部分解析",
+            RebindStatus::Unresolved => "未解析",
+        }
+    }
+}
+
+/// Method used to match a persistent entity reference during rebinding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebindMethod {
+    NativeTag,
+    NativeName,
+    Signature,
+    None,
+}
+
+/// Configurable thresholds for deterministic signature rebinding.
+#[derive(Clone, Copy, Debug)]
+pub struct RebindConfig {
+    /// Minimum similarity score in `[0, 1]` required to accept a match.
+    pub min_confidence: f64,
+    /// Minimum gap between top-1 and top-2 scores to avoid an ambiguous tie.
+    pub ambiguity_margin: f64,
+}
+
+impl Default for RebindConfig {
+    fn default() -> Self {
+        Self {
+            min_confidence: 0.55,
+            ambiguity_margin: 0.08,
+        }
+    }
+}
+
+/// Outcome of rebinding a single `EntityRef` against a `TopologyTable`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntityRebindOutcome {
+    pub status: RebindStatus,
+    pub matched_id: Option<u32>,
+    pub confidence: f64,
+    pub method: RebindMethod,
+    pub reason: Option<String>,
+}
+
+fn vec3(p: [f64; 3]) -> DVec3 {
+    DVec3::new(p[0], p[1], p[2])
+}
+
+fn arr3(v: DVec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
+fn unit_or_none(v: DVec3) -> Option<[f64; 3]> {
+    let l = v.length();
+    if l > 1e-12 && l.is_finite() {
+        Some(arr3(v / l))
+    } else {
+        None
+    }
+}
+
+fn signed_tet_vol6(nodes: &[[f64; 3]], tet: [u32; 4]) -> f64 {
+    let p0 = vec3(nodes[tet[0] as usize]);
+    let p1 = vec3(nodes[tet[1] as usize]);
+    let p2 = vec3(nodes[tet[2] as usize]);
+    let p3 = vec3(nodes[tet[3] as usize]);
+    (p1 - p0).dot((p2 - p0).cross(p3 - p0))
+}
+
+fn face_geometry(nodes: &[[f64; 3]], tri: [u32; 3]) -> (f64, DVec3, DVec3) {
+    let pa = vec3(nodes[tri[0] as usize]);
+    let pb = vec3(nodes[tri[1] as usize]);
+    let pc = vec3(nodes[tri[2] as usize]);
+    let cross = (pb - pa).cross(pc - pa);
+    let area = 0.5 * cross.length();
+    let centroid = (pa + pb + pc) / 3.0;
+    let normal = if cross.length_squared() > 1e-30 {
+        cross.normalize()
+    } else {
+        DVec3::Z
+    };
+    (area, centroid, normal)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct EdgeKey {
+    a: u32,
+    b: u32,
+}
+
+impl EdgeKey {
+    fn new(u: u32, v: u32) -> Self {
+        if u < v {
+            Self { a: u, b: v }
+        } else {
+            Self { a: v, b: u }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SeamLabel {
+    /// Sorted unique `(domain, boundary_id)` pairs of incident boundary faces.
+    sides: Vec<(u32, u32)>,
+}
+
+impl TopologyTable {
+    /// Extract a complete, deterministic 4-level topology table from mesh buffers.
+    pub fn extract(
+        nodes: &[[f64; 3]],
+        tets: &[[u32; 4]],
+        tet_domain: &[u32],
+        boundary_faces: &[BoundaryFace],
+        boundaries: &[BoundaryInfo],
+        domains: &[DomainInfo],
+        feature_angle_deg: f64,
+    ) -> Self {
+        let angle_deg = if feature_angle_deg.is_finite() {
+            feature_angle_deg.clamp(1.0, 89.0)
+        } else {
+            35.0
+        };
+        let angle_rad = angle_deg.to_radians();
+
+        let dom_entities = extract_domains(nodes, tets, tet_domain, domains);
+        let face_entities = extract_faces(nodes, boundary_faces, boundaries);
+        let (edge_entities, edge_segments, vertex_entities) =
+            extract_edges_and_vertices(nodes, boundary_faces, angle_rad);
+
+        Self {
+            feature_angle_deg: angle_deg,
+            domains: dom_entities,
+            faces: face_entities,
+            edges: edge_entities,
+            vertices: vertex_entities,
+            edge_segments,
+        }
+    }
+
+    pub fn entities_of_dim(&self, dim: EntityDim) -> &[PersistentEntity] {
+        match dim {
+            EntityDim::Domain => &self.domains,
+            EntityDim::Face => &self.faces,
+            EntityDim::Edge => &self.edges,
+            EntityDim::Vertex => &self.vertices,
+        }
+    }
+
+    pub fn entity(&self, dim: EntityDim, id: u32) -> Option<&PersistentEntity> {
+        self.entities_of_dim(dim).iter().find(|e| e.id == id)
+    }
+
+    /// Approximate bounding-box diagonal of the extracted topology.
+    pub fn bbox_diagonal(&self, fallback: Bounds) -> f64 {
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = DVec3::splat(f64::NEG_INFINITY);
+        for e in self
+            .domains
+            .iter()
+            .chain(self.faces.iter())
+            .chain(self.edges.iter())
+            .chain(self.vertices.iter())
+        {
+            min = min.min(vec3(e.signature.bbox_min));
+            max = max.max(vec3(e.signature.bbox_max));
+        }
+        if min.x.is_finite() && max.x.is_finite() {
+            (max - min).length().max(1e-9)
+        } else {
+            fallback.extents().length().max(1e-9)
+        }
+    }
+
+    /// Rebind a single `EntityRef` deterministically against this topology table.
+    pub fn rebind_entity_ref(
+        &self,
+        eref: &EntityRef,
+        bbox_diag: f64,
+        config: &RebindConfig,
+    ) -> EntityRebindOutcome {
+        let candidates = self.entities_of_dim(eref.signature.dim);
+        if candidates.is_empty() {
+            return EntityRebindOutcome {
+                status: RebindStatus::Unresolved,
+                matched_id: None,
+                confidence: 0.0,
+                method: RebindMethod::None,
+                reason: Some("当前网格中不存在该维度的拓扑实体".into()),
+            };
+        }
+
+        // 1. Native CAD tag match first.
+        if let Some(tag) = eref.signature.native_tag {
+            let tag_matches: Vec<&PersistentEntity> = candidates
+                .iter()
+                .filter(|c| c.signature.native_tag == Some(tag))
+                .collect();
+            if tag_matches.len() == 1 {
+                return EntityRebindOutcome {
+                    status: RebindStatus::Resolved,
+                    matched_id: Some(tag_matches[0].id),
+                    confidence: 1.0,
+                    method: RebindMethod::NativeTag,
+                    reason: None,
+                };
+            }
+            if tag_matches.len() > 1 {
+                return match_by_signature(
+                    &eref.signature,
+                    &tag_matches,
+                    bbox_diag,
+                    config,
+                    RebindMethod::NativeTag,
+                );
+            }
+        }
+
+        // 2. Native CAD name match second.
+        if let Some(name) = eref.signature.native_name.as_deref().filter(|s| !s.is_empty()) {
+            let name_matches: Vec<&PersistentEntity> = candidates
+                .iter()
+                .filter(|c| c.signature.native_name.as_deref() == Some(name))
+                .collect();
+            if name_matches.len() == 1 {
+                return EntityRebindOutcome {
+                    status: RebindStatus::Resolved,
+                    matched_id: Some(name_matches[0].id),
+                    confidence: 0.98,
+                    method: RebindMethod::NativeName,
+                    reason: None,
+                };
+            }
+            if name_matches.len() > 1 {
+                return match_by_signature(
+                    &eref.signature,
+                    &name_matches,
+                    bbox_diag,
+                    config,
+                    RebindMethod::NativeName,
+                );
+            }
+        }
+
+        // 3. Weighted geometric signature proximity fallback.
+        let all_refs: Vec<&PersistentEntity> = candidates.iter().collect();
+        match_by_signature(&eref.signature, &all_refs, bbox_diag, config, RebindMethod::Signature)
+    }
+}
+
+fn match_by_signature(
+    target: &GeometricSignature,
+    candidates: &[&PersistentEntity],
+    bbox_diag: f64,
+    config: &RebindConfig,
+    method: RebindMethod,
+) -> EntityRebindOutcome {
+    let target_diag = (vec3(target.bbox_max) - vec3(target.bbox_min)).length();
+    let scale = bbox_diag.max(target_diag).max(1e-9);
+
+    let mut scored: Vec<(f64, u32)> = candidates
+        .iter()
+        .map(|c| (signature_similarity(target, &c.signature, scale), c.id))
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let (best_score, best_id) = scored[0];
+    if best_score < config.min_confidence {
+        return EntityRebindOutcome {
+            status: RebindStatus::Unresolved,
+            matched_id: None,
+            confidence: best_score,
+            method: RebindMethod::None,
+            reason: Some(format!(
+                "最佳匹配置信度 {:.2} 低于阈值 {:.2}",
+                best_score, config.min_confidence
+            )),
+        };
+    }
+
+    if scored.len() > 1 {
+        let second_score = scored[1].0;
+        if best_score - second_score < config.ambiguity_margin {
+            return EntityRebindOutcome {
+                status: RebindStatus::Unresolved,
+                matched_id: None,
+                confidence: best_score,
+                method: RebindMethod::None,
+                reason: Some(format!(
+                    "存在歧义平局：实体 #{} ({:.2}) 与实体 #{} ({:.2})",
+                    best_id, best_score, scored[1].1, second_score
+                )),
+            };
+        }
+    }
+
+    EntityRebindOutcome {
+        status: RebindStatus::Resolved,
+        matched_id: Some(best_id),
+        confidence: best_score,
+        method,
+        reason: None,
+    }
+}
+
+/// Compute weighted similarity score in `[0.0, 1.0]` between two signatures of the same dimension.
+pub fn signature_similarity(
+    a: &GeometricSignature,
+    b: &GeometricSignature,
+    scale: f64,
+) -> f64 {
+    let s = scale.max(1e-9);
+    let dist = (vec3(a.centroid) - vec3(b.centroid)).length();
+    let sigma = (0.25 * s).max(1e-9);
+    let s_pos = (-(dist / sigma).powi(2)).exp();
+
+    let s_meas = match (a.measure.max(0.0), b.measure.max(0.0)) {
+        (ma, mb) if ma <= 1e-18 && mb <= 1e-18 => 1.0,
+        (ma, mb) if ma <= 1e-18 || mb <= 1e-18 => 0.0,
+        (ma, mb) => (ma.min(mb) / ma.max(mb)).clamp(0.0, 1.0),
+    };
+
+    match a.dim {
+        EntityDim::Face => {
+            let s_dir = match (a.direction, b.direction) {
+                (Some(na), Some(nb)) => vec3(na).dot(vec3(nb)).clamp(0.0, 1.0),
+                _ => 0.5,
+            };
+            (0.45 * s_pos + 0.20 * s_meas + 0.35 * s_dir).clamp(0.0, 1.0)
+        }
+        EntityDim::Edge => {
+            let s_dir = match (a.direction, b.direction) {
+                (Some(ta), Some(tb)) => vec3(ta).dot(vec3(tb)).abs().clamp(0.0, 1.0),
+                _ => 0.5,
+            };
+            (0.50 * s_pos + 0.25 * s_meas + 0.25 * s_dir).clamp(0.0, 1.0)
+        }
+        EntityDim::Domain => (0.60 * s_pos + 0.40 * s_meas).clamp(0.0, 1.0),
+        EntityDim::Vertex => s_pos.clamp(0.0, 1.0),
+    }
+}
+
+fn extract_domains(
+    nodes: &[[f64; 3]],
+    tets: &[[u32; 4]],
+    tet_domain: &[u32],
+    domains: &[DomainInfo],
+) -> Vec<PersistentEntity> {
+    let mut vol_acc: HashMap<u32, f64> = HashMap::new();
+    let mut cent_acc: HashMap<u32, DVec3> = HashMap::new();
+    let mut bmin_acc: HashMap<u32, DVec3> = HashMap::new();
+    let mut bmax_acc: HashMap<u32, DVec3> = HashMap::new();
+
+    for (ti, &tet) in tets.iter().enumerate() {
+        let dom = tet_domain.get(ti).copied().unwrap_or(0);
+        let vol = (signed_tet_vol6(nodes, tet).abs()) / 6.0;
+        let mut c = DVec3::ZERO;
+        let bmin = bmin_acc.entry(dom).or_insert(DVec3::splat(f64::INFINITY));
+        let bmax = bmax_acc.entry(dom).or_insert(DVec3::splat(f64::NEG_INFINITY));
+        for &ni in &tet {
+            let p = vec3(nodes[ni as usize]);
+            c += p;
+            *bmin = bmin.min(p);
+            *bmax = bmax.max(p);
+        }
+        c *= 0.25;
+        *vol_acc.entry(dom).or_insert(0.0) += vol;
+        *cent_acc.entry(dom).or_insert(DVec3::ZERO) += c * vol;
+    }
+
+    let mut dom_indices: BTreeSet<u32> = BTreeSet::new();
+    for d in domains {
+        dom_indices.insert(d.index as u32);
+    }
+    for &dom in vol_acc.keys() {
+        dom_indices.insert(dom);
+    }
+
+    let info_map: HashMap<u32, &DomainInfo> =
+        domains.iter().map(|d| (d.index as u32, d)).collect();
+
+    let mut out = Vec::with_capacity(dom_indices.len());
+    for dom in dom_indices {
+        let info = info_map.get(&dom).copied();
+        let vol = vol_acc.get(&dom).copied().unwrap_or(0.0);
+        let (bmin, bmax) = match (bmin_acc.get(&dom), bmax_acc.get(&dom)) {
+            (Some(&lo), Some(&hi)) if lo.x.is_finite() && hi.x.is_finite() => (lo, hi),
+            _ => info
+                .map(|d| (d.bbox.min, d.bbox.max))
+                .unwrap_or((DVec3::ZERO, DVec3::ZERO)),
+        };
+        let centroid = if vol > 1e-18 {
+            cent_acc.get(&dom).copied().unwrap_or(DVec3::ZERO) / vol
+        } else {
+            (bmin + bmax) * 0.5
+        };
+        let name = info
+            .map(|d| d.name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("域 {}", dom + 1));
+        let native_name = info.map(|d| d.name.clone()).filter(|s| !s.is_empty());
+
+        out.push(PersistentEntity {
+            id: dom + 1,
+            dim: EntityDim::Domain,
+            name,
+            signature: GeometricSignature {
+                dim: EntityDim::Domain,
+                measure: vol,
+                centroid: arr3(centroid),
+                direction: None,
+                bbox_min: arr3(bmin),
+                bbox_max: arr3(bmax),
+                native_tag: None,
+                native_name,
+            },
+            members: vec![dom],
+        });
+    }
+    out
+}
+
+fn extract_faces(
+    nodes: &[[f64; 3]],
+    boundary_faces: &[BoundaryFace],
+    boundaries: &[BoundaryInfo],
+) -> Vec<PersistentEntity> {
+    let mut groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (fi, bf) in boundary_faces.iter().enumerate() {
+        groups.entry(bf.boundary_id).or_default().push(fi as u32);
+    }
+
+    let info_map: HashMap<u32, &BoundaryInfo> =
+        boundaries.iter().map(|b| (b.id, b)).collect();
+
+    let mut out = Vec::with_capacity(groups.len());
+    for (bid, members) in groups {
+        let mut area_sum = 0.0;
+        let mut cent_sum = DVec3::ZERO;
+        let mut norm_sum = DVec3::ZERO;
+        let mut bmin = DVec3::splat(f64::INFINITY);
+        let mut bmax = DVec3::splat(f64::NEG_INFINITY);
+
+        for &fi in &members {
+            let tri = boundary_faces[fi as usize].tri;
+            let (area, centroid, normal) = face_geometry(nodes, tri);
+            area_sum += area;
+            cent_sum += centroid * area;
+            norm_sum += normal * area;
+            for &ni in &tri {
+                let p = vec3(nodes[ni as usize]);
+                bmin = bmin.min(p);
+                bmax = bmax.max(p);
+            }
+        }
+
+        let centroid = if area_sum > 1e-18 {
+            cent_sum / area_sum
+        } else if bmin.x.is_finite() {
+            (bmin + bmax) * 0.5
+        } else {
+            DVec3::ZERO
+        };
+
+        let info = info_map.get(&bid).copied();
+        let name = info
+            .map(|b| b.name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("面 {bid}"));
+        let native_name = info.map(|b| b.name.clone()).filter(|s| !s.is_empty());
+
+        out.push(PersistentEntity {
+            id: bid,
+            dim: EntityDim::Face,
+            name,
+            signature: GeometricSignature {
+                dim: EntityDim::Face,
+                measure: area_sum,
+                centroid: arr3(centroid),
+                direction: unit_or_none(norm_sum),
+                bbox_min: arr3(if bmin.x.is_finite() { bmin } else { DVec3::ZERO }),
+                bbox_max: arr3(if bmax.x.is_finite() { bmax } else { DVec3::ZERO }),
+                native_tag: None,
+                native_name,
+            },
+            members,
+        });
+    }
+    out
+}
+
+fn extract_edges_and_vertices(
+    nodes: &[[f64; 3]],
+    boundary_faces: &[BoundaryFace],
+    feature_angle_rad: f64,
+) -> (Vec<PersistentEntity>, Vec<TopologyEdgeSegment>, Vec<PersistentEntity>) {
+    let face_normals: Vec<DVec3> = boundary_faces
+        .iter()
+        .map(|bf| face_geometry(nodes, bf.tri).2)
+        .collect();
+
+    let mut edge_to_faces: BTreeMap<EdgeKey, Vec<usize>> = BTreeMap::new();
+    for (fi, bf) in boundary_faces.iter().enumerate() {
+        let [a, b, c] = bf.tri;
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            edge_to_faces.entry(EdgeKey::new(u, v)).or_default().push(fi);
+        }
+    }
+
+    // Collect topological feature segments:
+    // - open/non-manifold edges (incident != 2)
+    // - boundary-group seams (> 1 boundary_id)
+    // - domain-interface seams (> 1 domain)
+    // - sharp creases (dihedral angle > feature_angle_rad)
+    let cos_thresh = feature_angle_rad.cos();
+    let mut feat_segs: Vec<(EdgeKey, SeamLabel)> = Vec::new();
+    for (key, faces) in &edge_to_faces {
+        if faces.is_empty() {
+            continue;
+        }
+        let mut sides: Vec<(u32, u32)> = faces
+            .iter()
+            .map(|&fi| (boundary_faces[fi].domain, boundary_faces[fi].boundary_id))
+            .collect();
+        sides.sort();
+        sides.dedup();
+
+        let is_non_manifold = faces.len() != 2;
+        let is_seam = sides.len() > 1;
+        let is_sharp = if faces.len() == 2 {
+            let dot = face_normals[faces[0]].dot(face_normals[faces[1]]).clamp(-1.0, 1.0);
+            dot < cos_thresh
+        } else {
+            false
+        };
+
+        if is_non_manifold || is_seam || is_sharp {
+            feat_segs.push((*key, SeamLabel { sides }));
+        }
+    }
+
+    // Adjacency map: node -> list of indices in `feat_segs`.
+    let mut node_adj: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (si, (key, _)) in feat_segs.iter().enumerate() {
+        node_adj.entry(key.a).or_default().push(si);
+        node_adj.entry(key.b).or_default().push(si);
+    }
+
+    // Identify topological vertices:
+    // - junction / endpoint nodes where degree != 2
+    // - degree-2 nodes whose turning angle exceeds feature_angle_rad (sharp corner)
+    let mut vertex_nodes: BTreeSet<u32> = BTreeSet::new();
+    for (&ni, segs) in &node_adj {
+        if segs.len() != 2 {
+            vertex_nodes.insert(ni);
+            continue;
+        }
+        let s0 = feat_segs[segs[0]].0;
+        let s1 = feat_segs[segs[1]].0;
+        let other0 = if s0.a == ni { s0.b } else { s0.a };
+        let other1 = if s1.a == ni { s1.b } else { s1.a };
+        let p = vec3(nodes[ni as usize]);
+        let d0 = vec3(nodes[other0 as usize]) - p;
+        let d1 = p - vec3(nodes[other1 as usize]);
+        if let (Some(u0), Some(u1)) = (unit_or_none(d0), unit_or_none(d1)) {
+            let dot = vec3(u0).dot(vec3(u1)).clamp(-1.0, 1.0);
+            if dot < cos_thresh {
+                vertex_nodes.insert(ni);
+            }
+        }
+    }
+
+    // Walk deterministic edge chains stopping at vertex_nodes or SeamLabel changes.
+    let mut visited = vec![false; feat_segs.len()];
+    let mut edge_entities = Vec::new();
+    let mut edge_segments = Vec::new();
+
+    for start_si in 0..feat_segs.len() {
+        if visited[start_si] {
+            continue;
+        }
+        let label = feat_segs[start_si].1.clone();
+        let edge_id = (edge_entities.len() as u32) + 1;
+
+        // Extend forward from b, then backward from a so a chain started mid-edge
+        // stays intact as a single topological Edge.
+        visited[start_si] = true;
+        let start_key = feat_segs[start_si].0;
+
+        let mut forward: Vec<[u32; 2]> = Vec::new();
+        {
+            let mut cur = start_key.b;
+            while !vertex_nodes.contains(&cur) {
+                let next_si = node_adj[&cur]
+                    .iter()
+                    .copied()
+                    .find(|&si| !visited[si] && feat_segs[si].1 == label);
+                match next_si {
+                    Some(si) => {
+                        visited[si] = true;
+                        let k = feat_segs[si].0;
+                        let nxt = if k.a == cur { k.b } else { k.a };
+                        forward.push([cur, nxt]);
+                        cur = nxt;
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        let mut backward: Vec<[u32; 2]> = Vec::new();
+        {
+            let mut cur = start_key.a;
+            while !vertex_nodes.contains(&cur) {
+                let next_si = node_adj[&cur]
+                    .iter()
+                    .copied()
+                    .find(|&si| !visited[si] && feat_segs[si].1 == label);
+                match next_si {
+                    Some(si) => {
+                        visited[si] = true;
+                        let k = feat_segs[si].0;
+                        let nxt = if k.a == cur { k.b } else { k.a };
+                        backward.push([nxt, cur]);
+                        cur = nxt;
+                    }
+                    None => break,
+                }
+            }
+        }
+
+        let mut chain: Vec<[u32; 2]> = Vec::with_capacity(backward.len() + 1 + forward.len());
+        chain.extend(backward.into_iter().rev());
+        chain.push([start_key.a, start_key.b]);
+        chain.extend(forward);
+
+        let mut len_sum = 0.0;
+        let mut cent_sum = DVec3::ZERO;
+        let mut dir_sum = DVec3::ZERO;
+        let mut bmin = DVec3::splat(f64::INFINITY);
+        let mut bmax = DVec3::splat(f64::NEG_INFINITY);
+        let mut members = Vec::with_capacity(chain.len());
+
+        let chain_start = vec3(nodes[chain[0][0] as usize]);
+        let chain_end = vec3(nodes[chain[chain.len() - 1][1] as usize]);
+
+        for seg in chain {
+            let pa = vec3(nodes[seg[0] as usize]);
+            let pb = vec3(nodes[seg[1] as usize]);
+            let d = pb - pa;
+            let l = d.length();
+            len_sum += l;
+            cent_sum += (pa + pb) * 0.5 * l;
+            dir_sum += d;
+            bmin = bmin.min(pa).min(pb);
+            bmax = bmax.max(pa).max(pb);
+            members.push(edge_segments.len() as u32);
+            edge_segments.push(TopologyEdgeSegment { nodes: seg, edge_id });
+        }
+
+        let centroid = if len_sum > 1e-18 {
+            cent_sum / len_sum
+        } else {
+            (chain_start + chain_end) * 0.5
+        };
+        let direction = unit_or_none(chain_end - chain_start).or_else(|| unit_or_none(dir_sum));
+
+        edge_entities.push(PersistentEntity {
+            id: edge_id,
+            dim: EntityDim::Edge,
+            name: format!("边 {edge_id}"),
+            signature: GeometricSignature {
+                dim: EntityDim::Edge,
+                measure: len_sum,
+                centroid: arr3(centroid),
+                direction,
+                bbox_min: arr3(bmin),
+                bbox_max: arr3(bmax),
+                native_tag: None,
+                native_name: None,
+            },
+            members,
+        });
+    }
+
+    let mut vertex_entities = Vec::with_capacity(vertex_nodes.len());
+    for (vi, ni) in vertex_nodes.into_iter().enumerate() {
+        let vid = (vi as u32) + 1;
+        let p = nodes[ni as usize];
+        vertex_entities.push(PersistentEntity {
+            id: vid,
+            dim: EntityDim::Vertex,
+            name: format!("点 {vid}"),
+            signature: GeometricSignature {
+                dim: EntityDim::Vertex,
+                measure: 0.0,
+                centroid: p,
+                direction: None,
+                bbox_min: p,
+                bbox_max: p,
+                native_tag: None,
+                native_name: None,
+            },
+            members: vec![ni],
+        });
+    }
+
+    (edge_entities, edge_segments, vertex_entities)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::generate_mesh;
+    use crate::model::{
+        evaluate_project_parameters, BoxSelectionDef, GeometryFeature, HeatBcKind, MeshPreset,
+        NamedSelection, Project, SelectionRule, PROJECT_FORMAT, PROJECT_SCHEMA_VERSION,
+    };
+
+    fn single_box_project(l: &str, w: &str, h: &str, preset: MeshPreset) -> Project {
+        let mut p = Project::blank();
+        p.parameters.iter_mut().for_each(|par| match par.name.as_str() {
+            "L" => par.expression = l.into(),
+            "W" => par.expression = w.into(),
+            "H" => par.expression = h.into(),
+            _ => {}
+        });
+        p.mesh.preset = preset;
+        p
+    }
+
+    #[test]
+    fn extracts_four_level_topology_and_signatures_for_box() {
+        let p = single_box_project("0.2", "0.1", "0.05", MeshPreset::Coarser);
+        let (params, _) = evaluate_project_parameters(&p);
+        let mesh = generate_mesh(&p, &params).expect("box mesh should generate");
+        let topo = &mesh.topology;
+
+        assert_eq!(topo.domains.len(), 1, "expected 1 domain");
+        assert_eq!(topo.faces.len(), 6, "expected 6 faces on a box");
+        assert_eq!(topo.edges.len(), 12, "expected 12 sharp edges on a box");
+        assert_eq!(topo.vertices.len(), 8, "expected 8 corner vertices on a box");
+
+        let dom = &topo.domains[0];
+        let expected_vol = 0.2 * 0.1 * 0.05;
+        assert!(
+            (dom.signature.measure - expected_vol).abs() < expected_vol * 1e-3,
+            "domain volume {} != {expected_vol}",
+            dom.signature.measure
+        );
+
+        let total_area: f64 = topo.faces.iter().map(|f| f.signature.measure).sum();
+        let expected_area = 2.0 * (0.2 * 0.1 + 0.2 * 0.05 + 0.1 * 0.05);
+        assert!(
+            (total_area - expected_area).abs() < expected_area * 1e-3,
+            "total face area {total_area} != {expected_area}"
+        );
+        for f in &topo.faces {
+            let n = f.signature.direction.expect("face must have unit normal");
+            let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((nl - 1.0).abs() < 1e-6, "face normal must be unit length");
+        }
+
+        let total_edge_len: f64 = topo.edges.iter().map(|e| e.signature.measure).sum();
+        let expected_len = 4.0 * (0.2 + 0.1 + 0.05);
+        assert!(
+            (total_edge_len - expected_len).abs() < expected_len * 1e-3,
+            "total edge length {total_edge_len} != {expected_len}"
+        );
+
+        // Determinism: re-extracting gives identical entities.
+        let topo2 = TopologyTable::extract(
+            &mesh.nodes,
+            &mesh.tets,
+            &mesh.tet_domain,
+            &mesh.boundary_faces,
+            &mesh.boundaries,
+            &mesh.domains,
+            topo.feature_angle_deg,
+        );
+        assert_eq!(topo.domains, topo2.domains);
+        assert_eq!(topo.faces, topo2.faces);
+        assert_eq!(topo.edges, topo2.edges);
+        assert_eq!(topo.vertices, topo2.vertices);
+    }
+
+    #[test]
+    fn extracts_seams_for_two_touching_domains() {
+        let mut p = single_box_project("0.1", "0.1", "0.1", MeshPreset::Coarser);
+        p.geometry = vec![
+            GeometryFeature::box_feature("Left", "0.1", "0.1", "0.1", 0),
+            {
+                let mut b = GeometryFeature::box_feature("Right", "0.1", "0.1", "0.1", 0);
+                b.position = ["0.1".into(), "0".into(), "0".into()];
+                b
+            },
+        ];
+        let (params, _) = evaluate_project_parameters(&p);
+        let mesh = generate_mesh(&p, &params).expect("two-box mesh should generate");
+        assert_eq!(mesh.topology.domains.len(), 2, "expected 2 domains");
+        assert!(
+            mesh.topology.edges.len() >= 12,
+            "expected domain seam + crease edges, got {}",
+            mesh.topology.edges.len()
+        );
+        assert!(
+            mesh.topology.vertices.len() >= 8,
+            "expected junction vertices, got {}",
+            mesh.topology.vertices.len()
+        );
+    }
+
+    #[test]
+    fn curved_cylinder_preserves_faces_and_rim_edges_without_facet_explosion() {
+        let mut p = Project::blank();
+        p.geometry = vec![GeometryFeature {
+            name: "Cyl".into(),
+            kind: crate::model::GeometryKind::Cylinder {
+                radius: "0.05".into(),
+                height: "0.1".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        p.mesh.preset = MeshPreset::Coarser;
+        let (params, _) = evaluate_project_parameters(&p);
+        let mesh = generate_mesh(&p, &params).expect("cylinder mesh should generate");
+        let topo = &mesh.topology;
+
+        assert_eq!(topo.domains.len(), 1);
+        assert!(topo.faces.len() >= 3, "cylinder needs at least caps + side");
+        assert!(!topo.edges.is_empty(), "cylinder rims should be extracted as edges");
+        // Smooth curved surface should not turn every triangle edge into a feature edge.
+        assert!(
+            topo.edge_segments.len() < mesh.edges.len(),
+            "feature edge segments ({}) must be strictly fewer than all surface edges ({})",
+            topo.edge_segments.len(),
+            mesh.edges.len()
+        );
+    }
+
+    #[test]
+    fn rebinds_explicit_selections_across_remesh_and_parameter_tweak() {
+        let p_coarse = single_box_project("0.12", "0.08", "0.04", MeshPreset::Coarser);
+        let (params_coarse, _) = evaluate_project_parameters(&p_coarse);
+        let mesh_coarse = generate_mesh(&p_coarse, &params_coarse).unwrap();
+
+        // Pick the +Z top face from the coarse mesh.
+        let top_face = mesh_coarse
+            .topology
+            .faces
+            .iter()
+            .max_by(|a, b| a.signature.centroid[2].total_cmp(&b.signature.centroid[2]))
+            .expect("top face must exist");
+
+        let mut ns = NamedSelection {
+            id: "ns_top".into(),
+            name: "TopFace".into(),
+            dim: EntityDim::Face,
+            rule: SelectionRule::ExplicitEntities {
+                entities: vec![EntityRef {
+                    entity_id: Some(top_face.id),
+                    signature: top_face.signature.clone(),
+                }],
+            },
+            resolved_ids: vec![top_face.id],
+            status: RebindStatus::Resolved,
+            status_message: None,
+        };
+
+        // 1. Remesh to finer density and slightly tweak length L.
+        let p_tweaked = single_box_project("0.13", "0.08", "0.04", MeshPreset::Normal);
+        let (params_tweaked, _) = evaluate_project_parameters(&p_tweaked);
+        let mesh_tweaked = generate_mesh(&p_tweaked, &params_tweaked).unwrap();
+
+        let expected_top = mesh_tweaked
+            .topology
+            .faces
+            .iter()
+            .max_by(|a, b| a.signature.centroid[2].total_cmp(&b.signature.centroid[2]))
+            .unwrap();
+
+        let diag = mesh_tweaked.topology.bbox_diagonal(mesh_tweaked.bbox);
+        ns.resolve(
+            &mesh_tweaked.topology,
+            &params_tweaked,
+            diag,
+            &RebindConfig::default(),
+        );
+        assert_eq!(ns.status, RebindStatus::Resolved);
+        assert_eq!(ns.resolved_ids, vec![expected_top.id]);
+    }
+
+    #[test]
+    fn native_tag_match_takes_priority_over_geometric_drift() {
+        let sig_a = GeometricSignature {
+            dim: EntityDim::Face,
+            measure: 1.0,
+            centroid: [0.0, 0.0, 0.0],
+            direction: Some([0.0, 0.0, 1.0]),
+            bbox_min: [-0.5, -0.5, 0.0],
+            bbox_max: [0.5, 0.5, 0.0],
+            native_tag: Some(42),
+            native_name: Some("Inlet_CAD".into()),
+        };
+        let topo = TopologyTable {
+            feature_angle_deg: 35.0,
+            faces: vec![
+                PersistentEntity {
+                    id: 1,
+                    dim: EntityDim::Face,
+                    name: "F1".into(),
+                    signature: GeometricSignature {
+                        centroid: [10.0, 0.0, 0.0],
+                        native_tag: Some(42),
+                        native_name: Some("Inlet_CAD".into()),
+                        ..sig_a.clone()
+                    },
+                    members: vec![0],
+                },
+                PersistentEntity {
+                    id: 2,
+                    dim: EntityDim::Face,
+                    name: "F2".into(),
+                    signature: GeometricSignature {
+                        centroid: [0.0, 0.0, 0.0],
+                        native_tag: Some(99),
+                        native_name: Some("Other".into()),
+                        ..sig_a.clone()
+                    },
+                    members: vec![1],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let eref = EntityRef {
+            entity_id: Some(7),
+            signature: sig_a,
+        };
+        let outcome = topo.rebind_entity_ref(&eref, 12.0, &RebindConfig::default());
+        assert_eq!(outcome.status, RebindStatus::Resolved);
+        assert_eq!(outcome.matched_id, Some(1));
+        assert_eq!(outcome.method, RebindMethod::NativeTag);
+    }
+
+    #[test]
+    fn marks_distant_and_ambiguous_entities_as_unresolved_and_mixed_as_partial() {
+        let base_sig = GeometricSignature {
+            dim: EntityDim::Face,
+            measure: 1.0,
+            centroid: [0.0, 0.0, 0.0],
+            direction: Some([0.0, 0.0, 1.0]),
+            bbox_min: [-0.5, -0.5, 0.0],
+            bbox_max: [0.5, 0.5, 0.0],
+            native_tag: None,
+            native_name: None,
+        };
+        let topo = TopologyTable {
+            feature_angle_deg: 35.0,
+            faces: vec![
+                PersistentEntity {
+                    id: 1,
+                    dim: EntityDim::Face,
+                    name: "TwinA".into(),
+                    signature: GeometricSignature {
+                        centroid: [-0.1, 0.0, 0.0],
+                        ..base_sig.clone()
+                    },
+                    members: vec![0],
+                },
+                PersistentEntity {
+                    id: 2,
+                    dim: EntityDim::Face,
+                    name: "TwinB".into(),
+                    signature: GeometricSignature {
+                        centroid: [0.1, 0.0, 0.0],
+                        ..base_sig.clone()
+                    },
+                    members: vec![1],
+                },
+                PersistentEntity {
+                    id: 3,
+                    dim: EntityDim::Face,
+                    name: "UniqueTop".into(),
+                    signature: GeometricSignature {
+                        centroid: [0.0, 0.0, 5.0],
+                        ..base_sig.clone()
+                    },
+                    members: vec![2],
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Equidistant symmetric tie -> Unresolved (never silently picks TwinA or TwinB).
+        let tie_ref = EntityRef {
+            entity_id: Some(1),
+            signature: base_sig.clone(),
+        };
+        let tie_out = topo.rebind_entity_ref(&tie_ref, 5.0, &RebindConfig::default());
+        assert_eq!(tie_out.status, RebindStatus::Unresolved);
+        assert_eq!(tie_out.matched_id, None);
+        assert!(tie_out.reason.as_deref().unwrap_or("").contains("歧义"));
+
+        // 2. Distant missing entity -> Unresolved.
+        let far_ref = EntityRef {
+            entity_id: Some(99),
+            signature: GeometricSignature {
+                centroid: [100.0, 100.0, 100.0],
+                ..base_sig.clone()
+            },
+        };
+        let far_out = topo.rebind_entity_ref(&far_ref, 5.0, &RebindConfig::default());
+        assert_eq!(far_out.status, RebindStatus::Unresolved);
+        assert_eq!(far_out.matched_id, None);
+
+        // 3. One valid + one unresolved -> Partial.
+        let valid_ref = EntityRef {
+            entity_id: Some(3),
+            signature: GeometricSignature {
+                centroid: [0.0, 0.0, 5.0],
+                ..base_sig
+            },
+        };
+        let mut ns = NamedSelection {
+            id: "ns_mix".into(),
+            name: "Mixed".into(),
+            dim: EntityDim::Face,
+            rule: SelectionRule::ExplicitEntities {
+                entities: vec![valid_ref, far_ref],
+            },
+            resolved_ids: Vec::new(),
+            status: RebindStatus::Unresolved,
+            status_message: None,
+        };
+        ns.resolve(&topo, &HashMap::new(), 5.0, &RebindConfig::default());
+        assert_eq!(ns.status, RebindStatus::Partial);
+        assert_eq!(ns.resolved_ids, vec![3]);
+        assert!(ns.status_message.is_some());
+    }
+
+    #[test]
+    fn schema_v2_migrates_legacy_box_selections_and_preserves_boundary_ids() {
+        let mut p = Project::demo();
+        p.schema_version = 2;
+        p.named_selections.clear();
+        // Set a legacy box selection matching the actual bottom face (z = 0) of box_feature.
+        p.box_selections = vec![BoxSelectionDef {
+            name: "sel_bottom_actual".into(),
+            min: ["-L/2".into(), "-W/2".into(), "0".into()],
+            max: ["L/2".into(), "W/2".into(), "0".into()],
+            kind: HeatBcKind::Temperature,
+            value: "T_base".into(),
+            h: "0".into(),
+            t_inf: "0".into(),
+        }];
+        let legacy_box_count = p.box_selections.len();
+        let legacy_bc_count = p.physics.heat.boundaries.len();
+
+        let json_v2 = p.to_json().unwrap();
+        let migrated = Project::from_json(&json_v2).expect("v2 project must migrate cleanly");
+
+        assert_eq!(PROJECT_SCHEMA_VERSION, 3);
+        assert_eq!(migrated.schema_version, PROJECT_SCHEMA_VERSION);
+        assert_eq!(
+            migrated.box_selections.len(),
+            legacy_box_count,
+            "legacy box_selections must be preserved without data loss"
+        );
+        assert_eq!(
+            migrated.physics.heat.boundaries.len(),
+            legacy_bc_count,
+            "legacy heat boundary IDs must be preserved without data loss"
+        );
+        assert_eq!(
+            migrated.named_selections.len(),
+            legacy_box_count,
+            "legacy box_selections must migrate into NamedSelections"
+        );
+
+        let (params, _) = evaluate_project_parameters(&migrated);
+        let mesh = generate_mesh(&migrated, &params).unwrap();
+        let mut resolved_proj = migrated;
+        resolved_proj.resolve_named_selections(&mesh.topology, mesh.bbox, &params);
+        let ns = &resolved_proj.named_selections[0];
+        assert_eq!(ns.status, RebindStatus::Resolved);
+        assert_eq!(ns.resolved_ids.len(), 1);
+        assert!(
+            matches!(ns.rule, SelectionRule::BoundingBox { .. }),
+            "migrated box selection should keep BoundingBox rule"
+        );
+
+        // Verify future schema version rejection contract.
+        let future = format!(
+            r#"{{
+                "format": "{PROJECT_FORMAT}",
+                "version": 1,
+                "schema_version": 99,
+                "name": "FutureV99",
+                "materials": []
+            }}"#
+        );
+        let err = Project::from_json(&future).expect_err("future schema must be rejected");
+        assert!(err.contains("schema_version"));
+    }
+}

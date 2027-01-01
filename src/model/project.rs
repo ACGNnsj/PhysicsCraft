@@ -135,6 +135,145 @@ impl BoxSelectionDef {
     }
 }
 
+impl NamedSelection {
+    /// Resolve this selection against a `TopologyTable` using deterministic rules:
+    /// - `ExplicitEntities`: native tag/name match first, weighted geometric signature second,
+    ///   with strict confidence threshold and ambiguity-tie detection.
+    /// - `BoundingBox`: evaluates parameter expressions and matches entity centroids inside box.
+    /// - `NativeGroup`: matches native CAD tag or name.
+    pub fn resolve(
+        &mut self,
+        topology: &crate::topology::TopologyTable,
+        params: &HashMap<String, f64>,
+        bbox_diag: f64,
+        config: &crate::topology::RebindConfig,
+    ) {
+        use crate::topology::RebindStatus;
+
+        match &mut self.rule {
+            SelectionRule::ExplicitEntities { entities } => {
+                if entities.is_empty() {
+                    self.resolved_ids.clear();
+                    self.status = RebindStatus::Unresolved;
+                    self.status_message = Some("命名选择集不包含任何显式实体引用".into());
+                    return;
+                }
+                let mut resolved = Vec::new();
+                let mut unresolved_reasons = Vec::new();
+                for eref in entities.iter_mut() {
+                    let outcome = topology.rebind_entity_ref(eref, bbox_diag, config);
+                    if let Some(id) = outcome.matched_id {
+                        resolved.push(id);
+                        eref.entity_id = Some(id);
+                    } else {
+                        eref.entity_id = None;
+                        unresolved_reasons.push(
+                            outcome
+                                .reason
+                                .unwrap_or_else(|| "无法置信匹配实体".into()),
+                        );
+                    }
+                }
+                resolved.sort();
+                resolved.dedup();
+                self.resolved_ids = resolved;
+                if unresolved_reasons.is_empty() {
+                    self.status = RebindStatus::Resolved;
+                    self.status_message = None;
+                } else if self.resolved_ids.is_empty() {
+                    self.status = RebindStatus::Unresolved;
+                    self.status_message = Some(format!(
+                        "共 {} 个实体未解析: {}",
+                        unresolved_reasons.len(),
+                        unresolved_reasons.join("; ")
+                    ));
+                } else {
+                    self.status = RebindStatus::Partial;
+                    self.status_message = Some(format!(
+                        "已解析 {} 个，未解析 {} 个: {}",
+                        self.resolved_ids.len(),
+                        unresolved_reasons.len(),
+                        unresolved_reasons.join("; ")
+                    ));
+                }
+            }
+            SelectionRule::BoundingBox { min, max } => {
+                let mut lo = [0.0f64; 3];
+                let mut hi = [0.0f64; 3];
+                for axis in 0..3 {
+                    let a = match crate::expr::eval(&min[axis], params) {
+                        Ok(v) if v.is_finite() => v,
+                        _ => {
+                            self.resolved_ids.clear();
+                            self.status = RebindStatus::Unresolved;
+                            self.status_message =
+                                Some(format!("包围盒 min[{axis}] 表达式无法求值: {}", min[axis]));
+                            return;
+                        }
+                    };
+                    let b = match crate::expr::eval(&max[axis], params) {
+                        Ok(v) if v.is_finite() => v,
+                        _ => {
+                            self.resolved_ids.clear();
+                            self.status = RebindStatus::Unresolved;
+                            self.status_message =
+                                Some(format!("包围盒 max[{axis}] 表达式无法求值: {}", max[axis]));
+                            return;
+                        }
+                    };
+                    lo[axis] = a.min(b);
+                    hi[axis] = a.max(b);
+                }
+                let tol = (bbox_diag * 1e-5).max(1e-8);
+                let mut ids: Vec<u32> = topology
+                    .entities_of_dim(self.dim)
+                    .iter()
+                    .filter(|e| {
+                        let c = e.signature.centroid;
+                        (0..3).all(|k| c[k] >= lo[k] - tol && c[k] <= hi[k] + tol)
+                    })
+                    .map(|e| e.id)
+                    .collect();
+                ids.sort();
+                ids.dedup();
+                self.resolved_ids = ids;
+                if self.resolved_ids.is_empty() {
+                    self.status = RebindStatus::Unresolved;
+                    self.status_message = Some("包围盒规则未匹配到任何拓扑实体".into());
+                } else {
+                    self.status = RebindStatus::Resolved;
+                    self.status_message = None;
+                }
+            }
+            SelectionRule::NativeGroup { tag, name } => {
+                let mut ids: Vec<u32> = topology
+                    .entities_of_dim(self.dim)
+                    .iter()
+                    .filter(|e| {
+                        let tag_ok = tag.is_some() && e.signature.native_tag == *tag;
+                        let name_ok =
+                            !name.is_empty() && e.signature.native_name.as_deref() == Some(name.as_str());
+                        tag_ok || name_ok
+                    })
+                    .map(|e| e.id)
+                    .collect();
+                ids.sort();
+                ids.dedup();
+                self.resolved_ids = ids;
+                if self.resolved_ids.is_empty() {
+                    self.status = RebindStatus::Unresolved;
+                    self.status_message = Some(format!(
+                        "原生分组 (tag={tag:?}, name=\"{name}\") 未匹配到任何拓扑实体"
+                    ));
+                } else {
+                    self.status = RebindStatus::Resolved;
+                    self.status_message = None;
+                }
+            }
+        }
+    }
+}
+
 /// A user-defined variable (COMSOL 组件 › 定义 › 变量): name = expression,
 /// evaluated after the global parameters and functions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -177,6 +316,9 @@ pub struct Project {
     pub coord_systems: Vec<CoordSystem>,
     #[serde(default)]
     pub box_selections: Vec<BoxSelectionDef>,
+    /// Unified project-level Named Selections across Domain / Face / Edge / Vertex.
+    #[serde(default)]
+    pub named_selections: Vec<NamedSelection>,
     #[serde(default)]
     pub geometry: Vec<GeometryFeature>,
     #[serde(default = "default_finalization_legacy")]
@@ -292,8 +434,66 @@ impl Project {
         }
         p.results.ensure_defaults();
         p.sanitize_loaded();
+        if p.schema_version <= 2 {
+            p.migrate_legacy_selections();
+        }
         p.schema_version = PROJECT_SCHEMA_VERSION;
         Ok(p)
+    }
+
+    /// Migrate legacy `BoxSelectionDef` entries into unified `NamedSelection`s while
+    /// preserving the original `box_selections` and legacy boundary IDs without data loss.
+    pub fn migrate_legacy_selections(&mut self) {
+        let mut used_ids: std::collections::HashSet<String> = self
+            .named_selections
+            .iter()
+            .map(|ns| ns.id.clone())
+            .collect();
+        let existing_names: std::collections::HashSet<String> = self
+            .named_selections
+            .iter()
+            .map(|ns| ns.name.clone())
+            .collect();
+
+        for bs in &self.box_selections {
+            if existing_names.contains(&bs.name) {
+                continue;
+            }
+            let base_id = format!("ns_box_{}", bs.name.trim().replace(' ', "_"));
+            let mut id = base_id.clone();
+            let mut suffix = 2u32;
+            while used_ids.contains(&id) {
+                id = format!("{base_id}_{suffix}");
+                suffix += 1;
+            }
+            used_ids.insert(id.clone());
+            self.named_selections.push(NamedSelection {
+                id,
+                name: bs.name.clone(),
+                dim: crate::topology::EntityDim::Face,
+                rule: SelectionRule::BoundingBox {
+                    min: bs.min.clone(),
+                    max: bs.max.clone(),
+                },
+                resolved_ids: Vec::new(),
+                status: crate::topology::RebindStatus::Unresolved,
+                status_message: None,
+            });
+        }
+    }
+
+    /// Resolve all project-level `NamedSelection`s against a mesh topology table.
+    pub fn resolve_named_selections(
+        &mut self,
+        topology: &crate::topology::TopologyTable,
+        bbox: crate::geometry::Bounds,
+        params: &HashMap<String, f64>,
+    ) {
+        let bbox_diag = topology.bbox_diagonal(bbox);
+        let cfg = crate::topology::RebindConfig::default();
+        for ns in &mut self.named_selections {
+            ns.resolve(topology, params, bbox_diag, &cfg);
+        }
     }
 
     /// Normalize untrusted numeric and count fields loaded from a `.pcraft` / JSON file
@@ -576,6 +776,7 @@ impl Project {
             variables: vec![VariableDef::new("T_max", "T_amb + 50", "示例：由参数推导出的温度上限 [K]")],
             coord_systems: vec![CoordSystem::new("csys1", "0", "0", "0", "0", "默认全局坐标系")],
             box_selections: Vec::new(),
+            named_selections: Vec::new(),
             geometry: vec![GeometryFeature::box_feature("金属块", "L", "W", "H", 1)],
             geometry_finalization: GeometryFinalization::FormUnion,
             identity_pairs: Vec::new(),
@@ -664,6 +865,7 @@ impl Project {
                     t_inf: "0".into(),
                 },
             ],
+            named_selections: Vec::new(),
             geometry: vec![GeometryFeature::box_feature("散热块 (铝)", "L", "W", "H", 1)],
             geometry_finalization: GeometryFinalization::FormUnion,
             identity_pairs: Vec::new(),

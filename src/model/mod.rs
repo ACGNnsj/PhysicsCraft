@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 pub const PROJECT_FORMAT: &str = "multifield-workbench-project";
 pub const PROJECT_VERSION: u32 = 1;
-pub const PROJECT_SCHEMA_VERSION: u32 = 2;
+pub const PROJECT_SCHEMA_VERSION: u32 = 3;
 /// Vacuum permittivity [F/m].
 pub const EPS0: f64 = 8.854_187_812_8e-12;
 
@@ -966,6 +966,49 @@ pub struct BoxSelectionDef {
     pub h: String,
     /// Ambient temperature [K].
     pub t_inf: String,
+}
+
+/// Selection rule backing a project-level `NamedSelection`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SelectionRule {
+    /// Explicit list of persistent entity references with geometric signatures
+    /// used for deterministic rebinding across remeshing / parameter tweaks.
+    ExplicitEntities {
+        entities: Vec<crate::topology::EntityRef>,
+    },
+    /// World-space axis-aligned bounding box (expressions evaluated against parameters).
+    BoundingBox {
+        min: [String; 3],
+        max: [String; 3],
+    },
+    /// Native CAD / physical group reference (e.g., STEP/BREP/Gmsh group).
+    NativeGroup {
+        #[serde(default)]
+        tag: Option<i64>,
+        name: String,
+    },
+}
+
+/// Unified project-level Named Selection across Domain / Face / Edge / Vertex.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NamedSelection {
+    /// Stable unique identifier (e.g., `"ns_1"`, `"ns_box_sel_bottom"`).
+    pub id: String,
+    /// User-editable display name.
+    pub name: String,
+    /// Topological entity dimension targeted by this selection.
+    pub dim: crate::topology::EntityDim,
+    /// Rule defining which entities belong to this selection.
+    pub rule: SelectionRule,
+    /// Runtime-resolved entity IDs in the current mesh's `TopologyTable`.
+    #[serde(default)]
+    pub resolved_ids: Vec<u32>,
+    /// Runtime resolution status (`Resolved` / `Partial` / `Unresolved`).
+    #[serde(default)]
+    pub status: crate::topology::RebindStatus,
+    /// Diagnostic explanation when `status` is `Partial` or `Unresolved`.
+    #[serde(default)]
+    pub status_message: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

@@ -24,6 +24,7 @@ mod results;
 mod sif;
 mod theme;
 mod toolchain;
+mod topology;
 mod vtu_export;
 
 use eframe::egui;
