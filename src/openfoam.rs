@@ -1693,6 +1693,7 @@ pub fn spawn_openfoam_solver(
                     let mut last_res = 1.0_f64;
                     let mut simple_converged = false;
                     let mut iter_started = false;
+                    let mut pre = Vec::new();
                     let mut head = Vec::new();
                     let mut tail = Vec::new();
                     let mut truncated = false;
@@ -1706,6 +1707,8 @@ pub fn spawn_openfoam_solver(
                         if let Some(t_val) = parse_openfoam_time_line(&line) {
                             if !iter_started {
                                 iter_started = true;
+                                let keep = tail.len().saturating_sub(15);
+                                pre.extend(tail.drain(keep..));
                                 tail.clear();
                             }
                             step_count = step_count.saturating_add(1);
@@ -1731,14 +1734,20 @@ pub fn spawn_openfoam_solver(
                             tail.push(line);
                         }
                     }
-                    let log_excerpt = match (head.is_empty(), tail.is_empty()) {
-                        (true, _) => tail.join("\n"),
-                        (false, true) => head.join("\n"),
-                        (false, false) if truncated => {
-                            format!("{}\n... (truncated) ...\n{}", head.join("\n"), tail.join("\n"))
-                        }
-                        (false, false) => format!("{}\n{}", head.join("\n"), tail.join("\n")),
-                    };
+                    let mut sections = Vec::new();
+                    if !pre.is_empty() {
+                        sections.push(pre.join("\n"));
+                    }
+                    if !head.is_empty() {
+                        sections.push(head.join("\n"));
+                    }
+                    if truncated && !tail.is_empty() {
+                        sections.push("... (truncated) ...".to_owned());
+                    }
+                    if !tail.is_empty() {
+                        sections.push(tail.join("\n"));
+                    }
+                    let log_excerpt = sections.join("\n");
                     (simple_converged, last_res, step_count, log_excerpt)
                 })
             });
@@ -2264,6 +2273,20 @@ mod tests {
 
         let ctrl_txt = std::fs::read_to_string(tmp.join("system/controlDict")).unwrap();
         assert!(!ctrl_txt.contains("readKappa"), "controlDict must not use v1912-crashing readFields");
+        let g_pos = std::fs::read_to_string(tmp.join("constant/g")).unwrap();
+        assert!(g_pos.contains("(0 0 -9.81)"), "beta > 0 must keep standard gravity in constant/g:\n{g_pos}");
+
+        // Zero thermal expansion (beta = 0) sets constant/g to (0 0 0) to avoid stagnant hydrostatic roundoff.
+        let orig_betas: Vec<String> = p.materials.iter().map(|m| m.thermal_expansion.clone()).collect();
+        for m in &mut p.materials {
+            m.thermal_expansion = "0".into();
+        }
+        write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap();
+        let g_zero = std::fs::read_to_string(tmp.join("constant/g")).unwrap();
+        assert!(g_zero.contains("(0 0 0)"), "beta = 0 must emit zero gravity in constant/g:\n{g_zero}");
+        for (m, orig) in p.materials.iter_mut().zip(orig_betas) {
+            m.thermal_expansion = orig;
+        }
 
         // Zero convection (h = 0) exports as insulated zeroGradient (no 0/0 NaN).
         p.physics.heat.boundaries[1].h = "0".into();
