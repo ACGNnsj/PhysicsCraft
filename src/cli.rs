@@ -483,6 +483,8 @@ pub struct SolveSummaryJson {
     pub all_converged: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub convergence_warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_quality: Option<crate::mesh_quality::MeshQualitySummaryJson>,
     pub cases: Vec<CaseSummaryJson>,
     pub exports: Vec<ExportRecordJson>,
 }
@@ -663,6 +665,7 @@ fn finalize_non_converged_abort(
             selected_case: 0,
             all_converged: false,
             convergence_warnings: warnings,
+            mesh_quality: None,
             cases: Vec::new(),
             exports,
         };
@@ -1023,6 +1026,8 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         .collect();
     let all_converged = case_summaries.iter().all(|c| c.converged);
 
+    let mesh_quality = crate::mesh_quality::evaluate_mesh(&active_case.mesh).to_summary_json();
+
     let summary = SolveSummaryJson {
         project_name: project.name.clone(),
         physics: project.physics.kind.label().to_owned(),
@@ -1034,6 +1039,7 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         selected_case,
         all_converged,
         convergence_warnings,
+        mesh_quality: Some(mesh_quality),
         cases: case_summaries,
         exports,
     };
@@ -1198,6 +1204,24 @@ fn print_solve_summary(summary: &SolveSummaryJson) {
         summary.case_count,
         if summary.all_converged { "是" } else { "否" }
     );
+    if let Some(mq) = &summary.mesh_quality {
+        let fmt_opt = |v: Option<f64>, d: usize| v.map(|x| format!("{x:.d$}")).unwrap_or_else(|| "∞".to_owned());
+        println!(
+            "网格质量: {} | Skew(mean={}, max={}) | AR(mean={}, max={}) | SJ(min={}, mean={}) | 退化={} 翻转={}",
+            mq.health,
+            fmt_opt(mq.skewness.mean, 3),
+            fmt_opt(mq.skewness.max, 3),
+            fmt_opt(mq.aspect_ratio.mean, 2),
+            fmt_opt(mq.aspect_ratio.max, 2),
+            fmt_opt(mq.scaled_jacobian.min, 3),
+            fmt_opt(mq.scaled_jacobian.mean, 3),
+            mq.degenerate_count,
+            mq.inverted_count,
+        );
+        for w in &mq.warnings {
+            eprintln!("网格质量告警: {w}");
+        }
+    }
     if let Some(c) = summary.cases.get(summary.selected_case) {
         println!(
             "工况 [{}] {}: {} ({}) min={} avg={} max={} | iter={} | converged={}",

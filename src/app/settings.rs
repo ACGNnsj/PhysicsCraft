@@ -2013,11 +2013,248 @@ impl WorkbenchApp {
                     ui.label(RichText::new(format!("网格已过期：当前预设为“{stale_preset}”，请重新生成网格。")).size(12.0).color(pal.warning));
                 }
             });
+
+            self.settings_mesh_quality(ui, pal);
         } else {
             hint_card(ui, pal, "尚未生成网格。点击“生成网格”后，将按当前几何与预设生成 3D 四面体网格，并在图形视口叠加显示线框。");
         }
         ui.add_space(2.0);
         hint_card(ui, pal, "网格类型：长方体采用结构化 Kuhn 四面体剖分；圆柱与球体采用贴体网格；导入 STL/OBJ 采用体素化四面体剖分。求解时会在后台按当前参数重建网格。");
+    }
+
+    fn settings_mesh_quality(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        use crate::mesh_quality::{evaluate_mesh, QualityHealth, QualityMetric, HISTOGRAM_BINS};
+
+        let Some(mesh) = self.mesh.clone() else { return };
+        if self.mesh_quality.as_ref().map(|r| r.tet_count) != Some(mesh.tets.len()) {
+            self.mesh_quality = Some(evaluate_mesh(&mesh));
+        }
+        let report = match &self.mesh_quality {
+            Some(r) => r.clone(),
+            None => return,
+        };
+
+        ui.add_space(6.0);
+        section_title(ui, pal, "网格质量诊断");
+        card(ui, pal, |ui| {
+            let (health_col, health_txt) = match report.health {
+                QualityHealth::Good => (pal.success, report.health.label_zh()),
+                QualityHealth::Warning => (pal.warning, report.health.label_zh()),
+                QualityHealth::Critical => (pal.error, report.health.label_zh()),
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("健康状态").size(12.0).color(pal.text_muted));
+                ui.label(RichText::new(health_txt).size(12.0).strong().color(health_col));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("退化 {} · 翻转 {}", report.degenerate_count, report.inverted_count))
+                            .size(11.0)
+                            .color(if report.degenerate_count > 0 || report.inverted_count > 0 {
+                                pal.error
+                            } else {
+                                pal.text_muted
+                            }),
+                    );
+                });
+            });
+
+            if !report.warnings.is_empty() {
+                ui.add_space(4.0);
+                let warn_col = if report.health == QualityHealth::Critical {
+                    pal.error
+                } else {
+                    pal.warning
+                };
+                egui::Frame::new()
+                    .fill(warn_col.gamma_multiply(0.12))
+                    .stroke(egui::Stroke::new(1.0, warn_col.gamma_multiply(0.55)))
+                    .corner_radius(egui::CornerRadius::same(5))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        for w in &report.warnings {
+                            ui.label(RichText::new(format!("⚠ {w}")).size(11.0).color(warn_col));
+                        }
+                    });
+            }
+
+            ui.add_space(5.0);
+            let fmt_stat = |v: f64, dec: usize| -> String {
+                if v.is_finite() {
+                    format!("{v:.dec$}")
+                } else {
+                    "∞".to_owned()
+                }
+            };
+            egui::Grid::new("mesh_quality_stats_grid")
+                .num_columns(6)
+                .spacing(Vec2::new(8.0, 3.0))
+                .striped(true)
+                .show(ui, |ui| {
+                    for h in ["指标", "Min", "P5", "Mean", "P95", "Max"] {
+                        ui.label(RichText::new(h).size(11.0).strong().color(pal.text_muted));
+                    }
+                    ui.end_row();
+                    for m in QualityMetric::ALL {
+                        let s = report.stats(m);
+                        let dec = if matches!(m, QualityMetric::AspectRatio) { 2 } else { 3 };
+                        ui.label(RichText::new(m.short_label()).size(11.0).color(pal.text));
+                        ui.label(RichText::new(fmt_stat(s.min, dec)).size(11.0).color(pal.text));
+                        ui.label(RichText::new(fmt_stat(s.p5, dec)).size(11.0).color(pal.text_muted));
+                        ui.label(RichText::new(fmt_stat(s.mean, dec)).size(11.0).color(pal.text));
+                        ui.label(RichText::new(fmt_stat(s.p95, dec)).size(11.0).color(pal.text_muted));
+                        ui.label(RichText::new(fmt_stat(s.max, dec)).size(11.0).color(pal.text));
+                        ui.end_row();
+                    }
+                });
+
+            ui.add_space(6.0);
+            let mut scene_changed = false;
+            ui.label(RichText::new("3D 质量云图与直方图指标").size(11.5).color(pal.text_muted));
+            ui.horizontal_wrapped(|ui| {
+                for m in QualityMetric::ALL {
+                    if pill_button(ui, pal, m.short_label(), self.mesh_quality_metric == m, true).clicked() {
+                        if self.mesh_quality_metric != m {
+                            self.mesh_quality_metric = m;
+                            self.mesh_quality_filter_threshold = m.default_filter_threshold();
+                            self.mesh_quality_filter_below = m.default_filter_below();
+                            scene_changed = true;
+                        }
+                    }
+                }
+            });
+
+            // Fixed-bin histogram for the currently selected metric.
+            let active_stats = report.stats(self.mesh_quality_metric);
+            let max_bin = (*active_stats.histogram.iter().max().unwrap_or(&1)).max(1) as f32;
+            let hist_h = 56.0;
+            let (hist_rect, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width().max(120.0), hist_h + 16.0),
+                egui::Sense::hover(),
+            );
+            let painter = ui.painter_at(hist_rect);
+            let bar_area = Rect::from_min_max(
+                hist_rect.min,
+                Pos2::new(hist_rect.max.x, hist_rect.max.y - 16.0),
+            );
+            let bin_w = bar_area.width() / HISTOGRAM_BINS as f32;
+            for (i, &count) in active_stats.histogram.iter().enumerate() {
+                let frac = count as f32 / max_bin;
+                let bh = (frac * (bar_area.height() - 4.0)).max(if count > 0 { 2.0 } else { 0.0 });
+                let r = Rect::from_min_max(
+                    Pos2::new(bar_area.left() + i as f32 * bin_w + 1.5, bar_area.bottom() - bh),
+                    Pos2::new(bar_area.left() + (i + 1) as f32 * bin_w - 1.5, bar_area.bottom()),
+                );
+                let col = if count == 0 {
+                    pal.stroke.gamma_multiply(0.4)
+                } else {
+                    pal.accent
+                };
+                painter.rect_filled(r, egui::CornerRadius::same(2), col);
+            }
+            painter.line_segment(
+                [bar_area.left_bottom(), bar_area.right_bottom()],
+                egui::Stroke::new(1.0, pal.stroke_strong),
+            );
+            painter.text(
+                Pos2::new(hist_rect.left() + 2.0, hist_rect.bottom() - 2.0),
+                egui::Align2::LEFT_BOTTOM,
+                format!("{:.2}", active_stats.bin_edges[0]),
+                egui::FontId::proportional(9.5),
+                pal.text_faint,
+            );
+            painter.text(
+                Pos2::new(hist_rect.right() - 2.0, hist_rect.bottom() - 2.0),
+                egui::Align2::RIGHT_BOTTOM,
+                format!("{:.2}", active_stats.bin_edges[HISTOGRAM_BINS]),
+                egui::FontId::proportional(9.5),
+                pal.text_faint,
+            );
+
+            let worst = report.worst_indices(self.mesh_quality_metric);
+            if !worst.is_empty() {
+                let list: Vec<String> = worst.iter().take(5).map(|i| format!("#{i}")).collect();
+                ui.label(
+                    RichText::new(format!("最差单元索引: {}", list.join(", ")))
+                        .size(10.5)
+                        .color(pal.text_faint),
+                );
+            }
+
+            ui.add_space(6.0);
+            if ui
+                .checkbox(&mut self.mesh_quality_view_enabled, "在 3D 视口显示质量云图")
+                .changed()
+            {
+                if self.mesh_quality_view_enabled && self.solution_active() {
+                    self.project.results.mode = crate::model::DisplayMode::Geometry;
+                }
+                scene_changed = true;
+            }
+            if ui
+                .checkbox(&mut self.mesh_quality_filter_enabled, "按阈值过滤显示劣质四面体（含内部单元）")
+                .changed()
+            {
+                if self.mesh_quality_filter_enabled && !self.mesh_quality_view_enabled {
+                    self.mesh_quality_view_enabled = true;
+                    if self.solution_active() {
+                        self.project.results.mode = crate::model::DisplayMode::Geometry;
+                    }
+                }
+                scene_changed = true;
+            }
+            if self.mesh_quality_filter_enabled {
+                ui.horizontal(|ui| {
+                    let op_lbl = if self.mesh_quality_filter_below { "≤" } else { "≥" };
+                    if ui
+                        .small_button(op_lbl)
+                        .on_hover_text("切换过滤方向（≤ 或 ≥）")
+                        .clicked()
+                    {
+                        self.mesh_quality_filter_below = !self.mesh_quality_filter_below;
+                        scene_changed = true;
+                    }
+                    let range = self.mesh_quality_metric.slider_range();
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.mesh_quality_filter_threshold, range)
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        scene_changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(&mut self.mesh_quality_outer_wireframe, "保留外表面线框参照")
+                        .changed()
+                    {
+                        scene_changed = true;
+                    }
+                    let matched = report
+                        .filter_tets(
+                            self.mesh_quality_metric,
+                            self.mesh_quality_filter_threshold,
+                            self.mesh_quality_filter_below,
+                        )
+                        .len();
+                    ui.label(
+                        RichText::new(format!("匹配 {matched} / {} 个", report.tet_count))
+                            .size(11.0)
+                            .color(pal.text_muted),
+                    );
+                });
+                if ui.small_button("重置为推荐告警阈值").clicked() {
+                    self.mesh_quality_filter_threshold = self.mesh_quality_metric.default_filter_threshold();
+                    self.mesh_quality_filter_below = self.mesh_quality_metric.default_filter_below();
+                    scene_changed = true;
+                }
+            }
+
+            if scene_changed {
+                self.scene_rev = self.scene_rev.wrapping_add(1);
+            }
+        });
     }
 
     // -----------------------------------------------------------------------

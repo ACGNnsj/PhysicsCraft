@@ -17,6 +17,7 @@ mod math_render;
 mod mesh;
 mod amr;
 mod mesh_import;
+mod mesh_quality;
 mod model;
 mod render;
 mod results;

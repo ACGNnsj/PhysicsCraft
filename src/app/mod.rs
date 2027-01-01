@@ -403,6 +403,14 @@ pub struct WorkbenchApp {
     pub preview: Option<PreviewScene>,
     pub mesh: Option<Arc<MeshData>>,
     pub mesh_stale: bool,
+    pub mesh_quality: Option<crate::mesh_quality::MeshQualityReport>,
+    pub mesh_quality_view_enabled: bool,
+    pub mesh_quality_metric: crate::mesh_quality::QualityMetric,
+    pub mesh_quality_filter_enabled: bool,
+    pub mesh_quality_filter_threshold: f64,
+    pub mesh_quality_filter_below: bool,
+    pub mesh_quality_outer_wireframe: bool,
+    pub mesh_quality_filtered_count: usize,
     pub amr_mesh_override: Option<Arc<MeshData>>,
     pub measure_pt_a: [String; 3],
     pub measure_pt_b: [String; 3],
@@ -591,6 +599,14 @@ impl WorkbenchApp {
             preview: None,
             mesh: None,
             mesh_stale: false,
+            mesh_quality: None,
+            mesh_quality_view_enabled: false,
+            mesh_quality_metric: crate::mesh_quality::QualityMetric::ScaledJacobian,
+            mesh_quality_filter_enabled: false,
+            mesh_quality_filter_threshold: crate::mesh_quality::SJ_WARNING_THRESHOLD,
+            mesh_quality_filter_below: true,
+            mesh_quality_outer_wireframe: true,
+            mesh_quality_filtered_count: 0,
             amr_mesh_override: None,
             measure_pt_a: ["0".into(), "0".into(), "0".into()],
             measure_pt_b: ["0.1".into(), "0".into(), "0".into()],
@@ -1825,10 +1841,35 @@ impl WorkbenchApp {
             self.plot_eval_error = None;
         }
         if !used_solution {
-            if let Some(mesh) = &self.mesh {
-                tris = mesh.surface_tris(&self.features, None);
-                if self.project.mesh.show_wireframe {
-                    wire = mesh.wire_segments();
+            if let Some(mesh) = self.mesh.clone() {
+                if self.mesh_quality_view_enabled {
+                    let report = self.mesh_quality.get_or_insert_with(|| {
+                        crate::mesh_quality::evaluate_mesh(&mesh)
+                    });
+                    let (q_tris, q_wire, q_min, q_max, q_count) =
+                        crate::mesh_quality::build_quality_viewport_scene(
+                            &mesh,
+                            report,
+                            self.mesh_quality_metric,
+                            self.mesh_quality_filter_enabled,
+                            self.mesh_quality_filter_threshold,
+                            self.mesh_quality_filter_below,
+                            self.mesh_quality_outer_wireframe,
+                        );
+                    tris = q_tris;
+                    wire = q_wire;
+                    contour = true;
+                    vmin = q_min;
+                    vmax = q_max;
+                    field_symbol = self.mesh_quality_metric.short_label().to_owned();
+                    field_unit = "质量".to_owned();
+                    self.mesh_quality_filtered_count = q_count;
+                } else {
+                    tris = mesh.surface_tris(&self.features, None);
+                    if self.project.mesh.show_wireframe {
+                        wire = mesh.wire_segments();
+                    }
+                    self.mesh_quality_filtered_count = mesh.tets.len();
                 }
             } else if let Some(preview) = &self.preview {
                 tris = preview.tris.clone();
