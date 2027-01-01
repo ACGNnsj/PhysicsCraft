@@ -240,6 +240,70 @@ pub struct MeshQualityReport {
     pub per_tet: Vec<TetQuality>,
 }
 
+fn format_quality_summary_line(
+    health: &str,
+    tet_count: usize,
+    skew_mean: Option<f64>,
+    skew_max: Option<f64>,
+    ar_mean: Option<f64>,
+    ar_max: Option<f64>,
+    sj_min: Option<f64>,
+    sj_mean: Option<f64>,
+    degenerate_count: usize,
+    inverted_count: usize,
+) -> String {
+    if tet_count == 0 {
+        return format!("网格质量: {health} (0 四面体)");
+    }
+    let fmt_opt = |v: Option<f64>, d: usize| {
+        v.filter(|x| x.is_finite())
+            .map(|x| format!("{x:.d$}"))
+            .unwrap_or_else(|| "∞".to_owned())
+    };
+    format!(
+        "网格质量: {} | Skew(mean={}, max={}) | AR(mean={}, max={}) | SJ(min={}, mean={}) | 退化={} 翻转={}",
+        health,
+        fmt_opt(skew_mean, 3),
+        fmt_opt(skew_max, 3),
+        fmt_opt(ar_mean, 2),
+        fmt_opt(ar_max, 2),
+        fmt_opt(sj_min, 3),
+        fmt_opt(sj_mean, 3),
+        degenerate_count,
+        inverted_count,
+    )
+}
+
+impl MeshQualitySummaryJson {
+    /// Concise single-line summary suitable for CLI stdout and logs.
+    pub fn short_summary_line(&self) -> String {
+        format_quality_summary_line(
+            &self.health,
+            self.tet_count,
+            self.skewness.mean,
+            self.skewness.max,
+            self.aspect_ratio.mean,
+            self.aspect_ratio.max,
+            self.scaled_jacobian.min,
+            self.scaled_jacobian.mean,
+            self.degenerate_count,
+            self.inverted_count,
+        )
+    }
+}
+
+fn tet_passes_filter(q: &TetQuality, metric: QualityMetric, threshold: f64, show_below: bool) -> bool {
+    let v = q.value(metric);
+    if !v.is_finite() {
+        // Non-finite aspect ratio (degenerate/inverted) passes high-value bad-element filters.
+        !show_below
+    } else if show_below {
+        v <= threshold
+    } else {
+        v >= threshold
+    }
+}
+
 impl MeshQualityReport {
     pub fn stats(&self, metric: QualityMetric) -> &MetricStats {
         match metric {
@@ -276,45 +340,34 @@ impl MeshQualityReport {
 
     /// Concise single-line summary suitable for CLI stdout and UI headers.
     pub fn short_summary_line(&self) -> String {
-        if self.tet_count == 0 {
-            return format!(
-                "网格质量: {} (0 四面体)",
-                self.health.label()
-            );
-        }
-        let ar_max = if self.aspect_ratio.max.is_finite() {
-            format!("{:.2}", self.aspect_ratio.max)
-        } else {
-            "∞".to_owned()
-        };
-        format!(
-            "网格质量: {} | Skew(mean={:.3}, max={:.3}) | AR(mean={:.2}, max={}) | SJ(min={:.3}, mean={:.3}) | 退化={} 翻转={}",
+        let fin = |v: f64| v.is_finite().then_some(v);
+        format_quality_summary_line(
             self.health.label(),
-            self.skewness.mean,
-            self.skewness.max,
-            self.aspect_ratio.mean,
-            ar_max,
-            self.scaled_jacobian.min,
-            self.scaled_jacobian.mean,
+            self.tet_count,
+            fin(self.skewness.mean),
+            fin(self.skewness.max),
+            fin(self.aspect_ratio.mean),
+            fin(self.aspect_ratio.max),
+            fin(self.scaled_jacobian.min),
+            fin(self.scaled_jacobian.mean),
             self.degenerate_count,
             self.inverted_count,
         )
+    }
+
+    /// Count tetrahedra passing the threshold filter without allocating.
+    pub fn count_filtered_tets(&self, metric: QualityMetric, threshold: f64, show_below: bool) -> usize {
+        self.per_tet
+            .iter()
+            .filter(|q| tet_passes_filter(q, metric, threshold, show_below))
+            .count()
     }
 
     /// Return indices of tetrahedra passing the threshold filter.
     pub fn filter_tets(&self, metric: QualityMetric, threshold: f64, show_below: bool) -> Vec<usize> {
         let mut out = Vec::new();
         for (i, q) in self.per_tet.iter().enumerate() {
-            let v = q.value(metric);
-            let passes = if !v.is_finite() {
-                // Non-finite aspect ratio (degenerate/inverted) passes high-value bad-element filters.
-                !show_below
-            } else if show_below {
-                v <= threshold
-            } else {
-                v >= threshold
-            };
-            if passes {
+            if tet_passes_filter(q, metric, threshold, show_below) {
                 out.push(i);
             }
         }
@@ -669,7 +722,9 @@ pub fn evaluate_raw(nodes: &[[f64; 3]], tets: &[[u32; 4]]) -> MeshQualityReport 
             scaled_jacobian.min, SJ_WARNING_THRESHOLD
         ));
     }
-    if !aspect_ratio.max.is_finite() || aspect_ratio.max > AR_WARNING_THRESHOLD {
+    if (inverted_count == 0 && degenerate_count == 0 && !aspect_ratio.max.is_finite())
+        || (aspect_ratio.max.is_finite() && aspect_ratio.max > AR_WARNING_THRESHOLD)
+    {
         is_warning = true;
         let max_s = if aspect_ratio.max.is_finite() {
             format!("{:.2}", aspect_ratio.max)
@@ -754,10 +809,31 @@ fn push_tet_face(
     });
 }
 
+/// Named output of `build_quality_viewport_scene`.
+#[derive(Clone, Debug)]
+pub struct QualityViewportScene {
+    pub tris: Vec<SurfaceTri>,
+    pub wire: Vec<([f32; 3], [f32; 3])>,
+    pub vmin: f32,
+    pub vmax: f32,
+    pub count: usize,
+}
+
+fn is_worse_quality(candidate: &TetQuality, current: &TetQuality, metric: QualityMetric) -> bool {
+    let cv = candidate.value(metric);
+    let pv = current.value(metric);
+    if metric.higher_is_better() {
+        cv.total_cmp(&pv).is_lt()
+    } else {
+        cv.total_cmp(&pv).is_gt()
+    }
+}
+
 /// Build viewport triangles and wireframe segments for mesh quality visualization.
 ///
 /// - When `threshold_enabled` is `false`, renders the mesh boundary faces colored
-///   by their owning tetrahedron's quality metric.
+///   by their owning tetrahedron's quality metric (keeping the worse quality tet
+///   if a boundary/interface triangle is shared by two tetrahedra).
 /// - When `threshold_enabled` is `true`, renders all 4 faces of every qualifying
 ///   tetrahedron (including interior tets!) and optionally returns the outer
 ///   boundary wireframe as spatial reference.
@@ -769,7 +845,7 @@ pub fn build_quality_viewport_scene(
     threshold: f64,
     show_below: bool,
     show_outer_wireframe: bool,
-) -> (Vec<SurfaceTri>, Vec<([f32; 3], [f32; 3])>, f32, f32, usize) {
+) -> QualityViewportScene {
     let (vmin, vmax) = report.scalar_range(metric);
     let clamp_scalar = |v: f64| -> f32 {
         if v.is_finite() {
@@ -800,16 +876,38 @@ pub fn build_quality_viewport_scene(
         } else {
             Vec::new()
         };
-        return (tris, wire, vmin, vmax, filtered.len());
+        return QualityViewportScene {
+            tris,
+            wire,
+            vmin,
+            vmax,
+            count: filtered.len(),
+        };
     }
 
-    // Build face -> owning tet lookup for coloring boundary faces.
+    // Build face -> owning tet lookup keeping the worse-quality tet on shared faces.
     let mut face_owner: HashMap<[u32; 3], usize> = HashMap::with_capacity(mesh.tets.len() * 4);
     for (ti, tet) in mesh.tets.iter().enumerate() {
-        face_owner.insert(sorted_tri_key(tet[0], tet[1], tet[2]), ti);
-        face_owner.insert(sorted_tri_key(tet[0], tet[1], tet[3]), ti);
-        face_owner.insert(sorted_tri_key(tet[0], tet[2], tet[3]), ti);
-        face_owner.insert(sorted_tri_key(tet[1], tet[2], tet[3]), ti);
+        let cand_q = report.per_tet.get(ti);
+        for key in [
+            sorted_tri_key(tet[0], tet[1], tet[2]),
+            sorted_tri_key(tet[0], tet[1], tet[3]),
+            sorted_tri_key(tet[0], tet[2], tet[3]),
+            sorted_tri_key(tet[1], tet[2], tet[3]),
+        ] {
+            match face_owner.get_mut(&key) {
+                Some(owner) => {
+                    if let (Some(cq), Some(pq)) = (cand_q, report.per_tet.get(*owner)) {
+                        if is_worse_quality(cq, pq, metric) {
+                            *owner = ti;
+                        }
+                    }
+                }
+                None => {
+                    face_owner.insert(key, ti);
+                }
+            }
+        }
     }
 
     let mut tris = Vec::with_capacity(mesh.boundary_faces.len());
@@ -848,7 +946,13 @@ pub fn build_quality_viewport_scene(
     } else {
         Vec::new()
     };
-    (tris, wire, vmin, vmax, mesh.tets.len())
+    QualityViewportScene {
+        tris,
+        wire,
+        vmin,
+        vmax,
+        count: mesh.tets.len(),
+    }
 }
 
 #[cfg(test)]
@@ -937,6 +1041,11 @@ mod tests {
         assert_eq!(report.inverted_count, 1);
         assert_eq!(report.degenerate_count, 1);
         assert!(report.has_warnings());
+        assert!(
+            !report.warnings.iter().any(|w| w.contains("最大纵横比")),
+            "inverted tet must not emit redundant Aspect Ratio warning: {:?}",
+            report.warnings
+        );
     }
 
     #[test]
@@ -1014,8 +1123,10 @@ mod tests {
         // Threshold filter selects only the needle tet (index 1).
         let bad_sj = report.filter_tets(QualityMetric::ScaledJacobian, 0.5, true);
         assert_eq!(bad_sj, vec![1]);
+        assert_eq!(report.count_filtered_tets(QualityMetric::ScaledJacobian, 0.5, true), 1);
         let bad_skew = report.filter_tets(QualityMetric::Skewness, 0.5, false);
         assert_eq!(bad_skew, vec![1]);
+        assert_eq!(report.count_filtered_tets(QualityMetric::Skewness, 0.5, false), 1);
 
         // Good mesh health check.
         let good_report = evaluate_raw(&nodes[..4], &[[0, 1, 2, 3]]);
@@ -1049,7 +1160,7 @@ mod tests {
         let report = evaluate_mesh(&mesh);
 
         // Full contour mode emits boundary faces.
-        let (full_tris, full_wire, vmin, vmax, full_count) = build_quality_viewport_scene(
+        let full = build_quality_viewport_scene(
             &mesh,
             &report,
             QualityMetric::ScaledJacobian,
@@ -1058,13 +1169,13 @@ mod tests {
             true,
             true,
         );
-        assert_eq!(full_tris.len(), mesh.boundary_faces.len());
-        assert_eq!(full_wire.len(), mesh.edges.len());
-        assert_eq!(full_count, mesh.tets.len());
-        assert!(vmin < vmax);
+        assert_eq!(full.tris.len(), mesh.boundary_faces.len());
+        assert_eq!(full.wire.len(), mesh.edges.len());
+        assert_eq!(full.count, mesh.tets.len());
+        assert!(full.vmin < full.vmax);
 
         // Threshold filter capturing all tets emits 4 faces per tet (including interior).
-        let (filt_tris, filt_wire, _, _, filt_count) = build_quality_viewport_scene(
+        let filt = build_quality_viewport_scene(
             &mesh,
             &report,
             QualityMetric::ScaledJacobian,
@@ -1073,8 +1184,45 @@ mod tests {
             true,
             true,
         );
-        assert_eq!(filt_count, mesh.tets.len());
-        assert_eq!(filt_tris.len(), mesh.tets.len() * 4);
-        assert_eq!(filt_wire.len(), mesh.edges.len());
+        assert_eq!(filt.count, mesh.tets.len());
+        assert_eq!(filt.tris.len(), mesh.tets.len() * 4);
+        assert_eq!(filt.wire.len(), mesh.edges.len());
+    }
+
+    #[test]
+    fn shared_boundary_face_keeps_worse_quality_tet() {
+        let mut p = crate::model::Project::demo_cantilever_frf();
+        p.mesh.preset = crate::model::MeshPreset::Coarser;
+        let params = crate::model::evaluate_project_parameters(&p).0;
+        let mut mesh = (*crate::mesh::generate_mesh(&p, &params).expect("mesh")).clone();
+        // Duplicate the first tet with a shared face by appending a sliver-like node
+        // sharing boundary_faces[0].tri so two tets share that triangle.
+        let bf0 = mesh.boundary_faces[0].tri;
+        let new_ni = mesh.nodes.len() as u32;
+        let pa = DVec3::from_array(mesh.nodes[bf0[0] as usize]);
+        let pb = DVec3::from_array(mesh.nodes[bf0[1] as usize]);
+        let pc = DVec3::from_array(mesh.nodes[bf0[2] as usize]);
+        let n = (pb - pa).cross(pc - pa).normalize_or_zero();
+        let apex = (pa + pb + pc) / 3.0 + n * 1e-4;
+        mesh.nodes.push(apex.to_array());
+        mesh.tets.push([bf0[0], bf0[1], bf0[2], new_ni]);
+        let bad_idx = mesh.tets.len() - 1;
+        let report = evaluate_mesh(&mesh);
+
+        let scene = build_quality_viewport_scene(
+            &mesh,
+            &report,
+            QualityMetric::ScaledJacobian,
+            false,
+            0.2,
+            true,
+            false,
+        );
+        let expected = report.per_tet[bad_idx].scaled_jacobian as f32;
+        let got = scene.tris[0].scalar[0];
+        assert!(
+            (got - expected).abs() < 1e-4,
+            "shared face should keep worse tet SJ={expected}, got {got}"
+        );
     }
 }

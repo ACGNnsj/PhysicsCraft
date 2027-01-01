@@ -39,9 +39,11 @@ impl WorkbenchApp {
                         p.sync_identity_pairs(ip.clone());
                     }
                     p.mesh.show_wireframe = true;
+                    p.resolve_named_selections(&mesh.topology, mesh.bbox, &self.params);
                 });
-                self.mesh_quality = Some(crate::mesh_quality::evaluate_mesh(&mesh));
-                self.mesh = Some(mesh);
+                let q_report = crate::mesh_quality::evaluate_mesh(&mesh);
+                self.set_mesh(mesh);
+                self.mesh_quality.set_report(q_report);
                 self.amr_mesh_override = None;
                 self.mesh_stale = false;
                 self.solution = None;
@@ -542,8 +544,8 @@ impl WorkbenchApp {
         self.project_rev = self.project_rev.wrapping_add(1);
         self.gmsh_bnds_need_review = false;
         self.project.mesh.imported_mesh_path.clear();
-        self.mesh = None;
-            self.amr_mesh_override = None;
+        self.clear_mesh();
+        self.amr_mesh_override = None;
         self.mesh_stale = true;
         self.solution = None;
         self.invalidate_results();
@@ -600,12 +602,14 @@ impl WorkbenchApp {
                             }
                             // Keep parametric geometry authoritative so subsequent geometry edits do not reload stale `.msh`
                             p.mesh.imported_mesh_path.clear();
+                            p.resolve_named_selections(&mesh.topology, mesh.bbox, &self.params);
                         });
                     } else {
                         // CAD-imported Gmsh mesh changes the user's active mesh path (kept undoable).
                         self.project.mesh.imported_mesh_path = msh_path.to_string_lossy().into_owned();
+                        self.project.resolve_named_selections(&mesh.topology, mesh.bbox, &self.params);
                     }
-                    self.mesh = Some(mesh);
+                    self.set_mesh(mesh);
                     self.mesh_stale = false;
                     self.amr_mesh_override = None;
                     self.solution = None;
@@ -735,7 +739,7 @@ impl WorkbenchApp {
                     } else {
                         None
                     };
-                    self.mesh = Some(solution.mesh.clone());
+                    self.set_mesh(solution.mesh.clone());
                     self.mesh_stale = false;
                     pairs
                 } else {
@@ -819,8 +823,10 @@ impl WorkbenchApp {
             100_000,
         ) {
             Ok((refined, stats)) => {
-                self.mesh_quality = Some(crate::mesh_quality::evaluate_mesh(&refined));
-                self.mesh = Some(refined.clone());
+                self.project.resolve_named_selections(&refined.topology, refined.bbox, &self.params);
+                let q_report = crate::mesh_quality::evaluate_mesh(&refined);
+                self.set_mesh(refined.clone());
+                self.mesh_quality.set_report(q_report);
                 self.amr_mesh_override = Some(refined);
                 self.solution = None;
                 self.mesh_stale = false;

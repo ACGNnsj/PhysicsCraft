@@ -649,10 +649,16 @@ fn finalize_non_converged_abort(
     args: &SolveArgs,
     fallback_nodes: usize,
     fallback_tets: usize,
+    mesh_quality: Option<crate::mesh_quality::MeshQualitySummaryJson>,
     exports: Vec<ExportRecordJson>,
     message: String,
     warnings: Vec<String>,
 ) -> Result<SolveSummaryJson, String> {
+    if let Some(mq) = &mesh_quality {
+        for w in &mq.warnings {
+            eprintln!("网格质量告警: {w}");
+        }
+    }
     if args.strict_converge || args.summary_json.is_some() {
         let summary = SolveSummaryJson {
             project_name: project.name.clone(),
@@ -665,7 +671,7 @@ fn finalize_non_converged_abort(
             selected_case: 0,
             all_converged: false,
             convergence_warnings: warnings,
-            mesh_quality: None,
+            mesh_quality,
             cases: Vec::new(),
             exports,
         };
@@ -774,7 +780,7 @@ fn validate_project_params(project: &Project) -> Result<HashMap<String, f64>, St
 }
 
 fn prepare_params_and_mesh(
-    project: &Project,
+    project: &mut Project,
     params: &HashMap<String, f64>,
 ) -> Result<(Vec<geometry::ResolvedFeature>, Arc<mesh::MeshData>), String> {
     let has_import = !project.mesh.imported_mesh_path.trim().is_empty();
@@ -784,6 +790,7 @@ fn prepare_params_and_mesh(
         geometry::resolve_features(project, params)?
     };
     let mesh = mesh::generate_mesh(project, params)?;
+    project.resolve_named_selections(&mesh.topology, mesh.bbox, params);
     if has_import && features.len() < mesh.domains.len() {
         for dom in &mesh.domains[features.len()..] {
             let ext = dom.bbox.extents().max(glam::DVec3::splat(1e-6));
@@ -803,13 +810,12 @@ fn prepare_params_and_mesh(
 }
 
 fn run_external_solve(
-    project: &Project,
+    project: &mut Project,
     params: &HashMap<String, f64>,
     args: &SolveArgs,
-) -> Result<(CollectOutcome, usize, usize), String> {
+) -> Result<(CollectOutcome, Arc<mesh::MeshData>), String> {
     let (features, mesh) = prepare_params_and_mesh(project, params)?;
-    let mesh_nodes = mesh.nodes.len();
-    let mesh_tets = mesh.tets.len();
+    let mesh_for_summary = mesh.clone();
     let _sigint_guard = crate::external::SigintCancelGuard::install();
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -887,7 +893,7 @@ fn run_external_solve(
     if crate::external::is_sigint_cancelled() {
         return Err("求解已取消".to_owned());
     }
-    Ok((outcome, mesh_nodes, mesh_tets))
+    Ok((outcome, mesh_for_summary))
 }
 
 fn build_elmer_options(
@@ -956,7 +962,7 @@ fn build_elmer_options(
 }
 
 pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
-    let project = load_solve_project(args)?;
+    let mut project = load_solve_project(args)?;
     let params = validate_project_params(&project)?;
     let mut exports = Vec::new();
 
@@ -971,8 +977,13 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         });
     }
 
-    let (outcome, fallback_nodes, fallback_tets) = match args.backend {
+    let (outcome, fallback_mesh) = match args.backend {
         SolverBackend::Internal => {
+            if !project.named_selections.is_empty() {
+                if let Ok(m) = mesh::generate_mesh(&project, &params) {
+                    project.resolve_named_selections(&m.topology, m.bbox, &params);
+                }
+            }
             let (tx, rx) = channel();
             let cancel = Arc::new(AtomicBool::new(false));
             let project_for_thread = project.clone();
@@ -984,19 +995,32 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
             handle
                 .join()
                 .map_err(|_| "内置求解线程发生异常崩溃 (panic)".to_owned())?;
-            (collected?, 0, 0)
+            (collected?, None)
         }
-        _ => run_external_solve(&project, &params, args)?,
+        _ => {
+            let (o, m) = run_external_solve(&mut project, &params, args)?;
+            (o, Some(m))
+        }
     };
 
     let (cases, convergence_warnings) = match outcome {
         CollectOutcome::Solved { cases, warnings } => (cases, warnings),
         CollectOutcome::NonConvergedAbort { message, warnings } => {
+            let abort_mesh = fallback_mesh.or_else(|| mesh::generate_mesh(&project, &params).ok());
+            let (nodes, tets, mq) = match abort_mesh.as_deref() {
+                Some(m) => (
+                    m.nodes.len(),
+                    m.tets.len(),
+                    Some(crate::mesh_quality::evaluate_mesh(m).to_summary_json()),
+                ),
+                None => (0, 0, None),
+            };
             return finalize_non_converged_abort(
                 &project,
                 args,
-                fallback_nodes,
-                fallback_tets,
+                nodes,
+                tets,
+                mq,
                 exports,
                 message,
                 warnings,
@@ -1205,19 +1229,7 @@ fn print_solve_summary(summary: &SolveSummaryJson) {
         if summary.all_converged { "是" } else { "否" }
     );
     if let Some(mq) = &summary.mesh_quality {
-        let fmt_opt = |v: Option<f64>, d: usize| v.map(|x| format!("{x:.d$}")).unwrap_or_else(|| "∞".to_owned());
-        println!(
-            "网格质量: {} | Skew(mean={}, max={}) | AR(mean={}, max={}) | SJ(min={}, mean={}) | 退化={} 翻转={}",
-            mq.health,
-            fmt_opt(mq.skewness.mean, 3),
-            fmt_opt(mq.skewness.max, 3),
-            fmt_opt(mq.aspect_ratio.mean, 2),
-            fmt_opt(mq.aspect_ratio.max, 2),
-            fmt_opt(mq.scaled_jacobian.min, 3),
-            fmt_opt(mq.scaled_jacobian.mean, 3),
-            mq.degenerate_count,
-            mq.inverted_count,
-        );
+        println!("{}", mq.short_summary_line());
         for w in &mq.warnings {
             eprintln!("网格质量告警: {w}");
         }
@@ -1676,6 +1688,7 @@ mod tests {
             &non_strict_args,
             12,
             24,
+            None,
             Vec::new(),
             "ElmerSolver 非零退出（未收敛）".to_owned(),
             warnings.clone(),
@@ -1698,11 +1711,13 @@ mod tests {
             quiet: true,
             ..Default::default()
         };
+        let mq = crate::mesh_quality::evaluate_raw(&[], &[]).to_summary_json();
         let summary = finalize_non_converged_abort(
             &proj,
             &strict_args,
             12,
             24,
+            Some(mq),
             Vec::new(),
             "ElmerSolver 非零退出（未收敛）".to_owned(),
             warnings,
@@ -1710,10 +1725,12 @@ mod tests {
         .unwrap();
         assert!(!summary.all_converged);
         assert_eq!(summary.case_count, 0);
+        assert!(summary.mesh_quality.is_some());
         let parsed_strict: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&json_strict).unwrap()).unwrap();
         assert!(!parsed_strict["all_converged"].as_bool().unwrap_or(true));
         assert_eq!(parsed_strict["case_count"], 0);
+        assert!(parsed_strict["mesh_quality"].is_object());
 
         let _ = fs::remove_dir_all(&dir);
     }

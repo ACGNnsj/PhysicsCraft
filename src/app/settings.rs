@@ -2023,16 +2023,10 @@ impl WorkbenchApp {
     }
 
     fn settings_mesh_quality(&mut self, ui: &mut egui::Ui, pal: &Palette) {
-        use crate::mesh_quality::{evaluate_mesh, QualityHealth, QualityMetric, HISTOGRAM_BINS};
+        use crate::mesh_quality::{QualityHealth, QualityMetric, HISTOGRAM_BINS};
 
         let Some(mesh) = self.mesh.clone() else { return };
-        if self.mesh_quality.as_ref().map(|r| r.tet_count) != Some(mesh.tets.len()) {
-            self.mesh_quality = Some(evaluate_mesh(&mesh));
-        }
-        let report = match &self.mesh_quality {
-            Some(r) => r.clone(),
-            None => return,
-        };
+        let report = self.mesh_quality.ensure_report(&mesh).clone();
 
         ui.add_space(6.0);
         section_title(ui, pal, "网格质量诊断");
@@ -2112,11 +2106,11 @@ impl WorkbenchApp {
             ui.label(RichText::new("3D 质量云图与直方图指标").size(11.5).color(pal.text_muted));
             ui.horizontal_wrapped(|ui| {
                 for m in QualityMetric::ALL {
-                    if pill_button(ui, pal, m.short_label(), self.mesh_quality_metric == m, true).clicked() {
-                        if self.mesh_quality_metric != m {
-                            self.mesh_quality_metric = m;
-                            self.mesh_quality_filter_threshold = m.default_filter_threshold();
-                            self.mesh_quality_filter_below = m.default_filter_below();
+                    if pill_button(ui, pal, m.short_label(), self.mesh_quality.metric == m, true).clicked() {
+                        if self.mesh_quality.metric != m {
+                            self.mesh_quality.metric = m;
+                            self.mesh_quality.filter_threshold = m.default_filter_threshold();
+                            self.mesh_quality.filter_below = m.default_filter_below();
                             scene_changed = true;
                         }
                     }
@@ -2124,7 +2118,7 @@ impl WorkbenchApp {
             });
 
             // Fixed-bin histogram for the currently selected metric.
-            let active_stats = report.stats(self.mesh_quality_metric);
+            let active_stats = report.stats(self.mesh_quality.metric);
             let max_bin = (*active_stats.histogram.iter().max().unwrap_or(&1)).max(1) as f32;
             let hist_h = 56.0;
             let (hist_rect, _) = ui.allocate_exact_size(
@@ -2170,7 +2164,7 @@ impl WorkbenchApp {
                 pal.text_faint,
             );
 
-            let worst = report.worst_indices(self.mesh_quality_metric);
+            let worst = report.worst_indices(self.mesh_quality.metric);
             if !worst.is_empty() {
                 let list: Vec<String> = worst.iter().take(5).map(|i| format!("#{i}")).collect();
                 ui.label(
@@ -2182,41 +2176,41 @@ impl WorkbenchApp {
 
             ui.add_space(6.0);
             if ui
-                .checkbox(&mut self.mesh_quality_view_enabled, "在 3D 视口显示质量云图")
+                .checkbox(&mut self.mesh_quality.view_enabled, "在 3D 视口显示质量云图")
                 .changed()
             {
-                if self.mesh_quality_view_enabled && self.solution_active() {
+                if self.mesh_quality.view_enabled && self.solution_active() {
                     self.project.results.mode = crate::model::DisplayMode::Geometry;
                 }
                 scene_changed = true;
             }
             if ui
-                .checkbox(&mut self.mesh_quality_filter_enabled, "按阈值过滤显示劣质四面体（含内部单元）")
+                .checkbox(&mut self.mesh_quality.filter_enabled, "按阈值过滤显示劣质四面体（含内部单元）")
                 .changed()
             {
-                if self.mesh_quality_filter_enabled && !self.mesh_quality_view_enabled {
-                    self.mesh_quality_view_enabled = true;
+                if self.mesh_quality.filter_enabled && !self.mesh_quality.view_enabled {
+                    self.mesh_quality.view_enabled = true;
                     if self.solution_active() {
                         self.project.results.mode = crate::model::DisplayMode::Geometry;
                     }
                 }
                 scene_changed = true;
             }
-            if self.mesh_quality_filter_enabled {
+            if self.mesh_quality.filter_enabled {
                 ui.horizontal(|ui| {
-                    let op_lbl = if self.mesh_quality_filter_below { "≤" } else { "≥" };
+                    let op_lbl = if self.mesh_quality.filter_below { "≤" } else { "≥" };
                     if ui
                         .small_button(op_lbl)
                         .on_hover_text("切换过滤方向（≤ 或 ≥）")
                         .clicked()
                     {
-                        self.mesh_quality_filter_below = !self.mesh_quality_filter_below;
+                        self.mesh_quality.filter_below = !self.mesh_quality.filter_below;
                         scene_changed = true;
                     }
-                    let range = self.mesh_quality_metric.slider_range();
+                    let range = self.mesh_quality.metric.slider_range();
                     if ui
                         .add(
-                            egui::Slider::new(&mut self.mesh_quality_filter_threshold, range)
+                            egui::Slider::new(&mut self.mesh_quality.filter_threshold, range)
                                 .fixed_decimals(2),
                         )
                         .changed()
@@ -2226,18 +2220,16 @@ impl WorkbenchApp {
                 });
                 ui.horizontal(|ui| {
                     if ui
-                        .checkbox(&mut self.mesh_quality_outer_wireframe, "保留外表面线框参照")
+                        .checkbox(&mut self.mesh_quality.outer_wireframe, "保留外表面线框参照")
                         .changed()
                     {
                         scene_changed = true;
                     }
-                    let matched = report
-                        .filter_tets(
-                            self.mesh_quality_metric,
-                            self.mesh_quality_filter_threshold,
-                            self.mesh_quality_filter_below,
-                        )
-                        .len();
+                    let matched = report.count_filtered_tets(
+                        self.mesh_quality.metric,
+                        self.mesh_quality.filter_threshold,
+                        self.mesh_quality.filter_below,
+                    );
                     ui.label(
                         RichText::new(format!("匹配 {matched} / {} 个", report.tet_count))
                             .size(11.0)
@@ -2245,8 +2237,8 @@ impl WorkbenchApp {
                     );
                 });
                 if ui.small_button("重置为推荐告警阈值").clicked() {
-                    self.mesh_quality_filter_threshold = self.mesh_quality_metric.default_filter_threshold();
-                    self.mesh_quality_filter_below = self.mesh_quality_metric.default_filter_below();
+                    self.mesh_quality.filter_threshold = self.mesh_quality.metric.default_filter_threshold();
+                    self.mesh_quality.filter_below = self.mesh_quality.metric.default_filter_below();
                     scene_changed = true;
                 }
             }

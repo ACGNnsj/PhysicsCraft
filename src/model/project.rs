@@ -560,6 +560,47 @@ impl Project {
             self.study.elmer_nonlinear_max_iter = Some(max_iter.clamp(1, 10_000));
         }
         self.study.elmer_mpi_procs = self.study.elmer_mpi_procs.clamp(1, 64);
+
+        const MAX_NAMED_SELECTIONS: usize = 512;
+        const MAX_SELECTION_ENTITIES: usize = 4096;
+        self.named_selections.truncate(MAX_NAMED_SELECTIONS);
+        let finite_or_zero = |v: f64| if v.is_finite() { v } else { 0.0 };
+        for ns in &mut self.named_selections {
+            ns.resolved_ids.truncate(MAX_SELECTION_ENTITIES);
+            if let SelectionRule::ExplicitEntities { entities } = &mut ns.rule {
+                entities.truncate(MAX_SELECTION_ENTITIES);
+                for eref in entities.iter_mut() {
+                    let sig = &mut eref.signature;
+                    sig.measure = if sig.measure.is_finite() && sig.measure >= 0.0 {
+                        sig.measure
+                    } else {
+                        0.0
+                    };
+                    for i in 0..3 {
+                        sig.centroid[i] = finite_or_zero(sig.centroid[i]);
+                        sig.bbox_min[i] = finite_or_zero(sig.bbox_min[i]);
+                        sig.bbox_max[i] = finite_or_zero(sig.bbox_max[i]);
+                        if sig.bbox_min[i] > sig.bbox_max[i] {
+                            std::mem::swap(&mut sig.bbox_min[i], &mut sig.bbox_max[i]);
+                        }
+                    }
+                    sig.direction = sig.direction.and_then(|d| {
+                        if d[0].is_finite() && d[1].is_finite() && d[2].is_finite() {
+                            let v = glam::DVec3::new(d[0], d[1], d[2]);
+                            let len = v.length();
+                            if len > 1e-12 && len.is_finite() {
+                                let u = v / len;
+                                Some([u.x, u.y, u.z])
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                }
+            }
+        }
     }
 
     /// Resolve parameter values into a map.

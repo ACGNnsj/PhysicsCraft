@@ -377,6 +377,58 @@ pub struct FrameExportState {
     pub requested: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct MeshQualityViewState {
+    pub report: Option<crate::mesh_quality::MeshQualityReport>,
+    pub report_revision: u64,
+    pub mesh_revision: u64,
+    pub view_enabled: bool,
+    pub metric: crate::mesh_quality::QualityMetric,
+    pub filter_enabled: bool,
+    pub filter_threshold: f64,
+    pub filter_below: bool,
+    pub outer_wireframe: bool,
+    pub filtered_count: usize,
+}
+
+impl Default for MeshQualityViewState {
+    fn default() -> Self {
+        Self {
+            report: None,
+            report_revision: 0,
+            mesh_revision: 0,
+            view_enabled: false,
+            metric: crate::mesh_quality::QualityMetric::ScaledJacobian,
+            filter_enabled: false,
+            filter_threshold: crate::mesh_quality::SJ_WARNING_THRESHOLD,
+            filter_below: true,
+            outer_wireframe: true,
+            filtered_count: 0,
+        }
+    }
+}
+
+impl MeshQualityViewState {
+    pub fn bump_mesh_revision(&mut self) {
+        self.mesh_revision = self.mesh_revision.wrapping_add(1);
+        self.report = None;
+        self.filtered_count = 0;
+    }
+
+    pub fn set_report(&mut self, report: crate::mesh_quality::MeshQualityReport) {
+        self.report_revision = self.mesh_revision;
+        self.report = Some(report);
+    }
+
+    pub fn ensure_report(&mut self, mesh: &MeshData) -> &crate::mesh_quality::MeshQualityReport {
+        if self.report.is_none() || self.report_revision != self.mesh_revision {
+            self.report = Some(crate::mesh_quality::evaluate_mesh(mesh));
+            self.report_revision = self.mesh_revision;
+        }
+        self.report.as_ref().expect("report populated")
+    }
+}
+
 pub struct WorkbenchApp {
     pub project: Project,
     pub history: history::UndoHistory,
@@ -403,14 +455,7 @@ pub struct WorkbenchApp {
     pub preview: Option<PreviewScene>,
     pub mesh: Option<Arc<MeshData>>,
     pub mesh_stale: bool,
-    pub mesh_quality: Option<crate::mesh_quality::MeshQualityReport>,
-    pub mesh_quality_view_enabled: bool,
-    pub mesh_quality_metric: crate::mesh_quality::QualityMetric,
-    pub mesh_quality_filter_enabled: bool,
-    pub mesh_quality_filter_threshold: f64,
-    pub mesh_quality_filter_below: bool,
-    pub mesh_quality_outer_wireframe: bool,
-    pub mesh_quality_filtered_count: usize,
+    pub mesh_quality: MeshQualityViewState,
     pub amr_mesh_override: Option<Arc<MeshData>>,
     pub measure_pt_a: [String; 3],
     pub measure_pt_b: [String; 3],
@@ -599,14 +644,7 @@ impl WorkbenchApp {
             preview: None,
             mesh: None,
             mesh_stale: false,
-            mesh_quality: None,
-            mesh_quality_view_enabled: false,
-            mesh_quality_metric: crate::mesh_quality::QualityMetric::ScaledJacobian,
-            mesh_quality_filter_enabled: false,
-            mesh_quality_filter_threshold: crate::mesh_quality::SJ_WARNING_THRESHOLD,
-            mesh_quality_filter_below: true,
-            mesh_quality_outer_wireframe: true,
-            mesh_quality_filtered_count: 0,
+            mesh_quality: MeshQualityViewState::default(),
             amr_mesh_override: None,
             measure_pt_a: ["0".into(), "0".into(), "0".into()],
             measure_pt_b: ["0.1".into(), "0".into(), "0".into()],
@@ -1091,7 +1129,7 @@ impl WorkbenchApp {
         if self.project.mesh.imported_mesh_path != old_project.mesh.imported_mesh_path
             || self.project.geometry_finalization != old_project.geometry_finalization
         {
-            self.mesh = None;
+            self.clear_mesh();
             self.amr_mesh_override = None;
             self.mesh_stale = false;
         } else if self.current_mesh_sig() != old_mesh_sig && self.mesh.is_some() {
@@ -1117,6 +1155,16 @@ impl WorkbenchApp {
     // -----------------------------------------------------------------------
     // Model state helpers
     // -----------------------------------------------------------------------
+
+    pub fn set_mesh(&mut self, mesh: Arc<MeshData>) {
+        self.mesh_quality.bump_mesh_revision();
+        self.mesh = Some(mesh);
+    }
+
+    pub fn clear_mesh(&mut self) {
+        self.mesh_quality.bump_mesh_revision();
+        self.mesh = None;
+    }
 
     pub fn solution_active(&self) -> bool {
         self.solution.is_some() && self.project.results.mode != DisplayMode::Geometry
@@ -1205,7 +1253,7 @@ impl WorkbenchApp {
             self.geometry_error = None;
             self.features.clear();
             self.preview = None;
-            self.mesh = None;
+            self.clear_mesh();
             self.amr_mesh_override = None;
             self.mesh_stale = false;
             self.solution = None;
@@ -1232,8 +1280,8 @@ impl WorkbenchApp {
                 let new_count = new_features.len();
                 self.features = new_features;
                 if changed {
-                    self.mesh = None;
-            self.amr_mesh_override = None;
+                    self.clear_mesh();
+                    self.amr_mesh_override = None;
                     self.mesh_stale = false;
                     self.solution = None;
                     self.live_convergence.clear();
@@ -1253,8 +1301,8 @@ impl WorkbenchApp {
             }
             Err(e) => {
                 self.geometry_error = Some(e);
-                self.mesh = None;
-            self.amr_mesh_override = None;
+                self.clear_mesh();
+                self.amr_mesh_override = None;
                 self.mesh_stale = false;
                 self.solution = None;
                 self.live_convergence.clear();
@@ -1842,34 +1890,38 @@ impl WorkbenchApp {
         }
         if !used_solution {
             if let Some(mesh) = self.mesh.clone() {
-                if self.mesh_quality_view_enabled {
-                    let report = self.mesh_quality.get_or_insert_with(|| {
-                        crate::mesh_quality::evaluate_mesh(&mesh)
-                    });
-                    let (q_tris, q_wire, q_min, q_max, q_count) =
+                if self.mesh_quality.view_enabled {
+                    let metric = self.mesh_quality.metric;
+                    let filter_enabled = self.mesh_quality.filter_enabled;
+                    let filter_threshold = self.mesh_quality.filter_threshold;
+                    let filter_below = self.mesh_quality.filter_below;
+                    let outer_wireframe = self.mesh_quality.outer_wireframe;
+                    let q_scene = {
+                        let report = self.mesh_quality.ensure_report(&mesh);
                         crate::mesh_quality::build_quality_viewport_scene(
                             &mesh,
                             report,
-                            self.mesh_quality_metric,
-                            self.mesh_quality_filter_enabled,
-                            self.mesh_quality_filter_threshold,
-                            self.mesh_quality_filter_below,
-                            self.mesh_quality_outer_wireframe,
-                        );
-                    tris = q_tris;
-                    wire = q_wire;
+                            metric,
+                            filter_enabled,
+                            filter_threshold,
+                            filter_below,
+                            outer_wireframe,
+                        )
+                    };
+                    tris = q_scene.tris;
+                    wire = q_scene.wire;
                     contour = true;
-                    vmin = q_min;
-                    vmax = q_max;
-                    field_symbol = self.mesh_quality_metric.short_label().to_owned();
+                    vmin = q_scene.vmin;
+                    vmax = q_scene.vmax;
+                    field_symbol = metric.short_label().to_owned();
                     field_unit = "质量".to_owned();
-                    self.mesh_quality_filtered_count = q_count;
+                    self.mesh_quality.filtered_count = q_scene.count;
                 } else {
                     tris = mesh.surface_tris(&self.features, None);
                     if self.project.mesh.show_wireframe {
                         wire = mesh.wire_segments();
                     }
-                    self.mesh_quality_filtered_count = mesh.tets.len();
+                    self.mesh_quality.filtered_count = mesh.tets.len();
                 }
             } else if let Some(preview) = &self.preview {
                 tris = preview.tris.clone();

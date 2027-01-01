@@ -330,18 +330,18 @@ impl WorkbenchApp {
             }
             (s, Icon::Surface)
         } else if let Some(m) = &self.mesh {
-            let s = if self.mesh_quality_view_enabled {
-                if self.mesh_quality_filter_enabled {
+            let s = if self.mesh_quality.view_enabled {
+                if self.mesh_quality.filter_enabled {
                     format!(
                         "网格质量 · {} · 过滤 {} / {} 四面体",
-                        self.mesh_quality_metric.short_label(),
-                        self.mesh_quality_filtered_count,
+                        self.mesh_quality.metric.short_label(),
+                        self.mesh_quality.filtered_count,
                         m.tets.len()
                     )
                 } else {
                     format!(
                         "网格质量 · {} · {} 四面体",
-                        self.mesh_quality_metric.short_label(),
+                        self.mesh_quality.metric.short_label(),
                         m.tets.len()
                     )
                 }
@@ -461,7 +461,7 @@ impl WorkbenchApp {
     }
 
     fn paint_colorbar_overlay(&self, painter: &egui::Painter, rect: Rect) {
-        let quality_mode = self.mesh_quality_view_enabled && !self.solution_active() && self.mesh.is_some();
+        let quality_mode = self.mesh_quality.view_enabled && !self.solution_active() && self.mesh.is_some();
         if !(self.scene_cache.contour && (self.project.results.colorbar && self.solution_active() || quality_mode)) {
             return;
         }
