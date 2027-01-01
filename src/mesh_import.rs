@@ -1778,7 +1778,7 @@ fn assign_physical_surface_tags(
             };
             let bin = classify_normal(avg_n);
             let dir_lbl = BIN_LABELS[bin.min(5)];
-            let native_tag = bid_to_raw_tag.get(&bid).copied().map(|t| t as i32);
+            let native_tag = bid_to_raw_tag.get(&bid).copied().map(i64::from);
             BoundaryInfo {
                 id: bid,
                 domain: dom,
@@ -2417,7 +2417,7 @@ $EndElements
             dim: crate::topology::EntityDim::Face,
             rule: crate::model::SelectionRule::NativeGroup {
                 tag: Some(42),
-                name: String::new(),
+                name: String::default(),
             },
             resolved_ids: Vec::new(),
             status: crate::topology::RebindStatus::Unresolved,

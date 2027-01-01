@@ -361,6 +361,7 @@ impl WorkbenchApp {
         let pal = self.pal;
         if self.scene_cache.tris.is_empty() && !self.solving {
             let empty_msg = if self.mesh.is_some()
+                && !self.solution_active()
                 && self.mesh_quality.view_enabled
                 && self.mesh_quality.filter_enabled
             {

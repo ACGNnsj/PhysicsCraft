@@ -28,7 +28,7 @@ pub struct DomainInfo {
     /// Explicit sorted node indices belonging to this domain (accurate even after FormUnion welding).
     pub nodes: Vec<u32>,
     pub bbox: Bounds,
-    pub native_tag: Option<i32>,
+    pub native_tag: Option<i64>,
     pub native_name: Option<String>,
 }
 

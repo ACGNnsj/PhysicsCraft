@@ -754,9 +754,10 @@ impl WorkbenchApp {
                 sol.external = external;
                 let case_count = sol.cases.len();
                 self.solution = Some(sol);
+                let is_sweep = self.active_solve_sweep_param.is_some() || solution.param_value.is_some();
+                let current_non_sweep = !is_sweep && self.scene_rev == self.solve_scene_rev;
                 let sync_pairs = if external || case_count <= 1 {
-                    let is_sweep = self.active_solve_sweep_param.is_some() || solution.param_value.is_some();
-                    let pairs = if !external && !is_sweep && self.scene_rev == self.solve_scene_rev {
+                    let pairs = if !external && current_non_sweep {
                         Some(solution.mesh.identity_pairs.clone())
                     } else {
                         None
@@ -768,7 +769,7 @@ impl WorkbenchApp {
                     None
                 };
                 let clear_secondary = solution.result.secondary_values.is_none();
-                let rebind_mesh = if external || case_count <= 1 {
+                let rebind_mesh = if (external || case_count <= 1) && current_non_sweep {
                     Some(solution.mesh.clone())
                 } else {
                     None

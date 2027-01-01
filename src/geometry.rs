@@ -174,7 +174,7 @@ pub struct BoundaryInfo {
     pub bin: usize,
     pub name: String,
     pub area: f64,
-    pub native_tag: Option<i32>,
+    pub native_tag: Option<i64>,
     pub native_name: Option<String>,
 }
 

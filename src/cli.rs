@@ -1083,6 +1083,69 @@ fn build_elmer_options(
     Ok(opts)
 }
 
+fn build_case_params(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    case: &CaseSolution,
+) -> HashMap<String, f64> {
+    let mut case_params = params.clone();
+    if let Some(pv) = case.param_value {
+        let sweep_name = project.study.sweep_parameter.trim();
+        if !sweep_name.is_empty() && project.study.kind == StudyKind::Parametric {
+            case_params.insert(sweep_name.to_owned(), pv);
+        }
+    }
+    case_params
+}
+
+fn dispatch_cli_solve(
+    project: &mut Project,
+    params: &HashMap<String, f64>,
+    args: &SolveArgs,
+) -> Result<(CollectOutcome, Option<Arc<mesh::MeshData>>), String> {
+    if args.backend == SolverBackend::Internal {
+        let pregen_mesh = if !project.named_selections.is_empty() {
+            mesh::generate_mesh(project, params).ok()
+        } else {
+            None
+        };
+        if let Some(m) = &pregen_mesh {
+            project.resolve_named_selections(&m.topology, m.bbox, params);
+        }
+        let initial_mesh = if project.study.kind != StudyKind::Parametric {
+            pregen_mesh.clone()
+        } else {
+            None
+        };
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let project_for_thread = project.clone();
+        let handle = std::thread::Builder::new()
+            .name("cli-internal-solver".to_owned())
+            .spawn(move || fem::run_study_with_mesh(project_for_thread, initial_mesh, tx, cancel))
+            .map_err(|e| format!("启动求解线程失败: {e}"))?;
+        let collected = collect_solver_cases(rx, args);
+        handle
+            .join()
+            .map_err(|_| "内置求解线程发生异常崩溃 (panic)".to_owned())?;
+        Ok((collected?, pregen_mesh))
+    } else {
+        let (o, m) = run_external_solve(project, params, args)?;
+        Ok((o, Some(m)))
+    }
+}
+
+fn select_active_case_index(args: &SolveArgs, case_len: usize) -> Result<usize, String> {
+    match args.case_index {
+        Some(idx) if idx < case_len => Ok(idx),
+        Some(idx) => Err(format!(
+            "--case {idx} 超出范围（本次求解共产生 {case_len} 个工况，合法范围 0..={}）",
+            case_len - 1
+        )),
+        None => Ok(case_len - 1),
+    }
+}
+
 pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     let mut project = load_solve_project(args)?;
     let params = validate_project_params(&project)?;
@@ -1099,54 +1162,19 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         });
     }
 
-    let (outcome, fallback_mesh) = match args.backend {
-        SolverBackend::Internal => {
-            let pregen_mesh = if !project.named_selections.is_empty() {
-                mesh::generate_mesh(&project, &params).ok()
-            } else {
-                None
-            };
-            if let Some(m) = &pregen_mesh {
-                project.resolve_named_selections(&m.topology, m.bbox, &params);
-            }
-            let initial_mesh = if project.study.kind != StudyKind::Parametric {
-                pregen_mesh.clone()
-            } else {
-                None
-            };
-            let (tx, rx) = channel();
-            let cancel = Arc::new(AtomicBool::new(false));
-            let project_for_thread = project.clone();
-            let handle = std::thread::Builder::new()
-                .name("cli-internal-solver".to_owned())
-                .spawn(move || {
-                    fem::run_study_with_mesh(project_for_thread, initial_mesh, tx, cancel)
-                })
-                .map_err(|e| format!("启动求解线程失败: {e}"))?;
-            let collected = collect_solver_cases(rx, args);
-            handle
-                .join()
-                .map_err(|_| "内置求解线程发生异常崩溃 (panic)".to_owned())?;
-            (collected?, pregen_mesh)
-        }
-        _ => {
-            let (o, m) = run_external_solve(&mut project, &params, args)?;
-            (o, Some(m))
-        }
-    };
+    let (outcome, fallback_mesh) = dispatch_cli_solve(&mut project, &params, args)?;
 
     let (cases, convergence_warnings) = match outcome {
         CollectOutcome::Solved { cases, warnings } => (cases, warnings),
         CollectOutcome::NonConvergedAbort { message, warnings } => {
             let abort_mesh = fallback_mesh.or_else(|| mesh::generate_mesh(&project, &params).ok());
-            let (nodes, tets, mq) = match abort_mesh.as_deref() {
-                Some(m) => (
+            let (nodes, tets, mq) = abort_mesh.as_deref().map_or((0, 0, None), |m| {
+                (
                     m.nodes.len(),
                     m.tets.len(),
                     Some(crate::mesh_quality::evaluate_mesh(m).to_summary_json()),
-                ),
-                None => (0, 0, None),
-            };
+                )
+            });
             return finalize_non_converged_abort(
                 &project,
                 args,
@@ -1160,20 +1188,15 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         }
     };
 
-    let selected_case = match args.case_index {
-        Some(idx) if idx < cases.len() => idx,
-        Some(idx) => {
-            return Err(format!(
-                "--case {idx} 超出范围（本次求解共产生 {} 个工况，合法范围 0..={}）",
-                cases.len(),
-                cases.len() - 1
-            ));
-        }
-        None => cases.len() - 1,
-    };
+    let selected_case = select_active_case_index(args, cases.len())?;
     let active_case = &cases[selected_case];
     if !project.named_selections.is_empty() {
-        project.resolve_named_selections(&active_case.mesh.topology, active_case.mesh.bbox, &params);
+        let case_params = build_case_params(&project, &params, active_case);
+        project.resolve_named_selections(
+            &active_case.mesh.topology,
+            active_case.mesh.bbox,
+            &case_params,
+        );
     }
     let selection_warnings = collect_selection_warnings(&project);
 
@@ -1290,13 +1313,7 @@ fn summarize_case(
     params: &HashMap<String, f64>,
     case: &CaseSolution,
 ) -> CaseSummaryJson {
-    let mut case_params = params.clone();
-    if let Some(pv) = case.param_value {
-        let sweep_name = project.study.sweep_parameter.trim();
-        if !sweep_name.is_empty() && project.study.kind == StudyKind::Parametric {
-            case_params.insert(sweep_name.to_owned(), pv);
-        }
-    }
+    let case_params = build_case_params(project, params, case);
     let probes = results::evaluate_probes(
         &project.results.probes,
         &case_params,
@@ -1939,7 +1956,7 @@ mod tests {
             dim: crate::topology::EntityDim::Face,
             rule: crate::model::SelectionRule::NativeGroup {
                 tag: Some(9999),
-                name: String::new(),
+                name: String::default(),
             },
             resolved_ids: Vec::new(),
             status: crate::topology::RebindStatus::Unresolved,

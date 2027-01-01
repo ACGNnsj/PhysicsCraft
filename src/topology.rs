@@ -449,7 +449,28 @@ fn match_by_signature(
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
 
-    let (best_score, best_pos, best_id) = scored[0];
+    let eligible: Vec<(f64, f64, u32)> = scored
+        .iter()
+        .copied()
+        .filter(|&(_, pos, _)| pos.is_finite() && pos >= config.min_pos_score)
+        .collect();
+    if eligible.is_empty() {
+        let (top_score, top_pos, _) = scored[0];
+        let safe_pos = if top_pos.is_finite() { top_pos } else { 0.0 };
+        let safe_conf = if top_score.is_finite() { top_score } else { 0.0 };
+        return EntityRebindOutcome {
+            status: RebindStatus::Unresolved,
+            matched_id: None,
+            confidence: safe_conf,
+            method: RebindMethod::None,
+            reason: Some(format!(
+                "位置相似度 {:.2} 低于阈值 {:.2}（实体位置偏移过大）",
+                safe_pos, config.min_pos_score
+            )),
+        };
+    }
+
+    let (best_score, _best_pos, best_id) = eligible[0];
     if !best_score.is_finite() || best_score < config.min_confidence {
         let safe_conf = if best_score.is_finite() { best_score } else { 0.0 };
         return EntityRebindOutcome {
@@ -463,22 +484,9 @@ fn match_by_signature(
             )),
         };
     }
-    if !best_pos.is_finite() || best_pos < config.min_pos_score {
-        let safe_pos = if best_pos.is_finite() { best_pos } else { 0.0 };
-        return EntityRebindOutcome {
-            status: RebindStatus::Unresolved,
-            matched_id: None,
-            confidence: best_score,
-            method: RebindMethod::None,
-            reason: Some(format!(
-                "位置相似度 {:.2} 低于阈值 {:.2}（实体位置偏移过大）",
-                safe_pos, config.min_pos_score
-            )),
-        };
-    }
 
-    if scored.len() > 1 {
-        let second_score = scored[1].0;
+    if eligible.len() > 1 {
+        let second_score = eligible[1].0;
         let gap = best_score - second_score;
         if !second_score.is_finite() || !gap.is_finite() || gap < config.ambiguity_margin {
             return EntityRebindOutcome {
@@ -488,7 +496,7 @@ fn match_by_signature(
                 method: RebindMethod::None,
                 reason: Some(format!(
                     "存在歧义平局：实体 #{} ({:.2}) 与实体 #{} ({:.2})",
-                    best_id, best_score, scored[1].2, second_score
+                    best_id, best_score, eligible[1].2, second_score
                 )),
             };
         }
@@ -644,7 +652,7 @@ fn extract_domains(
             .map(|d| d.name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("域 {}", dom + 1));
-        let native_tag = info.and_then(|d| d.native_tag.map(i64::from));
+        let native_tag = info.and_then(|d| d.native_tag);
         let native_name = info
             .and_then(|d| d.native_name.clone())
             .filter(|s| !s.is_empty());
@@ -728,7 +736,7 @@ fn extract_faces(
             .map(|b| b.name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("面 {bid}"));
-        let native_tag = info.and_then(|b| b.native_tag.map(i64::from));
+        let native_tag = info.and_then(|b| b.native_tag);
         let native_name = info
             .and_then(|b| b.native_name.clone())
             .filter(|s| !s.is_empty());
@@ -1560,15 +1568,74 @@ mod tests {
             status_message: None,
         }];
         bad_proj.sanitize_loaded();
-        if let SelectionRule::ExplicitEntities { entities } = &bad_proj.named_selections[0].rule {
+        // Sanitized invalid_geometry must survive to_json() -> from_json() cleanly and stay fail-closed.
+        let saved_json = bad_proj.to_json().expect("sanitized invalid_geometry must serialize");
+        let reloaded = Project::from_json(&saved_json)
+            .expect("sanitized invalid_geometry must deserialize without null-float error");
+        if let SelectionRule::ExplicitEntities { entities } = &reloaded.named_selections[0].rule {
             assert!(entities[0].signature.invalid_geometry);
             assert_eq!(entities[0].entity_id, None);
+            assert!(entities[0].signature.measure.is_finite());
+            assert!(entities[0].signature.centroid.iter().all(|v| v.is_finite()));
             let out = topo.rebind_entity_ref(&entities[0], 2.0, &RebindConfig::default());
             assert_eq!(out.status, RebindStatus::Unresolved);
             assert_eq!(out.matched_id, None);
         } else {
             panic!("expected ExplicitEntities");
         }
+    }
+
+    #[test]
+    fn distant_candidate_does_not_block_valid_nearby_match() {
+        let target_sig = GeometricSignature {
+            dim: EntityDim::Face,
+            measure: 1.0,
+            centroid: [0.0, 0.0, 0.0],
+            direction: Some([0.0, 0.0, 1.0]),
+            bbox_min: [-0.5, -0.5, 0.0],
+            bbox_max: [0.5, 0.5, 0.0],
+            native_tag: None,
+            native_name: None,
+            invalid_geometry: false,
+        };
+        // Far candidate (dist=0.5*diag => s_pos=exp(-2)=0.135 < 0.15) has exact measure & normal,
+        // giving total ~0.611 > nearby's ~0.585. Filtering by min_pos_score first must pick Nearby.
+        let far_sig = GeometricSignature {
+            centroid: [1.0, 0.0, 0.0],
+            ..target_sig.clone()
+        };
+        let nearby_sig = GeometricSignature {
+            measure: 0.4,
+            centroid: [0.34, 0.0, 0.0],
+            direction: Some([0.0, 0.4, 0.916515138991168]),
+            ..target_sig.clone()
+        };
+        let topo = TopologyTable {
+            faces: vec![
+                PersistentEntity {
+                    id: 1,
+                    dim: EntityDim::Face,
+                    name: "Far".into(),
+                    signature: far_sig,
+                    members: vec![0],
+                },
+                PersistentEntity {
+                    id: 2,
+                    dim: EntityDim::Face,
+                    name: "Nearby".into(),
+                    signature: nearby_sig,
+                    members: vec![1],
+                },
+            ],
+            ..Default::default()
+        };
+        let eref = EntityRef {
+            entity_id: None,
+            signature: target_sig,
+        };
+        let out = topo.rebind_entity_ref(&eref, 2.0, &RebindConfig::default());
+        assert_eq!(out.status, RebindStatus::Resolved);
+        assert_eq!(out.matched_id, Some(2));
     }
 
     #[test]

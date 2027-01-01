@@ -605,6 +605,27 @@ impl Project {
                     if measure_bad || centroid_bad || bmin_bad || bmax_bad || dir_bad {
                         sig.invalid_geometry = true;
                         eref.entity_id = None;
+                        if measure_bad {
+                            sig.measure = 0.0;
+                        }
+                        for v in &mut sig.centroid {
+                            if !v.is_finite() {
+                                *v = 0.0;
+                            }
+                        }
+                        for v in &mut sig.bbox_min {
+                            if !v.is_finite() {
+                                *v = 0.0;
+                            }
+                        }
+                        for v in &mut sig.bbox_max {
+                            if !v.is_finite() {
+                                *v = 0.0;
+                            }
+                        }
+                        if dir_bad {
+                            sig.direction = None;
+                        }
                         continue;
                     }
                     for i in 0..3 {
