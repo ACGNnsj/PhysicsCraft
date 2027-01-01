@@ -1212,7 +1212,11 @@ fn build_fv_schemes(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) 
         buf.push_str("    div(phi,k)      bounded Gauss upwind;\n    div(phi,epsilon) bounded Gauss upwind;\n");
     }
     buf.push_str("    div((nuEff*dev2(T(grad(U))))) Gauss linear;\n}\n\n");
-    buf.push_str("laplacianSchemes\n{\n    default         Gauss linear limited 0.5;\n}\n\ninterpolationSchemes\n{\n    default         linear;\n}\n\nsnGradSchemes\n{\n    default         limited 0.5;\n}\n");
+    let non_orth_limit = if is_cht { "0.33" } else { "0.5" };
+    let _ = writeln!(
+        buf,
+        "laplacianSchemes\n{{\n    default         Gauss linear limited {non_orth_limit};\n}}\n\ninterpolationSchemes\n{{\n    default         linear;\n}}\n\nsnGradSchemes\n{{\n    default         limited {non_orth_limit};\n}}"
+    );
     if turb == OpenFoamTurbulence::KOmegaSst {
         buf.push_str("\nwallDist\n{\n    method          meshWave;\n}\n");
     }
@@ -1221,18 +1225,14 @@ fn build_fv_schemes(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) 
 
 fn build_fv_solution(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) -> String {
     let mut buf = foam_header("dictionary", "system", "fvSolution");
-    // Use `smoothSolver + symGaussSeidel` for CHT `p_rgh` to avoid SIGFPE in
-    // `GAMGSolver::scale` / `DICPreconditioner` / `PCG::scalarSolve (sumProd)`
-    // on stagnant or degenerate pure-conduction buoyantBoussinesqSimpleFoam cavities.
-    let p_solver = if is_cht {
-        "        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        nSweeps         2;\n"
-    } else {
-        "        solver          PCG;\n        preconditioner  diagonal;\n"
-    };
-    let _ = write!(
+    // Tighten CHT pressure relTol so continuity errors do not amplify div(phi, U)
+    // on coarse non-orthogonal tet cavities in buoyantBoussinesqSimpleFoam.
+    let p_rel_tol = if is_cht { "0.01" } else { "0.05" };
+    let _ = writeln!(
         buf,
-        "solvers\n{{\n    \"(p|p_rgh)\"\n    {{\n{p_solver}        tolerance       1e-06;\n        relTol          0.05;\n    }}\n    \"(p|p_rgh)Final\"\n    {{\n{p_solver}        tolerance       1e-06;\n        relTol          0;\n    }}\n    \"(U|T|k|omega|epsilon)\"\n    {{\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0.1;\n    }}\n    \"(U|T|k|omega|epsilon)Final\"\n    {{\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0;\n    }}\n}}\n\n"
+        "solvers\n{{\n    \"(p|p_rgh)\"\n    {{\n        solver          PCG;\n        preconditioner  diagonal;\n        tolerance       1e-06;\n        relTol          {p_rel_tol};\n    }}\n    \"(p|p_rgh)Final\"\n    {{\n        solver          PCG;\n        preconditioner  diagonal;\n        tolerance       1e-06;\n        relTol          0;\n    }}\n    \"(U|T|k|omega|epsilon)\"\n    {{\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0.1;\n    }}\n    \"(U|T|k|omega|epsilon)Final\"\n    {{\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0;\n    }}\n}}"
     );
+    buf.push('\n');
     if is_transient {
         buf.push_str(
             "PIMPLE\n{\n    nOuterCorrectors 2;\n    nCorrectors     2;\n    nNonOrthogonalCorrectors 1;\n    pRefCell        0;\n    pRefValue       0;\n}\n",
@@ -1249,7 +1249,11 @@ fn build_fv_solution(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence)
         if is_cht {
             buf.push_str("        T               1e-4;\n");
         }
-        buf.push_str("    }\n}\n\nrelaxationFactors\n{\n    fields\n    {\n        p               0.3;\n        p_rgh           0.3;\n    }\n    equations\n    {\n        U               0.7;\n        T               0.7;\n");
+        let u_relax = if is_cht { "0.3" } else { "0.7" };
+        let _ = writeln!(
+            buf,
+            "    }}\n}}\n\nrelaxationFactors\n{{\n    fields\n    {{\n        p               0.3;\n        p_rgh           0.3;\n    }}\n    equations\n    {{\n        U               {u_relax};\n        T               0.7;"
+        );
         if turb != OpenFoamTurbulence::Laminar {
             buf.push_str("        k               0.7;\n        omega           0.7;\n        epsilon         0.7;\n");
         }
@@ -1643,7 +1647,7 @@ pub fn spawn_openfoam_solver(
             #[cfg(unix)]
             let mut cmd = if Path::new("/usr/bin/stdbuf").is_file() {
                 let mut c = Command::new("/usr/bin/stdbuf");
-                c.args(["-oL", "-eL", &bin]);
+                c.args(["-oL", "-eL", "--", &bin]);
                 c
             } else {
                 Command::new(&bin)
@@ -1684,7 +1688,10 @@ pub fn spawn_openfoam_solver(
                     let mut step_count = 0usize;
                     let mut last_res = 1.0_f64;
                     let mut simple_converged = false;
+                    let mut iter_started = false;
+                    let mut head = Vec::new();
                     let mut tail = Vec::new();
+                    let mut truncated = false;
                     for line in reader.lines().map_while(Result::ok) {
                         if line.contains("SIMPLE solution converged") {
                             simple_converged = true;
@@ -1693,6 +1700,10 @@ pub fn spawn_openfoam_solver(
                             last_res = res;
                         }
                         if let Some(t_val) = parse_openfoam_time_line(&line) {
+                            if !iter_started {
+                                iter_started = true;
+                                tail.clear();
+                            }
                             step_count = step_count.saturating_add(1);
                             let _ = tx_log.send(SolverMsg::Progress {
                                 case: 0,
@@ -1704,12 +1715,27 @@ pub fn spawn_openfoam_solver(
                                 param_value: Some(t_val),
                             });
                         }
-                        if tail.len() >= 30 {
-                            tail.remove(0);
+                        if iter_started && head.len() < 25 {
+                            head.push(line);
+                        } else {
+                            if tail.len() >= 30 {
+                                tail.remove(0);
+                                if iter_started {
+                                    truncated = true;
+                                }
+                            }
+                            tail.push(line);
                         }
-                        tail.push(line);
                     }
-                    (simple_converged, last_res, step_count, tail.join("\n"))
+                    let log_excerpt = match (head.is_empty(), tail.is_empty()) {
+                        (true, _) => tail.join("\n"),
+                        (false, true) => head.join("\n"),
+                        (false, false) if truncated => {
+                            format!("{}\n... (truncated) ...\n{}", head.join("\n"), tail.join("\n"))
+                        }
+                        (false, false) => format!("{}\n{}", head.join("\n"), tail.join("\n")),
+                    };
+                    (simple_converged, last_res, step_count, log_excerpt)
                 })
             });
 

@@ -3800,7 +3800,8 @@ fn elmer_multi_frequency_harmonic_sweep_export_parse_and_validate() {
     p.study.freq_start_hz = "10000".into();
     p.study.freq_end_hz = "10000.000000000002".into();
     p.study.freq_steps = 2;
-    let expected_tight = vec![10000.0_f64, 10000.000000000002_f64];
+    let expected_tight = parse_elmer_frequency_sweep(&p, &params).unwrap();
+    assert_eq!(expected_tight, vec![10000.0_f64, 10000.000000000002_f64]);
     let sif_tight = build_sif(&p, &params, &mesh).unwrap();
     std::fs::write(&sif_path, &sif_tight).unwrap();
     let parsed_tight = runner::parse_sif_frequencies_hz(&sif_path);
