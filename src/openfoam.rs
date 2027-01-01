@@ -1221,8 +1221,17 @@ fn build_fv_schemes(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) 
 
 fn build_fv_solution(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) -> String {
     let mut buf = foam_header("dictionary", "system", "fvSolution");
-    buf.push_str(
-        "solvers\n{\n    \"(p|p_rgh)\"\n    {\n        solver          PCG;\n        preconditioner  diagonal;\n        tolerance       1e-06;\n        relTol          0.05;\n    }\n    \"(p|p_rgh)Final\"\n    {\n        solver          PCG;\n        preconditioner  diagonal;\n        tolerance       1e-06;\n        relTol          0;\n    }\n    \"(U|T|k|omega|epsilon)\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0.1;\n    }\n    \"(U|T|k|omega|epsilon)Final\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0;\n    }\n}\n\n",
+    // Use `smoothSolver + symGaussSeidel` for CHT `p_rgh` to avoid SIGFPE in
+    // `GAMGSolver::scale` / `DICPreconditioner` / `PCG::scalarSolve (sumProd)`
+    // on stagnant or degenerate pure-conduction buoyantBoussinesqSimpleFoam cavities.
+    let p_solver = if is_cht {
+        "        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        nSweeps         2;\n"
+    } else {
+        "        solver          PCG;\n        preconditioner  diagonal;\n"
+    };
+    let _ = write!(
+        buf,
+        "solvers\n{{\n    \"(p|p_rgh)\"\n    {{\n{p_solver}        tolerance       1e-06;\n        relTol          0.05;\n    }}\n    \"(p|p_rgh)Final\"\n    {{\n{p_solver}        tolerance       1e-06;\n        relTol          0;\n    }}\n    \"(U|T|k|omega|epsilon)\"\n    {{\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0.1;\n    }}\n    \"(U|T|k|omega|epsilon)Final\"\n    {{\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0;\n    }}\n}}\n\n"
     );
     if is_transient {
         buf.push_str(
@@ -1631,8 +1640,18 @@ pub fn spawn_openfoam_solver(
         .name("openfoam-solver".into())
         .spawn(move || {
             let started = Instant::now();
+            #[cfg(unix)]
+            let mut cmd = if Path::new("/usr/bin/stdbuf").is_file() {
+                let mut c = Command::new("/usr/bin/stdbuf");
+                c.args(["-oL", "-eL", &bin]);
+                c
+            } else {
+                Command::new(&bin)
+            };
+            #[cfg(not(unix))]
             let mut cmd = Command::new(&bin);
             cmd.current_dir(&dir)
+                .env("PWD", &dir)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             let has_foam_etc = std::env::var_os("FOAM_ETC").is_some_and(|v| !v.is_empty());
@@ -1739,7 +1758,7 @@ pub fn spawn_openfoam_solver(
 
             let (simple_converged, final_res, step_count, stdout_tail) = stdout_handle
                 .and_then(|h| h.join().ok())
-                .unwrap_or((false, 0.0, 0, String::default()));
+                .unwrap_or_default();
             let stderr_tail = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
             match exit_status {
