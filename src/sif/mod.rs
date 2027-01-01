@@ -311,6 +311,7 @@ pub enum ElmerTimeMode {
 pub struct ElmerExportOptions {
     pub mode: ElmerPhysicsMode,
     pub time: ElmerTimeMode,
+    pub binary_vtu: bool,
 }
 
 impl ElmerExportOptions {

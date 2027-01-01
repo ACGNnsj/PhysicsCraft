@@ -234,6 +234,24 @@ impl WorkbenchApp {
         });
     }
 
+    /// Render the Elmer binary VTU output format toggle.
+    pub(super) fn ui_elmer_binary_vtu_toggle(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.checkbox(
+            &mut self.project.study.elmer_binary_vtu,
+            "使用二进制 VTU 输出（Binary Output，文件更小且回读更快）",
+        )
+        .on_hover_text(
+            "开启后 ResultOutputSolver 写出 Binary Output = Logical True，未开启时写出 ASCII VTU。两者均可被内置解析器无缝回读。",
+        );
+        if self.project.study.elmer_binary_vtu {
+            ui.label(
+                RichText::new("已启用二进制 VTU：兼容未压缩 / vtkZLibDataCompressor 及 Appended raw/base64 回读。")
+                    .size(11.0)
+                    .color(pal.text_faint),
+            );
+        }
+    }
+
     /// Render the SIMP 3D Topology Optimization settings card in Study settings.
     pub(super) fn ui_topology_study_card(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let params_snap = self.params.clone();

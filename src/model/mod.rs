@@ -1558,6 +1558,9 @@ pub struct StudyConfig {
     /// Maximum OC iterations for SIMP topology optimization.
     #[serde(default = "default_topo_max_iter")]
     pub topo_max_iter: u32,
+    /// Export Elmer ResultOutputSolver VTU files in binary format instead of ASCII.
+    #[serde(default)]
+    pub elmer_binary_vtu: bool,
 }
 
 impl Default for StudyConfig {
@@ -1588,6 +1591,7 @@ impl Default for StudyConfig {
             topo_penalty: default_topo_penalty(),
             topo_filter_radius: String::new(),
             topo_max_iter: default_topo_max_iter(),
+            elmer_binary_vtu: false,
         }
     }
 }

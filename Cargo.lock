@@ -1759,6 +1759,7 @@ dependencies = [
  "eframe",
  "egui_dock",
  "egui_plot",
+ "flate2",
  "glam",
  "image",
  "latex-rust",

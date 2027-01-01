@@ -848,6 +848,7 @@ fn build_elmer_options(
     Ok(crate::sif::ElmerExportOptions {
         mode: crate::sif::ElmerPhysicsMode::Auto,
         time,
+        binary_vtu: project.study.elmer_binary_vtu,
     })
 }
 
