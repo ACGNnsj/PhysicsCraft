@@ -1062,6 +1062,127 @@ impl WorkbenchApp {
         });
     }
 
+    /// Render the multi-segment variable-step transient schedule editor for Elmer exports.
+    pub(super) fn ui_elmer_transient_segments_card(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("多段变步长时间表（可选，留空则使用上方统一时间步）")
+                    .size(11.0)
+                    .color(pal.text_muted),
+            );
+            if ui.small_button("+ 添加段").clicked() {
+                let default_dt = if self.elmer_dt.trim().is_empty() {
+                    "0.1".to_owned()
+                } else {
+                    self.elmer_dt.trim().to_owned()
+                };
+                self.project
+                    .study
+                    .elmer_transient_segments
+                    .push(crate::model::ElmerTransientSegment {
+                        timestep_size: default_dt,
+                        timestep_intervals: 5,
+                        output_interval: 1,
+                    });
+            }
+            if !self.project.study.elmer_transient_segments.is_empty()
+                && ui.small_button("清空").clicked()
+            {
+                self.project.study.elmer_transient_segments.clear();
+            }
+        });
+        let mut remove_idx: Option<usize> = None;
+        for (idx, seg) in self
+            .project
+            .study
+            .elmer_transient_segments
+            .iter_mut()
+            .enumerate()
+        {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("段 #{}", idx + 1))
+                        .size(11.0)
+                        .color(pal.text_faint),
+                );
+                ui.label(RichText::new("Δt [s]").size(11.0).color(pal.text_muted));
+                ui.add(
+                    egui::TextEdit::singleline(&mut seg.timestep_size)
+                        .id_salt(("elmer_seg_dt", idx))
+                        .font(egui::FontId::monospace(11.0))
+                        .desired_width(60.0)
+                        .text_color(pal.text)
+                        .background_color(pal.input_bg),
+                );
+                ui.label(RichText::new("步数").size(11.0).color(pal.text_muted));
+                let mut n_str = seg.timestep_intervals.to_string();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut n_str)
+                            .id_salt(("elmer_seg_n", idx))
+                            .font(egui::FontId::monospace(11.0))
+                            .desired_width(44.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    )
+                    .changed()
+                {
+                    if let Ok(v) = n_str.trim().parse::<u32>() {
+                        seg.timestep_intervals = v;
+                    }
+                }
+                ui.label(RichText::new("输出间隔").size(11.0).color(pal.text_muted));
+                let mut o_str = seg.output_interval.to_string();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut o_str)
+                            .id_salt(("elmer_seg_o", idx))
+                            .font(egui::FontId::monospace(11.0))
+                            .desired_width(36.0)
+                            .text_color(pal.text)
+                            .background_color(pal.input_bg),
+                    )
+                    .changed()
+                {
+                    if let Ok(v) = o_str.trim().parse::<u32>() {
+                        seg.output_interval = v;
+                    }
+                }
+                if ui.small_button("删除").clicked() {
+                    remove_idx = Some(idx);
+                }
+            });
+        }
+        if let Some(idx) = remove_idx {
+            self.project.study.elmer_transient_segments.remove(idx);
+        }
+        if !self.project.study.elmer_transient_segments.is_empty() {
+            match crate::sif::eval_elmer_transient_segments(
+                &self.project.study.elmer_transient_segments,
+                &self.params,
+                self.elmer_bdf_order,
+            ) {
+                Ok(mode) => {
+                    let times = crate::sif::compute_elmer_transient_output_times(&mode);
+                    let total_t = times.last().copied().unwrap_or(0.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "✓ {} 段有效（预期输出 {} 帧，末端 t ≈ {total_t:.4} s）",
+                            self.project.study.elmer_transient_segments.len(),
+                            times.len()
+                        ))
+                        .size(11.0)
+                        .color(pal.success),
+                    );
+                }
+                Err(e) => {
+                    ui.label(RichText::new(format!("× {e}")).size(11.0).color(pal.error));
+                }
+            }
+        }
+    }
+
     /// Render the read-only Elmer SIF preview & export modal window.
     pub(super) fn ui_elmer_sif_preview_window(&mut self, ctx: &egui::Context) {
         if !self.show_elmer_sif_preview {

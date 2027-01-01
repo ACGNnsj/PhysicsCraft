@@ -211,3 +211,32 @@ fn from_json_defaults_missing_elmer_additional_keywords_and_roundtrips() {
     assert_eq!(migrated.study.elmer_additional_keywords, "");
 }
 
+#[test]
+fn from_json_defaults_missing_elmer_transient_segments_and_roundtrips() {
+    let mut p = Project::demo();
+    p.study.elmer_transient_segments = vec![
+        ElmerTransientSegment {
+            timestep_size: "0.05".into(),
+            timestep_intervals: 4,
+            output_interval: 1,
+        },
+        ElmerTransientSegment {
+            timestep_size: "0.2".into(),
+            timestep_intervals: 5,
+            output_interval: 2,
+        },
+    ];
+    let saved = p.to_json().unwrap();
+    let reloaded = Project::from_json(&saved).unwrap();
+    assert_eq!(reloaded.study.elmer_transient_segments, p.study.elmer_transient_segments);
+
+    // Legacy JSON without study.elmer_transient_segments must deserialize to empty Vec.
+    let mut raw: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    raw.get_mut("study")
+        .and_then(|st| st.as_object_mut())
+        .unwrap()
+        .remove("elmer_transient_segments");
+    let legacy_text = serde_json::to_string(&raw).unwrap();
+    let migrated = Project::from_json(&legacy_text).unwrap();
+    assert!(migrated.study.elmer_transient_segments.is_empty());
+}

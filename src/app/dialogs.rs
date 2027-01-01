@@ -287,23 +287,31 @@ impl WorkbenchApp {
     pub(super) fn build_elmer_options(&self) -> Result<crate::sif::ElmerExportOptions, String> {
         let resolved = self.elmer_mode.resolve(self.project.physics.kind);
         let time = if self.elmer_transient && resolved.supports_transient() {
-            let dt = crate::expr::eval(self.elmer_dt.trim(), &self.params)
-                .map_err(|e| format!("时间步长 Δt 解析失败: {e}"))?;
-            let steps: u32 = self
-                .elmer_steps
-                .trim()
-                .parse()
-                .map_err(|_| "瞬态总步数必须为正整数".to_owned())?;
-            let out_iv: u32 = self
-                .elmer_out_interval
-                .trim()
-                .parse()
-                .map_err(|_| "瞬态输出间隔必须为正整数".to_owned())?;
-            crate::sif::ElmerTimeMode::Transient {
-                timestep_size: dt,
-                timestep_intervals: steps,
-                output_interval: out_iv,
-                bdf_order: self.elmer_bdf_order,
+            if !self.project.study.elmer_transient_segments.is_empty() {
+                crate::sif::eval_elmer_transient_segments(
+                    &self.project.study.elmer_transient_segments,
+                    &self.params,
+                    self.elmer_bdf_order,
+                )?
+            } else {
+                let dt = crate::expr::eval(self.elmer_dt.trim(), &self.params)
+                    .map_err(|e| format!("时间步长 Δt 解析失败: {e}"))?;
+                let steps: u32 = self
+                    .elmer_steps
+                    .trim()
+                    .parse()
+                    .map_err(|_| "瞬态总步数必须为正整数".to_owned())?;
+                let out_iv: u32 = self
+                    .elmer_out_interval
+                    .trim()
+                    .parse()
+                    .map_err(|_| "瞬态输出间隔必须为正整数".to_owned())?;
+                crate::sif::ElmerTimeMode::Transient {
+                    timestep_size: dt,
+                    timestep_intervals: steps,
+                    output_interval: out_iv,
+                    bdf_order: self.elmer_bdf_order,
+                }
             }
         } else {
             crate::sif::ElmerTimeMode::SteadyState
@@ -422,6 +430,7 @@ impl WorkbenchApp {
                                 ui.selectable_value(&mut self.elmer_bdf_order, order, order.to_string());
                             }
                         });
+                        self.ui_elmer_transient_segments_card(ui, &pal);
                     }
                 }
                 ui.add_space(4.0);

@@ -888,19 +888,17 @@ fn build_elmer_options(
 ) -> Result<crate::sif::ElmerExportOptions, String> {
     if !matches!(
         project.study.kind,
-        StudyKind::Stationary | StudyKind::Transient
+        StudyKind::Stationary | StudyKind::Transient | StudyKind::FrequencyDomain
     ) {
         return Err(format!(
             "Elmer 批处理后端暂不支持「{}」研究，请改用 `--backend internal`。",
             project.study.kind.label()
         ));
     }
+    if project.study.kind == StudyKind::FrequencyDomain {
+        crate::sif::parse_elmer_frequency_sweep(project, params)?;
+    }
     let time = if project.study.kind == StudyKind::Transient {
-        let dt = crate::expr::eval(&project.study.time_step, params)
-            .map_err(|e| format!("瞬态时间步长表达式无效: {e}"))?;
-        if !dt.is_finite() || dt <= 0.0 {
-            return Err(format!("瞬态时间步长必须大于 0，当前为 {dt}"));
-        }
         let bdf_order = match project.study.time_stepper {
             TimeStepperKind::Bdf1 => 1,
             TimeStepperKind::Bdf2 => 2,
@@ -911,11 +909,24 @@ fn build_elmer_options(
                 );
             }
         };
-        crate::sif::ElmerTimeMode::Transient {
-            timestep_size: dt,
-            timestep_intervals: project.study.time_steps.max(1),
-            output_interval: 1,
-            bdf_order,
+        if !project.study.elmer_transient_segments.is_empty() {
+            crate::sif::eval_elmer_transient_segments(
+                &project.study.elmer_transient_segments,
+                params,
+                bdf_order,
+            )?
+        } else {
+            let dt = crate::expr::eval(&project.study.time_step, params)
+                .map_err(|e| format!("瞬态时间步长表达式无效: {e}"))?;
+            if !dt.is_finite() || dt <= 0.0 {
+                return Err(format!("瞬态时间步长必须大于 0，当前为 {dt}"));
+            }
+            crate::sif::ElmerTimeMode::Transient {
+                timestep_size: dt,
+                timestep_intervals: project.study.time_steps.max(1),
+                output_interval: 1,
+                bdf_order,
+            }
         }
     } else {
         crate::sif::ElmerTimeMode::SteadyState

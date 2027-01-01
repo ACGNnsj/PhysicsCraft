@@ -1493,6 +1493,22 @@ fn default_damping_beta() -> String {
     "1e-4".into()
 }
 
+fn default_elmer_segment_output_interval() -> u32 {
+    1
+}
+
+/// A single time-step segment for Elmer multi-segment variable-step transient simulations.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ElmerTransientSegment {
+    /// Time step size Δt [s] expression (evaluated against project parameters).
+    pub timestep_size: String,
+    /// Number of time steps in this segment (`Timestep Intervals(k)`).
+    pub timestep_intervals: u32,
+    /// Output interval within this segment (`Output Intervals(k)`).
+    #[serde(default = "default_elmer_segment_output_interval")]
+    pub output_interval: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StudyConfig {
@@ -1567,6 +1583,10 @@ pub struct StudyConfig {
     /// Optional user-supplied Elmer solver keywords (`Key = Value` per line) appended to solver sections.
     #[serde(default)]
     pub elmer_additional_keywords: String,
+    /// Optional multi-segment variable time-step schedule for Elmer transient simulations.
+    /// Empty (default) preserves the legacy single uniform time-step behavior.
+    #[serde(default)]
+    pub elmer_transient_segments: Vec<ElmerTransientSegment>,
 }
 
 impl Default for StudyConfig {
@@ -1600,6 +1620,7 @@ impl Default for StudyConfig {
             elmer_abort_not_converged: true,
             elmer_binary_vtu: false,
             elmer_additional_keywords: String::default(),
+            elmer_transient_segments: Vec::new(),
         }
     }
 }
