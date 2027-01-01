@@ -188,3 +188,26 @@ fn from_json_migrates_legacy_current_but_preserves_explicit_empty() {
     let migrated = Project::from_json(&legacy_text).unwrap();
     assert!(!migrated.physics.current.boundaries.is_empty());
 }
+
+#[test]
+fn from_json_defaults_missing_elmer_additional_keywords_and_roundtrips() {
+    let mut p = Project::demo();
+    p.study.elmer_additional_keywords = "Linear System Direct Method = UMFPACK\n! comment".into();
+    let saved = p.to_json().unwrap();
+    let reloaded = Project::from_json(&saved).unwrap();
+    assert_eq!(
+        reloaded.study.elmer_additional_keywords,
+        "Linear System Direct Method = UMFPACK\n! comment"
+    );
+
+    // Legacy JSON without study.elmer_additional_keywords must deserialize to empty string.
+    let mut raw: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    raw.get_mut("study")
+        .and_then(|st| st.as_object_mut())
+        .unwrap()
+        .remove("elmer_additional_keywords");
+    let legacy_text = serde_json::to_string(&raw).unwrap();
+    let migrated = Project::from_json(&legacy_text).unwrap();
+    assert_eq!(migrated.study.elmer_additional_keywords, "");
+}
+

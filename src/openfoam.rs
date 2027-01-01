@@ -88,11 +88,22 @@ pub fn openfoam_solver_name(physics: PhysicsKind, study: StudyKind) -> Result<&'
         (PhysicsKind::ConjugateHeatTransfer, StudyKind::Transient) => {
             Ok("buoyantBoussinesqPimpleFoam")
         }
-        _ => Err(format!(
-            "OpenFOAM 暂不支持「{} / {}」组合（支持层流或流体共轭传热的稳态/瞬态求解）。",
-            physics.label(),
-            study.label()
-        )),
+        _ => {
+            let alts = crate::external::supporting_backends_for(
+                physics,
+                study,
+                Some(crate::external::ExternalBackend::OpenFoam),
+            );
+            Err(crate::external::format_unsupported_error(
+                crate::external::ExternalBackend::OpenFoam,
+                &format!(
+                    "「{} / {}」组合（支持层流或流体共轭传热的稳态/瞬态求解）",
+                    physics.label(),
+                    study.label()
+                ),
+                &alts,
+            ))
+        }
     }
 }
 
@@ -152,18 +163,30 @@ pub fn find_openfoam_solver(solver_name: &str, override_path: &str) -> Result<St
 
 /// Validate project compatibility with OpenFOAM export.
 pub fn validate_openfoam_project(project: &Project) -> Result<(), String> {
+    use crate::external::{format_unsupported_error, ExternalBackend};
     let _ = openfoam_solver_name(project.physics.kind, project.study.kind)?;
     if project.study.kind == StudyKind::Transient {
         if project.study.adaptive_time_step {
-            return Err(
-                "OpenFOAM 导出当前使用固定时间步长，不支持自适应时间步；请关闭「自适应时间步」或使用内置求解器。"
-                    .to_owned(),
-            );
+            return Err(format_unsupported_error(
+                ExternalBackend::OpenFoam,
+                "瞬态自适应时间步（当前导出使用固定时间步长，也可关闭「自适应时间步」）",
+                &["内置求解器"],
+            ));
         }
         if project.study.time_stepper != TimeStepperKind::Bdf1 {
-            return Err(format!(
-                "OpenFOAM 瞬态导出使用一阶隐式 Euler (BDF1)，不支持「{}」；请切换为 BDF1 或使用内置求解器。",
-                project.study.time_stepper.label()
+            let mut alts = vec!["内置求解器"];
+            if project.physics.kind == PhysicsKind::ConjugateHeatTransfer
+                && project.study.time_stepper == TimeStepperKind::Bdf2
+            {
+                alts.push(ExternalBackend::Elmer.label());
+            }
+            return Err(format_unsupported_error(
+                ExternalBackend::OpenFoam,
+                &format!(
+                    "瞬态「{}」时间积分格式（当前使用一阶隐式 Euler / BDF1，也可切换为 BDF1）",
+                    project.study.time_stepper.label()
+                ),
+                &alts,
             ));
         }
     }
@@ -175,10 +198,11 @@ pub fn validate_openfoam_project(project: &Project) -> Result<(), String> {
             .iter()
             .any(|b| b.kind == HeatBcKind::Convection)
     {
-        return Err(
-            "OpenFOAM 不可压缩 Boussinesq 求解器暂不支持对流换热 Robin 边界（无 kappaEff 注册表项）；请改用固定温度/热通量，或使用内置求解器/Elmer。"
-                .to_owned(),
-        );
+        return Err(format_unsupported_error(
+            ExternalBackend::OpenFoam,
+            "共轭传热中的对流换热 Robin 边界（不可压缩 Boussinesq 求解器无 kappaEff 注册表项，也可改用固定温度/热通量）",
+            &["内置求解器", "Elmer"],
+        ));
     }
     Ok(())
 }

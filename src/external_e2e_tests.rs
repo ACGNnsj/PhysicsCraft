@@ -558,7 +558,7 @@ fn e2e_elmer_heat_matches_internal_if_installed() {
     .expect("spawn_elmer_solver failed");
     let cases = collect_cases(rx).expect("real ElmerSolver heat solve failed");
     assert_eq!(cases.len(), 1);
-    let (internal_res, _, _) =
+    let (internal_res, ..) =
         solve_case(&p, &params, &mesh, &features, &AtomicBool::new(false), &mut |_, _, _| {})
             .unwrap();
     assert_eq!(
@@ -762,7 +762,7 @@ fn e2e_elmer_nonlinear_k_matc_joule_and_coupled_harmonic() {
     let opts = ElmerExportOptions::default();
     write_elmer_case_with_options(&p_k, &params_k, &mesh_k, &dir_k, &opts).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    spawn_elmer_solver(&elmer_bin, &dir_k, mesh_k.clone(), features_k.clone(), p_k.physics.kind, p_k.study.kind, opts, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    spawn_elmer_solver(&elmer_bin, &dir_k, mesh_k.clone(), features_k.clone(), p_k.physics.kind, p_k.study.kind, opts.clone(), tx, Arc::new(AtomicBool::new(false))).unwrap();
     let elmer_k = collect_cases(rx).expect("Elmer nonlinear k(T) failed");
     let (int_k, _, _) = solve_case(&p_k, &params_k, &mesh_k, &features_k, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
     let max_k_diff = max_scalar_diff_strict(&elmer_k[0].result.values, &int_k.values, mesh_k.nodes.len(), "elmer_nl_k");
@@ -795,7 +795,7 @@ fn e2e_elmer_nonlinear_k_matc_joule_and_coupled_harmonic() {
         "expected MATC Electric Conductivity expression in JouleHeating case.sif"
     );
     let (tx, rx) = std::sync::mpsc::channel();
-    spawn_elmer_solver(&elmer_bin, &dir_jh, mesh_jh.clone(), features_jh.clone(), p_jh.physics.kind, p_jh.study.kind, opts, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    spawn_elmer_solver(&elmer_bin, &dir_jh, mesh_jh.clone(), features_jh.clone(), p_jh.physics.kind, p_jh.study.kind, opts.clone(), tx, Arc::new(AtomicBool::new(false))).unwrap();
     let elmer_jh = collect_cases(rx).expect("Elmer MATC sigma(T) JouleHeating failed");
     let (int_jh, _, _) = solve_case(&p_jh, &params_jh, &mesh_jh, &features_jh, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
     let max_jh_diff = max_scalar_diff_strict(&elmer_jh[0].result.values, &int_jh.values, mesh_jh.nodes.len(), "elmer_matc_jh");
@@ -1112,7 +1112,7 @@ fn e2e_elmer_mortar_assembly_and_electrostatics_matches_internal() {
     let sif_m = std::fs::read_to_string(dir_m.join("case.sif")).unwrap();
     assert!(sif_m.contains("Mortar BC"), "expected Mortar BC in FormAssembly case.sif");
     let (tx, rx) = std::sync::mpsc::channel();
-    spawn_elmer_solver(&elmer_bin, &dir_m, mesh_m.clone(), features_m.clone(), p_m.physics.kind, p_m.study.kind, opts, tx, Arc::new(AtomicBool::new(false))).unwrap();
+    spawn_elmer_solver(&elmer_bin, &dir_m, mesh_m.clone(), features_m.clone(), p_m.physics.kind, p_m.study.kind, opts.clone(), tx, Arc::new(AtomicBool::new(false))).unwrap();
     let elmer_m = collect_cases(rx).expect("Elmer Mortar BC assembly solve failed");
     let (int_m, _, _) = solve_case(&p_m, &params_m, &mesh_m, &features_m, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
     let max_m_diff = max_scalar_diff_strict(&elmer_m[0].result.values, &int_m.values, mesh_m.nodes.len(), "elmer_mortar");
@@ -1599,5 +1599,74 @@ fn e2e_calculix_axisymmetric_lame_heat_and_thermal_stress_benchmarks() {
     assert!(
         max_vm_ts < 0.005 * thermal_stress_scale,
         "CAX6 free thermal expansion von Mises should be << E*alpha*dT ({thermal_stress_scale:.3e} Pa), got {max_vm_ts:.3e} Pa"
+    );
+}
+
+
+#[test]
+fn e2e_elmer_binary_vtu_matches_internal_if_installed() {
+    let Some(elmer_bin) = resolve_solver_or_skip("ElmerSolver", find_elmer_solver()) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("elmer_bin_vtu");
+    let mut p = box_project("0.10", "0.04", "0.04", PhysicsKind::HeatTransfer, MeshPreset::Coarser);
+    p.physics.heat.domain_sources.clear();
+    p.materials[0].k = "100.0".into();
+    let params = evaluate_project_parameters(&p).0;
+    let features = resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    let bx1 = bnd_by_tag(&mesh, "+X");
+    p.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+    ];
+    let opts = ElmerExportOptions {
+        binary_vtu: true,
+        ..Default::default()
+    };
+    let sif_path = write_elmer_case_with_options(&p, &params, &mesh, &tmp.0, &opts)
+        .expect("write_elmer_case binary_vtu failed");
+    let sif = std::fs::read_to_string(&sif_path).unwrap();
+    assert!(sif.contains("Binary Output = Logical True"));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(
+        &elmer_bin,
+        &tmp.0,
+        mesh.clone(),
+        features.clone(),
+        p.physics.kind,
+        p.study.kind,
+        opts,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_elmer_solver failed");
+    let cases = collect_cases(rx).expect("real ElmerSolver binary VTU heat solve failed");
+    assert_eq!(cases.len(), 1);
+    let vtu_path = crate::sif::find_latest_vtu(&tmp.0, "case")
+        .or_else(|| crate::sif::find_latest_vtu(&tmp.0.join("mesh"), "case"))
+        .expect("real ElmerSolver should write a .vtu file");
+    let vtu_bytes = std::fs::read(&vtu_path).expect("read generated VTU");
+    let vtu_lossy = String::from_utf8_lossy(&vtu_bytes).to_ascii_lowercase();
+    assert!(
+        vtu_lossy.contains(r#"format="binary""#) || vtu_lossy.contains(r#"format="appended""#),
+        "expected binary or appended VTU output from ElmerSolver, got header: {}",
+        &vtu_lossy[..vtu_lossy.len().min(600)]
+    );
+    let (internal_res, ..) =
+        solve_case(&p, &params, &mesh, &features, &AtomicBool::new(false), &mut |_, _, _| {})
+            .unwrap();
+    let max_diff = cases[0]
+        .result
+        .values
+        .iter()
+        .zip(internal_res.values.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff < 1e-2,
+        "Elmer binary VTU temperature diverged from internal solver: max_diff={max_diff}"
     );
 }

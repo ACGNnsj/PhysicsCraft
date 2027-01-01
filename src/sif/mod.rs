@@ -19,9 +19,7 @@
 //! Manual and ElmerGrid Manual.
 
 use crate::expr::{BinOp, Expr};
-use crate::external::{
-    spawn_piped_command, spawn_stderr_forwarder, wait_child_cancellable, ChildOutcome,
-};
+use crate::external::{spawn_piped_command, wait_child_cancellable, ChildOutcome};
 use crate::fem::{CaseSolution, ConvergencePoint, FieldResult, SolveStats, SolverMsg};
 use crate::geometry::ResolvedFeature;
 use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, MeshData, UniformGrid3D};
@@ -214,6 +212,18 @@ pub enum ResolvedElmerPhysics {
 }
 
 impl ResolvedElmerPhysics {
+    pub const ALL: [ResolvedElmerPhysics; 9] = [
+        Self::HeatTransfer,
+        Self::Electrostatics,
+        Self::ElectricCurrents,
+        Self::JouleHeating,
+        Self::SolidMechanics,
+        Self::ThermalStress,
+        Self::ElectroThermalStress,
+        Self::LaminarFlow,
+        Self::ConjugateHeatTransfer,
+    ];
+
     pub fn uses_heat(self) -> bool {
         matches!(
             self,
@@ -252,6 +262,30 @@ impl ResolvedElmerPhysics {
 
     pub fn supports_transient(self) -> bool {
         self.uses_heat()
+    }
+
+    /// Short labels for every resolved Elmer physics mode where [`Self::supports_transient`] is true.
+    pub fn transient_supported_labels() -> Vec<&'static str> {
+        Self::ALL
+            .into_iter()
+            .filter(|p| p.supports_transient())
+            .map(|p| p.short_label())
+            .collect()
+    }
+
+    /// Exact matching [`PhysicsKind`] for capability queries.
+    pub fn as_physics_kind(self) -> PhysicsKind {
+        match self {
+            Self::HeatTransfer => PhysicsKind::HeatTransfer,
+            Self::Electrostatics => PhysicsKind::Electrostatics,
+            Self::ElectricCurrents => PhysicsKind::ElectricCurrents,
+            Self::JouleHeating => PhysicsKind::JouleHeating,
+            Self::SolidMechanics => PhysicsKind::SolidMechanics,
+            Self::ThermalStress => PhysicsKind::ThermalStress,
+            Self::ElectroThermalStress => PhysicsKind::ElectroThermalStress,
+            Self::LaminarFlow => PhysicsKind::LaminarFlow,
+            Self::ConjugateHeatTransfer => PhysicsKind::ConjugateHeatTransfer,
+        }
     }
 
     /// Primary VTU nodal scalar field name to read back into the 3D viewport.
@@ -306,11 +340,211 @@ pub enum ElmerTimeMode {
     },
 }
 
+/// Result of statically validating user-supplied Elmer solver keywords.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ElmerKeywordValidation {
+    /// Sanitized `Key = Value` lines ready to emit inside a SIF `Solver` block.
+    pub valid_lines: Vec<String>,
+    /// Blocking syntax/safety errors (empty key, missing `=`, control chars, `End`/section injection).
+    pub errors: Vec<String>,
+    /// Non-blocking warnings (e.g. overriding built-in solver keywords or duplicate user keys).
+    pub warnings: Vec<String>,
+}
+
+impl ElmerKeywordValidation {
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Built-in Elmer solver keyword keys emitted by `emit_linear_solver_block` and `emit_sif_solvers`
+/// (lowercased with single-space separators) used for non-blocking duplicate-override warnings.
+const BUILTIN_ELMER_SOLVER_KEYS: &[&str] = &[
+    "equation",
+    "procedure",
+    "variable",
+    "variable dofs",
+    "steady state convergence tolerance",
+    "linear system solver",
+    "linear system iterative method",
+    "linear system max iterations",
+    "linear system convergence tolerance",
+    "linear system preconditioning",
+    "linear system abort not converged",
+    "apply mortar bcs",
+    "exec solver",
+    "calculate electric field",
+    "calculate electric flux",
+    "calculate electric energy",
+    "calculate volume current",
+    "calculate joule heating",
+    "calculate stresses",
+    "eigen analysis",
+    "eigen system values",
+    "eigen system select",
+    "eigen system shift",
+    "harmonic analysis",
+    "frequency",
+    "quasi stationary",
+    "stabilize",
+    "nonlinear system max iterations",
+    "nonlinear system convergence tolerance",
+];
+
+const FORBIDDEN_SIF_SECTION_KEYS: &[&str] = &[
+    "end",
+    "header",
+    "simulation",
+    "constants",
+    "material",
+    "body",
+    "body force",
+    "initial condition",
+    "boundary condition",
+    "solver",
+];
+
+fn normalize_sif_key(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|part| part.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Returns true if `line` contains an unquoted `;` (Elmer's inline statement separator),
+/// ignoring `;` inside `"..."` string literals or trailing `!` comments.
+fn contains_unquoted_semicolon(line: &str) -> bool {
+    let mut in_quotes = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '!' if !in_quotes => break,
+            ';' if !in_quotes => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+const FORBIDDEN_ELMER_OVERRIDE_KEYS: &[&str] = &[
+    "procedure",
+    "equation",
+    "variable",
+    "variable dofs",
+];
+
+/// Statically validate user-supplied additional Elmer solver keywords (`Key = Value` per line).
+///
+/// Rejects:
+/// - Dangerous control characters (NUL and any control character except tab)
+/// - Non-empty, non-comment lines missing `=`
+/// - Empty keys (`= value`) or empty values (`Key =`)
+/// - Block-closing / section-injecting keywords such as `End`, `End Solver = ...`, or section headers
+///
+/// Emits non-blocking warnings when a key duplicates a built-in generated solver keyword
+/// or repeats an earlier user-supplied key.
+pub fn validate_additional_elmer_keywords(raw: &str) -> ElmerKeywordValidation {
+    let mut out = ElmerKeywordValidation::default();
+    let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for (idx, line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        if let Some(ch) = line.chars().find(|c| c.is_control() && *c != '\t') {
+            out.errors.push(format!(
+                "第 {line_no} 行包含非法控制字符 (U+{:04X})，已拦截",
+                ch as u32
+            ));
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('!') {
+            continue;
+        }
+        if contains_unquoted_semicolon(trimmed) {
+            out.errors.push(format!(
+                "第 {line_no} 行包含未加引号的 ';' 多语句分隔符，已拦截以防 SIF 区段注入"
+            ));
+            continue;
+        }
+        let norm_whole = normalize_sif_key(trimmed);
+        if norm_whole == "end" || norm_whole.starts_with("end ") {
+            out.errors.push(format!(
+                "第 {line_no} 行禁止包含 'End' 块闭合指令，防止破坏 SIF 结构"
+            ));
+            continue;
+        }
+        let Some((raw_key, raw_val)) = trimmed.split_once('=') else {
+            out.errors.push(format!(
+                "第 {line_no} 行缺少 '=' 分隔符（期望格式：Key = Value）：{trimmed}"
+            ));
+            continue;
+        };
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key.is_empty() {
+            out.errors.push(format!("第 {line_no} 行键为空（'= {val}'）"));
+            continue;
+        }
+        if val.is_empty() {
+            out.errors.push(format!("第 {line_no} 行关键字 '{key}' 的值为空"));
+            continue;
+        }
+        let norm_key = normalize_sif_key(key);
+        if norm_key == "end" || norm_key.starts_with("end ") {
+            out.errors.push(format!(
+                "第 {line_no} 行禁止使用 'End' 关键字（'{key}'），防止闭合 Solver 区块"
+            ));
+            continue;
+        }
+        if FORBIDDEN_SIF_SECTION_KEYS.contains(&norm_key.as_str()) {
+            out.errors.push(format!(
+                "第 {line_no} 行禁止注入 SIF 顶级区块关键字 '{key}'"
+            ));
+            continue;
+        }
+        if FORBIDDEN_ELMER_OVERRIDE_KEYS.contains(&norm_key.as_str()) {
+            out.errors.push(format!(
+                "第 {line_no} 行禁止覆盖核心求解器关键字 '{key}'（可能加载任意外部模块或破坏变量映射）"
+            ));
+            continue;
+        }
+        if BUILTIN_ELMER_SOLVER_KEYS.contains(&norm_key.as_str()) {
+            out.warnings.push(format!(
+                "第 {line_no} 行关键字 '{key}' 与内置生成的求解器关键字重复，可能会覆盖默认行为"
+            ));
+        } else if !seen_keys.insert(norm_key) {
+            out.warnings.push(format!(
+                "第 {line_no} 行关键字 '{key}' 在附加关键字中重复出现"
+            ));
+        }
+        out.valid_lines.push(format!("{key} = {val}"));
+    }
+
+    out
+}
+
 /// Complete options for Elmer SIF export and execution.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ElmerExportOptions {
     pub mode: ElmerPhysicsMode,
     pub time: ElmerTimeMode,
+    /// Emit `Linear System Abort Not Converged = True/False` in generated SIF solver blocks.
+    pub abort_not_converged: bool,
+    pub binary_vtu: bool,
+    /// Optional user-supplied `Key = Value` lines appended to each generated `Solver` section.
+    pub additional_keywords: String,
+}
+
+impl Default for ElmerExportOptions {
+    fn default() -> Self {
+        Self {
+            mode: ElmerPhysicsMode::default(),
+            time: ElmerTimeMode::default(),
+            abort_not_converged: true,
+            binary_vtu: false,
+            additional_keywords: String::default(),
+        }
+    }
 }
 
 impl ElmerExportOptions {
@@ -324,9 +558,19 @@ impl ElmerExportOptions {
         } = self.time
         {
             if !resolved.supports_transient() {
-                return Err(format!(
-                    "瞬态时间步仅支持固体传热或焦耳热耦合模式（{}为稳态方程）",
-                    resolved.short_label()
+                let supported = ResolvedElmerPhysics::transient_supported_labels().join("、");
+                let alts = crate::external::supporting_backends_for(
+                    resolved.as_physics_kind(),
+                    crate::model::StudyKind::Transient,
+                    Some(crate::external::ExternalBackend::Elmer),
+                );
+                return Err(crate::external::format_unsupported_error(
+                    crate::external::ExternalBackend::Elmer,
+                    &format!(
+                        "「{}」的瞬态时间步导出（瞬态时间步仅支持包含传热的模式：{supported}）",
+                        resolved.short_label()
+                    ),
+                    &alts,
                 ));
             }
             if !timestep_size.is_finite() || timestep_size <= 0.0 {
@@ -342,6 +586,13 @@ impl ElmerExportOptions {
                 return Err("BDF 阶数必须在 1 到 5 之间".to_owned());
             }
         }
+        let kw_check = validate_additional_elmer_keywords(&self.additional_keywords);
+        if !kw_check.is_ok() {
+            return Err(format!(
+                "附加 Elmer 求解器关键字校验失败：\n{}",
+                kw_check.errors.join("\n")
+            ));
+        }
         Ok(resolved)
     }
 
@@ -354,10 +605,28 @@ impl ElmerExportOptions {
         study_kind: crate::model::StudyKind,
     ) -> Result<ResolvedElmerPhysics, String> {
         if study_kind == crate::model::StudyKind::LinearBuckling {
-            return Err("Elmer SIF 导出暂不支持线性屈曲特征值研究，请使用内置求解器".to_owned());
+            let alts = crate::external::supporting_backends_for(
+                project_kind,
+                study_kind,
+                Some(crate::external::ExternalBackend::Elmer),
+            );
+            return Err(crate::external::format_unsupported_error(
+                crate::external::ExternalBackend::Elmer,
+                "线性屈曲特征值研究",
+                &alts,
+            ));
         }
         if study_kind == crate::model::StudyKind::TopologyOptimization {
-            return Err("Elmer SIF 导出暂不支持 SIMP 拓扑优化研究，请使用内置求解器".to_owned());
+            let alts = crate::external::supporting_backends_for(
+                project_kind,
+                study_kind,
+                Some(crate::external::ExternalBackend::Elmer),
+            );
+            return Err(crate::external::format_unsupported_error(
+                crate::external::ExternalBackend::Elmer,
+                "SIMP 拓扑优化研究",
+                &alts,
+            ));
         }
         if matches!(
             study_kind,
@@ -370,13 +639,23 @@ impl ElmerExportOptions {
             };
             let raw = self.mode.resolve(project_kind);
             if !raw.uses_solid() {
-                return Err(format!(
-                    "{kind_name}仅支持包含固体力学的物理场（当前为{}）",
-                    raw.short_label()
+                let alts = crate::external::supporting_backends_for(
+                    raw.as_physics_kind(),
+                    study_kind,
+                    Some(crate::external::ExternalBackend::Elmer),
+                );
+                return Err(crate::external::format_unsupported_error(
+                    crate::external::ExternalBackend::Elmer,
+                    &format!("「{}」的{kind_name}（仅支持包含固体力学的物理场）", raw.short_label()),
+                    &alts,
                 ));
             }
             if matches!(self.time, ElmerTimeMode::Transient { .. }) {
-                return Err(format!("{kind_name}不支持瞬态时间步，请切换为稳态模式导出"));
+                return Err(crate::external::format_unsupported_error(
+                    crate::external::ExternalBackend::Elmer,
+                    &format!("{kind_name}搭配瞬态时间步（请切换为稳态模式导出）"),
+                    &["内置求解器"],
+                ));
             }
             if study_kind == crate::model::StudyKind::Eigenfrequency {
                 return Ok(ResolvedElmerPhysics::SolidMechanics);
@@ -472,6 +751,142 @@ pub fn write_elmer_case(
     write_elmer_case_with_options(project, params, mesh, dir, &ElmerExportOptions::default())
 }
 
+fn elmer_calculix_filtered_alts(project: &Project) -> Vec<&'static str> {
+    let calculix_transient_blocked = project.study.kind == crate::model::StudyKind::Transient
+        && (project.study.adaptive_time_step
+            || project.study.time_stepper != crate::model::TimeStepperKind::Bdf1);
+    crate::external::supporting_backends_for(
+        project.physics.kind,
+        project.study.kind,
+        Some(crate::external::ExternalBackend::Elmer),
+    )
+    .into_iter()
+    .filter(|&label| {
+        label != crate::external::ExternalBackend::OpenFoam.label()
+            && !(calculix_transient_blocked
+                && label == crate::external::ExternalBackend::CalculiX.label())
+    })
+    .collect()
+}
+
+fn validate_elmer_materials(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    resolved: ResolvedElmerPhysics,
+) -> Result<(), String> {
+    for dom in &mesh.domains {
+        let Some(mat) = project.materials.get(dom.material) else {
+            continue;
+        };
+        for (active, raw, label) in [
+            (resolved.uses_heat(), &mat.k_temp_coeff, "导热温度系数 α_k"),
+            (
+                resolved.uses_current() && resolved.uses_heat(),
+                &mat.sigma_temp_coeff,
+                "电阻率温度系数 α_σ",
+            ),
+            (
+                resolved.uses_fluid() && resolved.uses_heat(),
+                &mat.mu_temp_coeff,
+                "粘度温度系数 β_μ",
+            ),
+        ] {
+            if active && !raw.trim().is_empty() {
+                eval_temp_coeff(&mat.name, label, raw, params)?;
+            }
+        }
+        if resolved.uses_solid() && !mat.yield_stress.trim().is_empty() {
+            let sy = crate::expr::eval(&mat.yield_stress, params).map_err(|e| {
+                format!("材料 '{}' 的屈服应力 σ_y '{}' 求值失败: {e}", mat.name, mat.yield_stress)
+            })?;
+            if !sy.is_finite() || sy < 0.0 {
+                return Err(format!(
+                    "材料 '{}' 的屈服应力 σ_y 必须为非负有限数值（当前 {sy}）",
+                    mat.name
+                ));
+            }
+            if sy > 0.0 {
+                let alts = elmer_calculix_filtered_alts(project);
+                return Err(crate::external::format_unsupported_error(
+                    crate::external::ExternalBackend::Elmer,
+                    &format!(
+                        "材料 '{}' 的 J2 弹塑性屈服模型（σ_y = {sy} Pa，也可清空屈服应力按线弹性导出）",
+                        mat.name
+                    ),
+                    &alts,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_elmer_identity_pairs(project: &Project, mesh: &MeshData) -> Result<(), String> {
+    for pair in project.active_identity_pairs(&mesh.identity_pairs) {
+        if project.physics.kind.uses_heat() && !pair.thermal_conductance.trim().is_empty() {
+            return Err(crate::external::format_unsupported_error(
+                crate::external::ExternalBackend::Elmer,
+                &format!(
+                    "一致对 '{}' 的有限热接触导率 hc（当前仅导出理想连续 Mortar BC）",
+                    pair.name
+                ),
+                &["内置求解器"],
+            ));
+        }
+        if project.physics.kind.is_structural() && !pair.contact_stiffness.trim().is_empty() {
+            return Err(crate::external::format_unsupported_error(
+                crate::external::ExternalBackend::Elmer,
+                &format!(
+                    "一致对 '{}' 的法向罚接触刚度 kn（当前仅导出绑定连续 Mortar BC）",
+                    pair.name
+                ),
+                &["内置求解器"],
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_and_prepare_elmer_case(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    options: &ElmerExportOptions,
+) -> Result<(ResolvedElmerPhysics, ElmerMortarPlan, String), String> {
+    let resolved = options.resolve_for_study(project.physics.kind, project.study.kind)?;
+    if (resolved.uses_solid() && project.physics.solid.formulation.is_2d())
+        || project.physics.is_axisymmetric_active()
+    {
+        let alts = elmer_calculix_filtered_alts(project);
+        return Err(crate::external::format_unsupported_error(
+            crate::external::ExternalBackend::Elmer,
+            "2D 平面应力/应变或 2D 轴对称模型导出（当前仅支持 3D 笛卡尔模型）",
+            &alts,
+        ));
+    }
+    if mesh.nodes.is_empty() || mesh.tets.is_empty() {
+        return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
+    }
+    validate_elmer_materials(project, params, mesh, resolved)?;
+    validate_elmer_identity_pairs(project, mesh)?;
+    let mortar_plan = plan_elmer_mortar(project, mesh, resolved)?;
+    let sif = build_sif_with_plan(project, params, mesh, &mortar_plan, options, resolved)?;
+    Ok((resolved, mortar_plan, sif))
+}
+
+/// Validate the project/mesh/options and return the generated `case.sif` text
+/// without writing files to disk. Reused by both file export and in-app preview.
+pub fn build_sif_text_with_options(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    options: &ElmerExportOptions,
+) -> Result<String, String> {
+    let (_, _, sif) = validate_and_prepare_elmer_case(project, params, mesh, options)?;
+    Ok(sif)
+}
+
 /// Write `case.sif`, `ELMERSOLVER_STARTINFO`, and the native Elmer mesh into
 /// `dir` with explicit multiphysics and time-stepping options; returns the path
 /// to `case.sif`.
@@ -482,70 +897,7 @@ pub fn write_elmer_case_with_options(
     dir: &Path,
     options: &ElmerExportOptions,
 ) -> Result<PathBuf, String> {
-    let resolved = options.resolve_for_study(project.physics.kind, project.study.kind)?;
-    if (resolved.uses_solid() && project.physics.solid.formulation.is_2d())
-        || project.physics.is_axisymmetric_active()
-    {
-        return Err("Elmer 外部导出当前仅支持 3D 笛卡尔模型；2D 平面应力/应变或 2D 轴对称模型请使用内置求解器求解".to_owned());
-    }
-    if mesh.nodes.is_empty() || mesh.tets.is_empty() {
-        return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
-    }
-    for dom in &mesh.domains {
-        if let Some(mat) = project.materials.get(dom.material) {
-            // Validate optional temperature-dependent coefficients only for active physics.
-            for (active, raw, label) in [
-                (resolved.uses_heat(), &mat.k_temp_coeff, "导热温度系数 α_k"),
-                (
-                    resolved.uses_current() && resolved.uses_heat(),
-                    &mat.sigma_temp_coeff,
-                    "电阻率温度系数 α_σ",
-                ),
-                (
-                    resolved.uses_fluid() && resolved.uses_heat(),
-                    &mat.mu_temp_coeff,
-                    "粘度温度系数 β_μ",
-                ),
-            ] {
-                if active && !raw.trim().is_empty() {
-                    eval_temp_coeff(&mat.name, label, raw, params)?;
-                }
-            }
-            if resolved.uses_solid() && !mat.yield_stress.trim().is_empty() {
-                let sy = crate::expr::eval(&mat.yield_stress, params).map_err(|e| {
-                    format!("材料 '{}' 的屈服应力 σ_y '{}' 求值失败: {e}", mat.name, mat.yield_stress)
-                })?;
-                if !sy.is_finite() || sy < 0.0 {
-                    return Err(format!(
-                        "材料 '{}' 的屈服应力 σ_y 必须为非负有限数值（当前 {sy}）",
-                        mat.name
-                    ));
-                }
-                if sy > 0.0 {
-                    return Err(format!(
-                        "Elmer SIF 导出暂不支持材料 '{}' 的 J2 弹塑性屈服模型（σ_y = {sy} Pa），请改用内置求解器或清空屈服应力",
-                        mat.name
-                    ));
-                }
-            }
-        }
-    }
-    for pair in project.active_identity_pairs(&mesh.identity_pairs) {
-        if project.physics.kind.uses_heat() && !pair.thermal_conductance.trim().is_empty() {
-            return Err(format!(
-                "Elmer SIF 导出暂不支持一致对 '{}' 的有限热接触导率 hc（当前仅导出理想连续 Mortar BC），请改用内置求解器",
-                pair.name
-            ));
-        }
-        if project.physics.kind.is_structural() && !pair.contact_stiffness.trim().is_empty() {
-            return Err(format!(
-                "Elmer SIF 导出暂不支持一致对 '{}' 的法向罚接触刚度 kn（当前仅导出绑定连续 Mortar BC），请改用内置求解器",
-                pair.name
-            ));
-        }
-    }
-    let mortar_plan = plan_elmer_mortar(project, mesh, resolved)?;
-    let sif = build_sif_with_plan(project, params, mesh, &mortar_plan, options, resolved)?;
+    let (resolved, mortar_plan, sif) = validate_and_prepare_elmer_case(project, params, mesh, options)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("无法创建导出目录: {e}"))?;
     let use_p2 = resolved.uses_solid() && project.mesh.element_order == crate::model::ElementOrder::QuadraticP2;
     write_elmer_mesh(mesh, &mortar_plan, dir, use_p2)?;
@@ -1221,9 +1573,10 @@ mod builder;
 mod runner;
 #[allow(unused_imports)]
 use builder::*;
+#[allow(unused_imports)]
 pub use runner::{
-    find_latest_vtu, parse_elmer_line, parse_elmer_scalar_results, read_vtu_scalar,
-    read_vtu_vector3, spawn_elmer_solver, ElmerLine,
+    detect_elmer_non_convergence, find_latest_vtu, parse_elmer_line, parse_elmer_scalar_results,
+    read_vtu_scalar, read_vtu_vector3, spawn_elmer_solver, ElmerLine,
 };
 #[cfg(test)]
 #[allow(unused_imports)]

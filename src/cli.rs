@@ -430,6 +430,9 @@ pub fn run_headless(cmd: CliCommand) -> i32 {
                 if args.strict_converge && !report.all_converged {
                     eprintln!("严格收敛检查未通过：至少有一个求解工况未收敛");
                     EXIT_UNCONVERGED
+                } else if !report.all_converged && report.case_count == 0 {
+                    eprintln!("求解未收敛且未产出任何工况结果");
+                    EXIT_RUNTIME_ERROR
                 } else {
                     EXIT_OK
                 }
@@ -478,6 +481,8 @@ pub struct SolveSummaryJson {
     pub case_count: usize,
     pub selected_case: usize,
     pub all_converged: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub convergence_warnings: Vec<String>,
     pub cases: Vec<CaseSummaryJson>,
     pub exports: Vec<ExportRecordJson>,
 }
@@ -625,22 +630,87 @@ fn log_line(args: &SolveArgs, msg: &str) {
     }
 }
 
+#[derive(Debug)]
+enum CollectOutcome {
+    Solved {
+        cases: Vec<Arc<CaseSolution>>,
+        warnings: Vec<String>,
+    },
+    NonConvergedAbort {
+        message: String,
+        warnings: Vec<String>,
+    },
+}
+
+fn finalize_non_converged_abort(
+    project: &Project,
+    args: &SolveArgs,
+    fallback_nodes: usize,
+    fallback_tets: usize,
+    exports: Vec<ExportRecordJson>,
+    message: String,
+    warnings: Vec<String>,
+) -> Result<SolveSummaryJson, String> {
+    if args.strict_converge || args.summary_json.is_some() {
+        let summary = SolveSummaryJson {
+            project_name: project.name.clone(),
+            physics: project.physics.kind.label().to_owned(),
+            study: project.study.kind.label().to_owned(),
+            backend: args.backend.as_str().to_owned(),
+            nodes: fallback_nodes,
+            tets: fallback_tets,
+            case_count: 0,
+            selected_case: 0,
+            all_converged: false,
+            convergence_warnings: warnings,
+            cases: Vec::new(),
+            exports,
+        };
+        if let Some(json_path) = &args.summary_json {
+            ensure_parent_dir(json_path)?;
+            let text = serde_json::to_string_pretty(&summary)
+                .map_err(|e| format!("序列化求解摘要 JSON 失败: {e}"))?;
+            fs::write(json_path, text)
+                .map_err(|e| format!("写入摘要 JSON 失败 ({}): {e}", json_path.display()))?;
+        }
+        if args.strict_converge {
+            return Ok(summary);
+        }
+    }
+    Err(message)
+}
+
 fn collect_solver_cases(
     rx: Receiver<SolverMsg>,
     args: &SolveArgs,
-) -> Result<Vec<Arc<CaseSolution>>, String> {
+) -> Result<CollectOutcome, String> {
     let mut indexed: Vec<(usize, Arc<CaseSolution>)> = Vec::new();
     let mut expected_cases: Option<usize> = None;
+    let mut warnings: Vec<String> = Vec::new();
     while let Ok(msg) = rx.recv() {
         match msg {
-            SolverMsg::Log(line) => log_line(args, &line),
+            SolverMsg::Log(line) => {
+                if (line.contains("未收敛")
+                    || crate::sif::detect_elmer_non_convergence(&line).is_some())
+                    && warnings.len() < 12
+                    && !warnings.contains(&line)
+                {
+                    warnings.push(line.clone());
+                }
+                log_line(args, &line);
+            }
             SolverMsg::Progress { .. } => {}
             SolverMsg::CaseDone { index, solution } => indexed.push((index, solution)),
             SolverMsg::Finished { cases } => {
                 expected_cases = Some(cases);
                 break;
             }
-            SolverMsg::Failed { message } => return Err(message),
+            SolverMsg::Failed { message } => {
+                if !warnings.is_empty() && message.contains("未收敛") {
+                    return Ok(CollectOutcome::NonConvergedAbort { message, warnings });
+                }
+                return Err(message);
+            }
             SolverMsg::Cancelled => return Err("求解已取消".to_owned()),
         }
     }
@@ -657,7 +727,10 @@ fn collect_solver_cases(
         ));
     }
     indexed.sort_by_key(|(idx, _)| *idx);
-    Ok(indexed.into_iter().map(|(_, sol)| sol).collect())
+    Ok(CollectOutcome::Solved {
+        cases: indexed.into_iter().map(|(_, sol)| sol).collect(),
+        warnings,
+    })
 }
 
 static WORK_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -730,8 +803,10 @@ fn run_external_solve(
     project: &Project,
     params: &HashMap<String, f64>,
     args: &SolveArgs,
-) -> Result<Vec<Arc<CaseSolution>>, String> {
+) -> Result<(CollectOutcome, usize, usize), String> {
     let (features, mesh) = prepare_params_and_mesh(project, params)?;
+    let mesh_nodes = mesh.nodes.len();
+    let mesh_tets = mesh.tets.len();
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
 
@@ -804,7 +879,7 @@ fn run_external_solve(
         SolverBackend::Internal => unreachable!(),
     }
 
-    collect_solver_cases(rx, args)
+    Ok((collect_solver_cases(rx, args)?, mesh_nodes, mesh_tets))
 }
 
 fn build_elmer_options(
@@ -848,6 +923,9 @@ fn build_elmer_options(
     Ok(crate::sif::ElmerExportOptions {
         mode: crate::sif::ElmerPhysicsMode::Auto,
         time,
+        abort_not_converged: project.study.elmer_abort_not_converged,
+        binary_vtu: project.study.elmer_binary_vtu,
+        additional_keywords: project.study.elmer_additional_keywords.clone(),
     })
 }
 
@@ -867,7 +945,7 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         });
     }
 
-    let cases = match args.backend {
+    let (outcome, fallback_nodes, fallback_tets) = match args.backend {
         SolverBackend::Internal => {
             let (tx, rx) = channel();
             let cancel = Arc::new(AtomicBool::new(false));
@@ -880,9 +958,24 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
             handle
                 .join()
                 .map_err(|_| "内置求解线程发生异常崩溃 (panic)".to_owned())?;
-            collected?
+            (collected?, 0, 0)
         }
         _ => run_external_solve(&project, &params, args)?,
+    };
+
+    let (cases, convergence_warnings) = match outcome {
+        CollectOutcome::Solved { cases, warnings } => (cases, warnings),
+        CollectOutcome::NonConvergedAbort { message, warnings } => {
+            return finalize_non_converged_abort(
+                &project,
+                args,
+                fallback_nodes,
+                fallback_tets,
+                exports,
+                message,
+                warnings,
+            );
+        }
     };
 
     let selected_case = match args.case_index {
@@ -917,6 +1010,7 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         case_count: cases.len(),
         selected_case,
         all_converged,
+        convergence_warnings,
         cases: case_summaries,
         exports,
     };
@@ -1103,6 +1197,11 @@ fn print_solve_summary(summary: &SolveSummaryJson) {
             if let Some(v) = d.value {
                 println!("  派生值 [{}]: {} {}", d.name, results::fmt_smart(v), d.unit);
             }
+        }
+    }
+    if !summary.all_converged {
+        for w in &summary.convergence_warnings {
+            println!("收敛告警: {w}");
         }
     }
     for exp in &summary.exports {
@@ -1504,4 +1603,66 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn non_converged_abort_with_summary_json_without_strict_converge_still_errors() {
+        let dir = test_scratch_dir("non_conv_abort");
+        let proj = crate::model::Project::demo();
+        let warnings = vec!["Elmer 检测到未收敛: NONLINEAR ITERATION DID NOT CONVERGE".to_owned()];
+
+        // 1. --summary-json WITHOUT --strict-converge: writes diagnostic JSON AND returns Err
+        let json_non_strict = dir.join("abort_non_strict.json");
+        let non_strict_args = SolveArgs {
+            backend: SolverBackend::Elmer,
+            summary_json: Some(json_non_strict.clone()),
+            strict_converge: false,
+            quiet: true,
+            ..Default::default()
+        };
+        let err = finalize_non_converged_abort(
+            &proj,
+            &non_strict_args,
+            12,
+            24,
+            Vec::new(),
+            "ElmerSolver 非零退出（未收敛）".to_owned(),
+            warnings.clone(),
+        )
+        .unwrap_err();
+        assert!(err.contains("未收敛"));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json_non_strict).unwrap()).unwrap();
+        assert!(!parsed["all_converged"].as_bool().unwrap_or(true));
+        assert_eq!(parsed["case_count"], 0);
+        assert_eq!(parsed["convergence_warnings"].as_array().map(Vec::len), Some(1));
+
+        // 2. --summary-json WITH --strict-converge: writes diagnostic JSON AND returns Ok(summary)
+        //    so run_headless maps !all_converged to EXIT_UNCONVERGED (3).
+        let json_strict = dir.join("abort_strict.json");
+        let strict_args = SolveArgs {
+            backend: SolverBackend::Elmer,
+            summary_json: Some(json_strict.clone()),
+            strict_converge: true,
+            quiet: true,
+            ..Default::default()
+        };
+        let summary = finalize_non_converged_abort(
+            &proj,
+            &strict_args,
+            12,
+            24,
+            Vec::new(),
+            "ElmerSolver 非零退出（未收敛）".to_owned(),
+            warnings,
+        )
+        .unwrap();
+        assert!(!summary.all_converged);
+        assert_eq!(summary.case_count, 0);
+        let parsed_strict: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json_strict).unwrap()).unwrap();
+        assert!(!parsed_strict["all_converged"].as_bool().unwrap_or(true));
+        assert_eq!(parsed_strict["case_count"], 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

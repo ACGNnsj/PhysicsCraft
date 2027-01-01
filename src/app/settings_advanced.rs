@@ -232,6 +232,29 @@ impl WorkbenchApp {
                     }
                 });
         });
+        ui.checkbox(
+            &mut self.project.study.elmer_abort_not_converged,
+            "Elmer 线性不收敛即中止 (Abort Not Converged)",
+        )
+        .on_hover_text("导出或运行 ElmerSolver 时写入 Linear System Abort Not Converged = True/False，避免未收敛结果被静默接受。");
+    }
+
+    /// Render the Elmer binary VTU output format toggle.
+    pub(super) fn ui_elmer_binary_vtu_toggle(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.checkbox(
+            &mut self.project.study.elmer_binary_vtu,
+            "使用二进制 VTU 输出（Binary Output，文件更小且回读更快）",
+        )
+        .on_hover_text(
+            "开启后 ResultOutputSolver 写出 Binary Output = Logical True，未开启时写出 ASCII VTU。两者均可被内置解析器无缝回读。",
+        );
+        if self.project.study.elmer_binary_vtu {
+            ui.label(
+                RichText::new("已启用二进制 VTU：兼容未压缩 / vtkZLibDataCompressor 及 Appended raw/base64 回读。")
+                    .size(11.0)
+                    .color(pal.text_faint),
+            );
+        }
     }
 
     /// Render the SIMP 3D Topology Optimization settings card in Study settings.
@@ -955,5 +978,189 @@ impl WorkbenchApp {
             self.gmsh_bin_cache = None;
         }
         self.show_gmsh = open;
+    }
+
+    /// Generate or refresh the read-only Elmer SIF preview buffer from the active project and mesh.
+    pub(super) fn refresh_elmer_sif_preview(&mut self) {
+        let Some(mesh) = &self.mesh else {
+            self.elmer_sif_preview.clear();
+            self.elmer_sif_preview_error = Some("当前没有网格：请先生成网格后再预览 SIF。".to_owned());
+            return;
+        };
+        match self.build_elmer_options().and_then(|opts| {
+            crate::sif::build_sif_text_with_options(&self.project, &self.params, mesh, &opts)
+        }) {
+            Ok(sif) => {
+                self.elmer_sif_preview = sif;
+                self.elmer_sif_preview_error = None;
+            }
+            Err(err) => {
+                self.elmer_sif_preview.clear();
+                self.elmer_sif_preview_error = Some(err);
+            }
+        }
+    }
+
+    /// Render the additional Elmer solver keywords escape-hatch editor with live static validation
+    /// and a "预览 / 导出当前 SIF" action button.
+    pub(super) fn ui_elmer_advanced_keywords_card(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        card(ui, pal, |ui| {
+            ui.label(
+                RichText::new("附加 Elmer 求解器关键字（高级逃生舱）")
+                    .size(12.0)
+                    .strong()
+                    .color(pal.text),
+            );
+            ui.label(
+                RichText::new("每行一个 `Key = Value`（`!` 开头为注释），将安全追加到每个生成的 Solver 区块内。")
+                    .size(11.0)
+                    .color(pal.text_muted),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut self.project.study.elmer_additional_keywords)
+                    .id_salt("elmer_additional_keywords")
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::FontId::monospace(11.5))
+                    .hint_text("Linear System Direct Method = UMFPACK\n! 自定义求解器参数")
+                    .text_color(pal.text)
+                    .background_color(pal.input_bg),
+            );
+
+            let check = crate::sif::validate_additional_elmer_keywords(
+                &self.project.study.elmer_additional_keywords,
+            );
+            for err in &check.errors {
+                ui.label(RichText::new(format!("× {err}")).size(11.0).color(pal.error));
+            }
+            for warn in &check.warnings {
+                ui.label(RichText::new(format!("⚠ {warn}")).size(11.0).color(pal.warning));
+            }
+            if check.is_ok() && check.warnings.is_empty() && !check.valid_lines.is_empty() {
+                ui.label(
+                    RichText::new(format!("✓ 已校验 {} 条附加关键字", check.valid_lines.len()))
+                        .size(11.0)
+                        .color(pal.success),
+                );
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let has_mesh = self.mesh.is_some();
+                if ui
+                    .add_enabled(has_mesh, egui::Button::new("预览 / 导出当前 SIF"))
+                    .clicked()
+                {
+                    self.refresh_elmer_sif_preview();
+                    self.show_elmer_sif_preview = true;
+                }
+                if !has_mesh {
+                    ui.label(RichText::new("需先生成网格").size(11.0).color(pal.text_faint));
+                }
+            });
+        });
+    }
+
+    /// Render the read-only Elmer SIF preview & export modal window.
+    pub(super) fn ui_elmer_sif_preview_window(&mut self, ctx: &egui::Context) {
+        if !self.show_elmer_sif_preview {
+            return;
+        }
+        let mut open = self.show_elmer_sif_preview;
+        let mut refresh_clicked = false;
+        let mut export_clicked = false;
+        let mut close_clicked = false;
+        let pal = self.pal;
+        let has_mesh = self.mesh.is_some();
+
+        egui::Window::new("预览 / 导出 Elmer SIF")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([620.0, 440.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .stroke(egui::Stroke::new(1.0, pal.stroke_strong))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(has_mesh, egui::Button::new("刷新预览")).clicked() {
+                        refresh_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            has_mesh,
+                            egui::Button::new("导出完整算例 (case.sif)"),
+                        )
+                        .clicked()
+                    {
+                        export_clicked = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close_clicked = true;
+                    }
+                });
+                ui.add_space(6.0);
+                if let Some(err) = &self.elmer_sif_preview_error {
+                    ui.label(RichText::new(format!("生成失败：{err}")).size(11.5).color(pal.error));
+                } else {
+                    let mut preview_buf = self.elmer_sif_preview.as_str();
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut preview_buf)
+                                    .id_salt("elmer_sif_preview_text")
+                                    .font(egui::FontId::monospace(11.0))
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(22)
+                                    .interactive(true)
+                                    .text_color(pal.text)
+                                    .background_color(pal.input_bg),
+                            );
+                        });
+                }
+            });
+
+        if close_clicked {
+            open = false;
+        }
+        if refresh_clicked {
+            self.refresh_elmer_sif_preview();
+        }
+        if export_clicked {
+            if let Some(mesh) = &self.mesh {
+                let dir = self.export_dir.trim().to_owned();
+                let out = std::path::Path::new(if dir.is_empty() { "physiccraft_elmer" } else { &dir });
+                match self.build_elmer_options().and_then(|opts| {
+                    crate::sif::write_elmer_case_with_options(
+                        &self.project,
+                        &self.params,
+                        mesh,
+                        out,
+                        &opts,
+                    )
+                }) {
+                    Ok(sif_path) => {
+                        self.refresh_elmer_sif_preview();
+                        let msg = format!("已导出 Elmer 算例: {}", sif_path.display());
+                        self.export_log = vec![msg.clone()];
+                        self.push_log(LogLevel::Success, msg);
+                    }
+                    Err(e) => {
+                        let msg = format!("导出失败: {e}");
+                        self.elmer_sif_preview_error = Some(e.clone());
+                        self.export_log = vec![msg.clone()];
+                        self.push_log(LogLevel::Error, msg);
+                    }
+                }
+            }
+        }
+        self.show_elmer_sif_preview = open;
     }
 }

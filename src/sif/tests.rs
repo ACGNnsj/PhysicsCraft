@@ -328,6 +328,7 @@ fn elmer_export_joule_heating_couples_solvers_and_merges_bcs() {
     let opts = ElmerExportOptions {
         mode: ElmerPhysicsMode::JouleHeating,
         time: ElmerTimeMode::SteadyState,
+        ..Default::default()
     };
     let deck = build_sif_with_options(&project, &params, &mesh, &opts).unwrap();
     assert!(deck.contains("Active Solvers(2) = 1 2"));
@@ -359,6 +360,7 @@ fn elmer_export_transient_bdf_and_validation() {
             output_interval: 2,
             bdf_order: 2,
         },
+        ..Default::default()
     };
     let deck = build_sif_with_options(&project, &params, &mesh, &transient_heat).unwrap();
     assert!(deck.contains("Simulation Type = Transient"));
@@ -373,6 +375,7 @@ fn elmer_export_transient_bdf_and_validation() {
     let transient_es = ElmerExportOptions {
         mode: ElmerPhysicsMode::Electrostatics,
         time: transient_heat.time,
+        ..Default::default()
     };
     assert!(build_sif_with_options(&project, &params, &mesh, &transient_es).is_err());
 
@@ -385,6 +388,7 @@ fn elmer_export_transient_bdf_and_validation() {
             output_interval: 1,
             bdf_order: 2,
         },
+        ..Default::default()
     };
     assert!(build_sif_with_options(&project, &params, &mesh, &bad_dt).is_err());
 
@@ -393,6 +397,7 @@ fn elmer_export_transient_bdf_and_validation() {
     let jh = ElmerExportOptions {
         mode: ElmerPhysicsMode::JouleHeating,
         time: ElmerTimeMode::SteadyState,
+        ..Default::default()
     };
     assert!(build_sif_with_options(&project, &params, &mesh, &jh).is_err());
 }
@@ -482,6 +487,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
         &ElmerExportOptions {
             mode: ElmerPhysicsMode::Electrostatics,
             time: ElmerTimeMode::SteadyState,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -495,6 +501,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
         &ElmerExportOptions {
             mode: ElmerPhysicsMode::JouleHeating,
             time: ElmerTimeMode::SteadyState,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -520,6 +527,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
         &ElmerExportOptions {
             mode: ElmerPhysicsMode::JouleHeating,
             time: ElmerTimeMode::SteadyState,
+            ..Default::default()
         },
     )
     .is_err());
@@ -1026,6 +1034,7 @@ fn joule_heating_physics_auto_emits_coupled_elmer_solvers() {
             output_interval: 1,
             bdf_order: 1,
         },
+        ..Default::default()
     };
     let trans_sif = build_sif_with_options(&p, &params, mesh.as_ref(), &trans_opts).unwrap();
     assert!(trans_sif.contains("Temperature = Real 315.500000000"), "transient SIF must use study.initial_temp");
@@ -1256,6 +1265,7 @@ fn elmer_export_thermal_stress_electro_thermal_and_eigenfrequency() {
             output_interval: 1,
             bdf_order: 2,
         },
+        ..Default::default()
     };
     let deck_tr = build_sif_with_options(&p, &params, mesh.as_ref(), &transient_opts).unwrap();
     assert!(deck_tr.contains("Quasi Stationary = Logical True"));
@@ -1593,7 +1603,7 @@ fn elmer_eigen_and_harmonic_vtu_readback() {
     )
     .unwrap();
     let bin_err = read_vtu_vector3(&vtu_binary_fmt, "displacement", 2).unwrap_err();
-    assert!(bin_err.contains("ASCII"), "unexpected error: {bin_err}");
+    assert!(bin_err.contains("二进制字节数不匹配"), "unexpected error: {bin_err}");
 
     let vtu_bad_im = dir.join("harm_bad_im.vtu");
     std::fs::write(
@@ -2344,4 +2354,1275 @@ fn elmer_p2_510_306_mesh_export_and_vtu_corner_projection() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+const CARGO_TARGET_DIR_ENV: &str = "CARGO_TARGET_DIR";
+
+fn abs_target_dir() -> PathBuf {
+    let base = std::env::var_os(CARGO_TARGET_DIR_ENV)
+        .map_or_else(|| PathBuf::from("target"), PathBuf::from);
+    if base.is_absolute() {
+        base
+    } else {
+        std::env::current_dir().map_or(base.clone(), |cwd| cwd.join(&base))
+    }
+}
+
+#[cfg(unix)]
+fn ticket60_temp_dir(name: &str) -> PathBuf {
+    let dir = abs_target_dir()
+        .join("tmp_ticket60")
+        .join(format!("{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn parse_elmer_line_detects_non_convergence_without_false_positives() {
+    let non_conv_samples = [
+        "WARNING:: IterSolve: Linear system did not converge.",
+        "IterSolve: Reached maximum number of iterations",
+        "ERROR:: Steady state iteration did not converge",
+        "Nonlinear iteration did not converge in 25 iterations",
+        "Linear system solver failed to converge",
+        "Convergence not reached before limit",
+        "Maximum number of iterations reached in BiCGStab",
+    ];
+    for line in non_conv_samples {
+        assert!(
+            matches!(parse_elmer_line(line), Some(ElmerLine::NonConverged(_))),
+            "expected NonConverged for: {line}"
+        );
+    }
+
+    let ok_samples = [
+        "Linear System Abort Not Converged = True",
+        "Linear System Abort Not Converged = False",
+        "MAIN: Steady state iteration: 1",
+        "IterSolve: Relative Change: 1.234E-12",
+        "Steady state iteration converged",
+    ];
+    for line in ok_samples {
+        assert!(
+            !matches!(parse_elmer_line(line), Some(ElmerLine::NonConverged(_))),
+            "unexpected NonConverged false positive for: {line}"
+        );
+    }
+}
+
+#[test]
+fn elmer_sif_emits_abort_not_converged_toggle_and_compat_default() {
+    let (project, params, mesh) = demo_case();
+    let sif_default = build_sif(&project, &params, &mesh).unwrap();
+    assert!(
+        sif_default.contains("Linear System Abort Not Converged = True"),
+        "default SIF must enable Linear System Abort Not Converged = True"
+    );
+
+    let opts_off = ElmerExportOptions {
+        abort_not_converged: false,
+        ..Default::default()
+    };
+    let sif_off = build_sif_with_options(&project, &params, &mesh, &opts_off).unwrap();
+    assert!(
+        sif_off.contains("Linear System Abort Not Converged = False"),
+        "disabled option must emit Linear System Abort Not Converged = False"
+    );
+
+    // Backward compatibility: legacy project JSON without `elmer_abort_not_converged`
+    let mut val = serde_json::to_value(&project).unwrap();
+    val.as_object_mut()
+        .unwrap()
+        .get_mut("study")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("elmer_abort_not_converged");
+    let loaded: Project = serde_json::from_value(val).unwrap();
+    assert!(
+        loaded.study.elmer_abort_not_converged,
+        "legacy project JSON must default elmer_abort_not_converged to true"
+    );
+}
+
+#[cfg(unix)]
+fn write_elmer_stub_script(script_path: &Path, n_nodes: usize, stdout_msg: &str, stderr_msg: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let vals = vec!["300.0"; n_nodes].join(" ");
+    let mut script = format!(
+        "#!/bin/sh\ncat << 'EOF' > case0001.vtu\n\
+<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n\
+  <UnstructuredGrid>\n\
+    <Piece NumberOfPoints=\"{n_nodes}\" NumberOfCells=\"0\">\n\
+      <PointData>\n\
+        <DataArray type=\"Float64\" Name=\"temperature\" NumberOfComponents=\"1\" format=\"ascii\">{vals}</DataArray>\n\
+      </PointData>\n\
+    </Piece>\n\
+  </UnstructuredGrid>\n\
+</VTKFile>\n\
+EOF\n\
+echo \"MAIN: Steady state iteration: 1\"\n\
+echo \"   1   1.00000E-01\"\n\
+echo \"   2   5.00000E-02\"\n"
+    );
+    if !stdout_msg.is_empty() {
+        script.push_str(&format!("echo \"{stdout_msg}\"\n"));
+    }
+    if !stderr_msg.is_empty() {
+        script.push_str(&format!("echo \"{stderr_msg}\" >&2\n"));
+    }
+    script.push_str("exit 0\n");
+    std::fs::write(script_path, script).unwrap();
+    let mut perms = std::fs::metadata(script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(script_path, perms).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn spawn_elmer_solver_marks_exit_zero_non_convergence_as_unconverged() {
+    let (project, params, mesh) = demo_case();
+    let dir = ticket60_temp_dir("stub_nonconv_stdout");
+    let stub = dir.join("fake_elmer.sh");
+    write_elmer_stub_script(
+        &stub,
+        mesh.nodes.len(),
+        "WARNING:: IterSolve: Linear system did not converge.",
+        "",
+    );
+    write_elmer_case(&project, &params, &mesh, &dir).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    spawn_elmer_solver(
+        stub.to_str().unwrap(),
+        &dir,
+        Arc::new(mesh.clone()),
+        Vec::new(),
+        project.physics.kind,
+        project.study.kind,
+        ElmerExportOptions::default(),
+        tx,
+        cancel,
+    )
+    .unwrap();
+
+    let mut logs = Vec::new();
+    let mut sol = None;
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            SolverMsg::Log(l) => logs.push(l),
+            SolverMsg::CaseDone { solution, .. } => sol = Some(solution),
+            SolverMsg::Finished { .. } => break,
+            SolverMsg::Failed { message } => panic!("unexpected failure: {message}"),
+            SolverMsg::Cancelled => panic!("unexpected cancel"),
+            SolverMsg::Progress { .. } => {}
+        }
+    }
+    let sol = sol.expect("expected CaseDone solution");
+    assert!(!sol.stats.converged, "exit 0 with non-convergence warning must set converged = false");
+    assert!(
+        logs.iter().any(|l| l.contains("未收敛") && l.contains("did not converge")),
+        "expected non-convergence reason in logs, got: {logs:?}"
+    );
+
+    // Also verify stderr-only non-convergence warning sets converged = false.
+    let dir_err = ticket60_temp_dir("stub_nonconv_stderr");
+    let stub_err = dir_err.join("fake_elmer_err.sh");
+    write_elmer_stub_script(
+        &stub_err,
+        mesh.nodes.len(),
+        "",
+        "WARNING:: Reached maximum number of iterations",
+    );
+    write_elmer_case(&project, &params, &mesh, &dir_err).unwrap();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let cancel2 = Arc::new(AtomicBool::new(false));
+    spawn_elmer_solver(
+        stub_err.to_str().unwrap(),
+        &dir_err,
+        Arc::new(mesh.clone()),
+        Vec::new(),
+        project.physics.kind,
+        project.study.kind,
+        ElmerExportOptions::default(),
+        tx2,
+        cancel2,
+    )
+    .unwrap();
+    let mut sol_err = None;
+    while let Ok(msg) = rx2.recv() {
+        match msg {
+            SolverMsg::CaseDone { solution, .. } => sol_err = Some(solution),
+            SolverMsg::Finished { .. } => break,
+            SolverMsg::Failed { message } => panic!("unexpected failure: {message}"),
+            SolverMsg::Cancelled => panic!("unexpected cancel"),
+            _ => {}
+        }
+    }
+    assert!(
+        !sol_err.expect("expected CaseDone").stats.converged,
+        "exit 0 with stderr non-convergence warning must set converged = false"
+    );
+
+    // Verify clean exit 0 without warnings still sets converged = true.
+    let dir_ok = ticket60_temp_dir("stub_conv_ok");
+    let stub_ok = dir_ok.join("fake_elmer_ok.sh");
+    write_elmer_stub_script(&stub_ok, mesh.nodes.len(), "Steady state iteration converged", "");
+    write_elmer_case(&project, &params, &mesh, &dir_ok).unwrap();
+    let (tx3, rx3) = std::sync::mpsc::channel();
+    let cancel3 = Arc::new(AtomicBool::new(false));
+    spawn_elmer_solver(
+        stub_ok.to_str().unwrap(),
+        &dir_ok,
+        Arc::new(mesh),
+        Vec::new(),
+        project.physics.kind,
+        project.study.kind,
+        ElmerExportOptions::default(),
+        tx3,
+        cancel3,
+    )
+    .unwrap();
+    let mut sol_ok = None;
+    while let Ok(msg) = rx3.recv() {
+        match msg {
+            SolverMsg::CaseDone { solution, .. } => sol_ok = Some(solution),
+            SolverMsg::Finished { .. } => break,
+            SolverMsg::Failed { message } => panic!("unexpected failure: {message}"),
+            SolverMsg::Cancelled => panic!("unexpected cancel"),
+            _ => {}
+        }
+    }
+    assert!(
+        sol_ok.expect("expected CaseDone").stats.converged,
+        "clean exit 0 must keep converged = true"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir_err);
+    let _ = std::fs::remove_dir_all(&dir_ok);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_elmer_strict_converge_returns_exit_code_3_on_non_convergence() {
+    let (project, _params, mesh) = demo_case();
+    let dir = ticket60_temp_dir("cli_strict_conv");
+    let project_path = dir.join("project.json");
+    std::fs::write(&project_path, project.to_json().unwrap()).unwrap();
+    let stub = dir.join("fake_elmer_cli.sh");
+    write_elmer_stub_script(
+        &stub,
+        mesh.nodes.len(),
+        "WARNING:: IterSolve: Linear system did not converge.",
+        "",
+    );
+    let summary_path = dir.join("summary.json");
+    let work_dir = dir.join("work");
+
+    let args = crate::cli::parse_cli_args([
+        "solve",
+        project_path.to_str().unwrap(),
+        "--backend",
+        "elmer",
+        "--solver-bin",
+        stub.to_str().unwrap(),
+        "--work-dir",
+        work_dir.to_str().unwrap(),
+        "--summary-json",
+        summary_path.to_str().unwrap(),
+        "--strict-converge",
+        "--quiet",
+    ])
+    .unwrap();
+    let code = crate::cli::run_headless(args);
+    assert_eq!(code, 3, "expected EXIT_UNCONVERGED (3) under --strict-converge");
+
+    let summary_text = std::fs::read_to_string(&summary_path).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&summary_text).unwrap();
+    assert_eq!(json["backend"], "elmer");
+    assert!(!json["all_converged"].as_bool().unwrap_or(true));
+    assert!(!json["cases"][0]["converged"].as_bool().unwrap_or(true));
+    let warnings = json["convergence_warnings"].as_array().expect("expected convergence_warnings");
+    assert!(!warnings.is_empty(), "expected non-empty convergence_warnings");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+// --- Ticket #61: Elmer Binary / Appended VTU readback & export toggle ---
+
+fn ticket61_temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = abs_target_dir()
+        .join("tmp_ticket61")
+        .join(format!("{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn test_b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn encode_f64_bytes(vals: &[f64], big_endian: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 8);
+    for &v in vals {
+        out.extend_from_slice(&if big_endian { v.to_be_bytes() } else { v.to_le_bytes() });
+    }
+    out
+}
+
+fn encode_f32_bytes(vals: &[f64], big_endian: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        let f = v as f32;
+        out.extend_from_slice(&if big_endian { f.to_be_bytes() } else { f.to_le_bytes() });
+    }
+    out
+}
+
+fn encode_header_word(val: usize, use_u64: bool, big_endian: bool) -> Vec<u8> {
+    if use_u64 {
+        let v = val as u64;
+        if big_endian { v.to_be_bytes().to_vec() } else { v.to_le_bytes().to_vec() }
+    } else {
+        let v = val as u32;
+        if big_endian { v.to_be_bytes().to_vec() } else { v.to_le_bytes().to_vec() }
+    }
+}
+
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn build_uncompressed_block(payload: &[u8], use_u64: bool, big_endian: bool) -> Vec<u8> {
+    let mut out = encode_header_word(payload.len(), use_u64, big_endian);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn build_zlib_blocks(payload: &[u8], block_size: usize, use_u64: bool, big_endian: bool) -> (Vec<u8>, Vec<u8>) {
+    let chunks: Vec<&[u8]> = if payload.is_empty() {
+        vec![]
+    } else {
+        payload.chunks(block_size).collect()
+    };
+    let num_blocks = chunks.len();
+    let last_partial = chunks.last().map_or(0, |c| c.len());
+    let mut compressed_chunks = Vec::with_capacity(num_blocks);
+    let mut header = Vec::new();
+    header.extend_from_slice(&encode_header_word(num_blocks, use_u64, big_endian));
+    header.extend_from_slice(&encode_header_word(block_size, use_u64, big_endian));
+    header.extend_from_slice(&encode_header_word(last_partial, use_u64, big_endian));
+    let mut body = Vec::new();
+    for ch in chunks {
+        let z = zlib_compress(ch);
+        header.extend_from_slice(&encode_header_word(z.len(), use_u64, big_endian));
+        compressed_chunks.push(z);
+    }
+    for z in compressed_chunks {
+        body.extend_from_slice(&z);
+    }
+    (header, body)
+}
+
+#[test]
+fn vtu_binary_and_appended_match_ascii_scalar_and_vector3() {
+    let dir = ticket61_temp_dir("roundtrip");
+    let scalars = vec![293.15, 310.25, 355.5, 400.75, 421.0];
+    let vectors = vec![
+        [1.0e-5, -2.5e-5, 0.25e-5],
+        [0.0, 3.0e-5, -1.5e-5],
+        [-4.2e-5, 0.5e-5, 2.0e-5],
+        [2.2e-5, 1.1e-5, -3.3e-5],
+        [-0.75e-5, -1.25e-5, 4.5e-5],
+    ];
+    let flat_vec: Vec<f64> = vectors.iter().flat_map(|v| *v).collect();
+    let n = scalars.len();
+
+    // 1. ASCII baseline
+    let vtu_ascii = dir.join("ascii.vtu");
+    std::fs::write(
+        &vtu_ascii,
+        format!(
+            r#"<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="{n}" NumberOfCells="0">
+      <PointData>
+        <DataArray type="Float64" Name="temperature" format="ascii">{}</DataArray>
+        <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="ascii">{}</DataArray>
+      </PointData>
+    </Piece>
+  </UnstructuredGrid>
+</VTKFile>"#,
+            scalars.iter().map(|v| format!("{v:.17e}")).collect::<Vec<_>>().join(" "),
+            flat_vec.iter().map(|v| format!("{v:.17e}")).collect::<Vec<_>>().join(" "),
+        ),
+    )
+    .unwrap();
+    let s_ascii = read_vtu_scalar(&vtu_ascii, "Temperature", n).unwrap();
+    let v_ascii = read_vtu_vector3(&vtu_ascii, "Displacement", n).unwrap();
+    assert_eq!(s_ascii, scalars);
+    assert_eq!(v_ascii, vectors);
+
+    // 2. Inline binary uncompressed: Float64/Float32 x LE/BE x UInt32/UInt64
+    for (is_f32, big_endian, use_u64) in [
+        (false, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let byte_order = if big_endian { "BigEndian" } else { "LittleEndian" };
+        let header_type = if use_u64 { "UInt64" } else { "UInt32" };
+        let vtk_type = if is_f32 { "Float32" } else { "Float64" };
+        let s_raw = if is_f32 {
+            encode_f32_bytes(&scalars, big_endian)
+        } else {
+            encode_f64_bytes(&scalars, big_endian)
+        };
+        let v_raw = if is_f32 {
+            encode_f32_bytes(&flat_vec, big_endian)
+        } else {
+            encode_f64_bytes(&flat_vec, big_endian)
+        };
+        let s_b64 = test_b64_encode(&build_uncompressed_block(&s_raw, use_u64, big_endian));
+        let v_b64 = test_b64_encode(&build_uncompressed_block(&v_raw, use_u64, big_endian));
+        let path = dir.join(format!("bin_{vtk_type}_{byte_order}_{header_type}.vtu"));
+        std::fs::write(
+            &path,
+            format!(
+                r#"<VTKFile type="UnstructuredGrid" version="1.0" byte_order="{byte_order}" header_type="{header_type}">
+  <UnstructuredGrid><Piece NumberOfPoints="{n}" NumberOfCells="0"><PointData>
+    <DataArray type="{vtk_type}" Name="temperature" format="binary">{s_b64}</DataArray>
+    <DataArray type="{vtk_type}" Name="displacement" NumberOfComponents="3" format="binary">{v_b64}</DataArray>
+  </PointData></Piece></UnstructuredGrid>
+</VTKFile>"#
+            ),
+        )
+        .unwrap();
+        let s_got = read_vtu_scalar(&path, "temperature", n).unwrap();
+        let v_got = read_vtu_vector3(&path, "displacement", n).unwrap();
+        let tol = if is_f32 { 1e-5 } else { 1e-12 };
+        for i in 0..n {
+            assert!(
+                (s_got[i] - s_ascii[i]).abs() <= tol * (1.0 + s_ascii[i].abs()),
+                "scalar mismatch ({vtk_type} {byte_order} {header_type}) at {i}"
+            );
+            for k in 0..3 {
+                assert!(
+                    (v_got[i][k] - v_ascii[i][k]).abs() <= tol * (1.0 + v_ascii[i][k].abs()),
+                    "vec mismatch ({vtk_type} {byte_order} {header_type}) at {i},{k}"
+                );
+            }
+        }
+    }
+
+    // 3. Inline binary vtkZLibDataCompressor (single stream + split header/body base64 chunks)
+    for (split_b64, use_u64) in [(false, false), (true, false), (true, true)] {
+        let header_type = if use_u64 { "UInt64" } else { "UInt32" };
+        let s_raw = encode_f64_bytes(&scalars, false);
+        let v_raw = encode_f64_bytes(&flat_vec, false);
+        let (sh, sb) = build_zlib_blocks(&s_raw, 16, use_u64, false);
+        let (vh, vb) = build_zlib_blocks(&v_raw, 32, use_u64, false);
+        let (s_b64, v_b64) = if split_b64 {
+            (
+                format!("{}{}", test_b64_encode(&sh), test_b64_encode(&sb)),
+                format!("{}{}", test_b64_encode(&vh), test_b64_encode(&vb)),
+            )
+        } else {
+            let mut s_all = sh;
+            s_all.extend_from_slice(&sb);
+            let mut v_all = vh;
+            v_all.extend_from_slice(&vb);
+            (test_b64_encode(&s_all), test_b64_encode(&v_all))
+        };
+        let path = dir.join(format!("bin_zlib_{split_b64}_{header_type}.vtu"));
+        std::fs::write(
+            &path,
+            format!(
+                r#"<VTKFile type="UnstructuredGrid" version="1.0" byte_order="LittleEndian" header_type="{header_type}" compressor="vtkZLibDataCompressor">
+  <UnstructuredGrid><Piece NumberOfPoints="{n}" NumberOfCells="0"><PointData>
+    <DataArray type="Float64" Name="temperature" format="binary">
+      {s_b64}
+    </DataArray>
+    <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="binary">
+      {v_b64}
+    </DataArray>
+  </PointData></Piece></UnstructuredGrid>
+</VTKFile>"#
+            ),
+        )
+        .unwrap();
+        let s_got = read_vtu_scalar(&path, "temperature", n).unwrap();
+        let v_got = read_vtu_vector3(&path, "displacement", n).unwrap();
+        assert_eq!(s_got, s_ascii);
+        assert_eq!(v_got, v_ascii);
+    }
+
+    // 4. AppendedData encoding="raw" (uncompressed + zlib)
+    for use_zlib in [false, true] {
+        let s_raw = encode_f64_bytes(&scalars, false);
+        let v_raw = encode_f64_bytes(&flat_vec, false);
+        let (s_blob, v_blob, comp_attr) = if use_zlib {
+            let (mut sh, sb) = build_zlib_blocks(&s_raw, 16, false, false);
+            sh.extend_from_slice(&sb);
+            let (mut vh, vb) = build_zlib_blocks(&v_raw, 32, false, false);
+            vh.extend_from_slice(&vb);
+            (sh, vh, r#" compressor="vtkZLibDataCompressor""#)
+        } else {
+            (
+                build_uncompressed_block(&s_raw, false, false),
+                build_uncompressed_block(&v_raw, false, false),
+                "",
+            )
+        };
+        let s_off = 0usize;
+        let v_off = s_blob.len();
+        let mut content = format!(
+            r#"<VTKFile type="UnstructuredGrid" version="1.0" byte_order="LittleEndian" header_type="UInt32"{comp_attr}>
+  <UnstructuredGrid><Piece NumberOfPoints="{n}" NumberOfCells="0"><PointData>
+    <DataArray type="Float64" Name="temperature" format="appended" offset="{s_off}"/>
+    <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="appended" offset="{v_off}"/>
+  </PointData></Piece></UnstructuredGrid>
+  <AppendedData encoding="raw">
+_"#
+        )
+        .into_bytes();
+        content.extend_from_slice(&s_blob);
+        content.extend_from_slice(&v_blob);
+        content.extend_from_slice(b"\n  </AppendedData>\n</VTKFile>\n");
+        let path = dir.join(format!("appended_raw_zlib_{use_zlib}.vtu"));
+        std::fs::write(&path, &content).unwrap();
+        let s_got = read_vtu_scalar(&path, "temperature", n).unwrap();
+        let v_got = read_vtu_vector3(&path, "displacement", n).unwrap();
+        assert_eq!(s_got, s_ascii);
+        assert_eq!(v_got, v_ascii);
+
+        // End-to-end loader check (solid displacement)
+        let fr = load_elmer_vtu_result(
+            &path,
+            "displacement",
+            n,
+            ResolvedElmerPhysics::SolidMechanics,
+            PhysicsKind::SolidMechanics,
+        )
+        .unwrap();
+        assert_eq!(fr.displacement.as_deref().unwrap(), &v_ascii[..]);
+    }
+
+    // 5. AppendedData encoding="base64" (uncompressed + zlib)
+    for use_zlib in [false, true] {
+        let s_raw = encode_f64_bytes(&scalars, false);
+        let v_raw = encode_f64_bytes(&flat_vec, false);
+        let (s_blob, v_blob, comp_attr) = if use_zlib {
+            let (mut sh, sb) = build_zlib_blocks(&s_raw, 16, false, false);
+            sh.extend_from_slice(&sb);
+            let (mut vh, vb) = build_zlib_blocks(&v_raw, 32, false, false);
+            vh.extend_from_slice(&vb);
+            (sh, vh, r#" compressor="vtkZLibDataCompressor""#)
+        } else {
+            (
+                build_uncompressed_block(&s_raw, false, false),
+                build_uncompressed_block(&v_raw, false, false),
+                "",
+            )
+        };
+        let s_b64 = test_b64_encode(&s_blob);
+        let v_b64 = test_b64_encode(&v_blob);
+        let s_off = 0usize;
+        let v_off = s_b64.len();
+        let content = format!(
+            r#"<VTKFile type="UnstructuredGrid" version="1.0" byte_order="LittleEndian" header_type="UInt32"{comp_attr}>
+  <UnstructuredGrid><Piece NumberOfPoints="{n}" NumberOfCells="0"><PointData>
+    <DataArray type="Float64" Name="temperature" format="appended" offset="{s_off}"/>
+    <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="appended" offset="{v_off}"/>
+  </PointData></Piece></UnstructuredGrid>
+  <AppendedData encoding="base64">
+_{s_b64}{v_b64}
+  </AppendedData>
+</VTKFile>"#
+        );
+        let path = dir.join(format!("appended_b64_zlib_{use_zlib}.vtu"));
+        std::fs::write(&path, content).unwrap();
+        let s_got = read_vtu_scalar(&path, "temperature", n).unwrap();
+        let v_got = read_vtu_vector3(&path, "displacement", n).unwrap();
+        assert_eq!(s_got, s_ascii);
+        assert_eq!(v_got, v_ascii);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vtu_binary_rejects_corrupted_truncated_and_oom_blocks() {
+    let dir = ticket61_temp_dir("corrupt");
+
+    // 1. Truncated payload
+    let trunc_b64 = test_b64_encode(&build_uncompressed_block(&[0u8; 8], false, false));
+    let p_trunc = dir.join("trunc.vtu");
+    std::fs::write(
+        &p_trunc,
+        format!(
+            r#"<VTKFile type="UnstructuredGrid" byte_order="LittleEndian" header_type="UInt32">
+<UnstructuredGrid><Piece NumberOfPoints="4"><PointData>
+<DataArray type="Float64" Name="temperature" format="binary">{trunc_b64}</DataArray>
+</PointData></Piece></UnstructuredGrid></VTKFile>"#
+        ),
+    )
+    .unwrap();
+    assert!(read_vtu_scalar(&p_trunc, "temperature", 4).is_err());
+
+    // 2. Huge header claiming > limit bytes (OOM guard)
+    let mut oom_hdr = (u32::MAX).to_le_bytes().to_vec();
+    oom_hdr.extend_from_slice(&[0u8; 16]);
+    let p_oom = dir.join("oom.vtu");
+    std::fs::write(
+        &p_oom,
+        format!(
+            r#"<VTKFile type="UnstructuredGrid" byte_order="LittleEndian" header_type="UInt32">
+<UnstructuredGrid><Piece NumberOfPoints="2"><PointData>
+<DataArray type="Float64" Name="temperature" format="binary">{}</DataArray>
+</PointData></Piece></UnstructuredGrid></VTKFile>"#,
+            test_b64_encode(&oom_hdr)
+        ),
+    )
+    .unwrap();
+    assert!(read_vtu_scalar(&p_oom, "temperature", 2).is_err());
+
+    // 3. Out-of-bounds AppendedData offset
+    let p_oob = dir.join("oob.vtu");
+    let mut oob = br#"<VTKFile type="UnstructuredGrid" byte_order="LittleEndian" header_type="UInt32">
+<UnstructuredGrid><Piece NumberOfPoints="2"><PointData>
+<DataArray type="Float64" Name="temperature" format="appended" offset="9999"/>
+</PointData></Piece></UnstructuredGrid><AppendedData encoding="raw">_"#.to_vec();
+    oob.extend_from_slice(&[0u8; 24]);
+    oob.extend_from_slice(b"</AppendedData></VTKFile>");
+    std::fs::write(&p_oob, &oob).unwrap();
+    assert!(read_vtu_scalar(&p_oob, "temperature", 2).is_err());
+
+    // 4. Corrupt zlib stream
+    let mut bad_z = Vec::new();
+    bad_z.extend_from_slice(&1u32.to_le_bytes()); // num_blocks
+    bad_z.extend_from_slice(&16u32.to_le_bytes()); // block_size
+    bad_z.extend_from_slice(&16u32.to_le_bytes()); // last_partial
+    bad_z.extend_from_slice(&8u32.to_le_bytes()); // compressed_size
+    bad_z.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]);
+    let p_badz = dir.join("badz.vtu");
+    std::fs::write(
+        &p_badz,
+        format!(
+            r#"<VTKFile type="UnstructuredGrid" byte_order="LittleEndian" header_type="UInt32" compressor="vtkZLibDataCompressor">
+<UnstructuredGrid><Piece NumberOfPoints="2"><PointData>
+<DataArray type="Float64" Name="temperature" format="binary">{}</DataArray>
+</PointData></Piece></UnstructuredGrid></VTKFile>"#,
+            test_b64_encode(&bad_z)
+        ),
+    )
+    .unwrap();
+    assert!(read_vtu_scalar(&p_badz, "temperature", 2).is_err());
+
+    // 5. NaN inside binary Float64 payload
+    let nan_raw = encode_f64_bytes(&[300.0, f64::NAN], false);
+    let p_nan = dir.join("nan.vtu");
+    std::fs::write(
+        &p_nan,
+        format!(
+            r#"<VTKFile type="UnstructuredGrid" byte_order="LittleEndian" header_type="UInt32">
+<UnstructuredGrid><Piece NumberOfPoints="2"><PointData>
+<DataArray type="Float64" Name="temperature" format="binary">{}</DataArray>
+</PointData></Piece></UnstructuredGrid></VTKFile>"#,
+            test_b64_encode(&build_uncompressed_block(&nan_raw, false, false))
+        ),
+    )
+    .unwrap();
+    assert!(read_vtu_scalar(&p_nan, "temperature", 2).is_err());
+
+    // 6. Invalid base64
+    let p_b64 = dir.join("badb64.vtu");
+    std::fs::write(
+        &p_b64,
+        r#"<VTKFile type="UnstructuredGrid"><UnstructuredGrid><Piece NumberOfPoints="1"><PointData>
+<DataArray type="Float64" Name="temperature" format="binary">!!!not-base64!!!</DataArray>
+</PointData></Piece></UnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+    assert!(read_vtu_scalar(&p_b64, "temperature", 1).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn elmer_binary_vtu_sif_toggle_and_project_serde_compat() {
+    let (project, params, mesh) = demo_case();
+    let sif_ascii = build_sif_with_options(
+        &project,
+        &params,
+        &mesh,
+        &ElmerExportOptions {
+            binary_vtu: false,
+            ..ElmerExportOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(sif_ascii.contains("Ascii Output = Logical True"));
+    assert!(sif_ascii.contains("Binary Output = Logical False"));
+
+    let sif_bin = build_sif_with_options(
+        &project,
+        &params,
+        &mesh,
+        &ElmerExportOptions {
+            binary_vtu: true,
+            ..ElmerExportOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(sif_bin.contains("Ascii Output = Logical False"));
+    assert!(sif_bin.contains("Binary Output = Logical True"));
+
+    // Backward compatibility: old JSON lacking `elmer_binary_vtu` defaults to false.
+    let mut val = serde_json::to_value(&project).unwrap();
+    val.as_object_mut()
+        .unwrap()
+        .get_mut("study")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("elmer_binary_vtu");
+    let loaded_old: Project = serde_json::from_value(val).unwrap();
+    assert!(!loaded_old.study.elmer_binary_vtu);
+
+    let mut p_bin = project;
+    p_bin.study.elmer_binary_vtu = true;
+    let json = p_bin.to_json().unwrap();
+    let loaded_bin = Project::from_json(&json).unwrap();
+    assert!(loaded_bin.study.elmer_binary_vtu);
+}
+
+
+#[test]
+fn validate_additional_elmer_keywords_catches_errors_and_duplicate_warnings() {
+    // Empty / whitespace / comments only -> valid with no errors or warnings
+    let empty = validate_additional_elmer_keywords("  \n! comment line\n\t\n");
+    assert!(empty.is_ok());
+    assert!(empty.valid_lines.is_empty());
+    assert!(empty.warnings.is_empty());
+
+    // Valid custom keywords -> accepted without warnings
+    let valid = validate_additional_elmer_keywords(
+        "! custom solver tuning\nLinear System Direct Method = UMFPACK\nLinear System Symmetric = Logical True\n",
+    );
+    assert!(valid.is_ok(), "unexpected errors: {:?}", valid.errors);
+    assert_eq!(valid.valid_lines.len(), 2);
+    assert!(valid.warnings.is_empty());
+
+    // Empty key (`= val`) -> blocked
+    let empty_key = validate_additional_elmer_keywords("= UMFPACK");
+    assert!(!empty_key.is_ok());
+    assert!(empty_key.errors.iter().any(|e| e.contains("键为空")));
+
+    // Missing `=` on non-comment line -> blocked
+    let no_eq = validate_additional_elmer_keywords("Linear System Symmetric");
+    assert!(!no_eq.is_ok());
+    assert!(no_eq.errors.iter().any(|e| e.contains("缺少 '='")));
+
+    // Empty value (`Key =`) -> blocked
+    let empty_val = validate_additional_elmer_keywords("Linear System Direct Method =   ");
+    assert!(!empty_val.is_ok());
+    assert!(empty_val.errors.iter().any(|e| e.contains("值为空")));
+
+    // Control character (NUL) -> blocked
+    let nul_err = validate_additional_elmer_keywords("Linear System Direct Method = UMFPACK\0");
+    assert!(!nul_err.is_ok());
+    assert!(nul_err.errors.iter().any(|e| e.contains("控制字符")));
+
+    // `End` block closure / section injection -> blocked
+    let end_bare = validate_additional_elmer_keywords("End");
+    assert!(!end_bare.is_ok());
+    assert!(end_bare.errors.iter().any(|e| e.contains("End")));
+
+    let end_kv = validate_additional_elmer_keywords("End = Logical True");
+    assert!(!end_kv.is_ok());
+    assert!(end_kv.errors.iter().any(|e| e.contains("End")));
+
+    let end_solver = validate_additional_elmer_keywords("End Solver = 1");
+    assert!(!end_solver.is_ok());
+    assert!(end_solver.errors.iter().any(|e| e.contains("End")));
+
+    // Duplicate of built-in solver keywords -> non-blocking warnings
+    let dup = validate_additional_elmer_keywords(
+        "linear system solver = Direct\nLinear System Preconditioning = ILU1\nLinear System Abort Not Converged = False\n",
+    );
+    assert!(dup.is_ok(), "duplicate warnings must be non-blocking: {:?}", dup.errors);
+    assert_eq!(dup.warnings.len(), 3, "expected 3 warnings, got: {:?}", dup.warnings);
+
+    // Duplicate user key within additional keywords -> non-blocking warning
+    let self_dup = validate_additional_elmer_keywords(
+        "Linear System Direct Method = UMFPACK\nlinear system direct method = MUMPS\n",
+    );
+    assert!(self_dup.is_ok());
+    assert_eq!(self_dup.warnings.len(), 1);
+}
+
+#[test]
+fn additional_elmer_keywords_append_into_solver_block_and_reject_invalid() {
+    let p = Project::demo();
+    let params = crate::model::evaluate_project_parameters(&p).0;
+    let mesh = crate::mesh::generate_mesh(&p, &params).unwrap();
+
+    let opts = ElmerExportOptions {
+        mode: ElmerPhysicsMode::HeatTransfer,
+        time: ElmerTimeMode::SteadyState,
+        additional_keywords: "Linear System Direct Method = UMFPACK\nLinear System Symmetric = Logical True\n".into(),
+        ..Default::default()
+    };
+    let sif = build_sif_text_with_options(&p, &params, &mesh, &opts).unwrap();
+    let solver_start = sif.find("Solver 1\n").expect("Solver 1 block missing");
+    let solver_tail = &sif[solver_start..];
+    let solver_end = solver_tail.find("\nEnd\n").expect("Solver 1 End missing");
+    let solver_block = &solver_tail[..=solver_end];
+    assert!(
+        solver_block.contains("  Linear System Direct Method = UMFPACK\n"),
+        "custom keyword missing inside Solver 1:\n{solver_block}"
+    );
+    assert!(
+        solver_block.contains("  Linear System Symmetric = Logical True\n"),
+        "second custom keyword missing inside Solver 1:\n{solver_block}"
+    );
+
+    // Invalid keywords must fail SIF generation
+    let bad_opts = ElmerExportOptions {
+        mode: ElmerPhysicsMode::HeatTransfer,
+        time: ElmerTimeMode::SteadyState,
+        additional_keywords: "End\nSolver 99\n".into(),
+        ..Default::default()
+    };
+    assert!(build_sif_text_with_options(&p, &params, &mesh, &bad_opts).is_err());
+}
+
+
+
+#[test]
+fn vtu_binary_uncompressed_two_chunk_padded_base64_decodes_cleanly() {
+    let dir = ticket61_temp_dir("two_chunk_b64");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let temps = [300.25_f64, 345.75_f64, 399.5_f64];
+    let mut payload = Vec::new();
+    for v in temps {
+        payload.extend_from_slice(&v.to_le_bytes());
+    }
+    let header_bytes = (payload.len() as u32).to_le_bytes();
+    // Standard VTK uncompressed inline binary encodes header and payload as two separate padded Base64 blocks.
+    let two_chunk_b64 = format!("{}{}", test_b64_encode(&header_bytes), test_b64_encode(&payload));
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian" header_type="UInt32">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="3" NumberOfCells="0">
+      <PointData>
+        <DataArray type="Float64" Name="temperature" NumberOfComponents="1" format="binary">
+          {two_chunk_b64}
+        </DataArray>
+      </PointData>
+    </Piece>
+  </UnstructuredGrid>
+</VTKFile>"#
+    );
+    let p = dir.join("two_chunk.vtu");
+    std::fs::write(&p, xml).unwrap();
+    let got = read_vtu_scalar(&p, "temperature", temps.len()).expect("two-chunk b64 decode");
+    for (a, b) in got.iter().zip(temps.iter()) {
+        assert!((a - b).abs() < 1e-12, "mismatch: {a} vs {b}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_sif_text_preview_enforces_same_validation_as_export() {
+    let mut project = Project::demo();
+    project.physics.kind = PhysicsKind::SolidMechanics;
+    project.physics.solid.formulation = crate::model::SolidFormulation::PlaneStress;
+    let params = crate::model::evaluate_project_parameters(&project).0;
+    let mesh = crate::mesh::generate_mesh(&project, &params).unwrap();
+    let opts = ElmerExportOptions::default();
+
+    let err_2d = build_sif_text_with_options(&project, &params, &mesh, &opts).unwrap_err();
+    assert!(
+        err_2d.contains("不支持") && err_2d.contains("CalculiX"),
+        "preview 2D rejection should use unified contract: {err_2d}"
+    );
+
+    project.physics.solid.formulation = crate::model::SolidFormulation::default();
+    let mat_idx = mesh.domains[0].material;
+    project.materials[mat_idx].yield_stress = "250e6".to_owned();
+    let err_j2 = build_sif_text_with_options(&project, &params, &mesh, &opts).unwrap_err();
+    assert!(
+        err_j2.contains("J2") && err_j2.contains("CalculiX"),
+        "preview J2 plasticity rejection should match export: {err_j2}"
+    );
+}
+
+
+#[test]
+fn validate_additional_elmer_keywords_blocks_semicolon_injection_and_core_overrides() {
+    let res = validate_additional_elmer_keywords(
+        "Linear System Max Iterations = 500; End; Solver 99\n\
+         Procedure = \"evil_lib\" \"evil_entry\"\n\
+         Equation = Hacked\n\
+         Variable = -dofs 1 Foo\n\
+         Variable DOFs = 1\n\
+         Stabilize = Logical True\n\
+         Custom Tag = \"a;b\"\n",
+    );
+    assert!(!res.is_ok(), "semicolon injection and core overrides must be rejected");
+    assert!(
+        res.errors.iter().any(|e| e.contains("';'")),
+        "expected semicolon injection error, got: {:?}",
+        res.errors
+    );
+    for forbidden in ["Procedure", "Equation", "Variable", "Variable DOFs"] {
+        assert!(
+            res.errors.iter().any(|e| e.contains(forbidden)),
+            "expected forbidden override error for {forbidden}, got: {:?}",
+            res.errors
+        );
+    }
+    assert!(
+        res.valid_lines.iter().any(|l| l.contains("Custom Tag = \"a;b\"")),
+        "quoted semicolon should remain valid: {:?}",
+        res.valid_lines
+    );
+}
+
+#[test]
+fn vtu_zlib_exact_block_multiple_last_partial_zero_decodes_cleanly() {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let dir = ticket61_temp_dir("zlib_last_partial_zero");
+    let temps = [300.0_f64, 325.5, 350.25, 375.75]; // 32 bytes = exact 2 * 16-byte blocks
+    let mut raw_payload = Vec::new();
+    for v in temps {
+        raw_payload.extend_from_slice(&v.to_le_bytes());
+    }
+    let block_size = 16usize;
+    let chunks: Vec<&[u8]> = raw_payload.chunks(block_size).collect();
+    assert_eq!(chunks.len(), 2);
+    let mut compressed_chunks = Vec::new();
+    for ch in &chunks {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(ch).unwrap();
+        compressed_chunks.push(enc.finish().unwrap());
+    }
+    // Per VTK XML spec, last_partial == 0 when payload is an exact multiple of block_size.
+    let mut block = Vec::new();
+    block.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    block.extend_from_slice(&(block_size as u32).to_le_bytes());
+    block.extend_from_slice(&0u32.to_le_bytes());
+    for cc in &compressed_chunks {
+        block.extend_from_slice(&(cc.len() as u32).to_le_bytes());
+    }
+    for cc in &compressed_chunks {
+        block.extend_from_slice(cc);
+    }
+    let b64 = test_b64_encode(&block);
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian" header_type="UInt32" compressor="vtkZLibDataCompressor">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="4" NumberOfCells="0">
+      <PointData>
+        <DataArray type="Float64" Name="temperature" NumberOfComponents="1" format="binary">
+          {b64}
+        </DataArray>
+      </PointData>
+    </Piece>
+  </UnstructuredGrid>
+</VTKFile>"#
+    );
+    let vtu = dir.join("exact_multiple.vtu");
+    std::fs::write(&vtu, xml).unwrap();
+    let got = read_vtu_scalar(&vtu, "temperature", temps.len()).expect("exact-block zlib decode");
+    for (a, b) in got.iter().zip(temps.iter()) {
+        assert!((a - b).abs() < 1e-12);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vtu_appended_base64_multi_array_unpadded_vector3_no_overread() {
+    let dir = ticket61_temp_dir("appended_b64_multi");
+    // 2 nodes x 3 components x 8 bytes = 48 bytes (exact multiple of 3 -> NO '=' Base64 padding!)
+    let disp = [
+        [1.0_f64, -2.5, 3.25],
+        [4.5, 5.75, -6.125],
+    ];
+    let mut vec_payload = Vec::new();
+    for v in &disp {
+        for c in v {
+            vec_payload.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let vec_hdr = (vec_payload.len() as u32).to_le_bytes();
+    let vec_b64 = format!("{}{}", test_b64_encode(&vec_hdr), test_b64_encode(&vec_payload));
+    assert!(!test_b64_encode(&vec_payload).contains('='));
+
+    let temps = [310.0_f64, 390.0];
+    let mut t_payload = Vec::new();
+    for v in temps {
+        t_payload.extend_from_slice(&v.to_le_bytes());
+    }
+    let t_hdr = (t_payload.len() as u32).to_le_bytes();
+    let t_b64 = format!("{}{}", test_b64_encode(&t_hdr), test_b64_encode(&t_payload));
+
+    let offset_t = vec_b64.len();
+    // Append invalid Base64 garbage after the second array to prove neither array over-reads.
+    let appended = format!("{vec_b64}{t_b64}@@@CORRUPT_TAIL@@@");
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian" header_type="UInt32">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="2" NumberOfCells="0">
+      <PointData>
+        <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="appended" offset="0"/>
+        <DataArray type="Float64" Name="temperature" NumberOfComponents="1" format="appended" offset="{offset_t}"/>
+      </PointData>
+    </Piece>
+  </UnstructuredGrid>
+  <AppendedData encoding="base64">
+   _{appended}
+  </AppendedData>
+</VTKFile>"#
+    );
+    let vtu = dir.join("multi_b64.vtu");
+    std::fs::write(&vtu, xml).unwrap();
+
+    let got_disp = read_vtu_vector3(&vtu, "displacement", 2).expect("unpadded vector3 appended b64");
+    for (a, b) in got_disp.iter().zip(disp.iter()) {
+        for k in 0..3 {
+            assert!((a[k] - b[k]).abs() < 1e-12);
+        }
+    }
+    let got_t = read_vtu_scalar(&vtu, "temperature", 2).expect("second scalar appended b64");
+    for (a, b) in got_t.iter().zip(temps.iter()) {
+        assert!((a - b).abs() < 1e-12);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vtu_appended_raw_containing_closing_tag_bytes_decodes_cleanly() {
+    let dir = ticket61_temp_dir("appended_raw_tag_bytes");
+    // 16 bytes literally containing b"</AppendedData>!" -> two valid finite Float64 values.
+    let raw_payload = b"</AppendedData>!";
+    let expected = [
+        f64::from_le_bytes(raw_payload[0..8].try_into().unwrap()),
+        f64::from_le_bytes(raw_payload[8..16].try_into().unwrap()),
+    ];
+    assert!(expected[0].is_finite() && expected[1].is_finite());
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(
+        br#"<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian" header_type="UInt32">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="2" NumberOfCells="0">
+      <PointData>
+        <DataArray type="Float64" Name="temperature" NumberOfComponents="1" format="appended" offset="0"/>
+      </PointData>
+    </Piece>
+  </UnstructuredGrid>
+  <AppendedData encoding="raw">
+_"#,
+    );
+    bytes.extend_from_slice(&(raw_payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(raw_payload);
+    bytes.extend_from_slice(b"\n  </AppendedData>\n</VTKFile>\n");
+
+    let vtu = dir.join("raw_tag_bytes.vtu");
+    std::fs::write(&vtu, bytes).unwrap();
+    let got = read_vtu_scalar(&vtu, "temperature", 2).expect("raw payload with closing tag bytes");
+    assert_eq!(got[0].to_bits(), expected[0].to_bits());
+    assert_eq!(got[1].to_bits(), expected[1].to_bits());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_elmer_strict_converge_nonzero_abort_emits_json_and_exit_code_3() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = ticket60_temp_dir("cli_strict_nonzero_abort");
+    let work_dir = dir.join("work_abort");
+    let summary_path = dir.join("summary_abort.json");
+    let stub = dir.join("fake_elmer_abort.sh");
+    let script = "#!/bin/sh\necho 'WARNING:: IterSolve: Linear system did not converge.'\necho 'ERROR:: Aborting because Linear System Abort Not Converged = True' >&2\nexit 1\n";
+    std::fs::write(&stub, script).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let args = vec![
+        "solve".to_owned(),
+        "--library".to_owned(),
+        "heat-block".to_owned(),
+        "--backend".to_owned(),
+        "elmer".to_owned(),
+        "--solver-bin".to_owned(),
+        stub.to_string_lossy().into_owned(),
+        "--work-dir".to_owned(),
+        work_dir.to_string_lossy().into_owned(),
+        "--summary-json".to_owned(),
+        summary_path.to_string_lossy().into_owned(),
+        "--strict-converge".to_owned(),
+        "--quiet".to_owned(),
+    ];
+    let parsed = crate::cli::parse_cli_args(args.iter().map(|s| s.as_str())).unwrap();
+    let code = crate::cli::run_headless(parsed);
+    assert_eq!(code, 3, "expected EXIT_UNCONVERGED (3) on diagnosed non-convergence abort");
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
+    assert!(!json["all_converged"].as_bool().unwrap_or(true));
+    assert!(!json["convergence_warnings"].as_array().unwrap().is_empty());
+
+    // Same diagnosed non-convergence abort with --summary-json but WITHOUT --strict-converge
+    // must still write the diagnostic JSON AND exit non-zero (1), never EXIT_OK (0).
+    let non_strict_summary = dir.join("summary_abort_non_strict.json");
+    let non_strict_work = dir.join("work_abort_non_strict");
+    let non_strict_args = vec![
+        "solve".to_owned(),
+        "--library".to_owned(),
+        "heat-block".to_owned(),
+        "--backend".to_owned(),
+        "elmer".to_owned(),
+        "--solver-bin".to_owned(),
+        stub.to_string_lossy().into_owned(),
+        "--work-dir".to_owned(),
+        non_strict_work.to_string_lossy().into_owned(),
+        "--summary-json".to_owned(),
+        non_strict_summary.to_string_lossy().into_owned(),
+        "--quiet".to_owned(),
+    ];
+    let non_strict_parsed =
+        crate::cli::parse_cli_args(non_strict_args.iter().map(|s| s.as_str())).unwrap();
+    let non_strict_code = crate::cli::run_headless(non_strict_parsed);
+    assert_eq!(
+        non_strict_code, 1,
+        "expected EXIT_RUNTIME_ERROR (1) when --summary-json is used without --strict-converge on non-convergence abort"
+    );
+    let non_strict_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&non_strict_summary).unwrap()).unwrap();
+    assert!(!non_strict_json["all_converged"].as_bool().unwrap_or(true));
+    assert_eq!(non_strict_json["case_count"].as_u64(), Some(0));
+
+    // Unrelated crash (exit 1, no convergence diagnostic) must remain distinct (exit code 1, no summary_json).
+    let crash_stub = dir.join("fake_elmer_crash.sh");
+    let crash_summary = dir.join("summary_crash.json");
+    std::fs::write(&crash_stub, "#!/bin/sh\necho 'Segmentation fault' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&crash_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let crash_args = vec![
+        "solve".to_owned(),
+        "--library".to_owned(),
+        "heat-block".to_owned(),
+        "--backend".to_owned(),
+        "elmer".to_owned(),
+        "--solver-bin".to_owned(),
+        crash_stub.to_string_lossy().into_owned(),
+        "--work-dir".to_owned(),
+        dir.join("work_crash").to_string_lossy().into_owned(),
+        "--summary-json".to_owned(),
+        crash_summary.to_string_lossy().into_owned(),
+        "--strict-converge".to_owned(),
+        "--quiet".to_owned(),
+    ];
+    let crash_parsed = crate::cli::parse_cli_args(crash_args.iter().map(|s| s.as_str())).unwrap();
+    let crash_code = crate::cli::run_headless(crash_parsed);
+    assert_eq!(crash_code, 1, "unrelated crash should exit with code 1, not 3");
+    assert!(!crash_summary.exists(), "unrelated crash should not emit summary JSON");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn elmer_calculix_filtered_alts_respects_study_kind() {
+    use crate::model::{StudyKind, TimeStepperKind};
+
+    let ccx = crate::external::ExternalBackend::CalculiX.label();
+    let make_proj = |physics: PhysicsKind, study: StudyKind| {
+        let mut p = Project::demo();
+        p.physics.kind = physics;
+        p.study.kind = study;
+        p.study.time_stepper = TimeStepperKind::Bdf1;
+        p.study.adaptive_time_step = false;
+        p
+    };
+
+    assert!(elmer_calculix_filtered_alts(&make_proj(
+        PhysicsKind::SolidMechanics,
+        StudyKind::Stationary
+    ))
+    .contains(&ccx));
+    assert_eq!(
+        elmer_calculix_filtered_alts(&make_proj(
+            PhysicsKind::ThermalStress,
+            StudyKind::Eigenfrequency
+        )),
+        vec!["内置求解器"]
+    );
+    assert_eq!(
+        elmer_calculix_filtered_alts(&make_proj(
+            PhysicsKind::ThermalStress,
+            StudyKind::FrequencyDomain
+        )),
+        vec!["内置求解器"]
+    );
+    assert!(elmer_calculix_filtered_alts(&make_proj(
+        PhysicsKind::SolidMechanics,
+        StudyKind::Eigenfrequency
+    ))
+    .contains(&ccx));
+    assert_eq!(
+        elmer_calculix_filtered_alts(&make_proj(PhysicsKind::LaminarFlow, StudyKind::Stationary)),
+        vec!["内置求解器"]
+    );
+
+    // Transient HeatTransfer: BDF1 fixed step allows CalculiX, BDF2 or adaptive blocks it.
+    let mut tr_heat = make_proj(PhysicsKind::HeatTransfer, StudyKind::Transient);
+    assert!(elmer_calculix_filtered_alts(&tr_heat).contains(&ccx));
+    tr_heat.study.time_stepper = TimeStepperKind::Bdf2;
+    assert_eq!(elmer_calculix_filtered_alts(&tr_heat), vec!["内置求解器"]);
+    tr_heat.study.time_stepper = TimeStepperKind::Bdf1;
+    tr_heat.study.adaptive_time_step = true;
+    assert_eq!(elmer_calculix_filtered_alts(&tr_heat), vec!["内置求解器"]);
 }

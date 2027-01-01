@@ -111,12 +111,19 @@ fn calculix_dim_mode(project: &Project) -> CalculixDimMode {
 
 /// Validate that the project's physics and study type are supported by CalculiX.
 pub fn validate_calculix_project(project: &Project) -> Result<(), String> {
+    use crate::external::{format_unsupported_error, supporting_backends_for, ExternalBackend};
     match project.physics.kind {
         PhysicsKind::HeatTransfer | PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress => {}
         other => {
-            return Err(format!(
-                "CalculiX 不支持「{}」物理场（CalculiX 适用于固体力学、传热与热-结构耦合；电磁/焦耳热/流体请使用内置求解器或 Elmer）。",
-                other.label()
+            let alts = supporting_backends_for(
+                other,
+                project.study.kind,
+                Some(ExternalBackend::CalculiX),
+            );
+            return Err(format_unsupported_error(
+                ExternalBackend::CalculiX,
+                &format!("「{}」物理场（适用于固体力学、传热与热-结构耦合）", other.label()),
+                &alts,
             ));
         }
     }
@@ -124,35 +131,73 @@ pub fn validate_calculix_project(project: &Project) -> Result<(), String> {
         StudyKind::Stationary => Ok(()),
         StudyKind::Transient => {
             if project.study.adaptive_time_step {
-                return Err(
-                    "CalculiX 瞬态导出采用固定步长 (DIRECT)，不支持自适应时间步；请关闭「自适应时间步」或使用内置求解器。"
-                        .to_owned(),
-                );
+                return Err(format_unsupported_error(
+                    ExternalBackend::CalculiX,
+                    "瞬态自适应时间步（当前导出采用固定步长 DIRECT，也可关闭「自适应时间步」）",
+                    &["内置求解器"],
+                ));
             }
             if project.study.time_stepper != TimeStepperKind::Bdf1 {
-                return Err(format!(
-                    "CalculiX 瞬态导出不支持「{}」时间积分格式，仅支持默认 BDF1 固定步长；请切换为 BDF1 或使用内置求解器。",
-                    project.study.time_stepper.label()
+                let mut alts = vec!["内置求解器"];
+                if project.physics.kind.uses_heat()
+                    && project.study.time_stepper == TimeStepperKind::Bdf2
+                {
+                    alts.push(ExternalBackend::Elmer.label());
+                }
+                return Err(format_unsupported_error(
+                    ExternalBackend::CalculiX,
+                    &format!(
+                        "瞬态「{}」时间积分格式（仅支持默认 BDF1 固定步长，也可切换为 BDF1）",
+                        project.study.time_stepper.label()
+                    ),
+                    &alts,
                 ));
             }
             Ok(())
         }
         StudyKind::Eigenfrequency | StudyKind::FrequencyDomain | StudyKind::LinearBuckling => {
             if project.physics.kind != PhysicsKind::SolidMechanics {
-                return Err(format!(
-                    "CalculiX 的「{}」研究目前仅支持固体力学（SolidMechanics）；热应力耦合的预应力分析请使用内置求解器。",
-                    project.study.kind.label()
+                let alts = supporting_backends_for(
+                    project.physics.kind,
+                    project.study.kind,
+                    Some(ExternalBackend::CalculiX),
+                );
+                return Err(format_unsupported_error(
+                    ExternalBackend::CalculiX,
+                    &format!(
+                        "「{}」的「{}」研究（目前仅支持固体力学）",
+                        project.physics.kind.label(),
+                        project.study.kind.label()
+                    ),
+                    &alts,
                 ));
             }
             Ok(())
         }
-        StudyKind::Parametric => Err(
-            "CalculiX 导出针对单个参数工况；如需参数扫描请使用内置求解器或先切换为稳态研究导出单工况 .inp。"
-                .to_owned(),
-        ),
-        StudyKind::TopologyOptimization => Err(
-            "拓扑优化仅由内置 SIMP 求解器支持，不支持导出为 CalculiX .inp。".to_owned(),
-        ),
+        StudyKind::Parametric => {
+            let alts = supporting_backends_for(
+                project.physics.kind,
+                project.study.kind,
+                Some(ExternalBackend::CalculiX),
+            );
+            Err(format_unsupported_error(
+                ExternalBackend::CalculiX,
+                "参数扫描研究（导出针对单个工况，也可先切换为稳态研究导出单工况 .inp）",
+                &alts,
+            ))
+        }
+        StudyKind::TopologyOptimization => {
+            let alts = supporting_backends_for(
+                project.physics.kind,
+                project.study.kind,
+                Some(ExternalBackend::CalculiX),
+            );
+            Err(format_unsupported_error(
+                ExternalBackend::CalculiX,
+                "SIMP 拓扑优化研究",
+                &alts,
+            ))
+        }
     }
 }
 
