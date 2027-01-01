@@ -3874,7 +3874,8 @@ fn elmer_multi_segment_transient_export_timestamps_and_validation() {
     assert_eq!(n_frames, expected.len());
     assert!((total_t - 0.80).abs() < 1e-9);
 
-    // Uneven segment boundary: seg1 (3 steps, o=2) -> steps 1, 3; seg2 (4 steps, o=2) -> steps 5, 7.
+    // Uneven segment boundary (per-segment reset): seg1 (3 steps, o=2) -> local 1, 3 (0.05, 0.15);
+    // seg2 (4 steps, o=2) -> local 1, 3 + forced final 4 (0.35, 0.75, 0.95).
     let uneven_mode = ElmerTimeMode::TransientMulti {
         segments: vec![
             ElmerTimeSegment { timestep_size: 0.05, timestep_intervals: 3, output_interval: 2 },
@@ -3883,7 +3884,7 @@ fn elmer_multi_segment_transient_export_timestamps_and_validation() {
         bdf_order: 2,
     };
     let uneven_times = compute_elmer_transient_output_times(&uneven_mode);
-    let uneven_expected = [0.05, 0.15, 0.55, 0.95];
+    let uneven_expected = [0.05, 0.15, 0.35, 0.75, 0.95];
     assert_eq!(uneven_times.len(), uneven_expected.len());
     for (a, b) in uneven_times.iter().zip(uneven_expected.iter()) {
         assert!((a - b).abs() < 1e-9, "uneven expected t={b}, got t={a}");

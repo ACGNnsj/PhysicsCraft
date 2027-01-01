@@ -278,6 +278,7 @@ impl WorkbenchApp {
                     .color(pal.text_muted),
             );
             let tol_id = ui.make_persistent_id("elmer_nonlinear_tol_buf");
+            let tol_dirty_id = ui.make_persistent_id("elmer_nonlinear_tol_dirty");
             let mut tol_buf = ui.data_mut(|d| {
                 d.get_temp::<String>(tol_id).unwrap_or_else(|| {
                     self.project
@@ -286,6 +287,7 @@ impl WorkbenchApp {
                         .map_or_else(String::default, |v| format!("{v:.2e}"))
                 })
             });
+            let mut tol_dirty = ui.data_mut(|d| d.get_temp::<bool>(tol_dirty_id).unwrap_or(false));
             let tol_resp = ui.add(
                 egui::TextEdit::singleline(&mut tol_buf)
                     .id_salt("elmer_nonlinear_tol")
@@ -295,16 +297,22 @@ impl WorkbenchApp {
                     .text_color(pal.text)
                     .background_color(pal.input_bg),
             );
+            if tol_resp.changed() {
+                tol_dirty = true;
+            }
             let tol_enter = tol_resp.has_focus()
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if tol_resp.lost_focus() || tol_enter {
-                let t = tol_buf.trim();
-                if t.is_empty() {
-                    self.project.study.elmer_nonlinear_tol = None;
-                } else if let Ok(val) = t.parse::<f64>() {
-                    if val.is_finite() && (1e-15..=1.0).contains(&val) {
-                        self.project.study.elmer_nonlinear_tol = Some(val);
+                if tol_dirty {
+                    let t = tol_buf.trim();
+                    if t.is_empty() {
+                        self.project.study.elmer_nonlinear_tol = None;
+                    } else if let Ok(val) = t.parse::<f64>() {
+                        if val.is_finite() && (1e-15..=1.0).contains(&val) {
+                            self.project.study.elmer_nonlinear_tol = Some(val);
+                        }
                     }
+                    tol_dirty = false;
                 }
                 tol_buf = self
                     .project
@@ -312,13 +320,17 @@ impl WorkbenchApp {
                     .elmer_nonlinear_tol
                     .map_or_else(String::default, |v| format!("{v:.2e}"));
             } else if !tol_resp.has_focus() {
+                tol_dirty = false;
                 tol_buf = self
                     .project
                     .study
                     .elmer_nonlinear_tol
                     .map_or_else(String::default, |v| format!("{v:.2e}"));
             }
-            ui.data_mut(|d| d.insert_temp(tol_id, tol_buf));
+            ui.data_mut(|d| {
+                d.insert_temp(tol_id, tol_buf);
+                d.insert_temp(tol_dirty_id, tol_dirty);
+            });
 
             ui.label(
                 RichText::new("最大迭代")

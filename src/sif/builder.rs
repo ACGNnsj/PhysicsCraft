@@ -1401,7 +1401,7 @@ pub(super) fn emit_sif_solvers(
         } else {
             stress_extra.push_str("  Harmonic Analysis = Logical True\n  Frequency = Variable Time\n    Real\n");
             for (idx, &f_hz) in freqs.iter().enumerate() {
-                stress_extra.push_str(&format!("      {}.0 {f_hz:.15e}\n", idx + 1));
+                stress_extra.push_str(&format!("      {}.0 {f_hz:.16e}\n", idx + 1));
             }
             stress_extra.push_str("    End\n");
         }

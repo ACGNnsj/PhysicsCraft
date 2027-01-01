@@ -975,7 +975,15 @@ fn build_initial_fields(
                 match hbc.kind {
                     HeatBcKind::Temperature => {
                         let tv = eval_f64(&hbc.value, params, &format!("边界 #{} 温度", hbc.boundary))?;
-                        if fixed_temp.is_none() {
+                        if let Some(prev) = fixed_temp {
+                            let tol = 1e-6 * prev.abs().max(tv.abs()).max(1.0);
+                            if (prev - tv).abs() > tol {
+                                return Err(format!(
+                                    "OpenFOAM 导出失败：边界 '{}'（#{}）存在冲突的定温条件（{prev} K 与 {tv} K），请移除重复或冲突的温度边界。",
+                                    patch.name, hbc.boundary
+                                ));
+                            }
+                        } else {
                             fixed_temp = Some(tv);
                         }
                     }
@@ -1222,9 +1230,12 @@ fn build_fv_solution(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence)
         );
     } else {
         let p_key = if is_cht { "p_rgh" } else { "p" };
+        // Standard SIMPLE (`consistent no`) avoids `rAtU = 1/(UEqn.A() - UEqn.H1()) = 1/0`
+        // SIGFPE on stagnant / pure-conduction CHT cavities where U=0 and beta=0.
+        let consistent = if is_cht { "no" } else { "yes" };
         let _ = writeln!(
             buf,
-            "SIMPLE\n{{\n    nNonOrthogonalCorrectors 1;\n    consistent      yes;\n    pRefCell        0;\n    pRefValue       0;\n    residualControl\n    {{\n        {p_key}           1e-4;\n        U               1e-4;"
+            "SIMPLE\n{{\n    nNonOrthogonalCorrectors 1;\n    consistent      {consistent};\n    pRefCell        0;\n    pRefValue       0;\n    residualControl\n    {{\n        {p_key}           1e-4;\n        U               1e-4;"
         );
         if is_cht {
             buf.push_str("        T               1e-4;\n");
@@ -2230,6 +2241,15 @@ mod tests {
         }];
         let sym_err = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap_err();
         assert!(sym_err.contains("对称边界"), "expected symmetry conflict error, got: {sym_err}");
+
+        // Conflicting fixed temperatures on the same boundary must be rejected (matching internal FEM).
+        p.physics.fluid.boundaries.clear();
+        p.physics.heat.boundaries = vec![
+            HeatBc { id: 1, boundary: 1, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into(), selection: None },
+            HeatBc { id: 2, boundary: 1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "300".into(), selection: None },
+        ];
+        let dup_err = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap_err();
+        assert!(dup_err.contains("冲突的定温条件"), "expected conflicting Temperature error, got: {dup_err}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1682,9 +1682,9 @@ pub(super) fn parse_sif_frequencies_hz(sif_path: &Path) -> Vec<f64> {
 /// Reconstruct physical output timestamps `t_k` [s] emitted by Elmer's `ResultOutputSolver`
 /// for both single-segment `Transient` and multi-segment `TransientMulti` schedules.
 ///
-/// Matches `ElmerSolver.F90`: Elmer saves whenever `(global_step - 1) % output_interval == 0`
-/// (1-based global `Timestep` counter), and forces a final save on the last step if not
-/// already saved.
+/// Matches `ElmerSolver.F90`: inside each segment `k`, Elmer iterates `local_step = 1..n`
+/// and saves whenever `(local_step - 1) % OutputIntervals(k) == 0`, then forces a final
+/// save on the last step of the entire simulation if not already saved.
 pub fn compute_elmer_transient_output_times(time: &ElmerTimeMode) -> Vec<f64> {
     let mut out = Vec::new();
     let mut t = 0.0_f64;
@@ -1696,10 +1696,10 @@ pub fn compute_elmer_transient_output_times(time: &ElmerTimeMode) -> Vec<f64> {
             return;
         }
         let o = output_interval as u64;
-        for _ in 0..intervals {
+        for local_idx in 0..intervals {
             global_step += 1;
             t += dt;
-            if (global_step - 1) % o == 0 {
+            if (local_idx as u64) % o == 0 {
                 out.push(t);
                 last_saved = true;
             } else {
@@ -1745,13 +1745,9 @@ pub fn summarize_elmer_transient_schedule(time: &ElmerTimeMode) -> (usize, f64) 
         }
         let n = intervals as u64;
         let o = output_interval as u64;
-        // Zero-based indices k = global_step - 1 in [a, b] where k % o == 0.
-        let a = global_step;
-        let b = global_step + n - 1;
-        let up_to_b = b / o + 1;
-        let before_a = if a == 0 { 0 } else { (a - 1) / o + 1 };
-        frames += up_to_b - before_a;
-        last_saved = b % o == 0;
+        // Per-segment zero-based indices local_idx in [0, n - 1] where local_idx % o == 0.
+        frames += (n - 1) / o + 1;
+        last_saved = (n - 1) % o == 0;
         global_step += n;
         total_t += dt * (n as f64);
     };

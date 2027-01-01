@@ -1940,7 +1940,7 @@ fn e2e_elmer_multi_segment_transient_if_installed() {
         prev_mean_t = mean_t;
     }
 
-    // Uneven segment boundary: seg1 (3 steps, o=2) + seg2 (4 steps, o=2) -> [0.05, 0.15, 0.55, 0.95]
+    // Uneven segment boundary (per-segment reset): seg1 (3 steps, o=2) + seg2 (4 steps, o=2) -> [0.05, 0.15, 0.35, 0.75, 0.95]
     let tmp2 = TempDirGuard::new("elmer_multi_seg_uneven");
     p.study.elmer_transient_segments = vec![
         crate::model::ElmerTransientSegment {
@@ -1977,8 +1977,8 @@ fn e2e_elmer_multi_segment_transient_if_installed() {
     )
     .expect("spawn_elmer_solver uneven multi-segment failed");
     let cases2 = collect_cases(rx2).expect("real ElmerSolver uneven multi-segment failed");
-    let expected_t2 = [0.05_f64, 0.15, 0.55, 0.95];
-    assert_eq!(cases2.len(), expected_t2.len(), "expected 4 uneven transient snapshot frames");
+    let expected_t2 = [0.05_f64, 0.15, 0.35, 0.75, 0.95];
+    assert_eq!(cases2.len(), expected_t2.len(), "expected 5 uneven transient snapshot frames");
     for (idx, (c, exp_t)) in cases2.iter().zip(expected_t2.iter()).enumerate() {
         let t_got = c.param_value.expect("missing uneven transient timestamp");
         assert!(
