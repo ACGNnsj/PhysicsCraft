@@ -5,12 +5,14 @@ mod bottom;
 mod dialogs;
 mod graphics;
 mod history;
+mod picking;
 mod ribbon;
 mod settings;
 mod settings_advanced;
 mod sketch_ui;
 mod settings_physics;
 mod settings_results;
+mod settings_selections;
 mod solve;
 mod tree;
 mod widgets;
@@ -117,6 +119,8 @@ pub enum Selection {
     EquationView,
     CoordSystems,
     IdentityPairs,
+    NamedSelections,
+    NamedSelection(usize),
     MaterialLibrary,
     Geometry,
     GeometryFeature(usize),
@@ -136,6 +140,8 @@ impl Selection {
             Selection::EquationView => "方程视图",
             Selection::CoordSystems => "坐标系",
             Selection::IdentityPairs => "一致对",
+            Selection::NamedSelections => "命名选择集",
+            Selection::NamedSelection(_) => "命名选择集",
             Selection::MaterialLibrary => "材料库",
             Selection::Geometry => "几何",
             Selection::GeometryFeature(_) => "几何图元",
@@ -476,6 +482,11 @@ pub struct WorkbenchApp {
     pub start_time: Instant,
     pub selected_boundary: Option<u32>,
     pub selected_domain: Option<usize>,
+    pub pick_mode: crate::topology::EntityDim,
+    pub picked_entities: Vec<u32>,
+    pub hovered_entity: Option<u32>,
+    pub new_ns_name: String,
+    pub target_ns_idx: usize,
     pub scene_rev: u64,
     pub result_cache_rev: u64,
     pub scene_cache: SceneCache,
@@ -665,6 +676,11 @@ impl WorkbenchApp {
             start_time: Instant::now(),
             selected_boundary: None,
             selected_domain: None,
+            pick_mode: crate::topology::EntityDim::Face,
+            picked_entities: Vec::new(),
+            hovered_entity: None,
+            new_ns_name: String::new(),
+            target_ns_idx: 0,
             scene_rev: 1,
             result_cache_rev: 0,
             scene_cache: SceneCache::default(),

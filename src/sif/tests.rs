@@ -117,6 +117,7 @@ fn elmer_export_electrostatics_generates_statelec_sif() {
             kind: ElectroBcKind::Ground,
             value: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
         ElectroBc {
             id: 2,
@@ -124,6 +125,7 @@ fn elmer_export_electrostatics_generates_statelec_sif() {
             kind: ElectroBcKind::Potential,
             value: "12.5 + 2*y".into(),
             selection: None,
+            named_selection_id: None,
         },
         ElectroBc {
             id: 3,
@@ -131,6 +133,7 @@ fn elmer_export_electrostatics_generates_statelec_sif() {
             kind: ElectroBcKind::SurfaceCharge,
             value: "1e-9".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
     let dir = std::env::temp_dir().join("physiccraft_elmer_export_es");
@@ -170,6 +173,7 @@ fn elmer_export_electric_currents_generates_statcurrent_sif() {
             kind: CurrentBcKind::Ground,
             value: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
         CurrentBc {
             id: 2,
@@ -177,6 +181,7 @@ fn elmer_export_electric_currents_generates_statcurrent_sif() {
             kind: CurrentBcKind::Potential,
             value: "3.3".into(),
             selection: None,
+            named_selection_id: None,
         },
         CurrentBc {
             id: 3,
@@ -184,6 +189,7 @@ fn elmer_export_electric_currents_generates_statcurrent_sif() {
             kind: CurrentBcKind::NormalCurrentDensity,
             value: "1.5e4".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
     // Auto mode with PhysicsKind::ElectricCurrents resolves directly to StatCurrentSolve.
@@ -212,6 +218,7 @@ fn elmer_export_electric_currents_generates_statcurrent_sif() {
         kind: CurrentBcKind::NormalCurrentDensity,
         value: "100".into(),
         selection: None,
+        named_selection_id: None,
     });
     assert!(build_sif(&project, &params, &mesh).is_err());
 
@@ -233,6 +240,7 @@ fn elmer_export_electric_currents_generates_statcurrent_sif() {
             kind: CurrentBcKind::Ground,
             value: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
         CurrentBc {
             id: 2,
@@ -240,6 +248,7 @@ fn elmer_export_electric_currents_generates_statcurrent_sif() {
             kind: CurrentBcKind::Potential,
             value: "5.0".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
     let conflict_err = build_sif(&project, &params, &mesh).unwrap_err();
@@ -290,6 +299,7 @@ fn elmer_export_electric_currents_generates_statcurrent_sif() {
         kind: CurrentBcKind::Ground,
         value: "0".into(),
         selection: None,
+        named_selection_id: None,
     }];
     let float_err = build_sif(&p_disc, &params_disc, &mesh_disc).unwrap_err();
     assert!(float_err.contains("连通域"), "unexpected err: {float_err}");
@@ -307,6 +317,7 @@ fn elmer_export_joule_heating_couples_solvers_and_merges_bcs() {
             kind: CurrentBcKind::Ground,
             value: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
         CurrentBc {
             id: 2,
@@ -314,6 +325,7 @@ fn elmer_export_joule_heating_couples_solvers_and_merges_bcs() {
             kind: CurrentBcKind::Potential,
             value: "5.0".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
     project.physics.heat.boundaries = vec![HeatBc {
@@ -324,6 +336,7 @@ fn elmer_export_joule_heating_couples_solvers_and_merges_bcs() {
         h: "25".into(),
         t_inf: "293.15".into(),
         selection: None,
+        named_selection_id: None,
     }];
     let opts = ElmerExportOptions {
         mode: ElmerPhysicsMode::JouleHeating,
@@ -440,6 +453,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
             kind: ElectroBcKind::Ground,
             value: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
         ElectroBc {
             id: 2,
@@ -447,6 +461,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
             kind: ElectroBcKind::Potential,
             value: "10".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
     p.physics.current.boundaries = vec![
@@ -456,6 +471,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
             kind: CurrentBcKind::Ground,
             value: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
         crate::model::CurrentBc {
             id: 2,
@@ -463,6 +479,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
             kind: CurrentBcKind::Potential,
             value: "10".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
     p.physics.heat.boundaries = vec![HeatBc {
@@ -473,6 +490,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
         h: "0".into(),
         t_inf: "300".into(),
         selection: None,
+        named_selection_id: None,
     }];
     p.mesh.preset = MeshPreset::Coarser;
     let params = p.param_map();
@@ -519,6 +537,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
         h: "0".into(),
         t_inf: "300".into(),
         selection: None,
+        named_selection_id: None,
     });
     assert!(build_sif_with_options(
         &p,
@@ -548,6 +567,7 @@ fn elmer_export_strict_validation_and_multi_bc_merging() {
             h: "0".into(),
             t_inf: "293.15".into(),
             selection: None,
+            named_selection_id: None,
         },
         HeatBc {
             id: 2,
@@ -557,6 +577,7 @@ fn elmer_export_strict_validation_and_multi_bc_merging() {
             h: "0".into(),
             t_inf: "293.15".into(),
             selection: None,
+            named_selection_id: None,
         },
         HeatBc {
             id: 3,
@@ -566,6 +587,7 @@ fn elmer_export_strict_validation_and_multi_bc_merging() {
             h: "0".into(),
             t_inf: "293.15".into(),
             selection: None,
+            named_selection_id: None,
         },
         HeatBc {
             id: 4,
@@ -575,6 +597,7 @@ fn elmer_export_strict_validation_and_multi_bc_merging() {
             h: "20".into(),
             t_inf: "300".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
     let deck = build_sif(&project, &params, &mesh).unwrap();
@@ -589,9 +612,9 @@ fn elmer_export_strict_validation_and_multi_bc_merging() {
     // 2. Multiple SurfaceCharge BCs on one boundary accumulate in Electrostatics.
     project.physics.kind = PhysicsKind::Electrostatics;
     project.physics.electro.boundaries = vec![
-        ElectroBc { id: 1, boundary: 1, kind: ElectroBcKind::Ground, value: "0".into(), selection: None },
-        ElectroBc { id: 2, boundary: 2, kind: ElectroBcKind::SurfaceCharge, value: "1e-9".into(), selection: None },
-        ElectroBc { id: 3, boundary: 2, kind: ElectroBcKind::SurfaceCharge, value: "2e-9".into(), selection: None },
+        ElectroBc { id: 1, boundary: 1, kind: ElectroBcKind::Ground, value: "0".into(), selection: None, named_selection_id: None },
+        ElectroBc { id: 2, boundary: 2, kind: ElectroBcKind::SurfaceCharge, value: "1e-9".into(), selection: None, named_selection_id: None },
+        ElectroBc { id: 3, boundary: 2, kind: ElectroBcKind::SurfaceCharge, value: "2e-9".into(), selection: None, named_selection_id: None },
     ];
     let es_deck = build_sif(&project, &params, &mesh).unwrap();
     assert!(es_deck.contains("Surface Charge Density = Real 3.0000000000e-9"));
@@ -620,6 +643,7 @@ fn elmer_export_strict_validation_and_multi_bc_merging() {
         h: "-10".into(),
         t_inf: "300".into(),
         selection: None,
+        named_selection_id: None,
     }];
     assert!(build_sif(&project, &params, &mesh).is_err());
 
@@ -633,6 +657,7 @@ fn elmer_export_strict_validation_and_multi_bc_merging() {
             h: "0".into(),
             t_inf: "300".into(),
             selection: None,
+            named_selection_id: None,
         },
         HeatBc {
             id: 2,
@@ -642,6 +667,7 @@ fn elmer_export_strict_validation_and_multi_bc_merging() {
             h: "0".into(),
             t_inf: "300".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
     assert!(build_sif(&project, &params, &mesh).is_err());
@@ -656,6 +682,7 @@ fn elmer_export_strict_validation_and_multi_bc_merging() {
             h: "0".into(),
             t_inf: "300".into(),
             selection: None,
+            named_selection_id: None,
         },
         HeatBc {
             id: 2,
@@ -665,6 +692,7 @@ fn elmer_export_strict_validation_and_multi_bc_merging() {
             h: "0".into(),
             t_inf: "300".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
     assert!(build_sif(&project, &params, &mesh).is_err());
@@ -679,6 +707,7 @@ fn elmer_export_strict_validation_and_multi_bc_merging() {
         h: "10 + sin(pi*x)".into(),
         t_inf: "300".into(),
         selection: None,
+        named_selection_id: None,
     }];
     assert!(build_sif(&project, &params, &mesh).is_ok());
 
@@ -695,6 +724,7 @@ fn elmer_export_strict_validation_and_multi_bc_merging() {
             h: "0".into(),
             t_inf: "300".into(),
             selection: None,
+            named_selection_id: None,
         },
         HeatBc {
             id: 2,
@@ -704,6 +734,7 @@ fn elmer_export_strict_validation_and_multi_bc_merging() {
             h: "0".into(),
             t_inf: "300".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
     assert!(build_sif(&project, &params, &mesh).is_err());
@@ -911,6 +942,7 @@ fn elmer_export_emits_mortar_bc_for_enabled_identity_pair() {
             value: "300".into(),
             h: "0".into(),
             t_inf: "300".into(),
+            named_selection_id: None,
         },
         HeatBc {
             id: 2,
@@ -920,6 +952,7 @@ fn elmer_export_emits_mortar_bc_for_enabled_identity_pair() {
             value: "400".into(),
             h: "0".into(),
             t_inf: "300".into(),
+            named_selection_id: None,
         },
     ];
     p.mesh.preset = MeshPreset::Coarser;
@@ -979,6 +1012,7 @@ fn elmer_export_preserves_multiple_contacts_on_shared_boundary() {
             value: "300".into(),
             h: "0".into(),
             t_inf: "300".into(),
+            named_selection_id: None,
         },
     ];
     p.mesh.preset = MeshPreset::Coarser;
@@ -1008,6 +1042,7 @@ fn joule_heating_physics_auto_emits_coupled_elmer_solvers() {
             selection: None,
             kind: crate::model::CurrentBcKind::Ground,
             value: "0".into(),
+            named_selection_id: None,
         },
         crate::model::CurrentBc {
             id: 2,
@@ -1015,6 +1050,7 @@ fn joule_heating_physics_auto_emits_coupled_elmer_solvers() {
             selection: None,
             kind: crate::model::CurrentBcKind::Potential,
             value: "5".into(),
+            named_selection_id: None,
         },
     ];
     let params = p.param_map();
@@ -1070,6 +1106,7 @@ fn elmer_export_solid_mechanics_generates_stress_solve_sif() {
         kind,
         values: [values[0].into(), values[1].into(), values[2].into()],
         mask: [true; 3],
+        named_selection_id: None,
     };
 
     let mut p = Project::demo();
@@ -1186,6 +1223,7 @@ fn elmer_export_thermal_stress_electro_thermal_and_eigenfrequency() {
         h: "10".into(),
         t_inf: "293.15".into(),
         selection: None,
+        named_selection_id: None,
     }];
     p.physics.solid.boundaries = vec![SolidBc {
         id: 1,
@@ -1194,6 +1232,7 @@ fn elmer_export_thermal_stress_electro_thermal_and_eigenfrequency() {
         values: ["0".into(), "0".into(), "0".into()],
         mask: [true, true, true],
         selection: None,
+        named_selection_id: None,
     }];
     let deck_ts = build_sif(&p, &params, mesh.as_ref()).unwrap();
     assert!(deck_ts.contains("Active Solvers(2) = 1 2"));
@@ -1207,8 +1246,8 @@ fn elmer_export_thermal_stress_electro_thermal_and_eigenfrequency() {
     // ElectroThermalStress (3-way coupling)
     p.physics.kind = PhysicsKind::ElectroThermalStress;
     p.physics.current.boundaries = vec![
-        CurrentBc { id: 1, boundary: bx0, kind: CurrentBcKind::Ground, value: "0".into(), selection: None },
-        CurrentBc { id: 2, boundary: bx1, kind: CurrentBcKind::Potential, value: "1.0".into(), selection: None },
+        CurrentBc { id: 1, boundary: bx0, kind: CurrentBcKind::Ground, value: "0".into(), selection: None, named_selection_id: None },
+        CurrentBc { id: 2, boundary: bx1, kind: CurrentBcKind::Potential, value: "1.0".into(), selection: None, named_selection_id: None },
     ];
     let deck_ets = build_sif(&p, &params, mesh.as_ref()).unwrap();
     assert!(deck_ets.contains("Active Solvers(3) = 1 2 3"));
@@ -1256,6 +1295,7 @@ fn elmer_export_thermal_stress_electro_thermal_and_eigenfrequency() {
         h: "10".into(),
         t_inf: "293.15".into(),
         selection: None,
+        named_selection_id: None,
     }];
     let transient_opts = ElmerExportOptions {
         mode: ElmerPhysicsMode::Auto,
@@ -1293,8 +1333,8 @@ fn elmer_export_laminar_flow_conjugate_heat_and_frequency_domain() {
     p.physics.kind = PhysicsKind::LaminarFlow;
     p.study.kind = StudyKind::Stationary;
     p.physics.fluid.boundaries = vec![
-        FluidBc { id: 1, boundary: bx0, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.05".into(), "0".into(), "0".into()], pressure: "0".into() },
-        FluidBc { id: 2, boundary: bx1, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+        FluidBc { id: 1, boundary: bx0, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.05".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+        FluidBc { id: 2, boundary: bx1, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
     ];
     let deck_flow = build_sif(&p, &params, mesh.as_ref()).unwrap();
     assert!(deck_flow.contains("Procedure = \"FlowSolve\" \"FlowSolver\""));
@@ -1306,7 +1346,7 @@ fn elmer_export_laminar_flow_conjugate_heat_and_frequency_domain() {
     // 2. ConjugateHeatTransfer SIF
     p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
     p.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bx0, selection: None, kind: HeatBcKind::Temperature, value: "350".into(), h: "10".into(), t_inf: "293.15".into() },
+        HeatBc { id: 1, boundary: bx0, selection: None, kind: HeatBcKind::Temperature, value: "350".into(), h: "10".into(), t_inf: "293.15".into(), named_selection_id: None },
     ];
     let deck_cht = build_sif(&p, &params, mesh.as_ref()).unwrap();
     assert!(deck_cht.contains("Active Solvers(2) = 1 2"));
@@ -1323,8 +1363,8 @@ fn elmer_export_laminar_flow_conjugate_heat_and_frequency_domain() {
     p.study.damping_alpha = "0.5".into();
     p.study.damping_beta = "1e-5".into();
     p.physics.solid.boundaries = vec![
-        SolidBc { id: 1, boundary: bx0, selection: None, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
-        SolidBc { id: 2, boundary: bx1, selection: None, kind: SolidBcKind::BoundaryLoad, values: ["1e5".into(), "0".into(), "0".into()], mask: [true; 3] },
+        SolidBc { id: 1, boundary: bx0, selection: None, kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3], named_selection_id: None },
+        SolidBc { id: 2, boundary: bx1, selection: None, kind: SolidBcKind::BoundaryLoad, values: ["1e5".into(), "0".into(), "0".into()], mask: [true; 3], named_selection_id: None },
     ];
     let deck_sweep = build_sif(&p, &params, mesh.as_ref()).expect("multi-point freq sweep should export Scanning SIF");
     assert!(deck_sweep.contains("Simulation Type = Scanning"));
@@ -2315,6 +2355,7 @@ fn elmer_p2_510_306_mesh_export_and_vtu_corner_projection() {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
         crate::model::SolidBc {
             id: 2,
@@ -2323,6 +2364,7 @@ fn elmer_p2_510_306_mesh_export_and_vtu_corner_projection() {
             values: [format!("0.01*sin(pi*(z-({za:.15e}))/{dz:.15e})"), "0".into(), "0".into()],
             mask: [true, false, false],
             selection: None,
+            named_selection_id: None,
         },
     ];
     let err_conflict = build_sif(&p_conflict, &params_c, &mesh_c).unwrap_err();
@@ -3741,6 +3783,7 @@ fn elmer_multi_frequency_harmonic_sweep_export_parse_and_validate() {
             kind: SolidBcKind::FixedConstraint,
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true; 3],
+            named_selection_id: None,
         },
         SolidBc {
             id: 2,
@@ -3749,6 +3792,7 @@ fn elmer_multi_frequency_harmonic_sweep_export_parse_and_validate() {
             kind: SolidBcKind::BoundaryLoad,
             values: ["1e5".into(), "0".into(), "0".into()],
             mask: [true; 3],
+            named_selection_id: None,
         },
     ];
 

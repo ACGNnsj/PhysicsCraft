@@ -254,6 +254,7 @@ fn heat_bc(id: u32, boundary: u32, kind: HeatBcKind, value: &str, h: &str, t_inf
         value: value.into(),
         h: h.into(),
         t_inf: t_inf.into(),
+        named_selection_id: None,
     }
 }
 
@@ -265,6 +266,7 @@ fn solid_bc(id: u32, boundary: u32, kind: SolidBcKind, values: [&str; 3]) -> Sol
         kind,
         values: values.map(String::from),
         mask: [true; 3],
+        named_selection_id: None,
     }
 }
 
@@ -276,6 +278,7 @@ fn fluid_bc(id: u32, boundary: u32, kind: FluidBcKind, velocity: [&str; 3]) -> F
         kind,
         velocity: velocity.map(String::from),
         pressure: "0".into(),
+        named_selection_id: None,
     }
 }
 
@@ -352,8 +355,8 @@ pub fn demo_busbar_joule() -> Project {
     p.mesh.preset = MeshPreset::Coarser;
     p.physics.current.domain_sources = vec![DomainCondition { domain: 0, expression: "0".into() }];
     p.physics.current.boundaries = vec![
-        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Potential, value: "V_in".into() },
-        CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Potential, value: "V_in".into(), named_selection_id: None },
+        CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Ground, value: "0".into(), named_selection_id: None },
     ];
     p.physics.heat.domain_sources = vec![DomainCondition { domain: 0, expression: "0".into() }];
     p.physics.heat.boundaries = [3_u32, 4, 5, 6]
@@ -648,8 +651,8 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
 
     if cfg.physics == PhysicsKind::Electrostatics {
         p.physics.electro.boundaries = vec![
-            ElectroBc { id: 1, boundary: bnd_a, selection: None, kind: ElectroBcKind::Potential, value: "10".into() },
-            ElectroBc { id: 2, boundary: bnd_b, selection: None, kind: ElectroBcKind::Ground, value: "0".into() },
+            ElectroBc { id: 1, boundary: bnd_a, selection: None, kind: ElectroBcKind::Potential, value: "10".into(), named_selection_id: None },
+            ElectroBc { id: 2, boundary: bnd_b, selection: None, kind: ElectroBcKind::Ground, value: "0".into(), named_selection_id: None },
         ];
     }
 
@@ -658,8 +661,8 @@ pub fn build_wizard_project(cfg: &ModelWizardConfig) -> Project {
         PhysicsKind::ElectricCurrents | PhysicsKind::JouleHeating | PhysicsKind::ElectroThermalStress
     ) {
         p.physics.current.boundaries = vec![
-            CurrentBc { id: 1, boundary: bnd_a, selection: None, kind: CurrentBcKind::Potential, value: "0.05".into() },
-            CurrentBc { id: 2, boundary: bnd_b, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
+            CurrentBc { id: 1, boundary: bnd_a, selection: None, kind: CurrentBcKind::Potential, value: "0.05".into(), named_selection_id: None },
+            CurrentBc { id: 2, boundary: bnd_b, selection: None, kind: CurrentBcKind::Ground, value: "0".into(), named_selection_id: None },
         ];
     }
 

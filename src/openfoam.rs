@@ -670,6 +670,8 @@ pub fn write_openfoam_case(
     options: &OpenFoamOptions,
 ) -> Result<OpenFoamCaseSummary, String> {
     validate_openfoam_project(project)?;
+    let resolved_project = project.with_resolved_selection_bcs(mesh, params)?;
+    let project = &resolved_project;
     let phys = project.physics.kind;
     let study = project.study.kind;
     let solver_name = openfoam_solver_name(phys, study)?;
@@ -1946,6 +1948,7 @@ mod tests {
                 velocity: ["0.5".into(), "0".into(), "0".into()],
                 pressure: "0".into(),
                 selection: None,
+                named_selection_id: None,
             },
             FluidBc {
                 id: 2,
@@ -1954,6 +1957,7 @@ mod tests {
                 velocity: ["0".into(), "0".into(), "0".into()],
                 pressure: "100".into(),
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let params = p.param_map();
@@ -2007,6 +2011,7 @@ mod tests {
                 velocity: ["2.0".into(), "0".into(), "0".into()],
                 pressure: "0".into(),
                 selection: None,
+                named_selection_id: None,
             },
             FluidBc {
                 id: 2,
@@ -2015,6 +2020,7 @@ mod tests {
                 velocity: ["0".into(), "0".into(), "0".into()],
                 pressure: "0".into(),
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let params = p.param_map();
@@ -2060,6 +2066,7 @@ mod tests {
             h: "10".into(),
             t_inf: "300".into(),
             selection: None,
+            named_selection_id: None,
         }];
         let tmp_cht = tmp.join("cht");
         // Demo's default spatial heat source must be rejected for Boussinesq CHT
@@ -2278,6 +2285,7 @@ mod tests {
                 h: "0".into(),
                 t_inf: "300".into(),
                 selection: None,
+                named_selection_id: None,
             },
             HeatBc {
                 id: 2,
@@ -2287,6 +2295,7 @@ mod tests {
                 h: "42.5".into(),
                 t_inf: "295.15".into(),
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let params = p.param_map();
@@ -2345,6 +2354,7 @@ mod tests {
             h: "0".into(),
             t_inf: "300".into(),
             selection: None,
+            named_selection_id: None,
         });
         write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap();
         let t_comb = std::fs::read_to_string(tmp.join("0/T")).unwrap();
@@ -2359,6 +2369,7 @@ mod tests {
             velocity: ["0".into(), "0".into(), "0".into()],
             pressure: "0".into(),
             selection: None,
+            named_selection_id: None,
         }];
         let sym_err = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap_err();
         assert!(sym_err.contains("对称边界"), "expected symmetry conflict error, got: {sym_err}");
@@ -2366,8 +2377,8 @@ mod tests {
         // Conflicting fixed temperatures on the same boundary must be rejected (matching internal FEM).
         p.physics.fluid.boundaries.clear();
         p.physics.heat.boundaries = vec![
-            HeatBc { id: 1, boundary: 1, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into(), selection: None },
-            HeatBc { id: 2, boundary: 1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "300".into(), selection: None },
+            HeatBc { id: 1, boundary: 1, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into(), selection: None, named_selection_id: None },
+            HeatBc { id: 2, boundary: 1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "300".into(), selection: None, named_selection_id: None },
         ];
         let dup_err = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default()).unwrap_err();
         assert!(dup_err.contains("冲突的定温条件"), "expected conflicting Temperature error, got: {dup_err}");
@@ -2414,6 +2425,7 @@ mod tests {
                 h: h_expr.into(),
                 t_inf: t_expr.into(),
                 selection: None,
+                named_selection_id: None,
             }];
             let err = write_openfoam_case(&p, &params, &mesh, &tmp, &OpenFoamOptions::default())
                 .unwrap_err();
