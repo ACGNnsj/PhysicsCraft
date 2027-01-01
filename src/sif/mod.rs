@@ -347,6 +347,7 @@ pub struct ElmerExportOptions {
     pub time: ElmerTimeMode,
     /// Emit `Linear System Abort Not Converged = True/False` in generated SIF solver blocks.
     pub abort_not_converged: bool,
+    pub binary_vtu: bool,
 }
 
 impl Default for ElmerExportOptions {
@@ -355,6 +356,7 @@ impl Default for ElmerExportOptions {
             mode: ElmerPhysicsMode::default(),
             time: ElmerTimeMode::default(),
             abort_not_converged: true,
+            binary_vtu: false,
         }
     }
 }

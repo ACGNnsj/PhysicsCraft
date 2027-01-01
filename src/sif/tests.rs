@@ -1603,7 +1603,7 @@ fn elmer_eigen_and_harmonic_vtu_readback() {
     )
     .unwrap();
     let bin_err = read_vtu_vector3(&vtu_binary_fmt, "displacement", 2).unwrap_err();
-    assert!(bin_err.contains("ASCII"), "unexpected error: {bin_err}");
+    assert!(bin_err.contains("二进制字节数不匹配"), "unexpected error: {bin_err}");
 
     let vtu_bad_im = dir.join("harm_bad_im.vtu");
     std::fs::write(
@@ -2638,5 +2638,484 @@ fn cli_elmer_strict_converge_returns_exit_code_3_on_non_convergence() {
     assert!(!warnings.is_empty(), "expected non-empty convergence_warnings");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+// --- Ticket #61: Elmer Binary / Appended VTU readback & export toggle ---
+
+fn ticket61_temp_dir(name: &str) -> std::path::PathBuf {
+    let base = std::env::var("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("target"));
+    let dir = base.join("tmp_ticket61").join(format!("{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn test_b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn encode_f64_bytes(vals: &[f64], big_endian: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 8);
+    for &v in vals {
+        out.extend_from_slice(&if big_endian { v.to_be_bytes() } else { v.to_le_bytes() });
+    }
+    out
+}
+
+fn encode_f32_bytes(vals: &[f64], big_endian: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        let f = v as f32;
+        out.extend_from_slice(&if big_endian { f.to_be_bytes() } else { f.to_le_bytes() });
+    }
+    out
+}
+
+fn encode_header_word(val: usize, use_u64: bool, big_endian: bool) -> Vec<u8> {
+    if use_u64 {
+        let v = val as u64;
+        if big_endian { v.to_be_bytes().to_vec() } else { v.to_le_bytes().to_vec() }
+    } else {
+        let v = val as u32;
+        if big_endian { v.to_be_bytes().to_vec() } else { v.to_le_bytes().to_vec() }
+    }
+}
+
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+fn build_uncompressed_block(payload: &[u8], use_u64: bool, big_endian: bool) -> Vec<u8> {
+    let mut out = encode_header_word(payload.len(), use_u64, big_endian);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn build_zlib_blocks(payload: &[u8], block_size: usize, use_u64: bool, big_endian: bool) -> (Vec<u8>, Vec<u8>) {
+    let chunks: Vec<&[u8]> = if payload.is_empty() {
+        vec![]
+    } else {
+        payload.chunks(block_size).collect()
+    };
+    let num_blocks = chunks.len();
+    let last_partial = chunks.last().map(|c| c.len()).unwrap_or(0);
+    let mut compressed_chunks = Vec::with_capacity(num_blocks);
+    let mut header = Vec::new();
+    header.extend_from_slice(&encode_header_word(num_blocks, use_u64, big_endian));
+    header.extend_from_slice(&encode_header_word(block_size, use_u64, big_endian));
+    header.extend_from_slice(&encode_header_word(last_partial, use_u64, big_endian));
+    let mut body = Vec::new();
+    for ch in chunks {
+        let z = zlib_compress(ch);
+        header.extend_from_slice(&encode_header_word(z.len(), use_u64, big_endian));
+        compressed_chunks.push(z);
+    }
+    for z in compressed_chunks {
+        body.extend_from_slice(&z);
+    }
+    (header, body)
+}
+
+#[test]
+fn vtu_binary_and_appended_match_ascii_scalar_and_vector3() {
+    let dir = ticket61_temp_dir("roundtrip");
+    let scalars = vec![293.15, 310.25, 355.5, 400.75, 421.0];
+    let vectors = vec![
+        [1.0e-5, -2.5e-5, 0.25e-5],
+        [0.0, 3.0e-5, -1.5e-5],
+        [-4.2e-5, 0.5e-5, 2.0e-5],
+        [2.2e-5, 1.1e-5, -3.3e-5],
+        [-0.75e-5, -1.25e-5, 4.5e-5],
+    ];
+    let flat_vec: Vec<f64> = vectors.iter().flat_map(|v| *v).collect();
+    let n = scalars.len();
+
+    // 1. ASCII baseline
+    let vtu_ascii = dir.join("ascii.vtu");
+    std::fs::write(
+        &vtu_ascii,
+        format!(
+            r#"<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="{n}" NumberOfCells="0">
+      <PointData>
+        <DataArray type="Float64" Name="temperature" format="ascii">{}</DataArray>
+        <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="ascii">{}</DataArray>
+      </PointData>
+    </Piece>
+  </UnstructuredGrid>
+</VTKFile>"#,
+            scalars.iter().map(|v| format!("{v:.17e}")).collect::<Vec<_>>().join(" "),
+            flat_vec.iter().map(|v| format!("{v:.17e}")).collect::<Vec<_>>().join(" "),
+        ),
+    )
+    .unwrap();
+    let s_ascii = read_vtu_scalar(&vtu_ascii, "Temperature", n).unwrap();
+    let v_ascii = read_vtu_vector3(&vtu_ascii, "Displacement", n).unwrap();
+    assert_eq!(s_ascii, scalars);
+    assert_eq!(v_ascii, vectors);
+
+    // 2. Inline binary uncompressed: Float64/Float32 x LE/BE x UInt32/UInt64
+    for (is_f32, big_endian, use_u64) in [
+        (false, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let byte_order = if big_endian { "BigEndian" } else { "LittleEndian" };
+        let header_type = if use_u64 { "UInt64" } else { "UInt32" };
+        let vtk_type = if is_f32 { "Float32" } else { "Float64" };
+        let s_raw = if is_f32 {
+            encode_f32_bytes(&scalars, big_endian)
+        } else {
+            encode_f64_bytes(&scalars, big_endian)
+        };
+        let v_raw = if is_f32 {
+            encode_f32_bytes(&flat_vec, big_endian)
+        } else {
+            encode_f64_bytes(&flat_vec, big_endian)
+        };
+        let s_b64 = test_b64_encode(&build_uncompressed_block(&s_raw, use_u64, big_endian));
+        let v_b64 = test_b64_encode(&build_uncompressed_block(&v_raw, use_u64, big_endian));
+        let path = dir.join(format!("bin_{vtk_type}_{byte_order}_{header_type}.vtu"));
+        std::fs::write(
+            &path,
+            format!(
+                r#"<VTKFile type="UnstructuredGrid" version="1.0" byte_order="{byte_order}" header_type="{header_type}">
+  <UnstructuredGrid><Piece NumberOfPoints="{n}" NumberOfCells="0"><PointData>
+    <DataArray type="{vtk_type}" Name="temperature" format="binary">{s_b64}</DataArray>
+    <DataArray type="{vtk_type}" Name="displacement" NumberOfComponents="3" format="binary">{v_b64}</DataArray>
+  </PointData></Piece></UnstructuredGrid>
+</VTKFile>"#
+            ),
+        )
+        .unwrap();
+        let s_got = read_vtu_scalar(&path, "temperature", n).unwrap();
+        let v_got = read_vtu_vector3(&path, "displacement", n).unwrap();
+        let tol = if is_f32 { 1e-5 } else { 1e-12 };
+        for i in 0..n {
+            assert!(
+                (s_got[i] - s_ascii[i]).abs() <= tol * (1.0 + s_ascii[i].abs()),
+                "scalar mismatch ({vtk_type} {byte_order} {header_type}) at {i}"
+            );
+            for k in 0..3 {
+                assert!(
+                    (v_got[i][k] - v_ascii[i][k]).abs() <= tol * (1.0 + v_ascii[i][k].abs()),
+                    "vec mismatch ({vtk_type} {byte_order} {header_type}) at {i},{k}"
+                );
+            }
+        }
+    }
+
+    // 3. Inline binary vtkZLibDataCompressor (single stream + split header/body base64 chunks)
+    for (split_b64, use_u64) in [(false, false), (true, false), (true, true)] {
+        let header_type = if use_u64 { "UInt64" } else { "UInt32" };
+        let s_raw = encode_f64_bytes(&scalars, false);
+        let v_raw = encode_f64_bytes(&flat_vec, false);
+        let (sh, sb) = build_zlib_blocks(&s_raw, 16, use_u64, false);
+        let (vh, vb) = build_zlib_blocks(&v_raw, 32, use_u64, false);
+        let (s_b64, v_b64) = if split_b64 {
+            (
+                format!("{}{}", test_b64_encode(&sh), test_b64_encode(&sb)),
+                format!("{}{}", test_b64_encode(&vh), test_b64_encode(&vb)),
+            )
+        } else {
+            let mut s_all = sh;
+            s_all.extend_from_slice(&sb);
+            let mut v_all = vh;
+            v_all.extend_from_slice(&vb);
+            (test_b64_encode(&s_all), test_b64_encode(&v_all))
+        };
+        let path = dir.join(format!("bin_zlib_{split_b64}_{header_type}.vtu"));
+        std::fs::write(
+            &path,
+            format!(
+                r#"<VTKFile type="UnstructuredGrid" version="1.0" byte_order="LittleEndian" header_type="{header_type}" compressor="vtkZLibDataCompressor">
+  <UnstructuredGrid><Piece NumberOfPoints="{n}" NumberOfCells="0"><PointData>
+    <DataArray type="Float64" Name="temperature" format="binary">
+      {s_b64}
+    </DataArray>
+    <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="binary">
+      {v_b64}
+    </DataArray>
+  </PointData></Piece></UnstructuredGrid>
+</VTKFile>"#
+            ),
+        )
+        .unwrap();
+        let s_got = read_vtu_scalar(&path, "temperature", n).unwrap();
+        let v_got = read_vtu_vector3(&path, "displacement", n).unwrap();
+        assert_eq!(s_got, s_ascii);
+        assert_eq!(v_got, v_ascii);
+    }
+
+    // 4. AppendedData encoding="raw" (uncompressed + zlib)
+    for use_zlib in [false, true] {
+        let s_raw = encode_f64_bytes(&scalars, false);
+        let v_raw = encode_f64_bytes(&flat_vec, false);
+        let (s_blob, v_blob, comp_attr) = if use_zlib {
+            let (mut sh, sb) = build_zlib_blocks(&s_raw, 16, false, false);
+            sh.extend_from_slice(&sb);
+            let (mut vh, vb) = build_zlib_blocks(&v_raw, 32, false, false);
+            vh.extend_from_slice(&vb);
+            (sh, vh, r#" compressor="vtkZLibDataCompressor""#)
+        } else {
+            (
+                build_uncompressed_block(&s_raw, false, false),
+                build_uncompressed_block(&v_raw, false, false),
+                "",
+            )
+        };
+        let s_off = 0usize;
+        let v_off = s_blob.len();
+        let mut content = format!(
+            r#"<VTKFile type="UnstructuredGrid" version="1.0" byte_order="LittleEndian" header_type="UInt32"{comp_attr}>
+  <UnstructuredGrid><Piece NumberOfPoints="{n}" NumberOfCells="0"><PointData>
+    <DataArray type="Float64" Name="temperature" format="appended" offset="{s_off}"/>
+    <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="appended" offset="{v_off}"/>
+  </PointData></Piece></UnstructuredGrid>
+  <AppendedData encoding="raw">
+_"#
+        )
+        .into_bytes();
+        content.extend_from_slice(&s_blob);
+        content.extend_from_slice(&v_blob);
+        content.extend_from_slice(b"\n  </AppendedData>\n</VTKFile>\n");
+        let path = dir.join(format!("appended_raw_zlib_{use_zlib}.vtu"));
+        std::fs::write(&path, &content).unwrap();
+        let s_got = read_vtu_scalar(&path, "temperature", n).unwrap();
+        let v_got = read_vtu_vector3(&path, "displacement", n).unwrap();
+        assert_eq!(s_got, s_ascii);
+        assert_eq!(v_got, v_ascii);
+
+        // End-to-end loader check (solid displacement)
+        let fr = load_elmer_vtu_result(
+            &path,
+            "displacement",
+            n,
+            ResolvedElmerPhysics::SolidMechanics,
+            PhysicsKind::SolidMechanics,
+        )
+        .unwrap();
+        assert_eq!(fr.displacement.as_deref().unwrap(), &v_ascii[..]);
+    }
+
+    // 5. AppendedData encoding="base64" (uncompressed + zlib)
+    for use_zlib in [false, true] {
+        let s_raw = encode_f64_bytes(&scalars, false);
+        let v_raw = encode_f64_bytes(&flat_vec, false);
+        let (s_blob, v_blob, comp_attr) = if use_zlib {
+            let (mut sh, sb) = build_zlib_blocks(&s_raw, 16, false, false);
+            sh.extend_from_slice(&sb);
+            let (mut vh, vb) = build_zlib_blocks(&v_raw, 32, false, false);
+            vh.extend_from_slice(&vb);
+            (sh, vh, r#" compressor="vtkZLibDataCompressor""#)
+        } else {
+            (
+                build_uncompressed_block(&s_raw, false, false),
+                build_uncompressed_block(&v_raw, false, false),
+                "",
+            )
+        };
+        let s_b64 = test_b64_encode(&s_blob);
+        let v_b64 = test_b64_encode(&v_blob);
+        let s_off = 0usize;
+        let v_off = s_b64.len();
+        let content = format!(
+            r#"<VTKFile type="UnstructuredGrid" version="1.0" byte_order="LittleEndian" header_type="UInt32"{comp_attr}>
+  <UnstructuredGrid><Piece NumberOfPoints="{n}" NumberOfCells="0"><PointData>
+    <DataArray type="Float64" Name="temperature" format="appended" offset="{s_off}"/>
+    <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="appended" offset="{v_off}"/>
+  </PointData></Piece></UnstructuredGrid>
+  <AppendedData encoding="base64">
+_{s_b64}{v_b64}
+  </AppendedData>
+</VTKFile>"#
+        );
+        let path = dir.join(format!("appended_b64_zlib_{use_zlib}.vtu"));
+        std::fs::write(&path, content).unwrap();
+        let s_got = read_vtu_scalar(&path, "temperature", n).unwrap();
+        let v_got = read_vtu_vector3(&path, "displacement", n).unwrap();
+        assert_eq!(s_got, s_ascii);
+        assert_eq!(v_got, v_ascii);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vtu_binary_rejects_corrupted_truncated_and_oom_blocks() {
+    let dir = ticket61_temp_dir("corrupt");
+
+    // 1. Truncated payload
+    let trunc_b64 = test_b64_encode(&build_uncompressed_block(&[0u8; 8], false, false));
+    let p_trunc = dir.join("trunc.vtu");
+    std::fs::write(
+        &p_trunc,
+        format!(
+            r#"<VTKFile type="UnstructuredGrid" byte_order="LittleEndian" header_type="UInt32">
+<UnstructuredGrid><Piece NumberOfPoints="4"><PointData>
+<DataArray type="Float64" Name="temperature" format="binary">{trunc_b64}</DataArray>
+</PointData></Piece></UnstructuredGrid></VTKFile>"#
+        ),
+    )
+    .unwrap();
+    assert!(read_vtu_scalar(&p_trunc, "temperature", 4).is_err());
+
+    // 2. Huge header claiming > limit bytes (OOM guard)
+    let mut oom_hdr = (u32::MAX).to_le_bytes().to_vec();
+    oom_hdr.extend_from_slice(&[0u8; 16]);
+    let p_oom = dir.join("oom.vtu");
+    std::fs::write(
+        &p_oom,
+        format!(
+            r#"<VTKFile type="UnstructuredGrid" byte_order="LittleEndian" header_type="UInt32">
+<UnstructuredGrid><Piece NumberOfPoints="2"><PointData>
+<DataArray type="Float64" Name="temperature" format="binary">{}</DataArray>
+</PointData></Piece></UnstructuredGrid></VTKFile>"#,
+            test_b64_encode(&oom_hdr)
+        ),
+    )
+    .unwrap();
+    assert!(read_vtu_scalar(&p_oom, "temperature", 2).is_err());
+
+    // 3. Out-of-bounds AppendedData offset
+    let p_oob = dir.join("oob.vtu");
+    let mut oob = br#"<VTKFile type="UnstructuredGrid" byte_order="LittleEndian" header_type="UInt32">
+<UnstructuredGrid><Piece NumberOfPoints="2"><PointData>
+<DataArray type="Float64" Name="temperature" format="appended" offset="9999"/>
+</PointData></Piece></UnstructuredGrid><AppendedData encoding="raw">_"#.to_vec();
+    oob.extend_from_slice(&[0u8; 24]);
+    oob.extend_from_slice(b"</AppendedData></VTKFile>");
+    std::fs::write(&p_oob, &oob).unwrap();
+    assert!(read_vtu_scalar(&p_oob, "temperature", 2).is_err());
+
+    // 4. Corrupt zlib stream
+    let mut bad_z = Vec::new();
+    bad_z.extend_from_slice(&1u32.to_le_bytes()); // num_blocks
+    bad_z.extend_from_slice(&16u32.to_le_bytes()); // block_size
+    bad_z.extend_from_slice(&16u32.to_le_bytes()); // last_partial
+    bad_z.extend_from_slice(&8u32.to_le_bytes()); // compressed_size
+    bad_z.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04]);
+    let p_badz = dir.join("badz.vtu");
+    std::fs::write(
+        &p_badz,
+        format!(
+            r#"<VTKFile type="UnstructuredGrid" byte_order="LittleEndian" header_type="UInt32" compressor="vtkZLibDataCompressor">
+<UnstructuredGrid><Piece NumberOfPoints="2"><PointData>
+<DataArray type="Float64" Name="temperature" format="binary">{}</DataArray>
+</PointData></Piece></UnstructuredGrid></VTKFile>"#,
+            test_b64_encode(&bad_z)
+        ),
+    )
+    .unwrap();
+    assert!(read_vtu_scalar(&p_badz, "temperature", 2).is_err());
+
+    // 5. NaN inside binary Float64 payload
+    let nan_raw = encode_f64_bytes(&[300.0, f64::NAN], false);
+    let p_nan = dir.join("nan.vtu");
+    std::fs::write(
+        &p_nan,
+        format!(
+            r#"<VTKFile type="UnstructuredGrid" byte_order="LittleEndian" header_type="UInt32">
+<UnstructuredGrid><Piece NumberOfPoints="2"><PointData>
+<DataArray type="Float64" Name="temperature" format="binary">{}</DataArray>
+</PointData></Piece></UnstructuredGrid></VTKFile>"#,
+            test_b64_encode(&build_uncompressed_block(&nan_raw, false, false))
+        ),
+    )
+    .unwrap();
+    assert!(read_vtu_scalar(&p_nan, "temperature", 2).is_err());
+
+    // 6. Invalid base64
+    let p_b64 = dir.join("badb64.vtu");
+    std::fs::write(
+        &p_b64,
+        r#"<VTKFile type="UnstructuredGrid"><UnstructuredGrid><Piece NumberOfPoints="1"><PointData>
+<DataArray type="Float64" Name="temperature" format="binary">!!!not-base64!!!</DataArray>
+</PointData></Piece></UnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+    assert!(read_vtu_scalar(&p_b64, "temperature", 1).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn elmer_binary_vtu_sif_toggle_and_project_serde_compat() {
+    let (project, params, mesh) = demo_case();
+    let sif_ascii = build_sif_with_options(
+        &project,
+        &params,
+        &mesh,
+        &ElmerExportOptions {
+            binary_vtu: false,
+            ..ElmerExportOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(sif_ascii.contains("Ascii Output = Logical True"));
+    assert!(sif_ascii.contains("Binary Output = Logical False"));
+
+    let sif_bin = build_sif_with_options(
+        &project,
+        &params,
+        &mesh,
+        &ElmerExportOptions {
+            binary_vtu: true,
+            ..ElmerExportOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(sif_bin.contains("Ascii Output = Logical False"));
+    assert!(sif_bin.contains("Binary Output = Logical True"));
+
+    // Backward compatibility: old JSON lacking `elmer_binary_vtu` defaults to false.
+    let mut val = serde_json::to_value(&project).unwrap();
+    val.as_object_mut()
+        .unwrap()
+        .get_mut("study")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("elmer_binary_vtu");
+    let loaded_old: Project = serde_json::from_value(val).unwrap();
+    assert!(!loaded_old.study.elmer_binary_vtu);
+
+    let mut p_bin = project;
+    p_bin.study.elmer_binary_vtu = true;
+    let json = p_bin.to_json().unwrap();
+    let loaded_bin = Project::from_json(&json).unwrap();
+    assert!(loaded_bin.study.elmer_binary_vtu);
 }
 

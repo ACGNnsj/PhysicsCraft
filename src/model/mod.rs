@@ -1561,6 +1561,9 @@ pub struct StudyConfig {
     /// Emit `Linear System Abort Not Converged = True/False` for Elmer linear solver blocks.
     #[serde(default = "default_true")]
     pub elmer_abort_not_converged: bool,
+    /// Export Elmer ResultOutputSolver VTU files in binary format instead of ASCII.
+    #[serde(default)]
+    pub elmer_binary_vtu: bool,
 }
 
 impl Default for StudyConfig {
@@ -1592,6 +1595,7 @@ impl Default for StudyConfig {
             topo_filter_radius: String::new(),
             topo_max_iter: default_topo_max_iter(),
             elmer_abort_not_converged: true,
+            elmer_binary_vtu: false,
         }
     }
 }

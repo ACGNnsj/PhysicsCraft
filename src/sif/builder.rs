@@ -1240,6 +1240,7 @@ pub(super) fn emit_sif_solvers(
     time: ElmerTimeMode,
     has_mortar: bool,
     abort_not_converged: bool,
+    binary_vtu: bool,
 ) -> Result<(), String> {
     let result_solver_id = match resolved {
         ResolvedElmerPhysics::JouleHeating
@@ -1255,8 +1256,13 @@ pub(super) fn emit_sif_solvers(
     } else {
         ""
     };
+    let (ascii_out, binary_out) = if binary_vtu {
+        ("False", "True")
+    } else {
+        ("True", "False")
+    };
     s.push_str(&format!(
-        "Solver {result_solver_id}\n  Exec Solver = After Saving\n  Equation = ResultOutput\n  Procedure = \"ResultOutputSolve\" \"ResultOutputSolver\"\n  Output File Name = case\n  Output Format = Vtu\n  Ascii Output = Logical True\n  Binary Output = Logical False\n  Single Precision = Logical False\n{harmonic_complex_extra}End\n\n"
+        "Solver {result_solver_id}\n  Exec Solver = After Saving\n  Equation = ResultOutput\n  Procedure = \"ResultOutputSolve\" \"ResultOutputSolver\"\n  Output File Name = case\n  Output Format = Vtu\n  Ascii Output = Logical {ascii_out}\n  Binary Output = Logical {binary_out}\n  Single Precision = Logical False\n{harmonic_complex_extra}End\n\n"
     ));
     let es_extra = "  Calculate Electric Field = Logical True\n  Calculate Electric Flux = Logical True\n  Calculate Electric Energy = Logical True\n";
     let ec_extra = "  Calculate Volume Current = Logical True\n  Calculate Joule Heating = Logical True\n";
@@ -1687,6 +1693,7 @@ pub(super) fn build_sif_with_plan(
         options.time,
         !mortar_plan.pairs.is_empty(),
         options.abort_not_converged,
+        options.binary_vtu,
     )?;
     emit_sif_boundaries_and_mortar(&mut s, project, params, mesh, mortar_plan, options, resolved)?;
     Ok(s)

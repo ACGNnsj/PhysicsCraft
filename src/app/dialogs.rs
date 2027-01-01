@@ -312,6 +312,7 @@ impl WorkbenchApp {
             mode: self.elmer_mode,
             time,
             abort_not_converged: self.project.study.elmer_abort_not_converged,
+            binary_vtu: self.project.study.elmer_binary_vtu,
         };
         opts.validate(self.project.physics.kind)?;
         Ok(opts)
@@ -422,6 +423,8 @@ impl WorkbenchApp {
                         });
                     }
                 }
+                ui.add_space(4.0);
+                self.ui_elmer_binary_vtu_toggle(ui, &pal);
                 if !has_mesh {
                     ui.add_space(4.0);
                     ui.label(RichText::new("当前没有网格：请先生成网格再导出或求解。").size(11.5).color(pal.error));

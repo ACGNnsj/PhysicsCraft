@@ -165,9 +165,515 @@ pub(super) fn clear_stale_vtu(dir: &Path, stem: &str) {
     }
 }
 
-/// Read a nodal scalar array out of an **ASCII** `.vtu` written by Elmer's
-/// ResultOutputSolver (case-insensitive `Name="..."` match). Node order matches
-/// `mesh.nodes` because the mesh is exported in the same order.
+const MAX_VTU_BLOCK_BYTES: usize = 256 * 1024 * 1024; // 256 MiB safety cap per array
+
+#[derive(Clone, Copy, Debug)]
+enum VtuAppended<'a> {
+    Raw(&'a [u8]),
+    Base64(&'a [u8]),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VtuMeta<'a> {
+    big_endian: bool,
+    header_u64: bool,
+    zlib: bool,
+    appended: Option<VtuAppended<'a>>,
+}
+
+impl Default for VtuMeta<'_> {
+    fn default() -> Self {
+        Self {
+            big_endian: false,
+            header_u64: false,
+            zlib: false,
+            appended: None,
+        }
+    }
+}
+
+struct VtuDocument<'a> {
+    point_data: &'a str,
+    point_data_lower: String,
+    meta: VtuMeta<'a>,
+}
+
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8], start: usize) -> Option<usize> {
+    if needle_lower.is_empty() {
+        return Some(start.min(haystack.len()));
+    }
+    if start >= haystack.len() || haystack.len() - start < needle_lower.len() {
+        return None;
+    }
+    let last = haystack.len() - needle_lower.len();
+    for i in start..=last {
+        if haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn find_xml_attr<'a>(attrs: &'a str, name_lower: &str) -> Option<&'a str> {
+    let bytes = attrs.as_bytes();
+    let needle = name_lower.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let rel = find_ascii_ci(bytes, needle, pos)?;
+        let before_ok = rel == 0 || bytes[rel - 1].is_ascii_whitespace();
+        let after = rel + needle.len();
+        if before_ok && after < bytes.len() {
+            let mut eq = after;
+            while eq < bytes.len() && bytes[eq].is_ascii_whitespace() {
+                eq += 1;
+            }
+            if eq < bytes.len() && bytes[eq] == b'=' {
+                let mut q = eq + 1;
+                while q < bytes.len() && bytes[q].is_ascii_whitespace() {
+                    q += 1;
+                }
+                if q < bytes.len() && (bytes[q] == b'"' || bytes[q] == b'\'') {
+                    let quote = bytes[q];
+                    let val_start = q + 1;
+                    let val_end_rel = bytes[val_start..].iter().position(|&b| b == quote)?;
+                    return Some(&attrs[val_start..val_start + val_end_rel]);
+                }
+            }
+        }
+        pos = after;
+    }
+    None
+}
+
+fn parse_vtk_meta(bytes: &[u8]) -> Result<(VtuMeta<'_>, usize), VtuArrayError> {
+    let mut meta = VtuMeta::default();
+    let mut xml_end = bytes.len();
+
+    if let Some(app_start) = find_ascii_ci(bytes, b"<appendeddata", 0) {
+        let after_tag = app_start + "<appendeddata".len();
+        let gt_rel = bytes[after_tag..]
+            .iter()
+            .position(|&b| b == b'>')
+            .ok_or_else(|| VtuArrayError::Invalid("VTU <AppendedData> 标签格式异常".to_owned()))?;
+        let attrs_bytes = &bytes[after_tag..after_tag + gt_rel];
+        let attrs_str = std::str::from_utf8(attrs_bytes)
+            .map_err(|_| VtuArrayError::Invalid("VTU <AppendedData> 属性非有效 UTF-8".to_owned()))?;
+        let encoding = find_xml_attr(attrs_str, "encoding")
+            .unwrap_or("raw")
+            .to_ascii_lowercase();
+        let body_start = after_tag + gt_rel + 1;
+        let close_pos = find_ascii_ci(bytes, b"</appendeddata>", body_start)
+            .ok_or_else(|| VtuArrayError::Invalid("VTU 缺少 </AppendedData> 闭合标签".to_owned()))?;
+        let underscore_rel = bytes[body_start..close_pos]
+            .iter()
+            .position(|&b| b == b'_')
+            .ok_or_else(|| VtuArrayError::Invalid("VTU <AppendedData> 缺少起始 '_' 分隔符".to_owned()))?;
+        let data_slice = &bytes[body_start + underscore_rel + 1..close_pos];
+        meta.appended = match encoding.as_str() {
+            "raw" => Some(VtuAppended::Raw(data_slice)),
+            "base64" => Some(VtuAppended::Base64(data_slice)),
+            other => {
+                return Err(VtuArrayError::Invalid(format!(
+                    "不支持的 VTU AppendedData encoding: {other}"
+                )));
+            }
+        };
+        xml_end = app_start;
+    }
+
+    if let Some(vtk_start) = find_ascii_ci(&bytes[..xml_end], b"<vtkfile", 0) {
+        let after_tag = vtk_start + "<vtkfile".len();
+        if let Some(gt_rel) = bytes[after_tag..xml_end].iter().position(|&b| b == b'>') {
+            let attrs_bytes = &bytes[after_tag..after_tag + gt_rel];
+            if let Ok(attrs_str) = std::str::from_utf8(attrs_bytes) {
+                if let Some(bo) = find_xml_attr(attrs_str, "byte_order") {
+                    if bo.eq_ignore_ascii_case("BigEndian") {
+                        meta.big_endian = true;
+                    } else if !bo.eq_ignore_ascii_case("LittleEndian") {
+                        return Err(VtuArrayError::Invalid(format!(
+                            "不支持的 VTU byte_order: {bo}"
+                        )));
+                    }
+                }
+                if let Some(ht) = find_xml_attr(attrs_str, "header_type") {
+                    if ht.eq_ignore_ascii_case("UInt64") {
+                        meta.header_u64 = true;
+                    } else if !ht.eq_ignore_ascii_case("UInt32") {
+                        return Err(VtuArrayError::Invalid(format!(
+                            "不支持的 VTU header_type: {ht}"
+                        )));
+                    }
+                }
+                if let Some(comp) = find_xml_attr(attrs_str, "compressor") {
+                    let c = comp.trim();
+                    if c.eq_ignore_ascii_case("vtkZLibDataCompressor") {
+                        meta.zlib = true;
+                    } else if !c.is_empty() {
+                        return Err(VtuArrayError::Invalid(format!(
+                            "不支持的 VTU compressor: {c}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((meta, xml_end))
+}
+
+impl<'a> VtuDocument<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self, VtuArrayError> {
+        let (meta, xml_end) = parse_vtk_meta(bytes)?;
+        let xml_bytes = &bytes[..xml_end];
+        let mut search_from = 0usize;
+        let open_end = loop {
+            let tag_start = find_ascii_ci(xml_bytes, b"<pointdata", search_from)
+                .ok_or_else(|| VtuArrayError::Invalid("VTU 缺少 <PointData> 节点数据段".to_owned()))?;
+            let after = tag_start + "<pointdata".len();
+            let next_byte = xml_bytes.get(after).copied();
+            if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+                let gt_rel = xml_bytes[after..]
+                    .iter()
+                    .position(|&b| b == b'>')
+                    .ok_or_else(|| VtuArrayError::Invalid("VTU <PointData> 标签格式异常".to_owned()))?;
+                break after + gt_rel + 1;
+            }
+            search_from = after;
+        };
+        let close_pos = find_ascii_ci(xml_bytes, b"</pointdata>", open_end)
+            .ok_or_else(|| VtuArrayError::Invalid("VTU 缺少 </PointData> 闭合标签".to_owned()))?;
+        let point_data = std::str::from_utf8(&xml_bytes[open_end..close_pos])
+            .map_err(|_| VtuArrayError::Invalid("VTU <PointData> 段落非有效 UTF-8".to_owned()))?;
+        let point_data_lower = point_data.to_ascii_lowercase();
+        Ok(Self {
+            point_data,
+            point_data_lower,
+            meta,
+        })
+    }
+
+    fn read_data_array(&self, field_name: &str, expected_len: usize) -> Result<Vec<f64>, VtuArrayError> {
+        read_vtu_data_array_from_point_data_with_meta(
+            self.point_data,
+            &self.point_data_lower,
+            &self.meta,
+            field_name,
+            expected_len,
+        )
+    }
+
+    fn read_vector3(&self, field_name: &str, expected_nodes: usize) -> Result<Vec<[f64; 3]>, VtuArrayError> {
+        let flat = self.read_data_array(field_name, expected_nodes * 3)?;
+        let mut out = Vec::with_capacity(expected_nodes);
+        for chunk in flat.chunks_exact(3) {
+            out.push([chunk[0], chunk[1], chunk[2]]);
+        }
+        Ok(out)
+    }
+}
+
+fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+/// Decode one Base64 stream (ignoring ASCII whitespace) stopping after the first
+/// padded quantum (`=`) so concatenated VTK header+body Base64 chunks work seamlessly.
+fn decode_base64_chunk(input: &[u8]) -> Result<(Vec<u8>, usize), VtuArrayError> {
+    let mut out = Vec::with_capacity((input.len() / 4).saturating_mul(3));
+    let mut buf = [0u8; 4];
+    let mut buf_len = 0usize;
+    let mut idx = 0usize;
+    let mut saw_pad = false;
+    while idx < input.len() {
+        let b = input[idx];
+        idx += 1;
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        buf[buf_len] = b;
+        buf_len += 1;
+        if b == b'=' {
+            saw_pad = true;
+        }
+        if buf_len == 4 {
+            let v0 = b64_val(buf[0])
+                .ok_or_else(|| VtuArrayError::Invalid("VTU Base64 编码包含非法字符".to_owned()))?;
+            let v1 = b64_val(buf[1])
+                .ok_or_else(|| VtuArrayError::Invalid("VTU Base64 编码包含非法字符".to_owned()))?;
+            out.push((v0 << 2) | (v1 >> 4));
+            if buf[2] == b'=' {
+                if buf[3] != b'=' {
+                    return Err(VtuArrayError::Invalid("VTU Base64 填充格式错误".to_owned()));
+                }
+            } else {
+                let v2 = b64_val(buf[2])
+                    .ok_or_else(|| VtuArrayError::Invalid("VTU Base64 编码包含非法字符".to_owned()))?;
+                out.push((v1 << 4) | (v2 >> 2));
+                if buf[3] != b'=' {
+                    let v3 = b64_val(buf[3])
+                        .ok_or_else(|| VtuArrayError::Invalid("VTU Base64 编码包含非法字符".to_owned()))?;
+                    out.push((v2 << 6) | v3);
+                }
+            }
+            buf_len = 0;
+            if saw_pad {
+                break;
+            }
+        }
+    }
+    if buf_len != 0 {
+        return Err(VtuArrayError::Invalid("VTU Base64 数据长度未对齐".to_owned()));
+    }
+    Ok((out, idx))
+}
+
+fn read_header_word(data: &[u8], offset: usize, header_u64: bool, big_endian: bool) -> Result<usize, VtuArrayError> {
+    if header_u64 {
+        let end = offset
+            .checked_add(8)
+            .ok_or_else(|| VtuArrayError::Invalid("VTU 二进制头偏移溢出".to_owned()))?;
+        let slice = data
+            .get(offset..end)
+            .ok_or_else(|| VtuArrayError::Invalid("VTU 二进制头数据截断".to_owned()))?;
+        let arr: [u8; 8] = slice.try_into().unwrap();
+        let val = if big_endian { u64::from_be_bytes(arr) } else { u64::from_le_bytes(arr) };
+        usize::try_from(val).map_err(|_| VtuArrayError::Invalid("VTU 二进制头长度超出平台范围".to_owned()))
+    } else {
+        let end = offset
+            .checked_add(4)
+            .ok_or_else(|| VtuArrayError::Invalid("VTU 二进制头偏移溢出".to_owned()))?;
+        let slice = data
+            .get(offset..end)
+            .ok_or_else(|| VtuArrayError::Invalid("VTU 二进制头数据截断".to_owned()))?;
+        let arr: [u8; 4] = slice.try_into().unwrap();
+        let val = if big_endian { u32::from_be_bytes(arr) } else { u32::from_le_bytes(arr) };
+        Ok(val as usize)
+    }
+}
+
+fn decode_vtk_block_from_raw(
+    raw: &[u8],
+    expected_bytes: usize,
+    meta: &VtuMeta<'_>,
+    field_name: &str,
+) -> Result<Vec<u8>, VtuArrayError> {
+    if expected_bytes > MAX_VTU_BLOCK_BYTES {
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 期望字节数 ({expected_bytes}) 超过安全上限 ({MAX_VTU_BLOCK_BYTES})"
+        )));
+    }
+    let word_size = if meta.header_u64 { 8usize } else { 4usize };
+    if !meta.zlib {
+        let declared = read_header_word(raw, 0, meta.header_u64, meta.big_endian)?;
+        if declared > MAX_VTU_BLOCK_BYTES {
+            return Err(VtuArrayError::Invalid(format!(
+                "VTU 字段 '{field_name}' 声明字节数 ({declared}) 超过安全上限"
+            )));
+        }
+        if declared != expected_bytes {
+            return Err(VtuArrayError::Invalid(format!(
+                "VTU 字段 '{field_name}' 二进制字节数不匹配: 期望 {expected_bytes}, 实际声明 {declared}"
+            )));
+        }
+        let end = word_size
+            .checked_add(declared)
+            .ok_or_else(|| VtuArrayError::Invalid("VTU 二进制块长度溢出".to_owned()))?;
+        let payload = raw.get(word_size..end).ok_or_else(|| {
+            VtuArrayError::Invalid(format!(
+                "VTU 字段 '{field_name}' 二进制数据截断: 期望 {end} 字节，实际仅 {} 字节",
+                raw.len()
+            ))
+        })?;
+        return Ok(payload.to_vec());
+    }
+
+    // vtkZLibDataCompressor format:
+    // [num_blocks, block_size, last_partial_block_size, comp_size_0, ..., comp_size_{n-1}] + compressed blocks
+    let num_blocks = read_header_word(raw, 0, meta.header_u64, meta.big_endian)?;
+    let block_size = read_header_word(raw, word_size, meta.header_u64, meta.big_endian)?;
+    let last_partial = read_header_word(raw, word_size * 2, meta.header_u64, meta.big_endian)?;
+    if num_blocks == 0 {
+        if expected_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 压缩块数为 0，但期望 {expected_bytes} 字节"
+        )));
+    }
+    let header_words = num_blocks
+        .checked_add(3)
+        .ok_or_else(|| VtuArrayError::Invalid("VTU 压缩头块数溢出".to_owned()))?;
+    let header_bytes = header_words
+        .checked_mul(word_size)
+        .ok_or_else(|| VtuArrayError::Invalid("VTU 压缩头字节数溢出".to_owned()))?;
+    if header_bytes > raw.len() {
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 压缩头越界（声明 {header_bytes} 字节，实际 {} 字节）",
+            raw.len()
+        )));
+    }
+    let expected_uncomp = (num_blocks - 1)
+        .checked_mul(block_size)
+        .and_then(|v| v.checked_add(last_partial))
+        .ok_or_else(|| VtuArrayError::Invalid("VTU 解压后字节数溢出".to_owned()))?;
+    if expected_uncomp > MAX_VTU_BLOCK_BYTES {
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 声明解压字节数 ({expected_uncomp}) 超过安全上限"
+        )));
+    }
+    if expected_uncomp != expected_bytes {
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 压缩头字节数不匹配: 期望 {expected_bytes}, 头声明 {expected_uncomp}"
+        )));
+    }
+
+    let mut out = Vec::with_capacity(expected_bytes);
+    let mut comp_off = header_bytes;
+    for b in 0..num_blocks {
+        let comp_len = read_header_word(raw, (3 + b) * word_size, meta.header_u64, meta.big_endian)?;
+        let comp_end = comp_off
+            .checked_add(comp_len)
+            .ok_or_else(|| VtuArrayError::Invalid("VTU 压缩块偏移溢出".to_owned()))?;
+        let comp_slice = raw.get(comp_off..comp_end).ok_or_else(|| {
+            VtuArrayError::Invalid(format!(
+                "VTU 字段 '{field_name}' 压缩块 #{b} 数据截断"
+            ))
+        })?;
+        comp_off = comp_end;
+
+        let remaining = (expected_bytes - out.len()) as u64;
+        use std::io::Read;
+        let mut decoder = flate2::read::ZlibDecoder::new(comp_slice).take(remaining + 1);
+        decoder.read_to_end(&mut out).map_err(|e| {
+            VtuArrayError::Invalid(format!(
+                "VTU 字段 '{field_name}' zlib 解压失败（块 #{b}）: {e}"
+            ))
+        })?;
+        if out.len() > expected_bytes {
+            return Err(VtuArrayError::Invalid(format!(
+                "VTU 字段 '{field_name}' 解压输出超出声明长度（防 OOM 拦截）"
+            )));
+        }
+    }
+    if out.len() != expected_bytes {
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 解压长度不匹配: 期望 {expected_bytes}, 实际 {}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+fn decode_vtk_block_from_b64(
+    b64: &[u8],
+    expected_bytes: usize,
+    meta: &VtuMeta<'_>,
+    field_name: &str,
+) -> Result<Vec<u8>, VtuArrayError> {
+    let (mut first, consumed) = decode_base64_chunk(b64)?;
+    let mut rest = &b64[consumed..];
+    while !rest.is_empty() && rest[0].is_ascii_whitespace() {
+        rest = &rest[1..];
+    }
+    if !meta.zlib || rest.is_empty() {
+        return decode_vtk_block_from_raw(&first, expected_bytes, meta, field_name);
+    }
+    // VTK often writes the zlib header and compressed data as separate concatenated Base64 blocks.
+    while !rest.is_empty() {
+        let (chunk, c) = decode_base64_chunk(rest)?;
+        first.extend_from_slice(&chunk);
+        rest = &rest[c..];
+        while !rest.is_empty() && rest[0].is_ascii_whitespace() {
+            rest = &rest[1..];
+        }
+        // For appended Base64 data, stop once we have all compressed bytes declared by the header.
+        let word_size = if meta.header_u64 { 8usize } else { 4usize };
+        if first.len() >= word_size * 3 {
+            let num_blocks = read_header_word(&first, 0, meta.header_u64, meta.big_endian)?;
+            if let Some(hdr_bytes) = num_blocks.checked_add(3).and_then(|w| w.checked_mul(word_size)) {
+                if first.len() >= hdr_bytes {
+                    let mut total_comp = 0usize;
+                    let mut ok = true;
+                    for bi in 0..num_blocks {
+                        if let Ok(cl) = read_header_word(&first, (3 + bi) * word_size, meta.header_u64, meta.big_endian) {
+                            if let Some(sum) = total_comp.checked_add(cl) {
+                                total_comp = sum;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        if let Some(needed) = hdr_bytes.checked_add(total_comp) {
+                            if first.len() >= needed {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    decode_vtk_block_from_raw(&first, expected_bytes, meta, field_name)
+}
+
+fn bytes_to_f64_vec(
+    bytes: &[u8],
+    is_f32: bool,
+    big_endian: bool,
+    expected_len: usize,
+    field_name: &str,
+) -> Result<Vec<f64>, VtuArrayError> {
+    let elem_size = if is_f32 { 4usize } else { 8usize };
+    let expected_bytes = expected_len
+        .checked_mul(elem_size)
+        .ok_or_else(|| VtuArrayError::Invalid("VTU 数组字节数溢出".to_owned()))?;
+    if bytes.len() != expected_bytes {
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 字节数不匹配: 期望 {expected_bytes}, 实际 {}",
+            bytes.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(expected_len);
+    if is_f32 {
+        for chunk in bytes.chunks_exact(4) {
+            let arr: [u8; 4] = chunk.try_into().unwrap();
+            let v = if big_endian { f32::from_be_bytes(arr) } else { f32::from_le_bytes(arr) } as f64;
+            if !v.is_finite() {
+                return Err(VtuArrayError::Invalid(format!(
+                    "VTU 字段 '{field_name}' 包含非有限数值 ({v})"
+                )));
+            }
+            out.push(v);
+        }
+    } else {
+        for chunk in bytes.chunks_exact(8) {
+            let arr: [u8; 8] = chunk.try_into().unwrap();
+            let v = if big_endian { f64::from_be_bytes(arr) } else { f64::from_le_bytes(arr) };
+            if !v.is_finite() {
+                return Err(VtuArrayError::Invalid(format!(
+                    "VTU 字段 '{field_name}' 包含非有限数值 ({v})"
+                )));
+            }
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
+/// Read a nodal scalar array out of an ASCII, binary, or appended `.vtu` written
+/// by Elmer's ResultOutputSolver (case-insensitive `Name="..."` match).
 pub fn read_vtu_scalar(vtu_path: &Path, field_name: &str, expected_nodes: usize) -> Result<Vec<f64>, String> {
     read_vtu_data_array(vtu_path, field_name, expected_nodes)
 }
@@ -187,38 +693,35 @@ impl VtuArrayError {
 }
 
 pub(super) fn extract_vtu_point_data(text: &str) -> Result<(&str, String), VtuArrayError> {
-    let lower = text.to_ascii_lowercase();
-    let mut search_from = 0usize;
-    let open_end = loop {
-        let rel = lower[search_from..]
-            .find("<pointdata")
-            .ok_or_else(|| VtuArrayError::Invalid("VTU 缺少 <PointData> 节点数据段".to_owned()))?;
-        let tag_start = search_from + rel;
-        let after = tag_start + "<pointdata".len();
-        let next_byte = lower.as_bytes().get(after).copied();
-        if matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
-            let gt_rel = lower[after..]
-                .find('>')
-                .ok_or_else(|| VtuArrayError::Invalid("VTU <PointData> 标签格式异常".to_owned()))?;
-            break after + gt_rel + 1;
-        }
-        search_from = after;
-    };
-    let close_rel = lower[open_end..]
-        .find("</pointdata>")
-        .ok_or_else(|| VtuArrayError::Invalid("VTU 缺少 </PointData> 闭合标签".to_owned()))?;
-    let slice = &text[open_end..open_end + close_rel];
-    let slice_lower = lower[open_end..open_end + close_rel].to_owned();
-    Ok((slice, slice_lower))
+    let doc = VtuDocument::parse(text.as_bytes())?;
+    Ok((doc.point_data, doc.point_data_lower))
 }
 
+#[cfg(test)]
 pub(super) fn read_vtu_data_array_from_point_data(
     point_data: &str,
     point_data_lower: &str,
     field_name: &str,
     expected_len: usize,
 ) -> Result<Vec<f64>, VtuArrayError> {
-    let needle_lower = format!("name=\"{}\"", field_name.to_ascii_lowercase());
+    let meta = VtuMeta::default();
+    read_vtu_data_array_from_point_data_with_meta(
+        point_data,
+        point_data_lower,
+        &meta,
+        field_name,
+        expected_len,
+    )
+}
+
+fn read_vtu_data_array_from_point_data_with_meta(
+    point_data: &str,
+    point_data_lower: &str,
+    meta: &VtuMeta<'_>,
+    field_name: &str,
+    expected_len: usize,
+) -> Result<Vec<f64>, VtuArrayError> {
+    let field_lower = field_name.to_ascii_lowercase();
     let mut search_from = 0usize;
     while let Some(rel) = point_data_lower[search_from..].find("<dataarray") {
         let tag_start = search_from + rel;
@@ -227,59 +730,139 @@ pub(super) fn read_vtu_data_array_from_point_data(
             .find('>')
             .ok_or_else(|| VtuArrayError::Invalid("VTU DataArray 标签格式异常".to_owned()))?;
         let tag_end = after + gt_rel;
-        let tag_attrs = &point_data_lower[after..tag_end];
-        if tag_attrs.trim_end().ends_with('/') {
+        let tag_attrs_lower = &point_data_lower[after..tag_end];
+        let is_self_closing = tag_attrs_lower.trim_end().ends_with('/');
+        let (body_start, body_end) = if is_self_closing {
             search_from = tag_end + 1;
-            if tag_attrs.contains(&needle_lower) {
-                if expected_len == 0 {
-                    return Ok(Vec::new());
-                }
-                return Err(VtuArrayError::Invalid(format!(
-                    "VTU 字段 '{field_name}' 为空自闭合标签（期望 {expected_len} 个数值）"
-                )));
-            }
-            continue;
-        }
-        let body_start = tag_end + 1;
-        let close_rel = point_data_lower[body_start..]
-            .find("</dataarray>")
-            .ok_or_else(|| VtuArrayError::Invalid("VTU DataArray 缺少闭合标签".to_owned()))?;
-        let body_end = body_start + close_rel;
-        search_from = body_end + "</dataarray>".len();
+            (tag_end, tag_end)
+        } else {
+            let bs = tag_end + 1;
+            let close_rel = point_data_lower[bs..]
+                .find("</dataarray>")
+                .ok_or_else(|| VtuArrayError::Invalid("VTU DataArray 缺少闭合标签".to_owned()))?;
+            let be = bs + close_rel;
+            search_from = be + "</dataarray>".len();
+            (bs, be)
+        };
 
-        if !tag_attrs.contains(&needle_lower) {
+        let Some(name_attr) = find_xml_attr(tag_attrs_lower, "name") else {
+            continue;
+        };
+        if name_attr != field_lower {
             continue;
         }
-        if !tag_attrs.contains("format=\"ascii\"") {
-            return Err(VtuArrayError::Invalid(format!(
-                "VTU 字段 '{field_name}' 不是 ASCII 格式（请启用 Ascii Output）"
-            )));
-        }
-        let mut values = Vec::with_capacity(expected_len);
-        for tok in point_data[body_start..body_end].split_whitespace() {
-            let v: f64 = tok
-                .parse()
-                .map_err(|e| VtuArrayError::Invalid(format!("解析数值失败({tok}): {e}")))?;
-            if !v.is_finite() {
+        let format_attr = find_xml_attr(tag_attrs_lower, "format").unwrap_or("ascii");
+        let type_attr = find_xml_attr(tag_attrs_lower, "type").unwrap_or("float64");
+        let is_f32 = match type_attr {
+            "float64" => false,
+            "float32" => true,
+            other => {
                 return Err(VtuArrayError::Invalid(format!(
-                    "VTU 字段 '{field_name}' 包含非有限数值 ({tok})"
+                    "VTU 字段 '{field_name}' 不支持的数值类型: {other}"
                 )));
             }
-            values.push(v);
+        };
+        let elem_size = if is_f32 { 4usize } else { 8usize };
+        let expected_bytes = expected_len
+            .checked_mul(elem_size)
+            .ok_or_else(|| VtuArrayError::Invalid("VTU 数组字节数溢出".to_owned()))?;
+
+        match format_attr {
+            "ascii" => {
+                if is_self_closing {
+                    if expected_len == 0 {
+                        return Ok(Vec::new());
+                    }
+                    return Err(VtuArrayError::Invalid(format!(
+                        "VTU 字段 '{field_name}' 为空自闭合标签（期望 {expected_len} 个数值）"
+                    )));
+                }
+                let mut values = Vec::with_capacity(expected_len);
+                for tok in point_data[body_start..body_end].split_whitespace() {
+                    let v: f64 = tok
+                        .parse()
+                        .map_err(|e| VtuArrayError::Invalid(format!("解析数值失败({tok}): {e}")))?;
+                    if !v.is_finite() {
+                        return Err(VtuArrayError::Invalid(format!(
+                            "VTU 字段 '{field_name}' 包含非有限数值 ({tok})"
+                        )));
+                    }
+                    values.push(v);
+                }
+                if values.len() != expected_len {
+                    return Err(VtuArrayError::Invalid(format!(
+                        "VTU 字段 '{field_name}' 数量不匹配: 期望 {expected_len}, 实际 {}",
+                        values.len()
+                    )));
+                }
+                return Ok(values);
+            }
+            "binary" => {
+                if is_self_closing {
+                    if expected_len == 0 {
+                        return Ok(Vec::new());
+                    }
+                    return Err(VtuArrayError::Invalid(format!(
+                        "VTU 字段 '{field_name}' 二进制标签为空"
+                    )));
+                }
+                let decoded = decode_vtk_block_from_b64(
+                    point_data[body_start..body_end].as_bytes(),
+                    expected_bytes,
+                    meta,
+                    field_name,
+                )?;
+                return bytes_to_f64_vec(&decoded, is_f32, meta.big_endian, expected_len, field_name);
+            }
+            "appended" => {
+                let offset_str = find_xml_attr(tag_attrs_lower, "offset").ok_or_else(|| {
+                    VtuArrayError::Invalid(format!("VTU 字段 '{field_name}' 缺少 offset 属性"))
+                })?;
+                let offset: usize = offset_str.trim().parse().map_err(|_| {
+                    VtuArrayError::Invalid(format!(
+                        "VTU 字段 '{field_name}' offset 属性非法: {offset_str}"
+                    ))
+                })?;
+                let appended = meta.appended.ok_or_else(|| {
+                    VtuArrayError::Invalid(format!(
+                        "VTU 字段 '{field_name}' 为 appended 格式，但文件缺少 <AppendedData>"
+                    ))
+                })?;
+                let decoded = match appended {
+                    VtuAppended::Raw(data) => {
+                        let slice = data.get(offset..).ok_or_else(|| {
+                            VtuArrayError::Invalid(format!(
+                                "VTU 字段 '{field_name}' offset ({offset}) 超出 AppendedData 长度 ({})",
+                                data.len()
+                            ))
+                        })?;
+                        decode_vtk_block_from_raw(slice, expected_bytes, meta, field_name)?
+                    }
+                    VtuAppended::Base64(data) => {
+                        let slice = data.get(offset..).ok_or_else(|| {
+                            VtuArrayError::Invalid(format!(
+                                "VTU 字段 '{field_name}' offset ({offset}) 超出 AppendedData 长度 ({})",
+                                data.len()
+                            ))
+                        })?;
+                        decode_vtk_block_from_b64(slice, expected_bytes, meta, field_name)?
+                    }
+                };
+                return bytes_to_f64_vec(&decoded, is_f32, meta.big_endian, expected_len, field_name);
+            }
+            other => {
+                return Err(VtuArrayError::Invalid(format!(
+                    "VTU 字段 '{field_name}' 不支持的 format: {other}"
+                )));
+            }
         }
-        if values.len() != expected_len {
-            return Err(VtuArrayError::Invalid(format!(
-                "VTU 字段 '{field_name}' 数量不匹配: 期望 {expected_len}, 实际 {}",
-                values.len()
-            )));
-        }
-        return Ok(values);
     }
     Err(VtuArrayError::Missing(format!(
         "VTU PointData 中未找到字段 {field_name}"
     )))
 }
 
+#[cfg(test)]
 pub(super) fn read_vtu_vector3_from_point_data(
     point_data: &str,
     point_data_lower: &str,
@@ -300,12 +883,11 @@ pub(super) fn read_vtu_vector3_from_point_data(
 }
 
 fn read_optional_vtu_scalar_pd(
-    point_data: &str,
-    point_data_lower: &str,
+    doc: &VtuDocument<'_>,
     field_name: &str,
     expected_nodes: usize,
 ) -> Result<Option<Vec<f64>>, String> {
-    match read_vtu_data_array_from_point_data(point_data, point_data_lower, field_name, expected_nodes) {
+    match doc.read_data_array(field_name, expected_nodes) {
         Ok(v) => Ok(Some(v)),
         Err(VtuArrayError::Missing(_)) => Ok(None),
         Err(VtuArrayError::Invalid(e)) => Err(e),
@@ -313,12 +895,11 @@ fn read_optional_vtu_scalar_pd(
 }
 
 fn read_optional_vtu_vector3_pd(
-    point_data: &str,
-    point_data_lower: &str,
+    doc: &VtuDocument<'_>,
     field_name: &str,
     expected_nodes: usize,
 ) -> Result<Option<Vec<[f64; 3]>>, String> {
-    match read_vtu_vector3_from_point_data(point_data, point_data_lower, field_name, expected_nodes) {
+    match doc.read_vector3(field_name, expected_nodes) {
         Ok(v) => Ok(Some(v)),
         Err(VtuArrayError::Missing(_)) => Ok(None),
         Err(VtuArrayError::Invalid(e)) => Err(e),
@@ -330,10 +911,9 @@ pub(super) fn read_vtu_data_array(
     field_name: &str,
     expected_len: usize,
 ) -> Result<Vec<f64>, String> {
-    let text = std::fs::read_to_string(vtu_path)
-        .map_err(|e| format!("读取 VTU 失败: {e}"))?;
-    let (pd, pd_lower) = extract_vtu_point_data(&text).map_err(VtuArrayError::into_string)?;
-    read_vtu_data_array_from_point_data(pd, &pd_lower, field_name, expected_len)
+    let bytes = std::fs::read(vtu_path).map_err(|e| format!("读取 VTU 失败: {e}"))?;
+    let doc = VtuDocument::parse(&bytes).map_err(VtuArrayError::into_string)?;
+    doc.read_data_array(field_name, expected_len)
         .map_err(VtuArrayError::into_string)
 }
 
@@ -351,8 +931,7 @@ pub fn read_vtu_vector3(
 }
 
 fn read_vtu_scalar_pd_projected(
-    point_data: &str,
-    point_data_lower: &str,
+    doc: &VtuDocument<'_>,
     field_name: &str,
     vtu_nodes: usize,
     corner_nodes: usize,
@@ -362,15 +941,13 @@ fn read_vtu_scalar_pd_projected(
             "VTU 节点投影参数非法: corner_nodes ({corner_nodes}) > vtu_nodes ({vtu_nodes})"
         )));
     }
-    let mut out =
-        read_vtu_data_array_from_point_data(point_data, point_data_lower, field_name, vtu_nodes)?;
+    let mut out = doc.read_data_array(field_name, vtu_nodes)?;
     out.truncate(corner_nodes);
     Ok(out)
 }
 
 fn read_vtu_vector3_pd_projected(
-    point_data: &str,
-    point_data_lower: &str,
+    doc: &VtuDocument<'_>,
     field_name: &str,
     vtu_nodes: usize,
     corner_nodes: usize,
@@ -380,15 +957,13 @@ fn read_vtu_vector3_pd_projected(
             "VTU 节点投影参数非法: corner_nodes ({corner_nodes}) > vtu_nodes ({vtu_nodes})"
         )));
     }
-    let mut out =
-        read_vtu_vector3_from_point_data(point_data, point_data_lower, field_name, vtu_nodes)?;
+    let mut out = doc.read_vector3(field_name, vtu_nodes)?;
     out.truncate(corner_nodes);
     Ok(out)
 }
 
 fn read_optional_vtu_scalar_pd_projected(
-    point_data: &str,
-    point_data_lower: &str,
+    doc: &VtuDocument<'_>,
     field_name: &str,
     vtu_nodes: usize,
     corner_nodes: usize,
@@ -398,7 +973,7 @@ fn read_optional_vtu_scalar_pd_projected(
             "VTU 节点投影参数非法: corner_nodes ({corner_nodes}) > vtu_nodes ({vtu_nodes})"
         ));
     }
-    match read_optional_vtu_scalar_pd(point_data, point_data_lower, field_name, vtu_nodes)? {
+    match read_optional_vtu_scalar_pd(doc, field_name, vtu_nodes)? {
         Some(mut v) => {
             v.truncate(corner_nodes);
             Ok(Some(v))
@@ -408,8 +983,7 @@ fn read_optional_vtu_scalar_pd_projected(
 }
 
 fn read_optional_vtu_vector3_pd_projected(
-    point_data: &str,
-    point_data_lower: &str,
+    doc: &VtuDocument<'_>,
     field_name: &str,
     vtu_nodes: usize,
     corner_nodes: usize,
@@ -419,7 +993,7 @@ fn read_optional_vtu_vector3_pd_projected(
             "VTU 节点投影参数非法: corner_nodes ({corner_nodes}) > vtu_nodes ({vtu_nodes})"
         ));
     }
-    match read_optional_vtu_vector3_pd(point_data, point_data_lower, field_name, vtu_nodes)? {
+    match read_optional_vtu_vector3_pd(doc, field_name, vtu_nodes)? {
         Some(mut v) => {
             v.truncate(corner_nodes);
             Ok(Some(v))
@@ -530,12 +1104,12 @@ pub(super) fn load_elmer_vtu_result_with_vtu_nodes(
     resolved: ResolvedElmerPhysics,
     display_physics: PhysicsKind,
 ) -> Result<FieldResult, String> {
-    let text = std::fs::read_to_string(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
-    let (pd, pd_lower) = extract_vtu_point_data(&text).map_err(VtuArrayError::into_string)?;
+    let bytes = std::fs::read(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
+    let doc = VtuDocument::parse(&bytes).map_err(VtuArrayError::into_string)?;
     let is_p2 = vtu_nodes > corner_nodes;
 
     if resolved.uses_solid() {
-        let disp = read_vtu_vector3_pd_projected(pd, &pd_lower, vtu_field, vtu_nodes, corner_nodes)
+        let disp = read_vtu_vector3_pd_projected(&doc, vtu_field, vtu_nodes, corner_nodes)
             .map_err(VtuArrayError::into_string)?;
         let mag: Vec<f64> = disp
             .iter()
@@ -545,8 +1119,7 @@ pub(super) fn load_elmer_vtu_result_with_vtu_nodes(
         r.is_p2 = is_p2;
         r.displacement = Some(Arc::new(disp));
         if let Some(vm) = read_optional_vtu_scalar_pd_projected(
-            pd,
-            &pd_lower,
+            &doc,
             "vonmises",
             vtu_nodes,
             corner_nodes,
@@ -555,8 +1128,7 @@ pub(super) fn load_elmer_vtu_result_with_vtu_nodes(
         }
         if resolved.uses_heat() {
             if let Some(t) = read_optional_vtu_scalar_pd_projected(
-                pd,
-                &pd_lower,
+                &doc,
                 "temperature",
                 vtu_nodes,
                 corner_nodes,
@@ -566,8 +1138,7 @@ pub(super) fn load_elmer_vtu_result_with_vtu_nodes(
         }
         if resolved.uses_current() {
             if let Some(v) = read_optional_vtu_scalar_pd_projected(
-                pd,
-                &pd_lower,
+                &doc,
                 "potential",
                 vtu_nodes,
                 corner_nodes,
@@ -579,21 +1150,19 @@ pub(super) fn load_elmer_vtu_result_with_vtu_nodes(
     }
     if resolved.uses_fluid() {
         let vel = read_optional_vtu_vector3_pd_projected(
-            pd,
-            &pd_lower,
+            &doc,
             "velocity",
             vtu_nodes,
             corner_nodes,
         )?;
         let pres = read_optional_vtu_scalar_pd_projected(
-            pd,
-            &pd_lower,
+            &doc,
             "pressure",
             vtu_nodes,
             corner_nodes,
         )?;
         let primary = if resolved == ResolvedElmerPhysics::ConjugateHeatTransfer {
-            read_vtu_scalar_pd_projected(pd, &pd_lower, "temperature", vtu_nodes, corner_nodes)
+            read_vtu_scalar_pd_projected(&doc, "temperature", vtu_nodes, corner_nodes)
                 .map_err(VtuArrayError::into_string)?
         } else {
             let v = vel
@@ -613,7 +1182,7 @@ pub(super) fn load_elmer_vtu_result_with_vtu_nodes(
         }
         return Ok(r);
     }
-    let values = read_vtu_scalar_pd_projected(pd, &pd_lower, vtu_field, vtu_nodes, corner_nodes)
+    let values = read_vtu_scalar_pd_projected(&doc, vtu_field, vtu_nodes, corner_nodes)
         .map_err(VtuArrayError::into_string)?;
     let mut r = FieldResult::from_values(values, display_physics)?;
     r.is_p2 = is_p2;
@@ -643,34 +1212,30 @@ pub(super) fn load_elmer_harmonic_vtu_result_with_vtu_nodes(
     corner_nodes: usize,
     display_physics: PhysicsKind,
 ) -> Result<FieldResult, String> {
-    let text = std::fs::read_to_string(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
-    let (pd, pd_lower) = extract_vtu_point_data(&text).map_err(VtuArrayError::into_string)?;
+    let bytes = std::fs::read(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
+    let doc = VtuDocument::parse(&bytes).map_err(VtuArrayError::into_string)?;
 
     let (disp_re, disp_im) = if let Some(re) = read_optional_vtu_vector3_pd_projected(
-        pd,
-        &pd_lower,
+        &doc,
         "displacement harmonicmode1",
         vtu_nodes,
         corner_nodes,
     )? {
         let im_opt = read_optional_vtu_vector3_pd_projected(
-            pd,
-            &pd_lower,
+            &doc,
             "displacement im harmonicmode1",
             vtu_nodes,
             corner_nodes,
         )?;
         (re, im_opt)
     } else if let Some(re) = read_optional_vtu_vector3_pd_projected(
-        pd,
-        &pd_lower,
+        &doc,
         "displacement re",
         vtu_nodes,
         corner_nodes,
     )? {
         let im_opt = read_optional_vtu_vector3_pd_projected(
-            pd,
-            &pd_lower,
+            &doc,
             "displacement im",
             vtu_nodes,
             corner_nodes,
@@ -678,11 +1243,10 @@ pub(super) fn load_elmer_harmonic_vtu_result_with_vtu_nodes(
         (re, im_opt)
     } else {
         let re =
-            read_vtu_vector3_pd_projected(pd, &pd_lower, "displacement", vtu_nodes, corner_nodes)
+            read_vtu_vector3_pd_projected(&doc, "displacement", vtu_nodes, corner_nodes)
                 .map_err(VtuArrayError::into_string)?;
         let im_opt = read_optional_vtu_vector3_pd_projected(
-            pd,
-            &pd_lower,
+            &doc,
             "displacement im",
             vtu_nodes,
             corner_nodes,
@@ -717,45 +1281,39 @@ pub(super) fn load_elmer_harmonic_vtu_result_with_vtu_nodes(
     }
 
     let vm_pair = if let Some(vm_re) = read_optional_vtu_scalar_pd_projected(
-        pd,
-        &pd_lower,
+        &doc,
         "vonmises harmonicmode1",
         vtu_nodes,
         corner_nodes,
     )? {
         let vm_im = read_optional_vtu_scalar_pd_projected(
-            pd,
-            &pd_lower,
+            &doc,
             "vonmises im harmonicmode1",
             vtu_nodes,
             corner_nodes,
         )?;
         Some((vm_re, vm_im))
     } else if let Some(vm_re) = read_optional_vtu_scalar_pd_projected(
-        pd,
-        &pd_lower,
+        &doc,
         "vonmises re",
         vtu_nodes,
         corner_nodes,
     )? {
         let vm_im = read_optional_vtu_scalar_pd_projected(
-            pd,
-            &pd_lower,
+            &doc,
             "vonmises im",
             vtu_nodes,
             corner_nodes,
         )?;
         Some((vm_re, vm_im))
     } else if let Some(vm_re) = read_optional_vtu_scalar_pd_projected(
-        pd,
-        &pd_lower,
+        &doc,
         "vonmises",
         vtu_nodes,
         corner_nodes,
     )? {
         let vm_im = read_optional_vtu_scalar_pd_projected(
-            pd,
-            &pd_lower,
+            &doc,
             "vonmises im",
             vtu_nodes,
             corner_nodes,
@@ -781,8 +1339,7 @@ pub(super) fn load_elmer_harmonic_vtu_result_with_vtu_nodes(
         PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress
     ) {
         if let Some(t) = read_optional_vtu_scalar_pd_projected(
-            pd,
-            &pd_lower,
+            &doc,
             "temperature",
             vtu_nodes,
             corner_nodes,
@@ -792,8 +1349,7 @@ pub(super) fn load_elmer_harmonic_vtu_result_with_vtu_nodes(
     }
     if display_physics == PhysicsKind::ElectroThermalStress {
         if let Some(v) = read_optional_vtu_scalar_pd_projected(
-            pd,
-            &pd_lower,
+            &doc,
             "potential",
             vtu_nodes,
             corner_nodes,
@@ -831,8 +1387,7 @@ pub(super) fn load_elmer_eigen_vtu_results_with_vtu_nodes(
         return Err("未找到 Elmer 模态 VTU 结果文件".to_owned());
     }
     let build_mode_from_pd = |disp: Vec<[f64; 3]>,
-                              pd: &str,
-                              pd_lower: &str,
+                              doc: &VtuDocument<'_>,
                               mode_num: usize|
      -> Result<FieldResult, String> {
         let mag: Vec<f64> = disp
@@ -845,24 +1400,21 @@ pub(super) fn load_elmer_eigen_vtu_results_with_vtu_nodes(
         let vm_compact = format!("vonmises eigenmode{mode_num}");
         let vm_spaced = format!("vonmises eigenmode {mode_num}");
         if let Some(vm) = read_optional_vtu_scalar_pd_projected(
-            pd,
-            pd_lower,
+            doc,
             &vm_compact,
             vtu_nodes,
             corner_nodes,
         )? {
             r.von_mises = Some(Arc::new(vm));
         } else if let Some(vm) = read_optional_vtu_scalar_pd_projected(
-            pd,
-            pd_lower,
+            doc,
             &vm_spaced,
             vtu_nodes,
             corner_nodes,
         )? {
             r.von_mises = Some(Arc::new(vm));
         } else if let Some(vm) = read_optional_vtu_scalar_pd_projected(
-            pd,
-            pd_lower,
+            doc,
             "vonmises",
             vtu_nodes,
             corner_nodes,
@@ -874,15 +1426,14 @@ pub(super) fn load_elmer_eigen_vtu_results_with_vtu_nodes(
 
     if vtus.len() == 1 {
         let (file_idx, vtu) = &vtus[0];
-        let text = std::fs::read_to_string(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
-        let (pd, pd_lower) = extract_vtu_point_data(&text).map_err(VtuArrayError::into_string)?;
+        let bytes = std::fs::read(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
+        let doc = VtuDocument::parse(&bytes).map_err(VtuArrayError::into_string)?;
         let mut modes = Vec::new();
         for m in 1..=20 {
             let compact = format!("displacement eigenmode{m}");
             let spaced = format!("displacement eigenmode {m}");
             let disp_opt = if let Some(d) = read_optional_vtu_vector3_pd_projected(
-                pd,
-                &pd_lower,
+                &doc,
                 &compact,
                 vtu_nodes,
                 corner_nodes,
@@ -890,27 +1441,26 @@ pub(super) fn load_elmer_eigen_vtu_results_with_vtu_nodes(
                 Some(d)
             } else {
                 read_optional_vtu_vector3_pd_projected(
-                    pd,
-                    &pd_lower,
+                    &doc,
                     &spaced,
                     vtu_nodes,
                     corner_nodes,
                 )?
             };
             if let Some(disp) = disp_opt {
-                modes.push((m, build_mode_from_pd(disp, pd, &pd_lower, m)?, vtu.clone()));
+                modes.push((m, build_mode_from_pd(disp, &doc, m)?, vtu.clone()));
             }
         }
         if !modes.is_empty() {
             return Ok(modes);
         }
         let disp =
-            read_vtu_vector3_pd_projected(pd, &pd_lower, "displacement", vtu_nodes, corner_nodes)
+            read_vtu_vector3_pd_projected(&doc, "displacement", vtu_nodes, corner_nodes)
                 .map_err(VtuArrayError::into_string)?;
         let mode_num = (*file_idx).max(1) as usize;
         return Ok(vec![(
             mode_num,
-            build_mode_from_pd(disp, pd, &pd_lower, mode_num)?,
+            build_mode_from_pd(disp, &doc, mode_num)?,
             vtu.clone(),
         )]);
     }
@@ -918,31 +1468,29 @@ pub(super) fn load_elmer_eigen_vtu_results_with_vtu_nodes(
     let mut modes = Vec::with_capacity(vtus.len());
     for (idx, (file_idx, vtu)) in vtus.iter().enumerate() {
         let mode_num = if *file_idx > 0 { *file_idx as usize } else { idx + 1 };
-        let text = std::fs::read_to_string(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
-        let (pd, pd_lower) = extract_vtu_point_data(&text).map_err(VtuArrayError::into_string)?;
+        let bytes = std::fs::read(vtu).map_err(|e| format!("读取 VTU 失败: {e}"))?;
+        let doc = VtuDocument::parse(&bytes).map_err(VtuArrayError::into_string)?;
         let compact = format!("displacement eigenmode{mode_num}");
         let spaced = format!("displacement eigenmode {mode_num}");
         let disp = if let Some(d) = read_optional_vtu_vector3_pd_projected(
-            pd,
-            &pd_lower,
+            &doc,
             &compact,
             vtu_nodes,
             corner_nodes,
         )? {
             d
         } else if let Some(d) = read_optional_vtu_vector3_pd_projected(
-            pd,
-            &pd_lower,
+            &doc,
             &spaced,
             vtu_nodes,
             corner_nodes,
         )? {
             d
         } else {
-            read_vtu_vector3_pd_projected(pd, &pd_lower, "displacement", vtu_nodes, corner_nodes)
+            read_vtu_vector3_pd_projected(&doc, "displacement", vtu_nodes, corner_nodes)
                 .map_err(VtuArrayError::into_string)?
         };
-        modes.push((mode_num, build_mode_from_pd(disp, pd, &pd_lower, mode_num)?, vtu.clone()));
+        modes.push((mode_num, build_mode_from_pd(disp, &doc, mode_num)?, vtu.clone()));
     }
     Ok(modes)
 }

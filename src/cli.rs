@@ -861,6 +861,7 @@ fn build_elmer_options(
         mode: crate::sif::ElmerPhysicsMode::Auto,
         time,
         abort_not_converged: project.study.elmer_abort_not_converged,
+        binary_vtu: project.study.elmer_binary_vtu,
     })
 }
 
