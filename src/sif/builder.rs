@@ -1308,13 +1308,17 @@ pub(super) fn emit_sif_solvers(
         }
     } else if project.study.kind == crate::model::StudyKind::FrequencyDomain && resolved.uses_solid() {
         if project.study.freq_steps > 1 {
+            let mut alts = vec!["内置求解器"];
+            if project.physics.kind == PhysicsKind::SolidMechanics {
+                alts.push(crate::external::ExternalBackend::CalculiX.label());
+            }
             return Err(crate::external::format_unsupported_error(
                 crate::external::ExternalBackend::Elmer,
                 &format!(
                     "多频点谐响应扫频（当前设置了 {} 个频点，当前仅支持单频点；可将频点数设为 1）",
                     project.study.freq_steps
                 ),
-                &["内置求解器", "CalculiX"],
+                &alts,
             ));
         }
         let f_hz = crate::expr::eval(&project.study.freq_start_hz, params)

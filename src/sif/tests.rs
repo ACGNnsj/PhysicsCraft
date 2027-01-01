@@ -2356,12 +2356,23 @@ fn elmer_p2_510_306_mesh_export_and_vtu_corner_projection() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const CARGO_TARGET_DIR_ENV: &str = "CARGO_TARGET_DIR";
+
+fn abs_target_dir() -> PathBuf {
+    let base = std::env::var_os(CARGO_TARGET_DIR_ENV)
+        .map_or_else(|| PathBuf::from("target"), PathBuf::from);
+    if base.is_absolute() {
+        base
+    } else {
+        std::env::current_dir().map_or(base.clone(), |cwd| cwd.join(&base))
+    }
+}
+
 #[cfg(unix)]
 fn ticket60_temp_dir(name: &str) -> PathBuf {
-    let base = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("target"));
-    let dir = base.join("tmp_ticket60").join(format!("{name}_{}", std::process::id()));
+    let dir = abs_target_dir()
+        .join("tmp_ticket60")
+        .join(format!("{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -2632,8 +2643,8 @@ fn cli_elmer_strict_converge_returns_exit_code_3_on_non_convergence() {
     let summary_text = std::fs::read_to_string(&summary_path).unwrap();
     let json: serde_json::Value = serde_json::from_str(&summary_text).unwrap();
     assert_eq!(json["backend"], "elmer");
-    assert_eq!(json["all_converged"], false);
-    assert_eq!(json["cases"][0]["converged"], false);
+    assert!(!json["all_converged"].as_bool().unwrap_or(true));
+    assert!(!json["cases"][0]["converged"].as_bool().unwrap_or(true));
     let warnings = json["convergence_warnings"].as_array().expect("expected convergence_warnings");
     assert!(!warnings.is_empty(), "expected non-empty convergence_warnings");
 
@@ -2644,10 +2655,9 @@ fn cli_elmer_strict_converge_returns_exit_code_3_on_non_convergence() {
 // --- Ticket #61: Elmer Binary / Appended VTU readback & export toggle ---
 
 fn ticket61_temp_dir(name: &str) -> std::path::PathBuf {
-    let base = std::env::var("CARGO_TARGET_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("target"));
-    let dir = base.join("tmp_ticket61").join(format!("{name}_{}", std::process::id()));
+    let dir = abs_target_dir()
+        .join("tmp_ticket61")
+        .join(format!("{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -2726,7 +2736,7 @@ fn build_zlib_blocks(payload: &[u8], block_size: usize, use_u64: bool, big_endia
         payload.chunks(block_size).collect()
     };
     let num_blocks = chunks.len();
-    let last_partial = chunks.last().map(|c| c.len()).unwrap_or(0);
+    let last_partial = chunks.last().map_or(0, |c| c.len());
     let mut compressed_chunks = Vec::with_capacity(num_blocks);
     let mut header = Vec::new();
     header.extend_from_slice(&encode_header_word(num_blocks, use_u64, big_endian));
@@ -3171,7 +3181,7 @@ fn validate_additional_elmer_keywords_catches_errors_and_duplicate_warnings() {
 
     // Duplicate of built-in solver keywords -> non-blocking warnings
     let dup = validate_additional_elmer_keywords(
-        "linear system solver = Direct\nEquation = CustomEq\nProcedure = \"Foo\" \"Bar\"\n",
+        "linear system solver = Direct\nLinear System Preconditioning = ILU1\nLinear System Abort Not Converged = False\n",
     );
     assert!(dup.is_ok(), "duplicate warnings must be non-blocking: {:?}", dup.errors);
     assert_eq!(dup.warnings.len(), 3, "expected 3 warnings, got: {:?}", dup.warnings);
@@ -3282,4 +3292,254 @@ fn build_sif_text_preview_enforces_same_validation_as_export() {
         err_j2.contains("J2") && err_j2.contains("CalculiX"),
         "preview J2 plasticity rejection should match export: {err_j2}"
     );
+}
+
+
+#[test]
+fn validate_additional_elmer_keywords_blocks_semicolon_injection_and_core_overrides() {
+    let res = validate_additional_elmer_keywords(
+        "Linear System Max Iterations = 500; End; Solver 99\n\
+         Procedure = \"evil_lib\" \"evil_entry\"\n\
+         Equation = Hacked\n\
+         Variable = -dofs 1 Foo\n\
+         Variable DOFs = 1\n\
+         Stabilize = Logical True\n\
+         Custom Tag = \"a;b\"\n",
+    );
+    assert!(!res.is_ok(), "semicolon injection and core overrides must be rejected");
+    assert!(
+        res.errors.iter().any(|e| e.contains("';'")),
+        "expected semicolon injection error, got: {:?}",
+        res.errors
+    );
+    for forbidden in ["Procedure", "Equation", "Variable", "Variable DOFs"] {
+        assert!(
+            res.errors.iter().any(|e| e.contains(forbidden)),
+            "expected forbidden override error for {forbidden}, got: {:?}",
+            res.errors
+        );
+    }
+    assert!(
+        res.valid_lines.iter().any(|l| l.contains("Custom Tag = \"a;b\"")),
+        "quoted semicolon should remain valid: {:?}",
+        res.valid_lines
+    );
+}
+
+#[test]
+fn vtu_zlib_exact_block_multiple_last_partial_zero_decodes_cleanly() {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    let dir = ticket61_temp_dir("zlib_last_partial_zero");
+    let temps = [300.0_f64, 325.5, 350.25, 375.75]; // 32 bytes = exact 2 * 16-byte blocks
+    let mut raw_payload = Vec::new();
+    for v in temps {
+        raw_payload.extend_from_slice(&v.to_le_bytes());
+    }
+    let block_size = 16usize;
+    let chunks: Vec<&[u8]> = raw_payload.chunks(block_size).collect();
+    assert_eq!(chunks.len(), 2);
+    let mut compressed_chunks = Vec::new();
+    for ch in &chunks {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(ch).unwrap();
+        compressed_chunks.push(enc.finish().unwrap());
+    }
+    // Per VTK XML spec, last_partial == 0 when payload is an exact multiple of block_size.
+    let mut block = Vec::new();
+    block.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    block.extend_from_slice(&(block_size as u32).to_le_bytes());
+    block.extend_from_slice(&0u32.to_le_bytes());
+    for cc in &compressed_chunks {
+        block.extend_from_slice(&(cc.len() as u32).to_le_bytes());
+    }
+    for cc in &compressed_chunks {
+        block.extend_from_slice(cc);
+    }
+    let b64 = test_b64_encode(&block);
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian" header_type="UInt32" compressor="vtkZLibDataCompressor">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="4" NumberOfCells="0">
+      <PointData>
+        <DataArray type="Float64" Name="temperature" NumberOfComponents="1" format="binary">
+          {b64}
+        </DataArray>
+      </PointData>
+    </Piece>
+  </UnstructuredGrid>
+</VTKFile>"#
+    );
+    let vtu = dir.join("exact_multiple.vtu");
+    std::fs::write(&vtu, xml).unwrap();
+    let got = read_vtu_scalar(&vtu, "temperature", temps.len()).expect("exact-block zlib decode");
+    for (a, b) in got.iter().zip(temps.iter()) {
+        assert!((a - b).abs() < 1e-12);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vtu_appended_base64_multi_array_unpadded_vector3_no_overread() {
+    let dir = ticket61_temp_dir("appended_b64_multi");
+    // 2 nodes x 3 components x 8 bytes = 48 bytes (exact multiple of 3 -> NO '=' Base64 padding!)
+    let disp = [
+        [1.0_f64, -2.5, 3.25],
+        [4.5, 5.75, -6.125],
+    ];
+    let mut vec_payload = Vec::new();
+    for v in &disp {
+        for c in v {
+            vec_payload.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let vec_hdr = (vec_payload.len() as u32).to_le_bytes();
+    let vec_b64 = format!("{}{}", test_b64_encode(&vec_hdr), test_b64_encode(&vec_payload));
+    assert!(!test_b64_encode(&vec_payload).contains('='));
+
+    let temps = [310.0_f64, 390.0];
+    let mut t_payload = Vec::new();
+    for v in temps {
+        t_payload.extend_from_slice(&v.to_le_bytes());
+    }
+    let t_hdr = (t_payload.len() as u32).to_le_bytes();
+    let t_b64 = format!("{}{}", test_b64_encode(&t_hdr), test_b64_encode(&t_payload));
+
+    let offset_t = vec_b64.len();
+    // Append invalid Base64 garbage after the second array to prove neither array over-reads.
+    let appended = format!("{vec_b64}{t_b64}@@@CORRUPT_TAIL@@@");
+    let xml = format!(
+        r#"<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian" header_type="UInt32">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="2" NumberOfCells="0">
+      <PointData>
+        <DataArray type="Float64" Name="displacement" NumberOfComponents="3" format="appended" offset="0"/>
+        <DataArray type="Float64" Name="temperature" NumberOfComponents="1" format="appended" offset="{offset_t}"/>
+      </PointData>
+    </Piece>
+  </UnstructuredGrid>
+  <AppendedData encoding="base64">
+   _{appended}
+  </AppendedData>
+</VTKFile>"#
+    );
+    let vtu = dir.join("multi_b64.vtu");
+    std::fs::write(&vtu, xml).unwrap();
+
+    let got_disp = read_vtu_vector3(&vtu, "displacement", 2).expect("unpadded vector3 appended b64");
+    for (a, b) in got_disp.iter().zip(disp.iter()) {
+        for k in 0..3 {
+            assert!((a[k] - b[k]).abs() < 1e-12);
+        }
+    }
+    let got_t = read_vtu_scalar(&vtu, "temperature", 2).expect("second scalar appended b64");
+    for (a, b) in got_t.iter().zip(temps.iter()) {
+        assert!((a - b).abs() < 1e-12);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vtu_appended_raw_containing_closing_tag_bytes_decodes_cleanly() {
+    let dir = ticket61_temp_dir("appended_raw_tag_bytes");
+    // 16 bytes literally containing b"</AppendedData>!" -> two valid finite Float64 values.
+    let raw_payload = b"</AppendedData>!";
+    let expected = [
+        f64::from_le_bytes(raw_payload[0..8].try_into().unwrap()),
+        f64::from_le_bytes(raw_payload[8..16].try_into().unwrap()),
+    ];
+    assert!(expected[0].is_finite() && expected[1].is_finite());
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(
+        br#"<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian" header_type="UInt32">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="2" NumberOfCells="0">
+      <PointData>
+        <DataArray type="Float64" Name="temperature" NumberOfComponents="1" format="appended" offset="0"/>
+      </PointData>
+    </Piece>
+  </UnstructuredGrid>
+  <AppendedData encoding="raw">
+_"#,
+    );
+    bytes.extend_from_slice(&(raw_payload.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(raw_payload);
+    bytes.extend_from_slice(b"\n  </AppendedData>\n</VTKFile>\n");
+
+    let vtu = dir.join("raw_tag_bytes.vtu");
+    std::fs::write(&vtu, bytes).unwrap();
+    let got = read_vtu_scalar(&vtu, "temperature", 2).expect("raw payload with closing tag bytes");
+    assert_eq!(got[0].to_bits(), expected[0].to_bits());
+    assert_eq!(got[1].to_bits(), expected[1].to_bits());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_elmer_strict_converge_nonzero_abort_emits_json_and_exit_code_3() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = ticket60_temp_dir("cli_strict_nonzero_abort");
+    let work_dir = dir.join("work_abort");
+    let summary_path = dir.join("summary_abort.json");
+    let stub = dir.join("fake_elmer_abort.sh");
+    let script = "#!/bin/sh\necho 'WARNING:: IterSolve: Linear system did not converge.'\necho 'ERROR:: Aborting because Linear System Abort Not Converged = True' >&2\nexit 1\n";
+    std::fs::write(&stub, script).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let args = vec![
+        "solve".to_owned(),
+        "--library".to_owned(),
+        "heat-block".to_owned(),
+        "--backend".to_owned(),
+        "elmer".to_owned(),
+        "--solver-bin".to_owned(),
+        stub.to_string_lossy().into_owned(),
+        "--work-dir".to_owned(),
+        work_dir.to_string_lossy().into_owned(),
+        "--summary-json".to_owned(),
+        summary_path.to_string_lossy().into_owned(),
+        "--strict-converge".to_owned(),
+        "--quiet".to_owned(),
+    ];
+    let parsed = crate::cli::parse_cli_args(args.iter().map(|s| s.as_str())).unwrap();
+    let code = crate::cli::run_headless(parsed);
+    assert_eq!(code, 3, "expected EXIT_UNCONVERGED (3) on diagnosed non-convergence abort");
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&summary_path).unwrap()).unwrap();
+    assert!(!json["all_converged"].as_bool().unwrap_or(true));
+    assert!(!json["convergence_warnings"].as_array().unwrap().is_empty());
+
+    // Unrelated crash (exit 1, no convergence diagnostic) must remain distinct (exit code 1, no summary_json).
+    let crash_stub = dir.join("fake_elmer_crash.sh");
+    let crash_summary = dir.join("summary_crash.json");
+    std::fs::write(&crash_stub, "#!/bin/sh\necho 'Segmentation fault' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&crash_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let crash_args = vec![
+        "solve".to_owned(),
+        "--library".to_owned(),
+        "heat-block".to_owned(),
+        "--backend".to_owned(),
+        "elmer".to_owned(),
+        "--solver-bin".to_owned(),
+        crash_stub.to_string_lossy().into_owned(),
+        "--work-dir".to_owned(),
+        dir.join("work_crash").to_string_lossy().into_owned(),
+        "--summary-json".to_owned(),
+        crash_summary.to_string_lossy().into_owned(),
+        "--strict-converge".to_owned(),
+        "--quiet".to_owned(),
+    ];
+    let crash_parsed = crate::cli::parse_cli_args(crash_args.iter().map(|s| s.as_str())).unwrap();
+    let crash_code = crate::cli::run_headless(crash_parsed);
+    assert_eq!(crash_code, 1, "unrelated crash should exit with code 1, not 3");
+    assert!(!crash_summary.exists(), "unrelated crash should not emit summary JSON");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

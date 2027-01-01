@@ -627,10 +627,22 @@ fn log_line(args: &SolveArgs, msg: &str) {
     }
 }
 
+#[derive(Debug)]
+enum CollectOutcome {
+    Solved {
+        cases: Vec<Arc<CaseSolution>>,
+        warnings: Vec<String>,
+    },
+    NonConvergedAbort {
+        message: String,
+        warnings: Vec<String>,
+    },
+}
+
 fn collect_solver_cases(
     rx: Receiver<SolverMsg>,
     args: &SolveArgs,
-) -> Result<(Vec<Arc<CaseSolution>>, Vec<String>), String> {
+) -> Result<CollectOutcome, String> {
     let mut indexed: Vec<(usize, Arc<CaseSolution>)> = Vec::new();
     let mut expected_cases: Option<usize> = None;
     let mut warnings: Vec<String> = Vec::new();
@@ -652,7 +664,12 @@ fn collect_solver_cases(
                 expected_cases = Some(cases);
                 break;
             }
-            SolverMsg::Failed { message } => return Err(message),
+            SolverMsg::Failed { message } => {
+                if !warnings.is_empty() && message.contains("未收敛") {
+                    return Ok(CollectOutcome::NonConvergedAbort { message, warnings });
+                }
+                return Err(message);
+            }
             SolverMsg::Cancelled => return Err("求解已取消".to_owned()),
         }
     }
@@ -669,7 +686,10 @@ fn collect_solver_cases(
         ));
     }
     indexed.sort_by_key(|(idx, _)| *idx);
-    Ok((indexed.into_iter().map(|(_, sol)| sol).collect(), warnings))
+    Ok(CollectOutcome::Solved {
+        cases: indexed.into_iter().map(|(_, sol)| sol).collect(),
+        warnings,
+    })
 }
 
 static WORK_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -742,8 +762,10 @@ fn run_external_solve(
     project: &Project,
     params: &HashMap<String, f64>,
     args: &SolveArgs,
-) -> Result<(Vec<Arc<CaseSolution>>, Vec<String>), String> {
+) -> Result<(CollectOutcome, usize, usize), String> {
     let (features, mesh) = prepare_params_and_mesh(project, params)?;
+    let mesh_nodes = mesh.nodes.len();
+    let mesh_tets = mesh.tets.len();
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
 
@@ -816,7 +838,7 @@ fn run_external_solve(
         SolverBackend::Internal => unreachable!(),
     }
 
-    collect_solver_cases(rx, args)
+    Ok((collect_solver_cases(rx, args)?, mesh_nodes, mesh_tets))
 }
 
 fn build_elmer_options(
@@ -882,7 +904,7 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         });
     }
 
-    let (cases, convergence_warnings) = match args.backend {
+    let (outcome, fallback_nodes, fallback_tets) = match args.backend {
         SolverBackend::Internal => {
             let (tx, rx) = channel();
             let cancel = Arc::new(AtomicBool::new(false));
@@ -895,9 +917,40 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
             handle
                 .join()
                 .map_err(|_| "内置求解线程发生异常崩溃 (panic)".to_owned())?;
-            collected?
+            (collected?, 0, 0)
         }
         _ => run_external_solve(&project, &params, args)?,
+    };
+
+    let (cases, convergence_warnings) = match outcome {
+        CollectOutcome::Solved { cases, warnings } => (cases, warnings),
+        CollectOutcome::NonConvergedAbort { message, warnings } => {
+            if args.strict_converge || args.summary_json.is_some() {
+                let summary = SolveSummaryJson {
+                    project_name: project.name.clone(),
+                    physics: project.physics.kind.label().to_owned(),
+                    study: project.study.kind.label().to_owned(),
+                    backend: args.backend.as_str().to_owned(),
+                    nodes: fallback_nodes,
+                    tets: fallback_tets,
+                    case_count: 0,
+                    selected_case: 0,
+                    all_converged: false,
+                    convergence_warnings: warnings,
+                    cases: Vec::new(),
+                    exports,
+                };
+                if let Some(json_path) = &args.summary_json {
+                    ensure_parent_dir(json_path)?;
+                    let text = serde_json::to_string_pretty(&summary)
+                        .map_err(|e| format!("序列化求解摘要 JSON 失败: {e}"))?;
+                    fs::write(json_path, text)
+                        .map_err(|e| format!("写入摘要 JSON 失败 ({}): {e}", json_path.display()))?;
+                }
+                return Ok(summary);
+            }
+            return Err(message);
+        }
     };
 
     let selected_case = match args.case_index {

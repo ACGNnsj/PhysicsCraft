@@ -1094,7 +1094,7 @@ impl WorkbenchApp {
                     }
                     if ui
                         .add_enabled(
-                            has_mesh && self.elmer_sif_preview_error.is_none(),
+                            has_mesh,
                             egui::Button::new("导出完整算例 (case.sif)"),
                         )
                         .clicked()
@@ -1147,6 +1147,7 @@ impl WorkbenchApp {
                     )
                 }) {
                     Ok(sif_path) => {
+                        self.refresh_elmer_sif_preview();
                         let msg = format!("已导出 Elmer 算例: {}", sif_path.display());
                         self.export_log = vec![msg.clone()];
                         self.push_log(LogLevel::Success, msg);

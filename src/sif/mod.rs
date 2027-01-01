@@ -411,6 +411,28 @@ fn normalize_sif_key(raw: &str) -> String {
         .join(" ")
 }
 
+/// Returns true if `line` contains an unquoted `;` (Elmer's inline statement separator),
+/// ignoring `;` inside `"..."` string literals or trailing `!` comments.
+fn contains_unquoted_semicolon(line: &str) -> bool {
+    let mut in_quotes = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            '!' if !in_quotes => break,
+            ';' if !in_quotes => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+const FORBIDDEN_ELMER_OVERRIDE_KEYS: &[&str] = &[
+    "procedure",
+    "equation",
+    "variable",
+    "variable dofs",
+];
+
 /// Statically validate user-supplied additional Elmer solver keywords (`Key = Value` per line).
 ///
 /// Rejects:
@@ -436,6 +458,12 @@ pub fn validate_additional_elmer_keywords(raw: &str) -> ElmerKeywordValidation {
         }
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('!') {
+            continue;
+        }
+        if contains_unquoted_semicolon(trimmed) {
+            out.errors.push(format!(
+                "第 {line_no} 行包含未加引号的 ';' 多语句分隔符，已拦截以防 SIF 区段注入"
+            ));
             continue;
         }
         let norm_whole = normalize_sif_key(trimmed);
@@ -474,6 +502,12 @@ pub fn validate_additional_elmer_keywords(raw: &str) -> ElmerKeywordValidation {
             ));
             continue;
         }
+        if FORBIDDEN_ELMER_OVERRIDE_KEYS.contains(&norm_key.as_str()) {
+            out.errors.push(format!(
+                "第 {line_no} 行禁止覆盖核心求解器关键字 '{key}'（可能加载任意外部模块或破坏变量映射）"
+            ));
+            continue;
+        }
         if BUILTIN_ELMER_SOLVER_KEYS.contains(&norm_key.as_str()) {
             out.warnings.push(format!(
                 "第 {line_no} 行关键字 '{key}' 与内置生成的求解器关键字重复，可能会覆盖默认行为"
@@ -508,7 +542,7 @@ impl Default for ElmerExportOptions {
             time: ElmerTimeMode::default(),
             abort_not_converged: true,
             binary_vtu: false,
-            additional_keywords: String::new(),
+            additional_keywords: String::default(),
         }
     }
 }
@@ -717,68 +751,71 @@ pub fn write_elmer_case(
     write_elmer_case_with_options(project, params, mesh, dir, &ElmerExportOptions::default())
 }
 
-fn validate_and_prepare_elmer_case(
+fn elmer_calculix_filtered_alts(kind: PhysicsKind) -> Vec<&'static str> {
+    let mut alts = vec!["内置求解器"];
+    if matches!(
+        kind,
+        PhysicsKind::HeatTransfer | PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress
+    ) {
+        alts.push(crate::external::ExternalBackend::CalculiX.label());
+    }
+    alts
+}
+
+fn validate_elmer_materials(
     project: &Project,
     params: &HashMap<String, f64>,
     mesh: &MeshData,
-    options: &ElmerExportOptions,
-) -> Result<(ResolvedElmerPhysics, ElmerMortarPlan, String), String> {
-    let resolved = options.resolve_for_study(project.physics.kind, project.study.kind)?;
-    if (resolved.uses_solid() && project.physics.solid.formulation.is_2d())
-        || project.physics.is_axisymmetric_active()
-    {
-        return Err(crate::external::format_unsupported_error(
-            crate::external::ExternalBackend::Elmer,
-            "2D 平面应力/应变或 2D 轴对称模型导出（当前仅支持 3D 笛卡尔模型）",
-            &["内置求解器", "CalculiX"],
-        ));
-    }
-    if mesh.nodes.is_empty() || mesh.tets.is_empty() {
-        return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
-    }
+    resolved: ResolvedElmerPhysics,
+) -> Result<(), String> {
     for dom in &mesh.domains {
-        if let Some(mat) = project.materials.get(dom.material) {
-            // Validate optional temperature-dependent coefficients only for active physics.
-            for (active, raw, label) in [
-                (resolved.uses_heat(), &mat.k_temp_coeff, "导热温度系数 α_k"),
-                (
-                    resolved.uses_current() && resolved.uses_heat(),
-                    &mat.sigma_temp_coeff,
-                    "电阻率温度系数 α_σ",
-                ),
-                (
-                    resolved.uses_fluid() && resolved.uses_heat(),
-                    &mat.mu_temp_coeff,
-                    "粘度温度系数 β_μ",
-                ),
-            ] {
-                if active && !raw.trim().is_empty() {
-                    eval_temp_coeff(&mat.name, label, raw, params)?;
-                }
+        let Some(mat) = project.materials.get(dom.material) else {
+            continue;
+        };
+        for (active, raw, label) in [
+            (resolved.uses_heat(), &mat.k_temp_coeff, "导热温度系数 α_k"),
+            (
+                resolved.uses_current() && resolved.uses_heat(),
+                &mat.sigma_temp_coeff,
+                "电阻率温度系数 α_σ",
+            ),
+            (
+                resolved.uses_fluid() && resolved.uses_heat(),
+                &mat.mu_temp_coeff,
+                "粘度温度系数 β_μ",
+            ),
+        ] {
+            if active && !raw.trim().is_empty() {
+                eval_temp_coeff(&mat.name, label, raw, params)?;
             }
-            if resolved.uses_solid() && !mat.yield_stress.trim().is_empty() {
-                let sy = crate::expr::eval(&mat.yield_stress, params).map_err(|e| {
-                    format!("材料 '{}' 的屈服应力 σ_y '{}' 求值失败: {e}", mat.name, mat.yield_stress)
-                })?;
-                if !sy.is_finite() || sy < 0.0 {
-                    return Err(format!(
-                        "材料 '{}' 的屈服应力 σ_y 必须为非负有限数值（当前 {sy}）",
+        }
+        if resolved.uses_solid() && !mat.yield_stress.trim().is_empty() {
+            let sy = crate::expr::eval(&mat.yield_stress, params).map_err(|e| {
+                format!("材料 '{}' 的屈服应力 σ_y '{}' 求值失败: {e}", mat.name, mat.yield_stress)
+            })?;
+            if !sy.is_finite() || sy < 0.0 {
+                return Err(format!(
+                    "材料 '{}' 的屈服应力 σ_y 必须为非负有限数值（当前 {sy}）",
+                    mat.name
+                ));
+            }
+            if sy > 0.0 {
+                let alts = elmer_calculix_filtered_alts(project.physics.kind);
+                return Err(crate::external::format_unsupported_error(
+                    crate::external::ExternalBackend::Elmer,
+                    &format!(
+                        "材料 '{}' 的 J2 弹塑性屈服模型（σ_y = {sy} Pa，也可清空屈服应力按线弹性导出）",
                         mat.name
-                    ));
-                }
-                if sy > 0.0 {
-                    return Err(crate::external::format_unsupported_error(
-                        crate::external::ExternalBackend::Elmer,
-                        &format!(
-                            "材料 '{}' 的 J2 弹塑性屈服模型（σ_y = {sy} Pa，也可清空屈服应力按线弹性导出）",
-                            mat.name
-                        ),
-                        &["内置求解器", "CalculiX"],
-                    ));
-                }
+                    ),
+                    &alts,
+                ));
             }
         }
     }
+    Ok(())
+}
+
+fn validate_elmer_identity_pairs(project: &Project, mesh: &MeshData) -> Result<(), String> {
     for pair in project.active_identity_pairs(&mesh.identity_pairs) {
         if project.physics.kind.uses_heat() && !pair.thermal_conductance.trim().is_empty() {
             return Err(crate::external::format_unsupported_error(
@@ -801,6 +838,31 @@ fn validate_and_prepare_elmer_case(
             ));
         }
     }
+    Ok(())
+}
+
+fn validate_and_prepare_elmer_case(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    options: &ElmerExportOptions,
+) -> Result<(ResolvedElmerPhysics, ElmerMortarPlan, String), String> {
+    let resolved = options.resolve_for_study(project.physics.kind, project.study.kind)?;
+    if (resolved.uses_solid() && project.physics.solid.formulation.is_2d())
+        || project.physics.is_axisymmetric_active()
+    {
+        let alts = elmer_calculix_filtered_alts(project.physics.kind);
+        return Err(crate::external::format_unsupported_error(
+            crate::external::ExternalBackend::Elmer,
+            "2D 平面应力/应变或 2D 轴对称模型导出（当前仅支持 3D 笛卡尔模型）",
+            &alts,
+        ));
+    }
+    if mesh.nodes.is_empty() || mesh.tets.is_empty() {
+        return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
+    }
+    validate_elmer_materials(project, params, mesh, resolved)?;
+    validate_elmer_identity_pairs(project, mesh)?;
     let mortar_plan = plan_elmer_mortar(project, mesh, resolved)?;
     let sif = build_sif_with_plan(project, params, mesh, &mortar_plan, options, resolved)?;
     Ok((resolved, mortar_plan, sif))

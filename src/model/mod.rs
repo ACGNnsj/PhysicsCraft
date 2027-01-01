@@ -1599,7 +1599,7 @@ impl Default for StudyConfig {
             topo_max_iter: default_topo_max_iter(),
             elmer_abort_not_converged: true,
             elmer_binary_vtu: false,
-            elmer_additional_keywords: String::new(),
+            elmer_additional_keywords: String::default(),
         }
     }
 }

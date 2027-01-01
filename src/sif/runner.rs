@@ -245,6 +245,26 @@ fn find_xml_attr<'a>(attrs: &'a str, name_lower: &str) -> Option<&'a str> {
     None
 }
 
+fn rfind_ascii_ci(haystack: &[u8], needle_lower: &[u8], min_pos: usize) -> Option<usize> {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return None;
+    }
+    let last_start = haystack.len() - needle_lower.len();
+    if min_pos > last_start {
+        return None;
+    }
+    for i in (min_pos..=last_start).rev() {
+        if haystack[i..i + needle_lower.len()]
+            .iter()
+            .zip(needle_lower.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
 fn parse_vtk_meta(bytes: &[u8]) -> Result<(VtuMeta<'_>, usize), VtuArrayError> {
     let mut meta = VtuMeta::default();
     let mut xml_end = bytes.len();
@@ -266,7 +286,7 @@ fn parse_vtk_meta(bytes: &[u8]) -> Result<(VtuMeta<'_>, usize), VtuArrayError> {
             .unwrap_or("raw")
             .to_ascii_lowercase();
         let body_start = after_tag + gt_rel + 1;
-        let close_pos = find_ascii_ci(bytes, b"</appendeddata>", body_start)
+        let close_pos = rfind_ascii_ci(bytes, b"</appendeddata>", body_start)
             .ok_or_else(|| VtuArrayError::Invalid("VTU 缺少 </AppendedData> 闭合标签".to_owned()))?;
         let underscore_rel = bytes[body_start..close_pos]
             .iter()
@@ -388,9 +408,10 @@ fn b64_val(b: u8) -> Option<u8> {
 }
 
 /// Decode one Base64 stream (ignoring ASCII whitespace) stopping after the first
-/// padded quantum (`=`) so concatenated VTK header+body Base64 chunks work seamlessly.
-fn decode_base64_chunk(input: &[u8]) -> Result<(Vec<u8>, usize), VtuArrayError> {
-    let mut out = Vec::with_capacity((input.len() / 4).saturating_mul(3));
+/// padded quantum (`=`) or once `out.len() >= max_out_bytes` so concatenated VTK
+/// Base64 chunks never over-allocate or over-read into subsequent arrays.
+fn decode_base64_chunk(input: &[u8], max_out_bytes: usize) -> Result<(Vec<u8>, usize), VtuArrayError> {
+    let mut out = Vec::with_capacity(max_out_bytes.min(64 * 1024));
     let mut buf = [0u8; 4];
     let mut buf_len = 0usize;
     let mut idx = 0usize;
@@ -427,7 +448,7 @@ fn decode_base64_chunk(input: &[u8]) -> Result<(Vec<u8>, usize), VtuArrayError> 
                 }
             }
             buf_len = 0;
-            if saw_pad {
+            if saw_pad || out.len() >= max_out_bytes {
                 break;
             }
         }
@@ -446,7 +467,9 @@ fn read_header_word(data: &[u8], offset: usize, header_u64: bool, big_endian: bo
         let slice = data
             .get(offset..end)
             .ok_or_else(|| VtuArrayError::Invalid("VTU 二进制头数据截断".to_owned()))?;
-        let arr: [u8; 8] = slice.try_into().map_err(|_| VtuArrayError::Invalid("VTU 64位头切片长度异常".to_owned()))?;
+        let arr: [u8; 8] = slice
+            .try_into()
+            .map_err(|_| VtuArrayError::Invalid("VTU 64位头切片长度异常".to_owned()))?;
         let val = if big_endian { u64::from_be_bytes(arr) } else { u64::from_le_bytes(arr) };
         usize::try_from(val).map_err(|_| VtuArrayError::Invalid("VTU 二进制头长度超出平台范围".to_owned()))
     } else {
@@ -456,50 +479,53 @@ fn read_header_word(data: &[u8], offset: usize, header_u64: bool, big_endian: bo
         let slice = data
             .get(offset..end)
             .ok_or_else(|| VtuArrayError::Invalid("VTU 二进制头数据截断".to_owned()))?;
-        let arr: [u8; 4] = slice.try_into().map_err(|_| VtuArrayError::Invalid("VTU 32位头切片长度异常".to_owned()))?;
+        let arr: [u8; 4] = slice
+            .try_into()
+            .map_err(|_| VtuArrayError::Invalid("VTU 32位头切片长度异常".to_owned()))?;
         let val = if big_endian { u32::from_be_bytes(arr) } else { u32::from_le_bytes(arr) };
         Ok(val as usize)
     }
 }
 
-fn decode_vtk_block_from_raw(
+fn decode_vtk_uncompressed(
     raw: &[u8],
     expected_bytes: usize,
     meta: &VtuMeta<'_>,
     field_name: &str,
 ) -> Result<Vec<u8>, VtuArrayError> {
-    if expected_bytes > MAX_VTU_BLOCK_BYTES {
+    let word_size = if meta.header_u64 { 8usize } else { 4usize };
+    let declared = read_header_word(raw, 0, meta.header_u64, meta.big_endian)?;
+    if declared > MAX_VTU_BLOCK_BYTES {
         return Err(VtuArrayError::Invalid(format!(
-            "VTU 字段 '{field_name}' 期望字节数 ({expected_bytes}) 超过安全上限 ({MAX_VTU_BLOCK_BYTES})"
+            "VTU 字段 '{field_name}' 声明字节数 ({declared}) 超过安全上限"
         )));
     }
-    let word_size = if meta.header_u64 { 8usize } else { 4usize };
-    if !meta.zlib {
-        let declared = read_header_word(raw, 0, meta.header_u64, meta.big_endian)?;
-        if declared > MAX_VTU_BLOCK_BYTES {
-            return Err(VtuArrayError::Invalid(format!(
-                "VTU 字段 '{field_name}' 声明字节数 ({declared}) 超过安全上限"
-            )));
-        }
-        if declared != expected_bytes {
-            return Err(VtuArrayError::Invalid(format!(
-                "VTU 字段 '{field_name}' 二进制字节数不匹配: 期望 {expected_bytes}, 实际声明 {declared}"
-            )));
-        }
-        let end = word_size
-            .checked_add(declared)
-            .ok_or_else(|| VtuArrayError::Invalid("VTU 二进制块长度溢出".to_owned()))?;
-        let payload = raw.get(word_size..end).ok_or_else(|| {
-            VtuArrayError::Invalid(format!(
-                "VTU 字段 '{field_name}' 二进制数据截断: 期望 {end} 字节，实际仅 {} 字节",
-                raw.len()
-            ))
-        })?;
-        return Ok(payload.to_vec());
+    if declared != expected_bytes {
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 二进制字节数不匹配: 期望 {expected_bytes}, 实际声明 {declared}"
+        )));
     }
+    let end = word_size
+        .checked_add(declared)
+        .ok_or_else(|| VtuArrayError::Invalid("VTU 二进制块长度溢出".to_owned()))?;
+    let payload = raw.get(word_size..end).ok_or_else(|| {
+        VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 二进制数据截断: 期望 {end} 字节，实际仅 {} 字节",
+            raw.len()
+        ))
+    })?;
+    Ok(payload.to_vec())
+}
 
+fn decode_vtk_zlib(
+    raw: &[u8],
+    expected_bytes: usize,
+    meta: &VtuMeta<'_>,
+    field_name: &str,
+) -> Result<Vec<u8>, VtuArrayError> {
     // vtkZLibDataCompressor format:
     // [num_blocks, block_size, last_partial_block_size, comp_size_0, ..., comp_size_{n-1}] + compressed blocks
+    let word_size = if meta.header_u64 { 8usize } else { 4usize };
     let num_blocks = read_header_word(raw, 0, meta.header_u64, meta.big_endian)?;
     let block_size = read_header_word(raw, word_size, meta.header_u64, meta.big_endian)?;
     let last_partial = read_header_word(raw, word_size * 2, meta.header_u64, meta.big_endian)?;
@@ -511,11 +537,14 @@ fn decode_vtk_block_from_raw(
             "VTU 字段 '{field_name}' 压缩块数为 0，但期望 {expected_bytes} 字节"
         )));
     }
-    let header_words = num_blocks
+    if block_size == 0 || last_partial > block_size {
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 压缩头块参数非法 (block_size={block_size}, last_partial={last_partial})"
+        )));
+    }
+    let header_bytes = num_blocks
         .checked_add(3)
-        .ok_or_else(|| VtuArrayError::Invalid("VTU 压缩头块数溢出".to_owned()))?;
-    let header_bytes = header_words
-        .checked_mul(word_size)
+        .and_then(|w| w.checked_mul(word_size))
         .ok_or_else(|| VtuArrayError::Invalid("VTU 压缩头字节数溢出".to_owned()))?;
     if header_bytes > raw.len() {
         return Err(VtuArrayError::Invalid(format!(
@@ -523,18 +552,15 @@ fn decode_vtk_block_from_raw(
             raw.len()
         )));
     }
+    // Per VTK XML spec, last_partial == 0 means the final block is a full block of size `block_size`.
+    let last_block_size = if last_partial == 0 { block_size } else { last_partial };
     let expected_uncomp = (num_blocks - 1)
         .checked_mul(block_size)
-        .and_then(|v| v.checked_add(last_partial))
+        .and_then(|v| v.checked_add(last_block_size))
         .ok_or_else(|| VtuArrayError::Invalid("VTU 解压后字节数溢出".to_owned()))?;
-    if expected_uncomp > MAX_VTU_BLOCK_BYTES {
+    if expected_uncomp > MAX_VTU_BLOCK_BYTES || expected_uncomp != expected_bytes {
         return Err(VtuArrayError::Invalid(format!(
-            "VTU 字段 '{field_name}' 声明解压字节数 ({expected_uncomp}) 超过安全上限"
-        )));
-    }
-    if expected_uncomp != expected_bytes {
-        return Err(VtuArrayError::Invalid(format!(
-            "VTU 字段 '{field_name}' 压缩头字节数不匹配: 期望 {expected_bytes}, 头声明 {expected_uncomp}"
+            "VTU 字段 '{field_name}' 压缩头字节数不匹配或超限: 期望 {expected_bytes}, 头声明 {expected_uncomp}"
         )));
     }
 
@@ -546,9 +572,7 @@ fn decode_vtk_block_from_raw(
             .checked_add(comp_len)
             .ok_or_else(|| VtuArrayError::Invalid("VTU 压缩块偏移溢出".to_owned()))?;
         let comp_slice = raw.get(comp_off..comp_end).ok_or_else(|| {
-            VtuArrayError::Invalid(format!(
-                "VTU 字段 '{field_name}' 压缩块 #{b} 数据截断"
-            ))
+            VtuArrayError::Invalid(format!("VTU 字段 '{field_name}' 压缩块 #{b} 数据截断"))
         })?;
         comp_off = comp_end;
 
@@ -556,9 +580,7 @@ fn decode_vtk_block_from_raw(
         use std::io::Read;
         let mut decoder = flate2::read::ZlibDecoder::new(comp_slice).take(remaining + 1);
         decoder.read_to_end(&mut out).map_err(|e| {
-            VtuArrayError::Invalid(format!(
-                "VTU 字段 '{field_name}' zlib 解压失败（块 #{b}）: {e}"
-            ))
+            VtuArrayError::Invalid(format!("VTU 字段 '{field_name}' zlib 解压失败（块 #{b}）: {e}"))
         })?;
         if out.len() > expected_bytes {
             return Err(VtuArrayError::Invalid(format!(
@@ -575,6 +597,60 @@ fn decode_vtk_block_from_raw(
     Ok(out)
 }
 
+fn decode_vtk_block_from_raw(
+    raw: &[u8],
+    expected_bytes: usize,
+    meta: &VtuMeta<'_>,
+    field_name: &str,
+) -> Result<Vec<u8>, VtuArrayError> {
+    if expected_bytes > MAX_VTU_BLOCK_BYTES {
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 期望字节数 ({expected_bytes}) 超过安全上限 ({MAX_VTU_BLOCK_BYTES})"
+        )));
+    }
+    if meta.zlib {
+        decode_vtk_zlib(raw, expected_bytes, meta, field_name)
+    } else {
+        decode_vtk_uncompressed(raw, expected_bytes, meta, field_name)
+    }
+}
+
+fn skip_ascii_ws(mut s: &[u8]) -> &[u8] {
+    while !s.is_empty() && s[0].is_ascii_whitespace() {
+        s = &s[1..];
+    }
+    s
+}
+
+fn decode_b64_until(
+    buf: &mut Vec<u8>,
+    rest: &mut &[u8],
+    target_len: usize,
+    max_raw_bytes: usize,
+    field_name: &str,
+) -> Result<(), VtuArrayError> {
+    if target_len > max_raw_bytes {
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' Base64 目标长度 ({target_len}) 超过安全上限"
+        )));
+    }
+    while buf.len() < target_len && !rest.is_empty() {
+        let want = target_len - buf.len();
+        let (chunk, c) = decode_base64_chunk(rest, want)?;
+        if buf.len().saturating_add(chunk.len()) > max_raw_bytes {
+            return Err(VtuArrayError::Invalid(format!(
+                "VTU 字段 '{field_name}' Base64 累计字节数超过安全上限"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+        *rest = skip_ascii_ws(&rest[c..]);
+        if c == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
 fn decode_vtk_block_from_b64(
     b64: &[u8],
     expected_bytes: usize,
@@ -588,104 +664,49 @@ fn decode_vtk_block_from_b64(
     }
     let max_raw_bytes = MAX_VTU_BLOCK_BYTES.saturating_add(4 * 1024 * 1024);
     let word_size = if meta.header_u64 { 8usize } else { 4usize };
-    let (mut first, consumed) = decode_base64_chunk(b64)?;
-    if first.len() > max_raw_bytes {
-        return Err(VtuArrayError::Invalid(format!(
-            "VTU 字段 '{field_name}' Base64 数据块超过安全上限"
-        )));
-    }
-    let mut rest = &b64[consumed..];
-    while !rest.is_empty() && rest[0].is_ascii_whitespace() {
-        rest = &rest[1..];
-    }
-    if rest.is_empty() {
-        return decode_vtk_block_from_raw(&first, expected_bytes, meta, field_name);
-    }
+    let mut rest = skip_ascii_ws(b64);
+    let mut buf = Vec::new();
+
     if !meta.zlib {
-        // VTK often encodes the 4/8-byte length header and the raw payload as two separate padded Base64 blocks.
-        while !rest.is_empty() {
-            if first.len() >= word_size {
-                let declared = read_header_word(&first, 0, meta.header_u64, meta.big_endian)?;
-                if declared > MAX_VTU_BLOCK_BYTES {
-                    return Err(VtuArrayError::Invalid(format!(
-                        "VTU 字段 '{field_name}' 声明字节数 ({declared}) 超过安全上限"
-                    )));
-                }
-                if let Some(needed) = word_size.checked_add(declared) {
-                    if first.len() >= needed {
-                        break;
-                    }
-                }
-            }
-            let (chunk, c) = decode_base64_chunk(rest)?;
-            if first.len().saturating_add(chunk.len()) > max_raw_bytes {
+        decode_b64_until(&mut buf, &mut rest, word_size, max_raw_bytes, field_name)?;
+        if buf.len() >= word_size {
+            let declared = read_header_word(&buf, 0, meta.header_u64, meta.big_endian)?;
+            if declared > MAX_VTU_BLOCK_BYTES {
                 return Err(VtuArrayError::Invalid(format!(
-                    "VTU 字段 '{field_name}' Base64 累计字节数超过安全上限"
+                    "VTU 字段 '{field_name}' 声明字节数 ({declared}) 超过安全上限"
                 )));
             }
-            first.extend_from_slice(&chunk);
-            rest = &rest[c..];
-            while !rest.is_empty() && rest[0].is_ascii_whitespace() {
-                rest = &rest[1..];
-            }
+            let needed = word_size
+                .checked_add(declared)
+                .ok_or_else(|| VtuArrayError::Invalid("VTU 二进制块长度溢出".to_owned()))?;
+            decode_b64_until(&mut buf, &mut rest, needed, max_raw_bytes, field_name)?;
         }
-        return decode_vtk_block_from_raw(&first, expected_bytes, meta, field_name);
+        return decode_vtk_block_from_raw(&buf, expected_bytes, meta, field_name);
     }
-    // VTK often writes the zlib header and compressed data as separate concatenated Base64 blocks.
-    while !rest.is_empty() {
-        let (chunk, c) = decode_base64_chunk(rest)?;
-        if first.len().saturating_add(chunk.len()) > max_raw_bytes {
-            return Err(VtuArrayError::Invalid(format!(
-                "VTU 字段 '{field_name}' Base64 压缩流累计字节数超过安全上限"
-            )));
-        }
-        first.extend_from_slice(&chunk);
-        rest = &rest[c..];
-        while !rest.is_empty() && rest[0].is_ascii_whitespace() {
-            rest = &rest[1..];
-        }
-        // For appended Base64 data, stop once we have all compressed bytes declared by the header.
-        if first.len() >= word_size * 3 {
-            let num_blocks = read_header_word(&first, 0, meta.header_u64, meta.big_endian)?;
-            if let Some(hdr_bytes) = num_blocks.checked_add(3).and_then(|w| w.checked_mul(word_size)) {
-                if hdr_bytes > max_raw_bytes {
-                    return Err(VtuArrayError::Invalid(format!(
-                        "VTU 字段 '{field_name}' 压缩头声明过大"
-                    )));
-                }
-                if first.len() >= hdr_bytes {
-                    let mut total_comp = 0usize;
-                    let mut ok = true;
-                    for bi in 0..num_blocks {
-                        if let Ok(cl) = read_header_word(&first, (3 + bi) * word_size, meta.header_u64, meta.big_endian) {
-                            if let Some(sum) = total_comp.checked_add(cl) {
-                                total_comp = sum;
-                            } else {
-                                ok = false;
-                                break;
-                            }
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        if let Some(needed) = hdr_bytes.checked_add(total_comp) {
-                            if needed > max_raw_bytes {
-                                return Err(VtuArrayError::Invalid(format!(
-                                    "VTU 字段 '{field_name}' 压缩数据总长超过安全上限"
-                                )));
-                            }
-                            if first.len() >= needed {
-                                break;
-                            }
-                        }
-                    }
-                }
+
+    decode_b64_until(&mut buf, &mut rest, word_size * 3, max_raw_bytes, field_name)?;
+    if buf.len() >= word_size * 3 {
+        let num_blocks = read_header_word(&buf, 0, meta.header_u64, meta.big_endian)?;
+        let hdr_bytes = num_blocks
+            .checked_add(3)
+            .and_then(|w| w.checked_mul(word_size))
+            .ok_or_else(|| VtuArrayError::Invalid("VTU 压缩头字节数溢出".to_owned()))?;
+        decode_b64_until(&mut buf, &mut rest, hdr_bytes, max_raw_bytes, field_name)?;
+        if buf.len() >= hdr_bytes {
+            let mut total_comp = 0usize;
+            for bi in 0..num_blocks {
+                let cl = read_header_word(&buf, (3 + bi) * word_size, meta.header_u64, meta.big_endian)?;
+                total_comp = total_comp
+                    .checked_add(cl)
+                    .ok_or_else(|| VtuArrayError::Invalid("VTU 压缩总长溢出".to_owned()))?;
             }
+            let needed = hdr_bytes
+                .checked_add(total_comp)
+                .ok_or_else(|| VtuArrayError::Invalid("VTU 压缩块总长溢出".to_owned()))?;
+            decode_b64_until(&mut buf, &mut rest, needed, max_raw_bytes, field_name)?;
         }
     }
-    decode_vtk_block_from_raw(&first, expected_bytes, meta, field_name)
+    decode_vtk_block_from_raw(&buf, expected_bytes, meta, field_name)
 }
 
 fn bytes_to_f64_vec(
@@ -774,6 +795,106 @@ pub(super) fn read_vtu_data_array_from_point_data(
     )
 }
 
+fn parse_ascii_vtu_values(
+    body: &str,
+    is_self_closing: bool,
+    expected_len: usize,
+    field_name: &str,
+) -> Result<Vec<f64>, VtuArrayError> {
+    if is_self_closing {
+        if expected_len == 0 {
+            return Ok(Vec::new());
+        }
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 为空自闭合标签（期望 {expected_len} 个数值）"
+        )));
+    }
+    let mut values = Vec::with_capacity(expected_len);
+    for tok in body.split_whitespace() {
+        let v: f64 = tok
+            .parse()
+            .map_err(|e| VtuArrayError::Invalid(format!("解析数值失败({tok}): {e}")))?;
+        if !v.is_finite() {
+            return Err(VtuArrayError::Invalid(format!(
+                "VTU 字段 '{field_name}' 包含非有限数值 ({tok})"
+            )));
+        }
+        values.push(v);
+    }
+    if values.len() != expected_len {
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 数量不匹配: 期望 {expected_len}, 实际 {}",
+            values.len()
+        )));
+    }
+    Ok(values)
+}
+
+fn parse_binary_vtu_values(
+    body: &[u8],
+    is_self_closing: bool,
+    is_f32: bool,
+    expected_len: usize,
+    expected_bytes: usize,
+    meta: &VtuMeta<'_>,
+    field_name: &str,
+) -> Result<Vec<f64>, VtuArrayError> {
+    if is_self_closing {
+        if expected_len == 0 {
+            return Ok(Vec::new());
+        }
+        return Err(VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 二进制标签为空"
+        )));
+    }
+    let decoded = decode_vtk_block_from_b64(body, expected_bytes, meta, field_name)?;
+    bytes_to_f64_vec(&decoded, is_f32, meta.big_endian, expected_len, field_name)
+}
+
+fn parse_appended_vtu_values(
+    tag_attrs_lower: &str,
+    is_f32: bool,
+    expected_len: usize,
+    expected_bytes: usize,
+    meta: &VtuMeta<'_>,
+    field_name: &str,
+) -> Result<Vec<f64>, VtuArrayError> {
+    let offset_str = find_xml_attr(tag_attrs_lower, "offset").ok_or_else(|| {
+        VtuArrayError::Invalid(format!("VTU 字段 '{field_name}' 缺少 offset 属性"))
+    })?;
+    let offset: usize = offset_str.trim().parse().map_err(|_| {
+        VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' offset 属性非法: {offset_str}"
+        ))
+    })?;
+    let appended = meta.appended.ok_or_else(|| {
+        VtuArrayError::Invalid(format!(
+            "VTU 字段 '{field_name}' 为 appended 格式，但文件缺少 <AppendedData>"
+        ))
+    })?;
+    let decoded = match appended {
+        VtuAppended::Raw(data) => {
+            let slice = data.get(offset..).ok_or_else(|| {
+                VtuArrayError::Invalid(format!(
+                    "VTU 字段 '{field_name}' offset ({offset}) 超出 AppendedData 长度 ({})",
+                    data.len()
+                ))
+            })?;
+            decode_vtk_block_from_raw(slice, expected_bytes, meta, field_name)?
+        }
+        VtuAppended::Base64(data) => {
+            let slice = data.get(offset..).ok_or_else(|| {
+                VtuArrayError::Invalid(format!(
+                    "VTU 字段 '{field_name}' offset ({offset}) 超出 AppendedData 长度 ({})",
+                    data.len()
+                ))
+            })?;
+            decode_vtk_block_from_b64(slice, expected_bytes, meta, field_name)?
+        }
+    };
+    bytes_to_f64_vec(&decoded, is_f32, meta.big_endian, expected_len, field_name)
+}
+
 fn read_vtu_data_array_from_point_data_with_meta(
     point_data: &str,
     point_data_lower: &str,
@@ -832,95 +953,34 @@ fn read_vtu_data_array_from_point_data_with_meta(
             )));
         }
 
-        match format_attr {
-            "ascii" => {
-                if is_self_closing {
-                    if expected_len == 0 {
-                        return Ok(Vec::new());
-                    }
-                    return Err(VtuArrayError::Invalid(format!(
-                        "VTU 字段 '{field_name}' 为空自闭合标签（期望 {expected_len} 个数值）"
-                    )));
-                }
-                let mut values = Vec::with_capacity(expected_len);
-                for tok in point_data[body_start..body_end].split_whitespace() {
-                    let v: f64 = tok
-                        .parse()
-                        .map_err(|e| VtuArrayError::Invalid(format!("解析数值失败({tok}): {e}")))?;
-                    if !v.is_finite() {
-                        return Err(VtuArrayError::Invalid(format!(
-                            "VTU 字段 '{field_name}' 包含非有限数值 ({tok})"
-                        )));
-                    }
-                    values.push(v);
-                }
-                if values.len() != expected_len {
-                    return Err(VtuArrayError::Invalid(format!(
-                        "VTU 字段 '{field_name}' 数量不匹配: 期望 {expected_len}, 实际 {}",
-                        values.len()
-                    )));
-                }
-                return Ok(values);
-            }
-            "binary" => {
-                if is_self_closing {
-                    if expected_len == 0 {
-                        return Ok(Vec::new());
-                    }
-                    return Err(VtuArrayError::Invalid(format!(
-                        "VTU 字段 '{field_name}' 二进制标签为空"
-                    )));
-                }
-                let decoded = decode_vtk_block_from_b64(
-                    point_data[body_start..body_end].as_bytes(),
-                    expected_bytes,
-                    meta,
-                    field_name,
-                )?;
-                return bytes_to_f64_vec(&decoded, is_f32, meta.big_endian, expected_len, field_name);
-            }
-            "appended" => {
-                let offset_str = find_xml_attr(tag_attrs_lower, "offset").ok_or_else(|| {
-                    VtuArrayError::Invalid(format!("VTU 字段 '{field_name}' 缺少 offset 属性"))
-                })?;
-                let offset: usize = offset_str.trim().parse().map_err(|_| {
-                    VtuArrayError::Invalid(format!(
-                        "VTU 字段 '{field_name}' offset 属性非法: {offset_str}"
-                    ))
-                })?;
-                let appended = meta.appended.ok_or_else(|| {
-                    VtuArrayError::Invalid(format!(
-                        "VTU 字段 '{field_name}' 为 appended 格式，但文件缺少 <AppendedData>"
-                    ))
-                })?;
-                let decoded = match appended {
-                    VtuAppended::Raw(data) => {
-                        let slice = data.get(offset..).ok_or_else(|| {
-                            VtuArrayError::Invalid(format!(
-                                "VTU 字段 '{field_name}' offset ({offset}) 超出 AppendedData 长度 ({})",
-                                data.len()
-                            ))
-                        })?;
-                        decode_vtk_block_from_raw(slice, expected_bytes, meta, field_name)?
-                    }
-                    VtuAppended::Base64(data) => {
-                        let slice = data.get(offset..).ok_or_else(|| {
-                            VtuArrayError::Invalid(format!(
-                                "VTU 字段 '{field_name}' offset ({offset}) 超出 AppendedData 长度 ({})",
-                                data.len()
-                            ))
-                        })?;
-                        decode_vtk_block_from_b64(slice, expected_bytes, meta, field_name)?
-                    }
-                };
-                return bytes_to_f64_vec(&decoded, is_f32, meta.big_endian, expected_len, field_name);
-            }
-            other => {
-                return Err(VtuArrayError::Invalid(format!(
-                    "VTU 字段 '{field_name}' 不支持的 format: {other}"
-                )));
-            }
-        }
+        return match format_attr {
+            "ascii" => parse_ascii_vtu_values(
+                &point_data[body_start..body_end],
+                is_self_closing,
+                expected_len,
+                field_name,
+            ),
+            "binary" => parse_binary_vtu_values(
+                point_data[body_start..body_end].as_bytes(),
+                is_self_closing,
+                is_f32,
+                expected_len,
+                expected_bytes,
+                meta,
+                field_name,
+            ),
+            "appended" => parse_appended_vtu_values(
+                tag_attrs_lower,
+                is_f32,
+                expected_len,
+                expected_bytes,
+                meta,
+                field_name,
+            ),
+            other => Err(VtuArrayError::Invalid(format!(
+                "VTU 字段 '{field_name}' 不支持的 format: {other}"
+            ))),
+        };
     }
     Err(VtuArrayError::Missing(format!(
         "VTU PointData 中未找到字段 {field_name}"
@@ -1736,19 +1796,26 @@ pub fn spawn_elmer_solver(
                 return;
             }
         };
-        if !status.success() {
-            let _ = tx.send(SolverMsg::Failed {
-                message: format!(
-                    "ElmerSolver 异常退出（退出码 {}）。请检查上方 [Elmer] / [Elmer stderr] 日志。",
-                    status.code().map(|c| c.to_string()).unwrap_or_else(|| "未知".to_owned())
-                ),
-            });
-            return;
-        }
         let run_stats = stats
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
+        if !status.success() {
+            let code_str = status
+                .code()
+                .map_or_else(|| "未知".to_owned(), |c| c.to_string());
+            let message = if !run_stats.non_converged_reasons.is_empty() {
+                let joined = run_stats.non_converged_reasons.join(" | ");
+                let _ = tx.send(SolverMsg::Log(format!(
+                    "[Elmer] 未收敛中止（退出码 {code_str}）：{joined}"
+                )));
+                format!("ElmerSolver 因未收敛中止（退出码 {code_str}）：{joined}")
+            } else {
+                format!("ElmerSolver 异常退出（退出码 {code_str}）。请检查上方 [Elmer] / [Elmer stderr] 日志。")
+            };
+            let _ = tx.send(SolverMsg::Failed { message });
+            return;
+        }
         let converged = run_stats.non_converged_reasons.is_empty();
         if !converged {
             let joined = run_stats.non_converged_reasons.join(" | ");

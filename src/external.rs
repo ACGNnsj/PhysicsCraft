@@ -379,7 +379,17 @@ pub(crate) fn spawn_piped_command(
     cwd: Option<&Path>,
     label: &str,
 ) -> Result<(Child, ChildStdout, ChildStderr), String> {
-    let mut cmd = Command::new(program);
+    let resolved_program: std::borrow::Cow<'_, Path> = if cwd.is_some()
+        && Path::new(program).is_relative()
+        && (program.contains(std::path::MAIN_SEPARATOR) || program.contains('/'))
+    {
+        std::env::current_dir()
+            .map(|d| std::borrow::Cow::Owned(d.join(program)))
+            .unwrap_or_else(|_| std::borrow::Cow::Borrowed(Path::new(program)))
+    } else {
+        std::borrow::Cow::Borrowed(Path::new(program))
+    };
+    let mut cmd = Command::new(resolved_program.as_ref());
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

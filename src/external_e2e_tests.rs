@@ -558,7 +558,7 @@ fn e2e_elmer_heat_matches_internal_if_installed() {
     .expect("spawn_elmer_solver failed");
     let cases = collect_cases(rx).expect("real ElmerSolver heat solve failed");
     assert_eq!(cases.len(), 1);
-    let (internal_res, _, _) =
+    let (internal_res, ..) =
         solve_case(&p, &params, &mesh, &features, &AtomicBool::new(false), &mut |_, _, _| {})
             .unwrap();
     assert_eq!(
@@ -1645,7 +1645,17 @@ fn e2e_elmer_binary_vtu_matches_internal_if_installed() {
     .expect("spawn_elmer_solver failed");
     let cases = collect_cases(rx).expect("real ElmerSolver binary VTU heat solve failed");
     assert_eq!(cases.len(), 1);
-    let (internal_res, _, _) =
+    let vtu_path = crate::sif::find_latest_vtu(&tmp.0, "case")
+        .or_else(|| crate::sif::find_latest_vtu(&tmp.0.join("mesh"), "case"))
+        .expect("real ElmerSolver should write a .vtu file");
+    let vtu_bytes = std::fs::read(&vtu_path).expect("read generated VTU");
+    let vtu_lossy = String::from_utf8_lossy(&vtu_bytes).to_ascii_lowercase();
+    assert!(
+        vtu_lossy.contains(r#"format="binary""#) || vtu_lossy.contains(r#"format="appended""#),
+        "expected binary or appended VTU output from ElmerSolver, got header: {}",
+        &vtu_lossy[..vtu_lossy.len().min(600)]
+    );
+    let (internal_res, ..) =
         solve_case(&p, &params, &mesh, &features, &AtomicBool::new(false), &mut |_, _, _| {})
             .unwrap();
     let max_diff = cases[0]

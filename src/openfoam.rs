@@ -175,7 +175,9 @@ pub fn validate_openfoam_project(project: &Project) -> Result<(), String> {
         }
         if project.study.time_stepper != TimeStepperKind::Bdf1 {
             let mut alts = vec!["内置求解器"];
-            if project.physics.kind == PhysicsKind::ConjugateHeatTransfer {
+            if project.physics.kind == PhysicsKind::ConjugateHeatTransfer
+                && project.study.time_stepper == TimeStepperKind::Bdf2
+            {
                 alts.push(ExternalBackend::Elmer.label());
             }
             return Err(format_unsupported_error(

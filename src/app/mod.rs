@@ -714,7 +714,7 @@ impl WorkbenchApp {
             elmer_out_interval: "1".into(),
             elmer_bdf_order: 2,
             show_elmer_sif_preview: false,
-            elmer_sif_preview: String::new(),
+            elmer_sif_preview: String::default(),
             elmer_sif_preview_error: None,
             show_calculix: false,
             calculix_dir: "physiccraft_calculix".into(),
