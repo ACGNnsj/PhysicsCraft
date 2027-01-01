@@ -3996,3 +3996,366 @@ fn elmer_multi_segment_transient_export_timestamps_and_validation() {
     assert!(build_sif_text_with_options(&p, &params, &mesh, &empty_opts).is_err());
 }
 
+
+#[test]
+fn elmer_mpi_mumps_and_parallel_iterative_sif_options() {
+    let p = Project::demo();
+    let (params, _) = crate::model::evaluate_project_parameters(&p);
+    let mesh = generate_mesh(&p, &params).unwrap();
+
+    // Serial iterative preserves BiCGStab + ILU0 without Optimize Bandwidth = Logical False.
+    let serial_iter = build_sif_with_options(
+        &p,
+        &params,
+        &mesh,
+        &ElmerExportOptions {
+            linear_solver: crate::model::ElmerLinearSolver::Iterative,
+            mpi_procs: 1,
+            ..ElmerExportOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(serial_iter.contains("Linear System Preconditioning = ILU0"));
+    assert!(!serial_iter.contains("Optimize Bandwidth = Logical False"));
+
+    // Parallel iterative (mpi_procs > 1) avoids serial-only ILU0 and bandwidth optimization.
+    let parallel_iter = build_sif_with_options(
+        &p,
+        &params,
+        &mesh,
+        &ElmerExportOptions {
+            linear_solver: crate::model::ElmerLinearSolver::Iterative,
+            mpi_procs: 4,
+            ..ElmerExportOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(parallel_iter.contains("Linear System Solver = Iterative"));
+    assert!(parallel_iter.contains("Linear System Preconditioning = Diagonal"));
+    assert!(parallel_iter.contains("Optimize Bandwidth = Logical False"));
+    assert!(!parallel_iter.contains("Linear System Preconditioning = ILU0"));
+
+    // MUMPS direct solver exports cleanly.
+    let mumps_sif = build_sif_with_options(
+        &p,
+        &params,
+        &mesh,
+        &ElmerExportOptions {
+            linear_solver: crate::model::ElmerLinearSolver::Mumps,
+            mpi_procs: 2,
+            ..ElmerExportOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(mumps_sif.contains("Linear System Solver = Direct"));
+    assert!(mumps_sif.contains("Linear System Direct Method = MUMPS"));
+    assert!(!mumps_sif.contains("Linear System Preconditioning = ILU0"));
+
+    // Elmer v26.2 "Unused keywords" report echoing `linear system abort not converged` must not false-positive.
+    assert!(
+        detect_elmer_non_convergence("       Solver 1              linear system abort not converged")
+            .is_none()
+    );
+
+        // MUMPS option-aware keyword validation flags duplicate Linear System Direct Method.
+    let kw_check = validate_additional_elmer_keywords_with_options(
+        "Linear System Direct Method = UMFPACK\n",
+        crate::model::ElmerLinearSolver::Mumps,
+        false,
+    );
+    assert!(kw_check.is_ok());
+    assert!(
+        kw_check
+            .warnings
+            .iter()
+            .any(|w| w.contains("Linear System Direct Method")),
+        "expected duplicate warning for MUMPS, got: {:?}",
+        kw_check.warnings
+    );
+}
+
+#[test]
+fn elmer_pvtu_parallel_merge_reconstructs_global_fields_and_blocks_traversal() {
+    let dir = std::env::temp_dir().join(format!(
+        "physiccraft_pvtu_merge_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mesh_dir = dir.join("mesh");
+    let part_dir = mesh_dir.join("partitioning.2");
+    std::fs::create_dir_all(&part_dir).unwrap();
+
+    // Global mesh has 4 nodes (1..=4); part 1 owns {1, 2, 3}, part 2 owns {2, 3, 4}.
+    std::fs::write(
+        part_dir.join("part.1.nodes"),
+        "1 -1 0 0 0\n2 -1 1 0 0\n3 -1 0 1 0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        part_dir.join("part.2.nodes"),
+        "2 -1 1 0 0\n3 -1 0 1 0\n4 -1 1 1 0\n",
+    )
+    .unwrap();
+
+    let vtu1 = r#"<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="3" NumberOfCells="1">
+      <PointData>
+        <DataArray type="Float64" Name="temperature" NumberOfComponents="1" format="ascii">
+          300.0 325.0 350.0
+        </DataArray>
+      </PointData>
+    </Piece>
+  </UnstructuredGrid>
+</VTKFile>"#;
+    let vtu2 = r#"<?xml version="1.0"?>
+<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian">
+  <UnstructuredGrid>
+    <Piece NumberOfPoints="3" NumberOfCells="1">
+      <PointData>
+        <DataArray type="Float64" Name="temperature" NumberOfComponents="1" format="ascii">
+          325.0 350.0 400.0
+        </DataArray>
+      </PointData>
+    </Piece>
+  </UnstructuredGrid>
+</VTKFile>"#;
+    let pvtu = r#"<?xml version="1.0"?>
+<VTKFile type="PUnstructuredGrid" version="0.1" byte_order="LittleEndian">
+  <PUnstructuredGrid>
+    <Piece Source="case_2np1_t0001.vtu"/>
+    <Piece Source="case_2np2_t0001.vtu"/>
+  </PUnstructuredGrid>
+</VTKFile>"#;
+
+    std::fs::write(mesh_dir.join("case_2np1_t0001.vtu"), vtu1).unwrap();
+    std::fs::write(mesh_dir.join("case_2np2_t0001.vtu"), vtu2).unwrap();
+    let pvtu_path = mesh_dir.join("case_t0001.pvtu");
+    std::fs::write(&pvtu_path, pvtu).unwrap();
+
+    let res = load_elmer_vtu_result_with_vtu_nodes(
+        &pvtu_path,
+        "temperature",
+        4,
+        4,
+        ResolvedElmerPhysics::HeatTransfer,
+        PhysicsKind::HeatTransfer,
+    )
+    .expect("PVTU merge should succeed");
+    assert_eq!(res.values.as_slice(), &[300.0, 325.0, 350.0, 400.0]);
+
+    // Path traversal in <Piece Source="..."/> must be rejected.
+    let bad_pvtu = mesh_dir.join("case_t0002.pvtu");
+    std::fs::write(
+        &bad_pvtu,
+        r#"<VTKFile type="PUnstructuredGrid"><PUnstructuredGrid><Piece Source="../escape.vtu"/></PUnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+    let err = load_elmer_vtu_result_with_vtu_nodes(
+        &bad_pvtu,
+        "temperature",
+        4,
+        4,
+        ResolvedElmerPhysics::HeatTransfer,
+        PhysicsKind::HeatTransfer,
+    )
+    .unwrap_err();
+    assert!(err.contains("非法路径"), "expected traversal error, got: {err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn elmer_mpi_missing_component_and_umfpack_degrade_honestly_via_stub() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let p = Project::demo();
+    let (params, _) = crate::model::evaluate_project_parameters(&p);
+    let features = crate::geometry::resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let n_nodes = mesh.nodes.len();
+
+    let base_dir = std::env::temp_dir().join(format!(
+        "physiccraft_elmer_mpi_degrade_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&base_dir).unwrap();
+
+    // Stub serial ElmerSolver that writes a valid ASCII VTU and exits 0.
+    let stub_solver = base_dir.join("ElmerSolver");
+    let vals = vec!["310.5"; n_nodes].join(" ");
+    let script = format!(
+        "#!/bin/sh\ncat > case0001.vtu << 'VTUEOF'\n<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n  <UnstructuredGrid>\n    <Piece NumberOfPoints=\"{n_nodes}\" NumberOfCells=\"0\">\n      <PointData>\n        <DataArray type=\"Float64\" Name=\"temperature\" NumberOfComponents=\"1\" format=\"ascii\">\n{vals}\n        </DataArray>\n      </PointData>\n    </Piece>\n  </UnstructuredGrid>\n</VTKFile>\nVTUEOF\necho \"ELMER SOLVER FINISHED\"\nexit 0\n"
+    );
+    std::fs::write(&stub_solver, script).unwrap();
+    let mut perms = std::fs::metadata(&stub_solver).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&stub_solver, perms).unwrap();
+
+    let cases: [(&str, ElmerMpiTools, crate::model::ElmerLinearSolver, &str); 4] = [
+        (
+            "missing_grid",
+            ElmerMpiTools {
+                elmer_grid: None,
+                mpi_launcher: Some("/bin/true".into()),
+                elmer_solver_mpi: Some("/bin/true".into()),
+            },
+            crate::model::ElmerLinearSolver::Iterative,
+            "ElmerGrid",
+        ),
+        (
+            "missing_mpi",
+            ElmerMpiTools {
+                elmer_grid: Some("/bin/true".into()),
+                mpi_launcher: None,
+                elmer_solver_mpi: Some("/bin/true".into()),
+            },
+            crate::model::ElmerLinearSolver::Iterative,
+            "mpirun",
+        ),
+        (
+            "missing_solver_mpi",
+            ElmerMpiTools {
+                elmer_grid: Some("/bin/true".into()),
+                mpi_launcher: Some("/bin/true".into()),
+                elmer_solver_mpi: None,
+            },
+            crate::model::ElmerLinearSolver::Iterative,
+            "ElmerSolver_mpi",
+        ),
+        (
+            "umfpack_serial_only",
+            ElmerMpiTools {
+                elmer_grid: Some("/bin/true".into()),
+                mpi_launcher: Some("/bin/true".into()),
+                elmer_solver_mpi: Some("/bin/true".into()),
+            },
+            crate::model::ElmerLinearSolver::Umfpack,
+            "UMFPACK",
+        ),
+    ];
+
+    for (tag, mpi_tools, linear_solver, expected_token) in cases {
+        let case_dir = base_dir.join(tag);
+        let opts = ElmerExportOptions {
+            linear_solver,
+            mpi_procs: 2,
+            ..ElmerExportOptions::default()
+        };
+        write_elmer_case_with_options(&p, &params, &mesh, &case_dir, &opts).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_elmer_solver_with_mpi_tools(
+            stub_solver.to_str().unwrap(),
+            &case_dir,
+            mesh.clone(),
+            features.clone(),
+            p.physics.kind,
+            p.study.kind,
+            opts,
+            mpi_tools,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        let mut logs = Vec::new();
+        let mut sol_label = String::new();
+        let mut finished = false;
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                SolverMsg::Log(l) => logs.push(l),
+                SolverMsg::CaseDone { solution, .. } => {
+                    sol_label = solution.case_label.clone();
+                    assert!((solution.result.values[0] - 310.5).abs() < 1e-9);
+                }
+                SolverMsg::Finished { .. } => {
+                    finished = true;
+                    break;
+                }
+                SolverMsg::Failed { message } => panic!("[{tag}] unexpected failure: {message}"),
+                _ => {}
+            }
+        }
+        assert!(finished, "[{tag}] solver did not finish");
+        assert!(
+            logs.iter().any(|l| l.contains("降级") && l.contains(expected_token)),
+            "[{tag}] expected degradation log mentioning '{expected_token}', got: {logs:?}"
+        );
+        assert!(
+            sol_label.contains("已降级串行") && sol_label.contains(expected_token),
+            "[{tag}] expected case_label to mention degradation & '{expected_token}', got: {sol_label}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn elmer_toolchain_probe_and_doctor_report_mpi_components() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "physiccraft_elmer_doctor_mpi_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let fake_elmer = dir.join("ElmerSolver");
+    std::fs::write(
+        &fake_elmer,
+        "#!/bin/sh\necho \"ElmerSolver: Version: 26.2 (Rev: stub)\"\nexit 0\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_elmer).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_elmer, perms).unwrap();
+
+    // Place co-located ElmerGrid and ElmerSolver_mpi stubs.
+    for name in ["ElmerGrid", "ElmerSolver_mpi"] {
+        let p = dir.join(name);
+        std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut pm = std::fs::metadata(&p).unwrap().permissions();
+        pm.set_mode(0o755);
+        std::fs::set_permissions(&p, pm).unwrap();
+    }
+
+    let mpi = find_elmer_mpi_tools(Some(fake_elmer.to_str().unwrap()));
+    assert!(mpi.elmer_grid.as_deref().is_some_and(|s| s.contains("ElmerGrid")));
+    assert!(mpi
+        .elmer_solver_mpi
+        .as_deref()
+        .is_some_and(|s| s.contains("ElmerSolver_mpi")));
+
+    let report = crate::toolchain::probe_tool(
+        crate::toolchain::ToolchainKind::Elmer,
+        fake_elmer.to_str().unwrap(),
+    );
+    let crate::toolchain::ToolHealth::Ready { details, .. } = report.health else {
+        panic!("expected Elmer ToolHealth::Ready, got {:?}", report.health);
+    };
+    assert!(details.iter().any(|d| d.starts_with("ElmerGrid: 可用")));
+    assert!(details.iter().any(|d| d.starts_with("MPI 启动器 (mpirun/mpiexec):")));
+    assert!(details.iter().any(|d| d.starts_with("ElmerSolver_mpi: 可用")));
+    assert!(details.iter().any(|d| d.starts_with("MPI 并行求解:")));
+
+    // Headless `doctor` plain text and JSON both expose the MPI component lines.
+    let doc_text = crate::cli::execute_doctor(&crate::cli::DoctorArgs {
+        json: false,
+        gmsh_bin: String::new(),
+        elmer_bin: fake_elmer.to_str().unwrap().to_owned(),
+        calculix_bin: String::new(),
+        openfoam_bin: String::new(),
+    })
+    .unwrap();
+    assert!(doc_text.contains("ElmerGrid: 可用"), "doctor text missing ElmerGrid: {doc_text}");
+    assert!(doc_text.contains("ElmerSolver_mpi: 可用"), "doctor text missing ElmerSolver_mpi: {doc_text}");
+    assert!(doc_text.contains("MPI 启动器 (mpirun/mpiexec):"), "doctor text missing MPI launcher: {doc_text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

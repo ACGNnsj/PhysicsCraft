@@ -106,10 +106,191 @@ fn which(program: &str) -> Option<String> {
     for dir in std::env::split_paths(&path) {
         let cand = dir.join(program);
         if cand.is_file() {
-            return Some(cand.to_string_lossy().into_owned());
+            return Some(crate::toolchain::absolutize(&cand));
         }
     }
     None
+}
+
+/// Resolved executables required for local Elmer MPI parallel execution.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ElmerMpiTools {
+    /// Mesh partitioning tool (`ElmerGrid`).
+    pub elmer_grid: Option<String>,
+    /// MPI launcher (`mpirun` / `mpiexec`).
+    pub mpi_launcher: Option<String>,
+    /// Parallel Elmer solver binary (`ElmerSolver_mpi`).
+    pub elmer_solver_mpi: Option<String>,
+}
+
+impl ElmerMpiTools {
+    /// Returns `true` when all three MPI parallel components are available.
+    pub fn is_ready(&self) -> bool {
+        self.elmer_grid.is_some()
+            && self.mpi_launcher.is_some()
+            && self.elmer_solver_mpi.is_some()
+    }
+
+    /// Human-readable list of missing parallel components (empty when [`Self::is_ready`]).
+    pub fn missing_components(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.elmer_grid.is_none() {
+            out.push("网格分区工具 (ElmerGrid)");
+        }
+        if self.mpi_launcher.is_none() {
+            out.push("MPI 启动器 (mpirun/mpiexec)");
+        }
+        if self.elmer_solver_mpi.is_none() {
+            out.push("并行求解器 (ElmerSolver_mpi)");
+        }
+        out
+    }
+}
+
+fn find_elmer_companion_binary(elmer_solver_path: Option<&str>, names: &[&str]) -> Option<String> {
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(solver) = elmer_solver_path {
+        let p = Path::new(solver.trim());
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                candidate_dirs.push(parent.to_path_buf());
+            }
+        }
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            if let Some(parent) = canon.parent() {
+                if !candidate_dirs.iter().any(|d| d == parent) {
+                    candidate_dirs.push(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    if let Some(managed) = crate::toolchain::find_managed_binary(crate::toolchain::ToolchainKind::Elmer) {
+        if let Some(parent) = Path::new(&managed).parent() {
+            candidate_dirs.push(parent.to_path_buf());
+        }
+    }
+    if let Ok(home) = std::env::var("ELMER_HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            let base = PathBuf::from(trimmed);
+            candidate_dirs.push(base.join("bin"));
+            candidate_dirs.push(base);
+        }
+    }
+    for dir in &candidate_dirs {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(crate::toolchain::absolutize(&cand));
+            }
+        }
+    }
+    for name in names {
+        if let Some(found) = which(name) {
+            return Some(found);
+        }
+    }
+    let fallback_dirs: Vec<PathBuf> = if cfg!(windows) {
+        let roots = [
+            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()),
+            std::env::var("ProgramFiles(x86)").unwrap_or_default(),
+            std::env::var("LOCALAPPDATA").unwrap_or_default(),
+            std::env::var("ProgramData").unwrap_or_default(),
+        ];
+        let mut out = Vec::new();
+        for r in roots.into_iter().filter(|s| !s.is_empty()) {
+            let b = PathBuf::from(r);
+            out.push(b.join("Elmer").join("bin"));
+            out.push(b.join("ElmerFEM").join("bin"));
+        }
+        out
+    } else {
+        vec![
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/opt/local/bin"),
+        ]
+    };
+    for dir in fallback_dirs {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(crate::toolchain::absolutize(&cand));
+            }
+        }
+    }
+    None
+}
+
+fn find_mpi_launcher_binary(elmer_solver_path: Option<&str>) -> Option<String> {
+    let names: &[&str] = if cfg!(windows) {
+        &["mpiexec.exe", "mpirun.exe", "mpiexec", "mpirun"]
+    } else {
+        &["mpirun", "mpiexec"]
+    };
+    if let Some(solver) = elmer_solver_path {
+        if let Some(parent) = Path::new(solver.trim()).parent() {
+            for name in names {
+                let cand = parent.join(name);
+                if cand.is_file() {
+                    return Some(crate::toolchain::absolutize(&cand));
+                }
+            }
+        }
+    }
+    for name in names {
+        if let Some(found) = which(name) {
+            return Some(found);
+        }
+    }
+    let fallback_dirs: Vec<PathBuf> = if cfg!(windows) {
+        let mut out = Vec::new();
+        if let Ok(msmpi) = std::env::var("MSMPI_BIN") {
+            if !msmpi.trim().is_empty() {
+                out.push(PathBuf::from(msmpi.trim()));
+            }
+        }
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+        out.push(PathBuf::from(pf).join("Microsoft MPI").join("Bin"));
+        out
+    } else {
+        vec![
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/opt/local/bin"),
+        ]
+    };
+    for dir in fallback_dirs {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(crate::toolchain::absolutize(&cand));
+            }
+        }
+    }
+    None
+}
+
+/// Discover Elmer MPI parallel components (`ElmerGrid`, `mpirun`/`mpiexec`, `ElmerSolver_mpi`),
+/// preferring binaries co-located with `elmer_solver_path` when supplied.
+pub fn find_elmer_mpi_tools(elmer_solver_path: Option<&str>) -> ElmerMpiTools {
+    let grid_names: &[&str] = if cfg!(windows) {
+        &["ElmerGrid.exe", "ElmerGrid"]
+    } else {
+        &["ElmerGrid"]
+    };
+    let mpi_solver_names: &[&str] = if cfg!(windows) {
+        &["ElmerSolver_mpi.exe", "ElmerSolver_mpi"]
+    } else {
+        &["ElmerSolver_mpi"]
+    };
+    ElmerMpiTools {
+        elmer_grid: find_elmer_companion_binary(elmer_solver_path, grid_names),
+        mpi_launcher: find_mpi_launcher_binary(elmer_solver_path),
+        elmer_solver_mpi: find_elmer_companion_binary(elmer_solver_path, mpi_solver_names),
+    }
 }
 
 /// Vacuum permittivity ε₀ [F/m], written to Elmer's `Constants` section.
@@ -652,8 +833,10 @@ pub fn validate_additional_elmer_keywords_with_options(
             ));
             continue;
         }
-        let active_extra_builtin = (linear_solver == crate::model::ElmerLinearSolver::Umfpack
-            && norm_key == "linear system direct method")
+        let active_extra_builtin = (matches!(
+            linear_solver,
+            crate::model::ElmerLinearSolver::Umfpack | crate::model::ElmerLinearSolver::Mumps
+        ) && norm_key == "linear system direct method")
             || (newton_line_search
                 && matches!(
                     norm_key.as_str(),
@@ -695,6 +878,8 @@ pub struct ElmerExportOptions {
     pub nonlinear_tol: Option<f64>,
     /// Optional nonlinear max iterations override (`Nonlinear System Max Iterations`).
     pub nonlinear_max_iter: Option<usize>,
+    /// Number of MPI processes (1 = serial; >1 enables parallel-safe SIF options & MPI runner).
+    pub mpi_procs: u32,
 }
 
 impl Default for ElmerExportOptions {
@@ -709,6 +894,7 @@ impl Default for ElmerExportOptions {
             newton_line_search: false,
             nonlinear_tol: None,
             nonlinear_max_iter: None,
+            mpi_procs: 1,
         }
     }
 }
@@ -1820,8 +2006,9 @@ mod runner;
 use builder::*;
 #[allow(unused_imports)]
 pub use runner::{
-    detect_elmer_non_convergence, find_latest_vtu, parse_elmer_line, parse_elmer_scalar_results,
-    read_vtu_scalar, read_vtu_vector3, spawn_elmer_solver, ElmerLine,
+    detect_elmer_non_convergence, find_all_pvtus, find_latest_vtu, parse_elmer_line,
+    parse_elmer_scalar_results, read_vtu_scalar, read_vtu_vector3, spawn_elmer_solver,
+    spawn_elmer_solver_with_mpi_tools, ElmerLine,
 };
 pub use runner::{compute_elmer_transient_output_times, summarize_elmer_transient_schedule};
 #[cfg(test)]

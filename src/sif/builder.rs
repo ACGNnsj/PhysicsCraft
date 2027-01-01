@@ -78,6 +78,7 @@ pub(super) fn emit_linear_solver_block(
     has_mortar: bool,
     abort_not_converged: bool,
     linear_solver: crate::model::ElmerLinearSolver,
+    mpi_procs: u32,
     newton_line_search: bool,
     nonlinear_tol: Option<f64>,
     nonlinear_max_iter: Option<usize>,
@@ -89,12 +90,19 @@ pub(super) fn emit_linear_solver_block(
         ""
     };
     let abort_kw = if abort_not_converged { "True" } else { "False" };
+    let parallel_iterative = mpi_procs > 1 && linear_solver == crate::model::ElmerLinearSolver::Iterative;
     let linear_kw = match linear_solver {
+        crate::model::ElmerLinearSolver::Iterative if parallel_iterative => format!(
+            "  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = Diagonal\n  Optimize Bandwidth = Logical False\n  Linear System Abort Not Converged = {abort_kw}\n"
+        ),
         crate::model::ElmerLinearSolver::Iterative => format!(
             "  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n  Linear System Abort Not Converged = {abort_kw}\n"
         ),
         crate::model::ElmerLinearSolver::Umfpack => format!(
             "  Linear System Solver = Direct\n  Linear System Direct Method = UMFPACK\n  Linear System Abort Not Converged = {abort_kw}\n"
+        ),
+        crate::model::ElmerLinearSolver::Mumps => format!(
+            "  Linear System Solver = Direct\n  Linear System Direct Method = MUMPS\n  Linear System Abort Not Converged = {abort_kw}\n"
         ),
     };
     let mut nonlinear_kw = String::default();
@@ -1464,6 +1472,7 @@ pub(super) fn emit_sif_solvers(
             has_mortar,
             abort_not_converged,
             options.linear_solver,
+            options.mpi_procs,
             options.newton_line_search,
             options.nonlinear_tol,
             options.nonlinear_max_iter,

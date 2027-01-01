@@ -255,6 +255,7 @@ impl WorkbenchApp {
                     for kind in [
                         crate::model::ElmerLinearSolver::Iterative,
                         crate::model::ElmerLinearSolver::Umfpack,
+                        crate::model::ElmerLinearSolver::Mumps,
                     ] {
                         ui.selectable_value(
                             &mut self.project.study.elmer_linear_solver,
@@ -264,6 +265,37 @@ impl WorkbenchApp {
                     }
                 });
         });
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Elmer MPI 进程数")
+                    .size(11.5)
+                    .color(pal.text_muted),
+            );
+            ui.add(
+                egui::DragValue::new(&mut self.project.study.elmer_mpi_procs)
+                    .range(1..=64)
+                    .speed(0.1),
+            )
+            .on_hover_text(
+                "1 = 串行求解；>1 时使用 ElmerGrid + mpirun + ElmerSolver_mpi 并行求解，缺组件时自动降级串行并在日志中提示。",
+            );
+            if self.project.study.elmer_mpi_procs > 1 {
+                ui.label(
+                    RichText::new("并行模式")
+                        .size(10.5)
+                        .color(pal.accent),
+                );
+            }
+        });
+        if self.project.study.elmer_mpi_procs > 1
+            && self.project.study.elmer_linear_solver == crate::model::ElmerLinearSolver::Umfpack
+        {
+            ui.label(
+                RichText::new("提示：UMFPACK 仅支持串行，运行时将自动降级单进程（并行直接法请选 MUMPS）")
+                    .size(10.5)
+                    .color(pal.warning),
+            );
+        }
         ui.checkbox(
             &mut self.project.study.elmer_newton_line_search,
             "Elmer 启用牛顿法与线搜索 (Newton + Linesearch)",

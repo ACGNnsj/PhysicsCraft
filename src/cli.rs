@@ -941,6 +941,7 @@ fn build_elmer_options(
         newton_line_search: project.study.elmer_newton_line_search,
         nonlinear_tol: project.study.elmer_nonlinear_tol,
         nonlinear_max_iter: project.study.elmer_nonlinear_max_iter,
+        mpi_procs: project.study.elmer_mpi_procs,
     };
     opts.validate(project.physics.kind)?;
     Ok(opts)
@@ -1260,30 +1261,36 @@ pub fn execute_doctor(args: &DoctorArgs) -> Result<String, String> {
         ),
     ];
     for r in &reports {
-        let line = match &r.health {
+        match &r.health {
             ToolHealth::Ready {
                 path,
                 version,
                 source,
-                ..
-            } => format!(
-                "  [OK]   {:<10} {} ({}) -> {}",
-                r.kind.label(),
-                version,
-                source.label(),
-                path
-            ),
-            ToolHealth::Warning { path, reason, .. } => format!(
-                "  [WARN] {:<10} {} ({})",
-                r.kind.label(),
-                reason,
-                path
-            ),
-            ToolHealth::Missing { hint } => {
-                format!("  [MISS] {:<10} {}", r.kind.label(), hint)
+                details,
+            } => {
+                lines.push(format!(
+                    "  [OK]   {:<10} {} ({}) -> {}",
+                    r.kind.label(),
+                    version,
+                    source.label(),
+                    path
+                ));
+                if !details.is_empty() {
+                    lines.push(format!("         组件: {}", details.join(" | ")));
+                }
             }
-        };
-        lines.push(line);
+            ToolHealth::Warning { path, reason, .. } => {
+                lines.push(format!(
+                    "  [WARN] {:<10} {} ({})",
+                    r.kind.label(),
+                    reason,
+                    path
+                ));
+            }
+            ToolHealth::Missing { hint } => {
+                lines.push(format!("  [MISS] {:<10} {}", r.kind.label(), hint));
+            }
+        }
     }
     Ok(lines.join("\n"))
 }

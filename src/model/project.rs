@@ -359,6 +359,7 @@ impl Project {
         if let Some(max_iter) = self.study.elmer_nonlinear_max_iter {
             self.study.elmer_nonlinear_max_iter = Some(max_iter.clamp(1, 10_000));
         }
+        self.study.elmer_mpi_procs = self.study.elmer_mpi_procs.clamp(1, 64);
     }
 
     /// Resolve parameter values into a map.
