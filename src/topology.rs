@@ -1598,18 +1598,25 @@ mod tests {
             native_name: None,
             invalid_geometry: false,
         };
-        // Far candidate (dist=0.5*diag => s_pos=exp(-2)=0.135 < 0.15) has exact measure & normal,
-        // giving total ~0.611 > nearby's ~0.585. Filtering by min_pos_score first must pick Nearby.
+        // With scale=2.0 (sigma=0.5):
+        // far (x=0.72): s_pos=exp(-(0.72/0.5)^2)=0.126 < 0.15, total ~0.607
+        // nearby (x=0.42, measure=0.35, dir=[0,0.6,0.8]): s_pos=0.494 >= 0.15, total ~0.572 >= 0.55
+        // Far strictly outscores Nearby overall, so filtering by min_pos_score first is essential.
         let far_sig = GeometricSignature {
-            centroid: [1.0, 0.0, 0.0],
+            centroid: [0.72, 0.0, 0.0],
             ..target_sig.clone()
         };
         let nearby_sig = GeometricSignature {
-            measure: 0.4,
-            centroid: [0.34, 0.0, 0.0],
-            direction: Some([0.0, 0.4, 0.916515138991168]),
+            measure: 0.35,
+            centroid: [0.42, 0.0, 0.0],
+            direction: Some([0.0, 0.6, 0.8]),
             ..target_sig.clone()
         };
+        assert!(
+            signature_similarity(&target_sig, &far_sig, 2.0)
+                > signature_similarity(&target_sig, &nearby_sig, 2.0),
+            "test precondition: far candidate must outscore nearby overall"
+        );
         let topo = TopologyTable {
             faces: vec![
                 PersistentEntity {

@@ -1136,6 +1136,9 @@ fn dispatch_cli_solve(
 }
 
 fn select_active_case_index(args: &SolveArgs, case_len: usize) -> Result<usize, String> {
+    if case_len == 0 {
+        return Err("求解未产生任何工况".to_owned());
+    }
     match args.case_index {
         Some(idx) if idx < case_len => Ok(idx),
         Some(idx) => Err(format!(
