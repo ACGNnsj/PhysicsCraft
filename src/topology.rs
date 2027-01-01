@@ -118,6 +118,9 @@ pub struct TopologyTable {
     pub edges: Vec<PersistentEntity>,
     pub vertices: Vec<PersistentEntity>,
     pub edge_segments: Vec<TopologyEdgeSegment>,
+    /// Additional native physical group memberships `(tag, name)` for entities belonging to
+    /// multiple overlapping physical groups (e.g. MSH v4 `$Entities` with `numPhysicalTags > 1`).
+    pub extra_native_groups: BTreeMap<(EntityDim, u32), Vec<(i64, Option<String>)>>,
 }
 
 /// Runtime resolution / rebinding status.
@@ -306,7 +309,7 @@ impl TopologyTable {
         let (edge_entities, edge_segments, vertex_entities) = if native_curves.is_empty() {
             extract_edges_and_vertices(nodes, boundary_faces, angle_rad)
         } else {
-            extract_native_edges_and_vertices(nodes, native_curves, angle_rad)
+            extract_native_edges_and_vertices(nodes, boundary_faces, native_curves, angle_rad)
         };
 
         Self {
@@ -316,13 +319,41 @@ impl TopologyTable {
             edges: edge_entities,
             vertices: vertex_entities,
             edge_segments,
+            extra_native_groups: BTreeMap::new(),
         }
     }
 
+    /// Return all native physical group `(tag, name)` pairs associated with `entity`
+    /// (its primary signature tag/name plus any overlapping extra memberships).
+    pub fn entity_native_groups<'a>(
+        &'a self,
+        entity: &'a PersistentEntity,
+    ) -> Vec<(Option<i64>, Option<&'a str>)> {
+        let mut groups = Vec::new();
+        let primary_name = entity
+            .signature
+            .native_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if entity.signature.native_tag.is_some() || primary_name.is_some() {
+            groups.push((entity.signature.native_tag, primary_name));
+        }
+        if let Some(extras) = self.extra_native_groups.get(&(entity.dim, entity.id)) {
+            for (tag, name) in extras {
+                let clean = name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                groups.push((Some(*tag), clean));
+            }
+        }
+        groups
+    }
+
     /// Build initial `NamedSelection` (`SelectionRule::NativeGroup`) entries for every persistent
-    /// entity carrying a native CAD/physical group tag or name.
+    /// entity carrying a native CAD/physical group tag or name, aggregating shared cross-domain
+    /// physical groups and overlapping MSH v4 group memberships into unique IDs.
     pub fn native_group_selections(&self) -> Vec<crate::model::NamedSelection> {
-        let mut out = Vec::new();
+        let mut out: Vec<crate::model::NamedSelection> = Vec::new();
+        let mut id_to_idx: HashMap<String, usize> = HashMap::new();
         let groups: [(&str, &[PersistentEntity]); 4] = [
             ("vol", &self.domains),
             ("surf", &self.faces),
@@ -331,34 +362,51 @@ impl TopologyTable {
         ];
         for (prefix, entities) in groups {
             for e in entities {
-                let has_tag = e.signature.native_tag.is_some();
-                let clean_name = e
-                    .signature
-                    .native_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if !has_tag && clean_name.is_none() {
-                    continue;
-                }
-                let suffix = e
-                    .signature
-                    .native_tag
-                    .map(|t| t.to_string())
-                    .unwrap_or_else(|| e.id.to_string());
-                let group_name = clean_name.unwrap_or(e.name.as_str()).to_owned();
-                out.push(crate::model::NamedSelection {
-                    id: format!("ns_native_{prefix}_{suffix}"),
-                    name: group_name.clone(),
-                    dim: e.dim,
-                    rule: crate::model::SelectionRule::NativeGroup {
-                        tag: e.signature.native_tag,
+                for (native_tag, clean_name) in self.entity_native_groups(e) {
+                    let suffix = native_tag
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| e.id.to_string());
+                    let ns_id = format!("ns_native_{prefix}_{suffix}");
+                    if let Some(&idx) = id_to_idx.get(&ns_id) {
+                        let existing = &mut out[idx];
+                        if !existing.resolved_ids.contains(&e.id) {
+                            existing.resolved_ids.push(e.id);
+                            existing.resolved_ids.sort_unstable();
+                        }
+                        continue;
+                    }
+                    let fallback_name = match (native_tag, prefix) {
+                        (Some(t), "vol") => format!("物理域 {t}"),
+                        (Some(t), "surf") => format!("物理面 {t}"),
+                        (Some(t), "curve") => format!("物理边 {t}"),
+                        (Some(t), _) => format!("物理点 {t}"),
+                        (None, _) => e.name.clone(),
+                    };
+                    let group_name = clean_name
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            if native_tag == e.signature.native_tag {
+                                e.name.clone()
+                            } else {
+                                fallback_name
+                            }
+                        });
+                    let rule_name = clean_name.map(str::to_owned).unwrap_or_default();
+                    let idx = out.len();
+                    id_to_idx.insert(ns_id.clone(), idx);
+                    out.push(crate::model::NamedSelection {
+                        id: ns_id,
                         name: group_name,
-                    },
-                    resolved_ids: vec![e.id],
-                    status: RebindStatus::Resolved,
-                    status_message: None,
-                });
+                        dim: e.dim,
+                        rule: crate::model::SelectionRule::NativeGroup {
+                            tag: native_tag,
+                            name: rule_name,
+                        },
+                        resolved_ids: vec![e.id],
+                        status: RebindStatus::Resolved,
+                        status_message: None,
+                    });
+                }
             }
         }
         out
@@ -428,6 +476,15 @@ impl TopologyTable {
         bbox_diag: f64,
         config: &RebindConfig,
     ) -> EntityRebindOutcome {
+        if eref.signature.invalid_geometry {
+            return EntityRebindOutcome {
+                status: RebindStatus::Unresolved,
+                matched_id: None,
+                confidence: 0.0,
+                method: RebindMethod::None,
+                reason: Some("几何签名包含非有限或无效数据，拒绝重绑定".into()),
+            };
+        }
         let candidates = self.entities_of_dim(eref.signature.dim);
         if candidates.is_empty() {
             return EntityRebindOutcome {
@@ -1146,14 +1203,16 @@ fn extract_edges_and_vertices(
 
 fn extract_native_edges_and_vertices(
     nodes: &[[f64; 3]],
+    boundary_faces: &[BoundaryFace],
     native_curves: &[NativeCurveGroup],
     feature_angle_rad: f64,
 ) -> (Vec<PersistentEntity>, Vec<TopologyEdgeSegment>, Vec<PersistentEntity>) {
     let cos_thresh = feature_angle_rad.cos();
     let mut edge_entities = Vec::with_capacity(native_curves.len());
     let mut edge_segments = Vec::new();
-    let mut feat_segs: Vec<(EdgeKey, SeamLabel)> = Vec::new();
+    let mut all_segs: Vec<(EdgeKey, SeamLabel)> = Vec::new();
     let mut node_adj: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    let mut covered_keys: BTreeSet<EdgeKey> = BTreeSet::new();
 
     for group in native_curves {
         let edge_id = (edge_entities.len() as u32) + 1;
@@ -1191,10 +1250,12 @@ fn extract_native_edges_and_vertices(
             valid_segs.push(seg);
 
             let key = EdgeKey::new(seg[0], seg[1]);
-            let si = feat_segs.len();
-            feat_segs.push((key, SeamLabel { sides: vec![(0, edge_id)] }));
-            node_adj.entry(key.a).or_default().push(si);
-            node_adj.entry(key.b).or_default().push(si);
+            if covered_keys.insert(key) {
+                let si = all_segs.len();
+                all_segs.push((key, SeamLabel { sides: vec![(0, edge_id)] }));
+                node_adj.entry(key.a).or_default().push(si);
+                node_adj.entry(key.b).or_default().push(si);
+            }
         }
 
         if members.is_empty() {
@@ -1245,7 +1306,61 @@ fn extract_native_edges_and_vertices(
         });
     }
 
-    let vertex_nodes = find_vertex_nodes(nodes, &feat_segs, &node_adj, cos_thresh);
+    // Layer uncovered feature edges from boundary faces so partial native 1D curves
+    // never wipe out the remaining feature creases and vertices of the model.
+    let fallback_segs: Vec<(EdgeKey, SeamLabel)> =
+        collect_feature_segments(nodes, boundary_faces, cos_thresh)
+            .into_iter()
+            .filter(|(k, _)| !covered_keys.contains(k))
+            .collect();
+    if !fallback_segs.is_empty() {
+        let mut fb_adj: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (si, (key, label)) in fallback_segs.iter().enumerate() {
+            fb_adj.entry(key.a).or_default().push(si);
+            fb_adj.entry(key.b).or_default().push(si);
+            let combined_si = all_segs.len();
+            all_segs.push((*key, label.clone()));
+            node_adj.entry(key.a).or_default().push(combined_si);
+            node_adj.entry(key.b).or_default().push(combined_si);
+        }
+        let vertex_nodes_all = find_vertex_nodes(nodes, &all_segs, &node_adj, cos_thresh);
+        let mut visited = vec![false; fallback_segs.len()];
+        for start_si in 0..fallback_segs.len() {
+            if visited[start_si] {
+                continue;
+            }
+            visited[start_si] = true;
+            let (start_key, ref label) = fallback_segs[start_si];
+            let edge_id = (edge_entities.len() as u32) + 1;
+            let forward = walk_edge_direction(
+                start_key.b,
+                true,
+                label,
+                &fallback_segs,
+                &fb_adj,
+                &vertex_nodes_all,
+                &mut visited,
+            );
+            let backward = walk_edge_direction(
+                start_key.a,
+                false,
+                label,
+                &fallback_segs,
+                &fb_adj,
+                &vertex_nodes_all,
+                &mut visited,
+            );
+            let mut chain: Vec<[u32; 2]> = Vec::with_capacity(backward.len() + 1 + forward.len());
+            chain.extend(backward.into_iter().rev());
+            chain.push([start_key.a, start_key.b]);
+            chain.extend(forward);
+            if let Some(entity) = build_edge_entity(nodes, edge_id, chain, &mut edge_segments) {
+                edge_entities.push(entity);
+            }
+        }
+    }
+
+    let vertex_nodes = find_vertex_nodes(nodes, &all_segs, &node_adj, cos_thresh);
     let mut vertex_entities = Vec::with_capacity(vertex_nodes.len());
     for ni in vertex_nodes {
         let Some(&p) = nodes.get(ni as usize) else {
@@ -2113,5 +2228,123 @@ mod tests {
         let json_refs = p_refs.to_json().unwrap();
         let err_refs = Project::from_json(&json_refs).expect_err("4097 explicit refs must fail");
         assert!(err_refs.contains("4096"), "unexpected error: {err_refs}");
+    }
+
+    #[test]
+    fn cross_domain_shared_physical_surface_deduplicates_named_selection_id() {
+        let mut topo = TopologyTable::default();
+        let mk_face = |id: u32, x: f64| PersistentEntity {
+            id,
+            dim: EntityDim::Face,
+            name: "SharedWall".into(),
+            signature: GeometricSignature {
+                dim: EntityDim::Face,
+                measure: 1.0,
+                centroid: [x, 0.0, 0.0],
+                direction: Some([0.0, 0.0, 1.0]),
+                bbox_min: [x - 0.5, -0.5, 0.0],
+                bbox_max: [x + 0.5, 0.5, 0.0],
+                native_tag: Some(20),
+                native_name: Some("SharedWall".into()),
+                invalid_geometry: false,
+            },
+            members: vec![id],
+        };
+        topo.faces.push(mk_face(1, 0.0));
+        topo.faces.push(mk_face(2, 2.0));
+
+        let sels = topo.native_group_selections();
+        assert_eq!(sels.len(), 1, "shared physical tag across domains must emit one merged NamedSelection");
+        assert_eq!(sels[0].id, "ns_native_surf_20");
+        assert_eq!(sels[0].resolved_ids, vec![1, 2]);
+    }
+
+    #[test]
+    fn native_group_rule_requires_exact_match_and_flags_drift_as_partial() {
+        let mut topo = TopologyTable::default();
+        let mk_face = |id: u32, tag: i64, name: &str| PersistentEntity {
+            id,
+            dim: EntityDim::Face,
+            name: name.into(),
+            signature: GeometricSignature {
+                dim: EntityDim::Face,
+                measure: 1.0,
+                centroid: [id as f64, 0.0, 0.0],
+                direction: Some([0.0, 0.0, 1.0]),
+                bbox_min: [0.0, 0.0, 0.0],
+                bbox_max: [1.0, 1.0, 0.0],
+                native_tag: Some(tag),
+                native_name: Some(name.into()),
+                invalid_geometry: false,
+            },
+            members: vec![id],
+        };
+        topo.faces.push(mk_face(1, 20, "Wall"));
+        topo.faces.push(mk_face(2, 21, "Wall"));
+
+        // Both tag=20 and name="Wall": must ONLY match face 1, NOT pull in face 2!
+        let mut ns = crate::model::NamedSelection {
+            id: "ns_1".into(),
+            name: "Wall".into(),
+            dim: EntityDim::Face,
+            rule: crate::model::SelectionRule::NativeGroup {
+                tag: Some(20),
+                name: "Wall".into(),
+            },
+            resolved_ids: Vec::new(),
+            status: RebindStatus::Unresolved,
+            status_message: None,
+        };
+        ns.resolve(&topo, &HashMap::new(), 1.0, &RebindConfig::default());
+        assert_eq!(ns.status, RebindStatus::Resolved);
+        assert_eq!(ns.resolved_ids, vec![1]);
+
+        // Drifted name with matching tag: must flag Partial, never silently Resolved
+        ns.rule = crate::model::SelectionRule::NativeGroup {
+            tag: Some(20),
+            name: "RenamedWall".into(),
+        };
+        ns.resolve(&topo, &HashMap::new(), 1.0, &RebindConfig::default());
+        assert_eq!(ns.status, RebindStatus::Partial);
+        assert_eq!(ns.resolved_ids, vec![1]);
+    }
+
+    #[test]
+    fn rebind_entity_ref_rejects_invalid_geometry_even_with_unique_native_tag() {
+        let mut topo = TopologyTable::default();
+        topo.faces.push(PersistentEntity {
+            id: 1,
+            dim: EntityDim::Face,
+            name: "Inlet".into(),
+            signature: GeometricSignature {
+                dim: EntityDim::Face,
+                measure: 1.0,
+                centroid: [0.0, 0.0, 0.0],
+                direction: Some([0.0, 0.0, 1.0]),
+                bbox_min: [0.0, 0.0, 0.0],
+                bbox_max: [1.0, 1.0, 0.0],
+                native_tag: Some(99),
+                native_name: Some("Inlet".into()),
+                invalid_geometry: false,
+            },
+            members: vec![0],
+        });
+        let bad_ref = EntityRef {
+            entity_id: Some(1),
+            signature: GeometricSignature {
+                dim: EntityDim::Face,
+                measure: 1.0,
+                centroid: [0.0, 0.0, 0.0],
+                direction: Some([0.0, 0.0, 1.0]),
+                bbox_min: [0.0, 0.0, 0.0],
+                bbox_max: [1.0, 1.0, 0.0],
+                native_tag: Some(99),
+                native_name: Some("Inlet".into()),
+                invalid_geometry: true,
+            },
+        };
+        let out = topo.rebind_entity_ref(&bad_ref, 1.0, &RebindConfig::default());
+        assert_eq!(out.status, RebindStatus::Unresolved);
+        assert!(out.matched_id.is_none());
     }
 }

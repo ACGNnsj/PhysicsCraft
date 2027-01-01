@@ -17,19 +17,25 @@ struct ParsedPhysicalData {
     names: HashMap<(u8, i64), String>,
     /// Maps compacted domain index `0..N` -> native physical volume tag (when present).
     dom_native_tags: HashMap<u32, i64>,
+    /// Additional overlapping physical volume tags for domain index `0..N` (MSH v4 `numPhysicalTags > 1`).
+    dom_extra_tags: HashMap<u32, Vec<i64>>,
     /// Maps canonical undirected edge `[min_n, max_n]` -> native physical curve tag (types 1 & 8).
     curve_edge_tags: HashMap<[u32; 2], i64>,
+    /// Additional overlapping physical curve tags per canonical undirected edge.
+    curve_extra_tags: HashMap<[u32; 2], Vec<i64>>,
+    /// Additional overlapping physical surface tags per sorted boundary triangle.
+    surf_extra_tags: HashMap<[u32; 3], Vec<i64>>,
     /// Sorted boundary triangles whose surface tag came from an untagged MSH v4 elementary entity
     /// (must never collide with physical surface tags or inherit `$PhysicalNames`).
     surf_untagged_elem: HashSet<[u32; 3]>,
 }
 
-/// Maps from elementary entity tags to their first physical group tag in MSH v4 `$Entities`.
+/// Maps from elementary entity tags to all physical group tags in MSH v4 `$Entities`.
 #[derive(Clone, Debug, Default)]
 struct Msh4EntityPhysicalMaps {
-    curves: HashMap<usize, usize>,
-    surfaces: HashMap<usize, usize>,
-    volumes: HashMap<usize, usize>,
+    curves: HashMap<usize, Vec<usize>>,
+    surfaces: HashMap<usize, Vec<usize>>,
+    volumes: HashMap<usize, Vec<usize>>,
 }
 
 fn canon_edge(a: u32, b: u32) -> [u32; 2] {
@@ -71,20 +77,26 @@ fn parse_physical_names_lines<'a>(lines: impl Iterator<Item = &'a str>) -> HashM
     let declared_count = count_line.parse::<usize>().unwrap_or(0);
     let max_entries = declared_count.min(65_536);
     for line in iter.take(max_entries) {
-        let mut parts = line.splitn(3, |c: char| c.is_ascii_whitespace());
-        let (Some(dim_s), Some(tag_s), Some(rest)) = (parts.next(), parts.next(), parts.next()) else {
+        let rest = line.trim_start();
+        let Some(i1) = rest.find(|c: char| c.is_ascii_whitespace()) else {
             continue;
         };
+        let dim_s = &rest[..i1];
+        let after_dim = rest[i1..].trim_start();
+        let Some(i2) = after_dim.find(|c: char| c.is_ascii_whitespace()) else {
+            continue;
+        };
+        let tag_s = &after_dim[..i2];
+        let name_part = after_dim[i2..].trim();
         let Ok(dim) = dim_s.parse::<u8>() else { continue };
         let Ok(tag) = tag_s.parse::<i64>() else { continue };
         if dim > 3 || tag <= 0 {
             continue;
         }
-        let trimmed = rest.trim();
-        let name = trimmed
+        let name = name_part
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(trimmed)
+            .unwrap_or(name_part)
             .trim();
         if !name.is_empty() {
             out.insert((dim, tag), name.to_owned());
@@ -104,13 +116,15 @@ fn parse_physical_names_bytes(bytes: &[u8]) -> HashMap<(u8, i64), String> {
     let Some(sec) = find_binary_section_body(bytes, b"$PhysicalNames") else {
         return HashMap::new();
     };
-    let mut cur = BinCursor::new(sec, true, 8);
     let mut lines = Vec::new();
-    while let Ok(line) = cur.read_ascii_line() {
-        if line == "$EndPhysicalNames" {
+    for raw_line in sec.split(|&b| b == b'\n') {
+        let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if trimmed.trim_ascii() == b"$EndPhysicalNames" {
             break;
         }
-        lines.push(line);
+        if let Ok(line) = std::str::from_utf8(trimmed) {
+            lines.push(line.trim());
+        }
         if lines.len() > 65_537 {
             break;
         }
@@ -172,14 +186,76 @@ pub(crate) fn rebuild_mesh_with_domains(
     let mut preserved_tags: HashMap<[u32; 3], u32> = HashMap::new();
     let mut phys = ParsedPhysicalData::default();
     if preserve_boundary_tags {
+        let bid_map: HashMap<u32, &BoundaryInfo> =
+            mesh.boundaries.iter().map(|b| (b.id, b)).collect();
         for b in &mesh.boundaries {
-            if let Some(name) = b.native_name.as_deref().filter(|s| !s.is_empty()) {
-                phys.names.insert((2, b.id as i64), name.to_owned());
+            if let Some(ntag) = b.native_tag.filter(|&t| t > 0) {
+                if let Some(name) = b.native_name.as_deref().filter(|s| !s.is_empty()) {
+                    phys.names.insert((2, ntag), name.to_owned());
+                }
+            }
+            if let Some(extras) = mesh
+                .topology
+                .extra_native_groups
+                .get(&(crate::topology::EntityDim::Face, b.id))
+            {
+                for (etag, ename) in extras {
+                    if let Some(name) = ename.as_deref().filter(|s| !s.is_empty()) {
+                        phys.names.insert((2, *etag), name.to_owned());
+                    }
+                }
             }
         }
         for bf in &mesh.boundary_faces {
-            if bf.boundary_id > 0 {
-                preserved_tags.insert(sorted_tri(bf.tri), bf.boundary_id);
+            if bf.boundary_id == 0 {
+                continue;
+            }
+            let key = sorted_tri(bf.tri);
+            let native_u32 = bid_map
+                .get(&bf.boundary_id)
+                .and_then(|b| b.native_tag)
+                .and_then(|t| u32::try_from(t).ok())
+                .filter(|&t| t > 0);
+            if let Some(ntag) = native_u32 {
+                preserved_tags.insert(key, ntag);
+                if let Some(extras) = mesh
+                    .topology
+                    .extra_native_groups
+                    .get(&(crate::topology::EntityDim::Face, bf.boundary_id))
+                {
+                    let extra_tags: Vec<i64> = extras.iter().map(|(t, _)| *t).collect();
+                    if !extra_tags.is_empty() {
+                        phys.surf_extra_tags.insert(key, extra_tags);
+                    }
+                }
+            } else {
+                preserved_tags.insert(key, bf.boundary_id);
+                phys.surf_untagged_elem.insert(key);
+            }
+        }
+        for d in &mesh.domains {
+            let dom_id = d.index as u32;
+            if let Some(ntag) = d.native_tag.filter(|&t| t > 0) {
+                phys.dom_native_tags.insert(dom_id, ntag);
+                if let Some(name) = d.native_name.as_deref().filter(|s| !s.is_empty()) {
+                    phys.names.insert((3, ntag), name.to_owned());
+                }
+            }
+            if let Some(extras) = mesh
+                .topology
+                .extra_native_groups
+                .get(&(crate::topology::EntityDim::Domain, dom_id + 1))
+            {
+                let mut etags = Vec::new();
+                for (etag, ename) in extras {
+                    etags.push(*etag);
+                    if let Some(name) = ename.as_deref().filter(|s| !s.is_empty()) {
+                        phys.names.insert((3, *etag), name.to_owned());
+                    }
+                }
+                if !etags.is_empty() {
+                    phys.dom_extra_tags.insert(dom_id, etags);
+                }
             }
         }
     }
@@ -188,9 +264,26 @@ pub(crate) fn rebuild_mesh_with_domains(
             if let Some(name) = e.signature.native_name.as_deref().filter(|s| !s.is_empty()) {
                 phys.names.insert((1, tag), name.to_owned());
             }
+            let extra_curve: Vec<i64> = mesh
+                .topology
+                .extra_native_groups
+                .get(&(crate::topology::EntityDim::Edge, e.id))
+                .map(|v| {
+                    for (et, en) in v {
+                        if let Some(name) = en.as_deref().filter(|s| !s.is_empty()) {
+                            phys.names.insert((1, *et), name.to_owned());
+                        }
+                    }
+                    v.iter().map(|(et, _)| *et).collect()
+                })
+                .unwrap_or_default();
             for &si in &e.members {
                 if let Some(seg) = mesh.topology.edge_segments.get(si as usize) {
-                    phys.curve_edge_tags.insert(canon_edge(seg.nodes[0], seg.nodes[1]), tag);
+                    let ckey = canon_edge(seg.nodes[0], seg.nodes[1]);
+                    phys.curve_edge_tags.insert(ckey, tag);
+                    if !extra_curve.is_empty() {
+                        phys.curve_extra_tags.insert(ckey, extra_curve.clone());
+                    }
                 }
             }
         }
@@ -784,7 +877,7 @@ fn parse_msh2_binary_elements(
     let mut tets = Vec::new();
     let mut tet_doms = Vec::new();
     let mut surf_tags: HashMap<[u32; 3], u32> = HashMap::new();
-    let mut dom_remap: HashMap<usize, u32> = HashMap::new();
+    let mut dom_remap: HashMap<(bool, usize), u32> = HashMap::new();
     let mut phys = ParsedPhysicalData::default();
     let mut read_elems = 0usize;
     while read_elems < total_elems {
@@ -836,9 +929,9 @@ fn parse_msh2_binary_elements(
                 }
                 if let Some(tet) = map_nodes_4(&node_buf[..4], id_to_idx) {
                     let has_phys = n_tags > 0 && raw_first_tag > 0;
-                    let phys_tag = if has_phys { raw_first_tag as usize } else { 1 };
+                    let dom_key = if has_phys { (true, raw_first_tag as usize) } else { (false, 0) };
                     let next_id = dom_remap.len() as u32;
-                    let dom = *dom_remap.entry(phys_tag).or_insert(next_id);
+                    let dom = *dom_remap.entry(dom_key).or_insert(next_id);
                     if has_phys {
                         phys.dom_native_tags.insert(dom, raw_first_tag as i64);
                     }
@@ -876,7 +969,7 @@ fn read_binary_entity_block(
     cur: &mut BinCursor<'_>,
     count: usize,
     has_bounding_tags: bool,
-    out_map: &mut HashMap<usize, usize>,
+    out_map: &mut HashMap<usize, Vec<usize>>,
     dim_label: &str,
 ) -> Result<(), String> {
     for _ in 0..count {
@@ -889,15 +982,18 @@ fn read_binary_entity_block(
         if phys_bytes > cur.remaining() {
             return Err(format!("Gmsh v4 二进制 $Entities {dim_label}物理标签被截断"));
         }
-        let mut first_phys: Option<usize> = None;
-        for p in 0..n_phys {
+        let mut ptags: Vec<usize> = Vec::new();
+        for _ in 0..n_phys {
             let ptag = cur.read_i32()?;
-            if p == 0 && ptag > 0 {
-                first_phys = Some(ptag as usize);
+            if ptag > 0 {
+                let pt = ptag as usize;
+                if !ptags.contains(&pt) {
+                    ptags.push(pt);
+                }
             }
         }
-        if let (true, Some(pt)) = (etag > 0, first_phys) {
-            out_map.insert(etag as usize, pt);
+        if etag > 0 && !ptags.is_empty() {
+            out_map.insert(etag as usize, ptags);
         }
         if has_bounding_tags {
             let n_bnd = cur.read_size_t()?;
@@ -1013,7 +1109,7 @@ fn parse_msh4_binary_elements(
     let _max_tag = cur.read_size_t()?;
 
     let mut tets = Vec::new();
-    let mut tet_raw_keys: Vec<(u8, usize)> = Vec::new();
+    let mut tet_raw_keys: Vec<(u8, Vec<usize>)> = Vec::new();
     let mut surf_tags: HashMap<[u32; 3], u32> = HashMap::new();
     let mut phys = ParsedPhysicalData::default();
 
@@ -1040,15 +1136,20 @@ fn parse_msh4_binary_elements(
         }
         let mut node_buf = vec![0usize; n_nodes];
         let etag = entity_tag as usize;
-        let group_key = match entities.volumes.get(&etag) {
-            Some(&ptag) => (0u8, ptag),
-            None => (1u8, etag),
+        let group_key: (u8, Vec<usize>) = match entities.volumes.get(&etag) {
+            Some(ptags) if !ptags.is_empty() => (0u8, ptags.clone()),
+            _ => (1u8, vec![etag]),
         };
-        let (surf_tag, surf_is_phys) = match entities.surfaces.get(&etag).copied() {
-            Some(ptag) => (ptag, true),
-            None => (etag.max(1), false),
-        };
-        let curve_phys_tag = entities.curves.get(&etag).copied();
+        let (surf_tag, surf_is_phys, surf_extras): (usize, bool, Vec<i64>) =
+            match entities.surfaces.get(&etag) {
+                Some(ptags) if !ptags.is_empty() => (
+                    ptags[0],
+                    true,
+                    ptags[1..].iter().filter_map(|&t| i64::try_from(t).ok()).collect(),
+                ),
+                _ => (etag.max(1), false, Vec::new()),
+            };
+        let curve_phys_tags = entities.curves.get(&etag);
         for _ in 0..count {
             let _elem_tag = cur.read_size_t()?;
             for slot in &mut node_buf {
@@ -1060,7 +1161,7 @@ fn parse_msh4_binary_elements(
                 }
                 if let Some(tet) = map_nodes_4(&node_buf[..4], id_to_idx) {
                     tets.push(tet);
-                    tet_raw_keys.push(group_key);
+                    tet_raw_keys.push(group_key.clone());
                 }
             } else if elem_type == 2 || elem_type == 9 {
                 if elem_type == 9 && node_buf.iter().any(|id| !id_to_idx.contains_key(id)) {
@@ -1072,6 +1173,9 @@ fn parse_msh4_binary_elements(
                         surf_tags.insert(key, st_u32);
                         if surf_is_phys {
                             phys.surf_untagged_elem.remove(&key);
+                            if !surf_extras.is_empty() {
+                                phys.surf_extra_tags.insert(key, surf_extras.clone());
+                            }
                         } else {
                             phys.surf_untagged_elem.insert(key);
                         }
@@ -1081,33 +1185,53 @@ fn parse_msh4_binary_elements(
                 if elem_type == 8 && node_buf.iter().any(|id| !id_to_idx.contains_key(id)) {
                     return Err("Gmsh v4 二进制二阶线段单元（类型 8）引用了不存在的节点编号".to_owned());
                 }
-                if let Some(ctag) = curve_phys_tag {
-                    if let (Some(edge), Ok(ctag_i64)) = (map_nodes_2(&node_buf[..2], id_to_idx), i64::try_from(ctag)) {
-                        phys.curve_edge_tags
-                            .insert(canon_edge(edge[0], edge[1]), ctag_i64);
+                if let Some(ctags) = curve_phys_tags.filter(|v| !v.is_empty()) {
+                    if let (Some(edge), Ok(ctag_i64)) = (map_nodes_2(&node_buf[..2], id_to_idx), i64::try_from(ctags[0])) {
+                        let ckey = canon_edge(edge[0], edge[1]);
+                        phys.curve_edge_tags.insert(ckey, ctag_i64);
+                        if ctags.len() > 1 {
+                            let extras: Vec<i64> = ctags[1..]
+                                .iter()
+                                .filter_map(|&t| i64::try_from(t).ok())
+                                .collect();
+                            if !extras.is_empty() {
+                                phys.curve_extra_tags.insert(ckey, extras);
+                            }
+                        }
                     }
                 }
             }
         }
     }
     cur.expect_end_tag(b"$EndElements")?;
-    let mut dom_remap: HashMap<(u8, usize), u32> = HashMap::new();
+    let mut dom_remap: HashMap<(u8, Vec<usize>), u32> = HashMap::new();
     if !entities.volumes.is_empty() {
-        let mut distinct_phys: Vec<(u8, usize)> = tet_raw_keys
+        let mut distinct_phys: Vec<(u8, Vec<usize>)> = tet_raw_keys
             .iter()
-            .copied()
             .filter(|(ns, _)| *ns == 0)
+            .cloned()
             .collect();
-        distinct_phys.sort_unstable();
+        distinct_phys.sort();
         distinct_phys.dedup();
         for k in distinct_phys {
             let next_id = dom_remap.len() as u32;
-            dom_remap.insert(k, next_id);
             if k.0 == 0 {
-                if let Ok(tag_i64) = i64::try_from(k.1) {
-                    phys.dom_native_tags.insert(next_id, tag_i64);
+                if let Some(&primary) = k.1.first() {
+                    if let Ok(tag_i64) = i64::try_from(primary) {
+                        phys.dom_native_tags.insert(next_id, tag_i64);
+                    }
+                }
+                if k.1.len() > 1 {
+                    let extras: Vec<i64> = k.1[1..]
+                        .iter()
+                        .filter_map(|&t| i64::try_from(t).ok())
+                        .collect();
+                    if !extras.is_empty() {
+                        phys.dom_extra_tags.insert(next_id, extras);
+                    }
                 }
             }
+            dom_remap.insert(k, next_id);
         }
     }
     let mut tet_doms = Vec::with_capacity(tet_raw_keys.len());
@@ -1233,7 +1357,7 @@ fn parse_msh2_elements(
     let mut tets = Vec::new();
     let mut tet_doms = Vec::new();
     let mut surf_tags: HashMap<[u32; 3], u32> = HashMap::new();
-    let mut dom_remap: HashMap<usize, u32> = HashMap::new();
+    let mut dom_remap: HashMap<(bool, usize), u32> = HashMap::new();
     let mut phys = ParsedPhysicalData::default();
 
     for line in &lines[1..] {
@@ -1258,7 +1382,8 @@ fn parse_msh2_elements(
             .checked_add(n_tags)
             .ok_or_else(|| format!("Gmsh v2 单元标签数溢出: {n_tags}"))?;
         let has_phys = n_tags > 0 && nums.get(tag_start).copied().unwrap_or(0) > 0;
-        let phys_tag = if has_phys { nums[tag_start] } else { 1 };
+        let phys_tag = if has_phys { nums[tag_start] } else { 0 };
+        let dom_key = (has_phys, phys_tag);
         if elem_type == 4 {
             let end4 = node_start
                 .checked_add(4)
@@ -1268,7 +1393,7 @@ fn parse_msh2_elements(
                     continue;
                 };
                 let next_id = dom_remap.len() as u32;
-                let dom = *dom_remap.entry(phys_tag).or_insert(next_id);
+                let dom = *dom_remap.entry(dom_key).or_insert(next_id);
                 if has_phys {
                     phys.dom_native_tags.insert(dom, phys_tag as i64);
                 }
@@ -1293,7 +1418,7 @@ fn parse_msh2_elements(
                 continue;
             };
             let next_id = dom_remap.len() as u32;
-            let dom = *dom_remap.entry(phys_tag).or_insert(next_id);
+            let dom = *dom_remap.entry(dom_key).or_insert(next_id);
             if has_phys {
                 phys.dom_native_tags.insert(dom, phys_tag as i64);
             }
@@ -1360,7 +1485,7 @@ fn parse_msh2_elements(
     Ok((tets, tet_doms, surf_tags, phys))
 }
 
-fn parse_ascii_entity_block(lines: &[&str], out_map: &mut HashMap<usize, usize>) {
+fn parse_ascii_entity_block(lines: &[&str], out_map: &mut HashMap<usize, Vec<usize>>) {
     for line in lines {
         let toks: Vec<&str> = line.split_whitespace().collect();
         // entityTag minX minY minZ maxX maxY maxZ numPhysicalTags physicalTag1 ...
@@ -1374,10 +1499,17 @@ fn parse_ascii_entity_block(lines: &[&str], out_map: &mut HashMap<usize, usize>)
             continue;
         };
         if etag > 0 && num_phys > 0 {
-            if let Some(Ok(phys_tag)) = toks.get(8).map(|t| t.parse::<usize>()) {
-                if phys_tag > 0 {
-                    out_map.insert(etag, phys_tag);
+            let end = 8usize.saturating_add(num_phys).min(toks.len());
+            let mut ptags: Vec<usize> = Vec::new();
+            for tok in &toks[8..end] {
+                if let Ok(phys_tag) = tok.parse::<usize>() {
+                    if phys_tag > 0 && !ptags.contains(&phys_tag) {
+                        ptags.push(phys_tag);
+                    }
                 }
+            }
+            if !ptags.is_empty() {
+                out_map.insert(etag, ptags);
             }
         }
     }
@@ -1465,11 +1597,20 @@ fn parse_msh4_elements(
         if cursor.saturating_add(count) > lines.len() {
             return Err("Gmsh v4 单元块数据被截断".to_owned());
         }
-        let (surf_tag, surf_is_phys) = match entities.surfaces.get(&entity_tag).copied() {
-            Some(ptag) => (ptag, true),
-            None => (entity_tag.max(1), false),
+        let group_key: (u8, Vec<usize>) = match entities.volumes.get(&entity_tag) {
+            Some(ptags) if !ptags.is_empty() => (0u8, ptags.clone()),
+            _ => (1u8, vec![entity_tag]),
         };
-        let curve_phys_tag = entities.curves.get(&entity_tag).copied();
+        let (surf_tag, surf_is_phys, surf_extras): (usize, bool, Vec<i64>) =
+            match entities.surfaces.get(&entity_tag) {
+                Some(ptags) if !ptags.is_empty() => (
+                    ptags[0],
+                    true,
+                    ptags[1..].iter().filter_map(|&t| i64::try_from(t).ok()).collect(),
+                ),
+                _ => (entity_tag.max(1), false, Vec::new()),
+            };
+        let curve_phys_tags = entities.curves.get(&entity_tag);
         for _ in 0..count {
             let nums: Vec<usize> = lines[cursor]
                 .split_whitespace()
@@ -1478,12 +1619,8 @@ fn parse_msh4_elements(
             cursor += 1;
             if elem_type == 4 && nums.len() >= 5 {
                 if let Some(tet) = map_nodes_4(&nums[1..5], id_to_idx) {
-                    let group_key = match entities.volumes.get(&entity_tag) {
-                        Some(&ptag) => (0u8, ptag),
-                        None => (1u8, entity_tag),
-                    };
                     tets.push(tet);
-                    tet_raw_keys.push(group_key);
+                    tet_raw_keys.push(group_key.clone());
                 }
             } else if elem_type == 11 {
                 if nums.len() < 11 {
@@ -1493,12 +1630,8 @@ fn parse_msh4_elements(
                     return Err("Gmsh v4 二阶四面体单元（类型 11）引用了不存在的节点编号".to_owned());
                 }
                 if let Some(tet) = map_nodes_4(&nums[1..5], id_to_idx) {
-                    let group_key = match entities.volumes.get(&entity_tag) {
-                        Some(&ptag) => (0u8, ptag),
-                        None => (1u8, entity_tag),
-                    };
                     tets.push(tet);
-                    tet_raw_keys.push(group_key);
+                    tet_raw_keys.push(group_key.clone());
                 }
             } else if elem_type == 2 && nums.len() >= 4 {
                 if let (Some(tri), Ok(st_u32)) = (map_nodes_3(&nums[1..4], id_to_idx), u32::try_from(surf_tag)) {
@@ -1506,6 +1639,9 @@ fn parse_msh4_elements(
                     surf_tags.insert(key, st_u32);
                     if surf_is_phys {
                         phys.surf_untagged_elem.remove(&key);
+                        if !surf_extras.is_empty() {
+                            phys.surf_extra_tags.insert(key, surf_extras.clone());
+                        }
                     } else {
                         phys.surf_untagged_elem.insert(key);
                     }
@@ -1522,15 +1658,27 @@ fn parse_msh4_elements(
                     surf_tags.insert(key, st_u32);
                     if surf_is_phys {
                         phys.surf_untagged_elem.remove(&key);
+                        if !surf_extras.is_empty() {
+                            phys.surf_extra_tags.insert(key, surf_extras.clone());
+                        }
                     } else {
                         phys.surf_untagged_elem.insert(key);
                     }
                 }
             } else if elem_type == 1 && nums.len() >= 3 {
-                if let Some(ctag) = curve_phys_tag {
-                    if let (Some(edge), Ok(ctag_i64)) = (map_nodes_2(&nums[1..3], id_to_idx), i64::try_from(ctag)) {
-                        phys.curve_edge_tags
-                            .insert(canon_edge(edge[0], edge[1]), ctag_i64);
+                if let Some(ctags) = curve_phys_tags.filter(|v| !v.is_empty()) {
+                    if let (Some(edge), Ok(ctag_i64)) = (map_nodes_2(&nums[1..3], id_to_idx), i64::try_from(ctags[0])) {
+                        let ckey = canon_edge(edge[0], edge[1]);
+                        phys.curve_edge_tags.insert(ckey, ctag_i64);
+                        if ctags.len() > 1 {
+                            let extras: Vec<i64> = ctags[1..]
+                                .iter()
+                                .filter_map(|&t| i64::try_from(t).ok())
+                                .collect();
+                            if !extras.is_empty() {
+                                phys.curve_extra_tags.insert(ckey, extras);
+                            }
+                        }
                     }
                 }
             } else if elem_type == 8 {
@@ -1540,34 +1688,54 @@ fn parse_msh4_elements(
                 if nums[1..4].iter().any(|id| !id_to_idx.contains_key(id)) {
                     return Err("Gmsh v4 二阶线段单元（类型 8）引用了不存在的节点编号".to_owned());
                 }
-                if let Some(ctag) = curve_phys_tag {
-                    if let (Some(edge), Ok(ctag_i64)) = (map_nodes_2(&nums[1..3], id_to_idx), i64::try_from(ctag)) {
-                        phys.curve_edge_tags
-                            .insert(canon_edge(edge[0], edge[1]), ctag_i64);
+                if let Some(ctags) = curve_phys_tags.filter(|v| !v.is_empty()) {
+                    if let (Some(edge), Ok(ctag_i64)) = (map_nodes_2(&nums[1..3], id_to_idx), i64::try_from(ctags[0])) {
+                        let ckey = canon_edge(edge[0], edge[1]);
+                        phys.curve_edge_tags.insert(ckey, ctag_i64);
+                        if ctags.len() > 1 {
+                            let extras: Vec<i64> = ctags[1..]
+                                .iter()
+                                .filter_map(|&t| i64::try_from(t).ok())
+                                .collect();
+                            if !extras.is_empty() {
+                                phys.curve_extra_tags.insert(ckey, extras);
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    let mut dom_remap: HashMap<(u8, usize), u32> = HashMap::new();
+    let mut dom_remap: HashMap<(u8, Vec<usize>), u32> = HashMap::new();
     if !entities.volumes.is_empty() {
         // Sort physical-group domains first (preserving Physical Volume(1..N) ordering),
         // while keeping untagged elementary entities in a separate namespace so tags never collide.
-        let mut distinct_phys: Vec<(u8, usize)> = tet_raw_keys
+        let mut distinct_phys: Vec<(u8, Vec<usize>)> = tet_raw_keys
             .iter()
-            .copied()
             .filter(|(ns, _)| *ns == 0)
+            .cloned()
             .collect();
-        distinct_phys.sort_unstable();
+        distinct_phys.sort();
         distinct_phys.dedup();
         for k in distinct_phys {
             let next_id = dom_remap.len() as u32;
-            dom_remap.insert(k, next_id);
             if k.0 == 0 {
-                if let Ok(tag_i64) = i64::try_from(k.1) {
-                    phys.dom_native_tags.insert(next_id, tag_i64);
+                if let Some(&primary) = k.1.first() {
+                    if let Ok(tag_i64) = i64::try_from(primary) {
+                        phys.dom_native_tags.insert(next_id, tag_i64);
+                    }
+                }
+                if k.1.len() > 1 {
+                    let extras: Vec<i64> = k.1[1..]
+                        .iter()
+                        .filter_map(|&t| i64::try_from(t).ok())
+                        .collect();
+                    if !extras.is_empty() {
+                        phys.dom_extra_tags.insert(next_id, extras);
+                    }
                 }
             }
+            dom_remap.insert(k, next_id);
         }
     }
     let mut tet_doms = Vec::with_capacity(tet_raw_keys.len());
@@ -1838,10 +2006,16 @@ fn build_mesh_data(
             used[ni as usize] = true;
         }
     }
-    let (nodes, remapped_surf_tags_owned, remapped_curve_tags_owned, remapped_untagged_owned) =
-        if used.iter().all(|&u| u) {
-            (raw_nodes, None, None, None)
-        } else {
+    let (
+        nodes,
+        remapped_surf_tags_owned,
+        remapped_curve_tags_owned,
+        remapped_untagged_owned,
+        remapped_surf_extra_owned,
+        remapped_curve_extra_owned,
+    ) = if used.iter().all(|&u| u) {
+        (raw_nodes, None, None, None, None, None)
+    } else {
             let mut old_to_new = vec![u32::MAX; raw_nodes.len()];
             let mut compacted = Vec::with_capacity(raw_nodes.len());
             for (old_i, (pt, is_used)) in raw_nodes.into_iter().zip(used).enumerate() {
@@ -1881,7 +2055,31 @@ fn build_mesh_data(
                     remapped_curves.insert(canon_edge(a, b), tag);
                 }
             }
-            (compacted, Some(remapped), Some(remapped_curves), Some(remapped_untagged))
+            let mut remapped_surf_extra = HashMap::with_capacity(phys.surf_extra_tags.len());
+            for (&tri, tags) in &phys.surf_extra_tags {
+                let a = old_to_new.get(tri[0] as usize).copied().unwrap_or(u32::MAX);
+                let b = old_to_new.get(tri[1] as usize).copied().unwrap_or(u32::MAX);
+                let c = old_to_new.get(tri[2] as usize).copied().unwrap_or(u32::MAX);
+                if a != u32::MAX && b != u32::MAX && c != u32::MAX {
+                    remapped_surf_extra.insert(sorted_tri([a, b, c]), tags.clone());
+                }
+            }
+            let mut remapped_curve_extra = HashMap::with_capacity(phys.curve_extra_tags.len());
+            for (&edge, tags) in &phys.curve_extra_tags {
+                let a = old_to_new.get(edge[0] as usize).copied().unwrap_or(u32::MAX);
+                let b = old_to_new.get(edge[1] as usize).copied().unwrap_or(u32::MAX);
+                if a != u32::MAX && b != u32::MAX && a != b {
+                    remapped_curve_extra.insert(canon_edge(a, b), tags.clone());
+                }
+            }
+            (
+                compacted,
+                Some(remapped),
+                Some(remapped_curves),
+                Some(remapped_untagged),
+                Some(remapped_surf_extra),
+                Some(remapped_curve_extra),
+            )
         };
     let effective_surf_tags = remapped_surf_tags_owned.as_ref().unwrap_or(surf_tri_tags);
     let effective_untagged_surfs = remapped_untagged_owned
@@ -1890,6 +2088,12 @@ fn build_mesh_data(
     let effective_curve_tags = remapped_curve_tags_owned
         .as_ref()
         .unwrap_or(&phys.curve_edge_tags);
+    let effective_surf_extra = remapped_surf_extra_owned
+        .as_ref()
+        .unwrap_or(&phys.surf_extra_tags);
+    let effective_curve_extra = remapped_curve_extra_owned
+        .as_ref()
+        .unwrap_or(&phys.curve_extra_tags);
 
     let mut bmin = DVec3::splat(f64::INFINITY);
     let mut bmax = DVec3::splat(f64::NEG_INFINITY);
@@ -1903,18 +2107,24 @@ fn build_mesh_data(
     let domains = build_domain_infos(&nodes, &clean_tets, &clean_doms, n_domains, phys);
 
     let mut boundary_faces = extract_boundary_faces(&nodes, &clean_tets, &clean_doms);
+    let mut face_extra_groups: BTreeMap<u32, Vec<i64>> = BTreeMap::new();
     let boundaries = if !effective_surf_tags.is_empty()
         && boundary_faces
             .iter()
-            .all(|f| effective_surf_tags.contains_key(&sorted_tri(f.tri)))
+            .any(|f| effective_surf_tags.contains_key(&sorted_tri(f.tri)))
     {
-        assign_physical_surface_tags(
+        let (mut tagged_infos, extra_map) = assign_physical_surface_tags(
             &nodes,
             &mut boundary_faces,
             effective_surf_tags,
             effective_untagged_surfs,
+            effective_surf_extra,
             &phys.names,
-        )
+            feature_angle_deg,
+        );
+        face_extra_groups = extra_map;
+        tagged_infos.sort_by_key(|b| b.id);
+        tagged_infos
     } else {
         group_boundary_faces_by_feature_angle(&nodes, &mut boundary_faces, feature_angle_deg)
     };
@@ -1924,7 +2134,7 @@ fn build_mesh_data(
     let contact_tol = ((bbox.max - bbox.min).length() * 1e-4).max(1e-7);
 
     let native_curves = build_native_curve_groups(effective_curve_tags, &phys.names);
-    let topology = crate::topology::TopologyTable::extract_with_native_curves(
+    let mut topology = crate::topology::TopologyTable::extract_with_native_curves(
         &nodes,
         &clean_tets,
         &clean_doms,
@@ -1934,6 +2144,57 @@ fn build_mesh_data(
         feature_angle_deg,
         &native_curves,
     );
+    for (&dom_idx, extra_tags) in &phys.dom_extra_tags {
+        let entries: Vec<(i64, Option<String>)> = extra_tags
+            .iter()
+            .map(|&t| (t, phys.names.get(&(3, t)).cloned()))
+            .collect();
+        if !entries.is_empty() {
+            topology
+                .extra_native_groups
+                .insert((crate::topology::EntityDim::Domain, dom_idx + 1), entries);
+        }
+    }
+    for (bid, extra_tags) in face_extra_groups {
+        let entries: Vec<(i64, Option<String>)> = extra_tags
+            .into_iter()
+            .map(|t| (t, phys.names.get(&(2, t)).cloned()))
+            .collect();
+        if !entries.is_empty() {
+            topology
+                .extra_native_groups
+                .insert((crate::topology::EntityDim::Face, bid), entries);
+        }
+    }
+    if !effective_curve_extra.is_empty() {
+        for e in &topology.edges {
+            if e.signature.native_tag.is_none() {
+                continue;
+            }
+            let mut merged_tags: Vec<i64> = Vec::new();
+            for &si in &e.members {
+                if let Some(seg) = topology.edge_segments.get(si as usize) {
+                    let ckey = canon_edge(seg.nodes[0], seg.nodes[1]);
+                    if let Some(tags) = effective_curve_extra.get(&ckey) {
+                        for &t in tags {
+                            if Some(t) != e.signature.native_tag && !merged_tags.contains(&t) {
+                                merged_tags.push(t);
+                            }
+                        }
+                    }
+                }
+            }
+            if !merged_tags.is_empty() {
+                let entries: Vec<(i64, Option<String>)> = merged_tags
+                    .into_iter()
+                    .map(|t| (t, phys.names.get(&(1, t)).cloned()))
+                    .collect();
+                topology
+                    .extra_native_groups
+                    .insert((crate::topology::EntityDim::Edge, e.id), entries);
+            }
+        }
+    }
     Ok(MeshData {
         nodes,
         tets: clean_tets,
@@ -2050,23 +2311,40 @@ fn assign_physical_surface_tags(
     faces: &mut [BoundaryFace],
     surf_tri_tags: &HashMap<[u32; 3], u32>,
     surf_untagged_elem: &HashSet<[u32; 3]>,
+    surf_extra_tags: &HashMap<[u32; 3], Vec<i64>>,
     phys_names: &HashMap<(u8, i64), String>,
-) -> Vec<BoundaryInfo> {
-    let mut tag_remap: HashMap<(u32, bool, u32), u32> = HashMap::new();
+    feature_angle_deg: f64,
+) -> (Vec<BoundaryInfo>, BTreeMap<u32, Vec<i64>>) {
+    let mut tag_remap: HashMap<(u32, bool, u32, Vec<i64>), u32> = HashMap::new();
     let mut bid_to_meta: HashMap<u32, (bool, u32)> = HashMap::new();
+    let mut bid_extra_tags: BTreeMap<u32, Vec<i64>> = BTreeMap::new();
     let mut stats: HashMap<u32, (usize, f64, DVec3)> = HashMap::new();
+    let mut untagged_indices: Vec<usize> = Vec::new();
     let mut next_bid = 1u32;
 
-    for f in faces.iter_mut() {
+    for (fi, f) in faces.iter_mut().enumerate() {
         let key = sorted_tri(f.tri);
-        let raw_tag = surf_tri_tags.get(&key).copied().unwrap_or(1);
+        let Some(&raw_tag) = surf_tri_tags.get(&key) else {
+            untagged_indices.push(fi);
+            continue;
+        };
         let is_untagged = surf_untagged_elem.contains(&key);
-        let bid = *tag_remap.entry((f.domain, is_untagged, raw_tag)).or_insert_with(|| {
-            let id = next_bid;
-            next_bid += 1;
-            id
-        });
+        let extras = if is_untagged {
+            Vec::new()
+        } else {
+            surf_extra_tags.get(&key).cloned().unwrap_or_default()
+        };
+        let bid = *tag_remap
+            .entry((f.domain, is_untagged, raw_tag, extras.clone()))
+            .or_insert_with(|| {
+                let id = next_bid;
+                next_bid += 1;
+                id
+            });
         bid_to_meta.entry(bid).or_insert((is_untagged, raw_tag));
+        if !extras.is_empty() {
+            bid_extra_tags.entry(bid).or_insert(extras);
+        }
         f.boundary_id = bid;
         let a = face_area(nodes, f.tri);
         let n = face_unit_normal(nodes, f.tri);
@@ -2081,7 +2359,8 @@ fn assign_physical_surface_tags(
 
     let mut ids: Vec<u32> = stats.keys().copied().collect();
     ids.sort_unstable();
-    ids.into_iter()
+    let mut infos: Vec<BoundaryInfo> = ids
+        .into_iter()
         .map(|bid| {
             let (dom, area, nsum) = stats[&bid];
             let avg_n = if nsum.length_squared() > 1e-24 {
@@ -2109,7 +2388,25 @@ fn assign_physical_surface_tags(
                 native_name,
             }
         })
-        .collect()
+        .collect();
+
+    // Fall back to feature-angle grouping ONLY for boundary faces that had no surface tag entry.
+    if !untagged_indices.is_empty() {
+        let offset = next_bid - 1;
+        let mut sub_faces: Vec<BoundaryFace> =
+            untagged_indices.iter().map(|&i| faces[i].clone()).collect();
+        let mut sub_infos =
+            group_boundary_faces_by_feature_angle(nodes, &mut sub_faces, feature_angle_deg);
+        for (&orig_i, sf) in untagged_indices.iter().zip(sub_faces.iter()) {
+            faces[orig_i].boundary_id = sf.boundary_id + offset;
+        }
+        for info in &mut sub_infos {
+            info.id += offset;
+        }
+        infos.extend(sub_infos);
+    }
+
+    (infos, bid_extra_tags)
 }
 
 fn collect_unique_edges(faces: &[BoundaryFace]) -> Vec<[u32; 2]> {
@@ -2819,7 +3116,8 @@ $EndElements
         assert_ne!(b20.id, b21.id);
 
         // 1D second-order line (type 8) preserved as native curve edge with tag 30 and name "FrontEdge"
-        assert_eq!(mesh.topology.edges.len(), 1);
+        assert_eq!(mesh.topology.edges.iter().filter(|e| e.signature.native_tag.is_some()).count(), 1);
+        assert!(mesh.topology.edges.len() >= 5, "uncovered feature edges must be preserved alongside native curve");
         assert_eq!(mesh.topology.edges[0].signature.native_tag, Some(30));
         assert_eq!(mesh.topology.edges[0].signature.native_name.as_deref(), Some("FrontEdge"));
         assert!((mesh.topology.edges[0].signature.measure - 1.0).abs() < 1e-9);
@@ -2896,7 +3194,8 @@ $EndElements
         assert_eq!(pad_a.native_name.as_deref(), Some("PadA"));
         assert_eq!(pad_b.native_name.as_deref(), Some("PadB"));
         assert_ne!(pad_a.id, pad_b.id);
-        assert_eq!(mesh.topology.edges.len(), 1);
+        assert_eq!(mesh.topology.edges.iter().filter(|e| e.signature.native_tag.is_some()).count(), 1);
+        assert!(mesh.topology.edges.len() >= 5, "uncovered feature edges must be preserved alongside native curve");
         assert_eq!(mesh.topology.edges[0].signature.native_tag, Some(301));
         assert_eq!(mesh.topology.edges[0].signature.native_name.as_deref(), Some("SeamCurve"));
         let sels = mesh.topology.native_group_selections();
@@ -2959,7 +3258,8 @@ $EndElements
         assert_eq!(m2.boundaries.len(), 3);
         assert!(m2.boundaries.iter().any(|b| b.native_tag == Some(20) && b.native_name.as_deref() == Some("BinFaceA")));
         assert!(m2.boundaries.iter().any(|b| b.native_tag == Some(21) && b.native_name.as_deref() == Some("BinFaceB")));
-        assert_eq!(m2.topology.edges.len(), 1);
+        assert_eq!(m2.topology.edges.iter().filter(|e| e.signature.native_tag.is_some()).count(), 1);
+        assert!(m2.topology.edges.len() >= 5, "uncovered feature edges must be preserved alongside native curve");
         assert_eq!(m2.topology.edges[0].signature.native_tag, Some(30));
         assert_eq!(m2.topology.edges[0].signature.native_name.as_deref(), Some("BinCurve"));
 
@@ -3021,9 +3321,10 @@ $EndElements
         assert_eq!(m4.domains[0].native_name.as_deref(), Some("V4BinVol"));
         assert_eq!(m4.boundaries[0].native_tag, Some(21));
         assert_eq!(m4.boundaries[0].native_name.as_deref(), Some("V4BinSurf"));
-        assert_eq!(m4.topology.edges.len(), 1);
-        assert_eq!(m4.topology.edges[0].signature.native_tag, Some(31));
-        assert_eq!(m4.topology.edges[0].signature.native_name.as_deref(), Some("V4BinCurve"));
+        let native_edges_v4: Vec<_> = m4.topology.edges.iter().filter(|e| e.signature.native_tag == Some(31)).collect();
+        assert_eq!(native_edges_v4.len(), 1);
+        assert_eq!(native_edges_v4[0].signature.native_name.as_deref(), Some("V4BinCurve"));
+        assert!(m4.topology.edges.len() >= 5, "uncovered tetrahedron feature edges must also be preserved");
     }
 
     #[test]
@@ -3113,5 +3414,110 @@ $EndElements
         assert_eq!(phys_bnds[0].native_tag, Some(2));
         assert_eq!(phys_bnds[0].native_name.as_deref(), Some("PhysSurf2"));
         assert!(untagged_bnds[0].native_name.is_none());
+    }
+
+    #[test]
+    fn msh2_untagged_tets_do_not_collide_with_physical_volume_1_and_partial_surfs_preserved() {
+        let msh = "\
+$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$PhysicalNames
+2
+3   1  \"PrimaryVol\"
+2  20  \"Bottom Left\"
+$EndPhysicalNames
+$Nodes
+5
+1 0 0 0
+2 1 0 0
+3 0 1 0
+4 1 1 0
+5 0.5 0.5 1
+$EndNodes
+$Elements
+3
+1 4 2 1 1 1 2 3 5
+2 4 0 2 4 3 5
+3 2 2 20 1 1 2 3
+$EndElements
+";
+        let mesh = parse_gmsh_msh(msh, MeshPreset::Coarser, 35.0).expect("parse partial msh2");
+        assert_eq!(mesh.domains.len(), 2, "untagged tet must not merge into Physical Volume(1)");
+        let tagged_dom = mesh.domains.iter().find(|d| d.native_tag == Some(1)).expect("PrimaryVol");
+        assert_eq!(tagged_dom.native_name.as_deref(), Some("PrimaryVol"));
+        let untagged_dom = mesh.domains.iter().find(|d| d.native_tag.is_none()).expect("untagged domain");
+        assert!(untagged_dom.native_name.is_none());
+
+        // Single tagged surface triangle preserved with repeated-whitespace name; remaining faces fallback.
+        let b20 = mesh.boundaries.iter().find(|b| b.native_tag == Some(20)).expect("Bottom Left");
+        assert_eq!(b20.native_name.as_deref(), Some("Bottom Left"));
+        assert!(mesh.boundaries.len() > 1, "untagged boundary faces must still be grouped");
+
+        // rebuild_mesh_with_domains with preserve_boundary_tags=true must keep native_tag=20 & domain native_tag=1.
+        let orig_doms = mesh.tet_domain.clone();
+        let rebuilt = rebuild_mesh_with_domains(mesh, orig_doms, 35.0, true).expect("rebuild");
+        assert!(rebuilt.boundaries.iter().any(|b| b.native_tag == Some(20) && b.native_name.as_deref() == Some("Bottom Left")));
+        assert!(rebuilt.domains.iter().any(|d| d.native_tag == Some(1) && d.native_name.as_deref() == Some("PrimaryVol")));
+    }
+
+    #[test]
+    fn msh4_overlapping_physical_groups_preserve_all_memberships() {
+        let msh = "\
+$MeshFormat
+4.1 0 8
+$EndMeshFormat
+$PhysicalNames
+3
+3 10 \"Body\"
+2 20 \"Inlet\"
+2 30 \"AllWalls\"
+$EndPhysicalNames
+$Entities
+0 0 2 1
+1 0 0 0 1 1 0 2 20 30 0
+2 0 0 0 1 1 1 1 30 0
+1 0 0 0 1 1 1 1 10 0
+$EndEntities
+$Nodes
+1 4 1 4
+3 1 0 4
+1
+2
+3
+4
+0 0 0
+1 0 0
+0 1 0
+0 0 1
+$EndNodes
+$Elements
+3 5 1 5
+3 1 4 1
+1 1 2 3 4
+2 1 2 1
+2 1 2 3
+2 2 2 3
+3 1 2 4
+4 2 3 4
+5 3 1 4
+$EndElements
+";
+        let mesh = parse_gmsh_msh(msh, MeshPreset::Coarser, 35.0).expect("parse overlapping msh4");
+        let sels = mesh.topology.native_group_selections();
+        let inlet = sels.iter().find(|s| s.name == "Inlet").expect("Inlet selection");
+        let all_walls = sels.iter().find(|s| s.name == "AllWalls").expect("AllWalls selection");
+        assert_eq!(inlet.resolved_ids.len(), 1);
+        assert_eq!(all_walls.resolved_ids.len(), 2, "AllWalls must include both overlapping surface 1 and surface 2");
+        assert!(all_walls.resolved_ids.contains(&inlet.resolved_ids[0]));
+    }
+
+    #[test]
+    fn parse_physical_names_bytes_survives_invalid_utf8_line() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"$PhysicalNames\n3\n2 10 \"GoodA\"\n2 11 \"\xff\xfe\"\n2 12 \"GoodB\"\n$EndPhysicalNames\n");
+        let names = parse_physical_names_bytes(&bytes);
+        assert_eq!(names.get(&(2, 10)).map(String::as_str), Some("GoodA"));
+        assert_eq!(names.get(&(2, 12)).map(String::as_str), Some("GoodB"));
     }
 }

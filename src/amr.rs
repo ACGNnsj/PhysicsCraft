@@ -662,7 +662,7 @@ $EndElements
             .expect("native curve 101 must exist before AMR");
         assert_eq!(curve_before.signature.native_name.as_deref(), Some("FrontEdge"));
 
-        // Large indicator on every tet forces bisection of the longest edge (0, 1) -> length 2.0.
+        // Large indicator on every tet forces bisection of the longest edge (0, 1) -> length 3.0.
         let indicators = vec![10.0; mesh.tets.len()];
         let (refined, stats) = refine_mesh_adaptive(&mesh, &indicators, 0.9, 1000).unwrap();
         assert!(stats.tets_after > stats.tets_before, "AMR should refine tets");

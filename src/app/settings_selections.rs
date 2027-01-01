@@ -1,7 +1,7 @@
 //! Named Selection Manager inspector panel (`Selection::NamedSelections` / `Selection::NamedSelection`).
 
 use super::*;
-use crate::model::{NamedSelection, SelectionRule};
+use crate::model::{NamedSelection, SelectionRule, MAX_NAMED_SELECTIONS};
 use crate::topology::{EntityDim, RebindConfig, RebindStatus};
 use eframe::egui::{self, RichText};
 
@@ -12,6 +12,7 @@ struct NsPendingActions {
     dup: Option<usize>,
     add_picked: Option<usize>,
     remove_picked: Option<usize>,
+    rule_edited: Option<usize>,
     create_empty: bool,
     create_from_picked: bool,
     resolve: bool,
@@ -121,26 +122,66 @@ impl WorkbenchApp {
         if let Some(idx) = pending.remove_picked {
             self.remove_picked_from_existing_ns(idx);
         }
-        if let Some(idx) = pending.dup {
-            self.history.apply_system_mutation(&mut self.project, |p| {
-                if let Some(orig) = p.named_selections.get(idx).cloned() {
-                    let new_id = p.next_named_selection_id();
-                    let mut copy = orig;
-                    copy.id = new_id;
-                    copy.name = format!("{} (副本)", copy.name);
-                    p.named_selections.push(copy);
+        if let Some(idx) = pending.rule_edited {
+            let ns_id = self.project.named_selections.get(idx).map(|n| n.id.clone());
+            let mesh_opt = self.mesh.clone();
+            let params = self.params.clone();
+            if let Some(ns) = self.project.named_selections.get_mut(idx) {
+                if let Some(mesh) = &mesh_opt {
+                    let diag = mesh.topology.bbox_diagonal(mesh.bbox);
+                    ns.resolve(&mesh.topology, &params, diag, &RebindConfig::default());
+                } else {
+                    ns.resolved_ids.clear();
+                    ns.status = RebindStatus::Unresolved;
+                    ns.status_message = Some("规则已修改，请生成网格后重新解析".into());
                 }
-            });
-            let new_idx = self.project.named_selections.len().saturating_sub(1);
-            self.selection = Selection::NamedSelection(new_idx);
+            }
+            if ns_id.as_deref().is_some_and(|id| self.project.is_named_selection_bound(id)) {
+                self.solution = None;
+                self.live_convergence.clear();
+                self.invalidate_results();
+            }
+        }
+        if let Some(idx) = pending.dup {
+            if self.project.named_selections.len() >= MAX_NAMED_SELECTIONS {
+                self.push_log(
+                    LogLevel::Warn,
+                    format!("命名选择集数量已达上限 ({MAX_NAMED_SELECTIONS})，无法复制"),
+                );
+            } else if let Some(orig) = self.project.named_selections.get(idx).cloned() {
+                let new_id = self.project.next_named_selection_id();
+                let mut copy = orig;
+                copy.id = new_id;
+                copy.name = format!("{} (副本)", copy.name);
+                self.project.named_selections.push(copy);
+                let new_idx = self.project.named_selections.len().saturating_sub(1);
+                self.target_ns_idx = new_idx;
+                self.selection = Selection::NamedSelection(new_idx);
+            }
         }
         if let Some(idx) = pending.delete {
-            self.history.apply_system_mutation(&mut self.project, |p| {
-                if idx < p.named_selections.len() {
-                    p.named_selections.remove(idx);
+            if idx < self.project.named_selections.len() {
+                let removed = self.project.named_selections.remove(idx);
+                let was_bound = self.project.is_named_selection_bound(&removed.id);
+                if self.project.named_selections.is_empty() {
+                    self.target_ns_idx = 0;
+                } else {
+                    self.target_ns_idx = self.target_ns_idx.min(self.project.named_selections.len() - 1);
                 }
-            });
-            self.selection = Selection::NamedSelections;
+                self.selection = Selection::NamedSelections;
+                if was_bound {
+                    self.solution = None;
+                    self.live_convergence.clear();
+                    self.invalidate_results();
+                    self.push_log(
+                        LogLevel::Warn,
+                        format!(
+                            "已删除命名选择集「{}」({})，但仍有物理边界条件引用该选择集，请在边界条件中重新绑定",
+                            removed.name, removed.id
+                        ),
+                    );
+                }
+            }
         }
         if pending.resolve {
             if let Some(mesh) = self.mesh.clone() {
@@ -160,24 +201,29 @@ impl WorkbenchApp {
     }
 
     fn create_default_bbox_named_selection(&mut self) {
-        let mut created_idx = 0usize;
-        self.history.apply_system_mutation(&mut self.project, |p| {
-            let id = p.next_named_selection_id();
-            let name = format!("盒选择_{}", p.named_selections.len() + 1);
-            p.named_selections.push(NamedSelection {
-                id,
-                name,
-                dim: EntityDim::Face,
-                rule: SelectionRule::BoundingBox {
-                    min: ["-1".into(), "-1".into(), "-1".into()],
-                    max: ["1".into(), "1".into(), "1".into()],
-                },
-                resolved_ids: Vec::new(),
-                status: RebindStatus::Unresolved,
-                status_message: Some("请调整包围盒范围后重新解析".into()),
-            });
-            created_idx = p.named_selections.len() - 1;
+        if self.project.named_selections.len() >= MAX_NAMED_SELECTIONS {
+            self.push_log(
+                LogLevel::Warn,
+                format!("命名选择集数量已达上限 ({MAX_NAMED_SELECTIONS})，无法继续新建"),
+            );
+            return;
+        }
+        let id = self.project.next_named_selection_id();
+        let name = format!("盒选择_{}", self.project.named_selections.len() + 1);
+        self.project.named_selections.push(NamedSelection {
+            id,
+            name,
+            dim: EntityDim::Face,
+            rule: SelectionRule::BoundingBox {
+                min: ["-1".into(), "-1".into(), "-1".into()],
+                max: ["1".into(), "1".into(), "1".into()],
+            },
+            resolved_ids: Vec::new(),
+            status: RebindStatus::Unresolved,
+            status_message: Some("请调整包围盒范围后重新解析".into()),
         });
+        let created_idx = self.project.named_selections.len() - 1;
+        self.target_ns_idx = created_idx;
         self.selection = Selection::NamedSelection(created_idx);
     }
 
@@ -185,22 +231,40 @@ impl WorkbenchApp {
         if self.picked_entities.is_empty() {
             return;
         }
+        let dim = self.pick_mode;
         let picked = self.picked_entities.clone();
         let mesh_opt = self.mesh.clone();
         let params = self.params.clone();
-        self.history.apply_system_mutation(&mut self.project, |p| {
-            let Some(ns) = p.named_selections.get_mut(ns_idx) else {
-                return;
-            };
-            if let SelectionRule::ExplicitEntities { entities } = &mut ns.rule {
-                entities.retain(|e| !e.entity_id.is_some_and(|id| picked.contains(&id)));
-            }
-            ns.resolved_ids.retain(|id| !picked.contains(id));
-            if let Some(mesh) = &mesh_opt {
-                let diag = mesh.topology.bbox_diagonal(mesh.bbox);
-                ns.resolve(&mesh.topology, &params, diag, &RebindConfig::default());
-            }
-        });
+        let ns_id = self.project.named_selections.get(ns_idx).map(|n| n.id.clone());
+        let Some(ns) = self.project.named_selections.get_mut(ns_idx) else {
+            return;
+        };
+        if ns.dim != dim {
+            let err = format!(
+                "维度不匹配：命名选择集「{}」为 {}，当前拾取为 {}，未执行移除",
+                ns.name,
+                ns.dim.label(),
+                dim.label()
+            );
+            self.push_log(LogLevel::Warn, err);
+            return;
+        }
+        if let SelectionRule::ExplicitEntities { entities } = &mut ns.rule {
+            entities.retain(|e| !e.entity_id.is_some_and(|id| picked.contains(&id)));
+        }
+        ns.resolved_ids.retain(|id| !picked.contains(id));
+        if let Some(mesh) = &mesh_opt {
+            let diag = mesh.topology.bbox_diagonal(mesh.bbox);
+            ns.resolve(&mesh.topology, &params, diag, &RebindConfig::default());
+        } else if ns.resolved_ids.is_empty() {
+            ns.status = RebindStatus::Unresolved;
+            ns.status_message = Some("选择集为空".into());
+        }
+        if ns_id.as_deref().is_some_and(|id| self.project.is_named_selection_bound(id)) {
+            self.solution = None;
+            self.live_convergence.clear();
+            self.invalidate_results();
+        }
         self.push_log(LogLevel::Info, "已从命名选择集中移除视口选中实体");
     }
 }
@@ -290,6 +354,7 @@ fn render_ns_rule_editor(
                 name: ns.name.clone(),
             },
         };
+        pending.rule_edited = Some(sel_idx);
     }
 
     match &mut ns.rule {
@@ -309,6 +374,7 @@ fn render_ns_rule_editor(
             });
         }
         SelectionRule::BoundingBox { min, max } => {
+            let mut edited = false;
             egui::Grid::new(("ns_bbox_grid", sel_idx))
                 .num_columns(3)
                 .spacing([6.0, 4.0])
@@ -319,26 +385,42 @@ fn render_ns_rule_editor(
                     ui.end_row();
                     for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
                         ui.label(*axis);
-                        ui.add(egui::TextEdit::singleline(&mut min[i]).desired_width(80.0));
-                        ui.add(egui::TextEdit::singleline(&mut max[i]).desired_width(80.0));
+                        if ui.add(egui::TextEdit::singleline(&mut min[i]).desired_width(80.0)).changed() {
+                            edited = true;
+                        }
+                        if ui.add(egui::TextEdit::singleline(&mut max[i]).desired_width(80.0)).changed() {
+                            edited = true;
+                        }
                         ui.end_row();
                     }
                 });
+            if edited {
+                pending.rule_edited = Some(sel_idx);
+            }
         }
         SelectionRule::NativeGroup { tag, name } => {
+            let mut edited = false;
             ui.horizontal(|ui| {
                 ui.label("原生组名:");
-                ui.text_edit_singleline(name);
+                if ui.text_edit_singleline(name).changed() {
+                    edited = true;
+                }
             });
             ui.horizontal(|ui| {
                 let mut has_tag = tag.is_some();
                 if ui.checkbox(&mut has_tag, "指定物理组标签:").changed() {
                     *tag = if has_tag { Some(tag.unwrap_or(1)) } else { None };
+                    edited = true;
                 }
                 if let Some(t) = tag.as_mut() {
-                    ui.add(egui::DragValue::new(t).range(1..=i64::MAX).speed(1.0));
+                    if ui.add(egui::DragValue::new(t).range(1..=i64::MAX).speed(1.0)).changed() {
+                        edited = true;
+                    }
                 }
             });
+            if edited {
+                pending.rule_edited = Some(sel_idx);
+            }
         }
     }
 }

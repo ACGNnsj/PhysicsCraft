@@ -22,7 +22,9 @@ pub fn ray_triangle(origin: Vec3, dir: Vec3, p0: Vec3, p1: Vec3, p2: Vec3) -> Op
     let e2 = p2 - p0;
     let pvec = dir.cross(e2);
     let det = e1.dot(pvec);
-    if !det.is_finite() || det.abs() < 1e-12 {
+    let scale = e1.length() * e2.length();
+    let det_eps = (scale * 1e-7).max(1e-24);
+    if !det.is_finite() || det.abs() < det_eps {
         return None;
     }
     let inv = 1.0 / det;
@@ -83,6 +85,75 @@ pub struct PickedEntity {
 /// All visible triangles participate in the closest-hit `t` comparison BEFORE suppressing
 /// non-selectable synthetic triangles (`boundary_id == 0`), so occluded faces behind a
 /// synthetic or cap triangle cannot be accidentally picked through it.
+/// Return `true` if `p` is cut away by the active clip plane (`p·n > d`).
+pub fn point_clipped(p: Vec3, clip_plane: Option<(Vec3, f32)>) -> bool {
+    clip_plane.is_some_and(|(cn, cd)| p.dot(cn) > cd + 1e-5)
+}
+
+/// Clip a 3D line segment `[a, b]` against the visible half-space `p·n <= d`.
+pub fn clip_segment_to_plane(
+    a: Vec3,
+    b: Vec3,
+    clip_plane: Option<(Vec3, f32)>,
+) -> Option<(Vec3, Vec3)> {
+    let Some((cn, cd)) = clip_plane else {
+        return Some((a, b));
+    };
+    let da = a.dot(cn) - cd;
+    let db = b.dot(cn) - cd;
+    const EPS: f32 = 1e-5;
+    if da > EPS && db > EPS {
+        return None;
+    }
+    if da <= EPS && db <= EPS {
+        return Some((a, b));
+    }
+    let denom = da - db;
+    if !denom.is_finite() || denom.abs() < 1e-12 {
+        return None;
+    }
+    let t = (da / denom).clamp(0.0, 1.0);
+    let mid = a + (b - a) * t;
+    if da > EPS {
+        Some((mid, b))
+    } else {
+        Some((a, mid))
+    }
+}
+
+/// Return `true` if `target` is occluded from `cam_pos` by an opaque triangle in `tris`.
+fn is_point_occluded(
+    target: Vec3,
+    cam_pos: Vec3,
+    tris: &[SurfaceTri],
+    clip_plane: Option<(Vec3, f32)>,
+) -> bool {
+    if tris.is_empty() || !target.is_finite() || !cam_pos.is_finite() {
+        return false;
+    }
+    let to_pt = target - cam_pos;
+    let dist = to_pt.length();
+    if !dist.is_finite() || dist <= 1e-9 {
+        return false;
+    }
+    let dir = to_pt / dist;
+    let eps = (dist * 2e-3).max(1e-4);
+    for tri in tris {
+        let p0 = Vec3::from_array(tri.p[0]);
+        let p1 = Vec3::from_array(tri.p[1]);
+        let p2 = Vec3::from_array(tri.p[2]);
+        if let Some(t) = ray_triangle(cam_pos, dir, p0, p1, p2) {
+            if t < dist - eps {
+                let hit_p = cam_pos + dir * t;
+                if !point_clipped(hit_p, clip_plane) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn pick_domain_or_face(
     origin: Vec3,
     dir: Vec3,
@@ -98,13 +169,11 @@ pub fn pick_domain_or_face(
         let p0 = Vec3::from_array(tri.p[0]);
         let p1 = Vec3::from_array(tri.p[1]);
         let p2 = Vec3::from_array(tri.p[2]);
-        if let Some((cn, cd)) = clip_plane {
-            let c = (p0 + p1 + p2) / 3.0;
-            if c.dot(cn) > cd + 1e-5 {
+        if let Some(t) = ray_triangle(origin, dir, p0, p1, p2) {
+            let hit_p = origin + dir * t;
+            if point_clipped(hit_p, clip_plane) {
                 continue;
             }
-        }
-        if let Some(t) = ray_triangle(origin, dir, p0, p1, p2) {
             if best.is_none_or(|(bt, _, _)| t < bt) {
                 best = Some((t, tri.boundary_id, tri.domain));
             }
@@ -117,27 +186,24 @@ pub fn pick_domain_or_face(
             boundary_id: bid,
             domain: dom,
         }),
-        EntityDim::Domain => {
-            if bid == 0 && tris.iter().all(|tr| tr.domain != dom || tr.boundary_id == 0) {
-                None
-            } else {
-                Some(PickedEntity {
-                    id: dom + 1,
-                    boundary_id: bid,
-                    domain: dom,
-                })
-            }
-        }
+        EntityDim::Domain => (bid > 0).then_some(PickedEntity {
+            id: dom + 1,
+            boundary_id: bid,
+            domain: dom,
+        }),
         _ => None,
     }
 }
 
-/// Screen-space pick of a topological 1D edge from `mesh.topology.edge_segments`.
+/// Screen-space pick of a topological 1D edge from `mesh.topology.edge_segments`,
+/// respecting `clip_plane` and optional depth occlusion against `occlusion = Some((cam_pos, tris))`.
 pub fn pick_edge_screen(
     cursor: [f32; 2],
     mesh: &MeshData,
     project_fn: impl Fn(Vec3) -> Option<[f32; 2]>,
     radius_px: f32,
+    clip_plane: Option<(Vec3, f32)>,
+    occlusion: Option<(Vec3, &[SurfaceTri])>,
 ) -> Option<u32> {
     if mesh.nodes.is_empty()
         || mesh.topology.edge_segments.is_empty()
@@ -148,7 +214,7 @@ pub fn pick_edge_screen(
         return None;
     }
     let max_d2 = radius_px.max(1.0).powi(2);
-    let mut best: Option<(f32, u32)> = None;
+    let mut candidates: Vec<(f32, f32, Vec3, u32)> = Vec::new();
     for seg in &mesh.topology.edge_segments {
         let (Some(&na), Some(&nb)) = (
             mesh.nodes.get(seg.nodes[0] as usize),
@@ -156,25 +222,50 @@ pub fn pick_edge_screen(
         ) else {
             continue;
         };
-        let pa = Vec3::new(na[0] as f32, na[1] as f32, na[2] as f32);
-        let pb = Vec3::new(nb[0] as f32, nb[1] as f32, nb[2] as f32);
+        let raw_a = Vec3::new(na[0] as f32, na[1] as f32, na[2] as f32);
+        let raw_b = Vec3::new(nb[0] as f32, nb[1] as f32, nb[2] as f32);
+        let Some((pa, pb)) = clip_segment_to_plane(raw_a, raw_b, clip_plane) else {
+            continue;
+        };
         let (Some(sa), Some(sb)) = (project_fn(pa), project_fn(pb)) else {
             continue;
         };
         let d2 = point_to_segment_dist_sq(cursor, sa, sb);
-        if d2 <= max_d2 && best.is_none_or(|(bd2, _)| d2 < bd2) {
-            best = Some((d2, seg.edge_id));
+        if d2 <= max_d2 {
+            let abx = sb[0] - sa[0];
+            let aby = sb[1] - sa[1];
+            let len_sq = abx * abx + aby * aby;
+            let frac = if len_sq <= 1e-9 {
+                0.5
+            } else {
+                (((cursor[0] - sa[0]) * abx + (cursor[1] - sa[1]) * aby) / len_sq).clamp(0.0, 1.0)
+            };
+            let hit_3d = pa + (pb - pa) * frac;
+            let cam_dist = occlusion.map(|(eye, _)| (hit_3d - eye).length()).unwrap_or(0.0);
+            candidates.push((d2, cam_dist, hit_3d, seg.edge_id));
         }
     }
-    best.map(|(_, id)| id)
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    for (_, _, hit_3d, edge_id) in candidates {
+        if let Some((eye, tris)) = occlusion {
+            if is_point_occluded(hit_3d, eye, tris, clip_plane) {
+                continue;
+            }
+        }
+        return Some(edge_id);
+    }
+    None
 }
 
-/// Screen-space pick of a topological 0D vertex from `mesh.topology.vertices`.
+/// Screen-space pick of a topological 0D vertex from `mesh.topology.vertices`,
+/// respecting `clip_plane` and optional depth occlusion against `occlusion = Some((cam_pos, tris))`.
 pub fn pick_vertex_screen(
     cursor: [f32; 2],
     mesh: &MeshData,
     project_fn: impl Fn(Vec3) -> Option<[f32; 2]>,
     radius_px: f32,
+    clip_plane: Option<(Vec3, f32)>,
+    occlusion: Option<(Vec3, &[SurfaceTri])>,
 ) -> Option<u32> {
     if mesh.nodes.is_empty()
         || mesh.topology.vertices.is_empty()
@@ -185,7 +276,7 @@ pub fn pick_vertex_screen(
         return None;
     }
     let max_d2 = radius_px.max(1.0).powi(2);
-    let mut best: Option<(f32, u32)> = None;
+    let mut candidates: Vec<(f32, f32, Vec3, u32)> = Vec::new();
     for v in &mesh.topology.vertices {
         let Some(&node_idx) = v.members.first() else {
             continue;
@@ -194,17 +285,30 @@ pub fn pick_vertex_screen(
             continue;
         };
         let p = Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32);
+        if point_clipped(p, clip_plane) {
+            continue;
+        }
         let Some(sp) = project_fn(p) else {
             continue;
         };
         let dx = cursor[0] - sp[0];
         let dy = cursor[1] - sp[1];
         let d2 = dx * dx + dy * dy;
-        if d2 <= max_d2 && best.is_none_or(|(bd2, _)| d2 < bd2) {
-            best = Some((d2, v.id));
+        if d2 <= max_d2 {
+            let cam_dist = occlusion.map(|(eye, _)| (p - eye).length()).unwrap_or(0.0);
+            candidates.push((d2, cam_dist, p, v.id));
         }
     }
-    best.map(|(_, id)| id)
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    for (_, _, p, vid) in candidates {
+        if let Some((eye, tris)) = occlusion {
+            if is_point_occluded(p, eye, tris, clip_plane) {
+                continue;
+            }
+        }
+        return Some(vid);
+    }
+    None
 }
 
 /// Update the selected entity ID list for single-click or Shift/Ctrl multi-select toggle.
@@ -277,7 +381,7 @@ mod tests {
         assert!(hit.is_none(), "synthetic front triangle must occlude real face behind it");
 
         let hit_dom = pick_domain_or_face(origin, dir, &tris, None, EntityDim::Domain);
-        assert_eq!(hit_dom.map(|p| p.id), Some(1));
+        assert!(hit_dom.is_none(), "synthetic slice triangle must not be picked as Domain 1");
     }
 
     #[test]
@@ -320,7 +424,7 @@ mod tests {
         let target_v = &mesh.topology.vertices[0];
         let v_node = mesh.nodes[target_v.members[0] as usize];
         let v_cursor = [v_node[0] as f32 * 1000.0 + 2.0, v_node[1] as f32 * 1000.0 - 1.0];
-        let picked_v = pick_vertex_screen(v_cursor, &mesh, proj, VERTEX_PICK_RADIUS_PX);
+        let picked_v = pick_vertex_screen(v_cursor, &mesh, proj, VERTEX_PICK_RADIUS_PX, None, None);
         assert!(picked_v.is_some(), "should pick vertex near projected node");
 
         let seg = &mesh.topology.edge_segments[0];
@@ -330,7 +434,7 @@ mod tests {
             ((a[0] + b[0]) * 0.5) as f32 * 1000.0,
             ((a[1] + b[1]) * 0.5) as f32 * 1000.0,
         ];
-        let picked_e = pick_edge_screen(mid, &mesh, proj, EDGE_PICK_RADIUS_PX);
+        let picked_e = pick_edge_screen(mid, &mesh, proj, EDGE_PICK_RADIUS_PX, None, None);
         assert!(picked_e.is_some(), "should pick edge at segment midpoint");
     }
 
@@ -347,5 +451,36 @@ mod tests {
         assert_eq!(sel, vec![5]);
         toggle_entity_selection(&mut sel, None, false);
         assert!(sel.is_empty());
+    }
+
+    #[test]
+    fn test_ray_triangle_microscale_and_clip_plane_hit_point() {
+        // 1e-5 m triangle (edge length 1e-5 -> area ~5e-11) would fail fixed 1e-12 det cutoff.
+        let p0 = Vec3::new(0.0, 0.0, 0.0);
+        let p1 = Vec3::new(1e-5, 0.0, 0.0);
+        let p2 = Vec3::new(0.0, 1e-5, 0.0);
+        let hit = ray_triangle(Vec3::new(2e-6, 2e-6, 1.0), Vec3::new(0.0, 0.0, -1.0), p0, p1, p2);
+        assert!(hit.is_some(), "micro-scale triangle must be pickable");
+
+        // Large triangle straddling clip plane x <= 0: centroid is at x = -0.33 (unclipped),
+        // but ray hits at x = +0.5 (clipped) -> must NOT be picked!
+        let tri = make_tri([[-2.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 2.0, 0.0]], 4, 0);
+        let clip = Some((Vec3::X, 0.0));
+        let clipped_hit = pick_domain_or_face(
+            Vec3::new(0.5, 0.0, 5.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            &[tri.clone()],
+            clip,
+            EntityDim::Face,
+        );
+        assert!(clipped_hit.is_none(), "ray hit on clipped side must be rejected even if centroid is unclipped");
+        let visible_hit = pick_domain_or_face(
+            Vec3::new(-0.5, 0.0, 5.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            &[tri],
+            clip,
+            EntityDim::Face,
+        );
+        assert_eq!(visible_hit.map(|h| h.id), Some(4));
     }
 }

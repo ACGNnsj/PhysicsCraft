@@ -1120,7 +1120,15 @@ impl WorkbenchApp {
             Selection::Results(ResultView::PlotGroup(i)) if i >= self.project.results.plot_groups.len() => {
                 self.selection = Selection::Results(ResultView::Surface);
             }
+            Selection::NamedSelection(i) if i >= self.project.named_selections.len() => {
+                self.selection = Selection::NamedSelections;
+            }
             _ => {}
+        }
+        if self.project.named_selections.is_empty() {
+            self.target_ns_idx = 0;
+        } else {
+            self.target_ns_idx = self.target_ns_idx.min(self.project.named_selections.len() - 1);
         }
         if self.selected_domain.is_some_and(|d| d >= self.project.geometry.len()) {
             self.selected_domain = None;
@@ -1153,6 +1161,8 @@ impl WorkbenchApp {
         }
 
         self.solution = None;
+        self.picked_entities.clear();
+        self.hovered_entity = None;
         self.live_convergence.clear();
         self.transient_playing = false;
         self.deform_anim_playing = false;
@@ -1174,11 +1184,15 @@ impl WorkbenchApp {
 
     pub fn set_mesh(&mut self, mesh: Arc<MeshData>) {
         self.mesh_quality.bump_mesh_revision();
+        self.picked_entities.clear();
+        self.hovered_entity = None;
         self.mesh = Some(mesh);
     }
 
     pub fn clear_mesh(&mut self) {
         self.mesh_quality.bump_mesh_revision();
+        self.picked_entities.clear();
+        self.hovered_entity = None;
         self.mesh = None;
     }
 

@@ -3,6 +3,7 @@
 use super::*;
 
 pub const MAX_NAMED_SELECTIONS: usize = 512;
+pub const MAX_SELECTION_ENTITIES: usize = 4096;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -258,29 +259,113 @@ impl NamedSelection {
                 }
             }
             SelectionRule::NativeGroup { tag, name } => {
-                let mut ids: Vec<u32> = topology
-                    .entities_of_dim(self.dim)
-                    .iter()
-                    .filter(|e| {
-                        let tag_ok = tag.is_some() && e.signature.native_tag == *tag;
-                        let name_ok =
-                            !name.is_empty() && e.signature.native_name.as_deref() == Some(name.as_str());
-                        tag_ok || name_ok
-                    })
-                    .map(|e| e.id)
-                    .collect();
-                ids.sort();
-                ids.dedup();
-                self.resolved_ids = ids;
-                if self.resolved_ids.is_empty() {
-                    self.status = RebindStatus::Unresolved;
-                    self.status_message = Some(format!(
-                        "原生分组 (tag={tag:?}, name=\"{name}\") 未匹配到任何拓扑实体"
-                    ));
-                } else {
-                    self.status = RebindStatus::Resolved;
-                    self.status_message = None;
+                let clean_name = name.trim();
+                let has_tag = tag.is_some();
+                let has_name = !clean_name.is_empty();
+                let entities = topology.entities_of_dim(self.dim);
+                let mut exact_ids = Vec::new();
+                let mut tag_ids = Vec::new();
+                let mut name_ids = Vec::new();
+
+                for e in entities {
+                    let groups = topology.entity_native_groups(e);
+                    let mut matched_exact = false;
+                    let mut matched_tag = false;
+                    let mut matched_name = false;
+                    for (g_tag, g_name) in groups {
+                        let t_ok = has_tag && g_tag == *tag;
+                        let n_ok = has_name && g_name == Some(clean_name);
+                        if t_ok {
+                            matched_tag = true;
+                        }
+                        if n_ok {
+                            matched_name = true;
+                        }
+                        if has_tag && has_name && t_ok && n_ok {
+                            matched_exact = true;
+                        }
+                    }
+                    if matched_exact {
+                        exact_ids.push(e.id);
+                    }
+                    if matched_tag {
+                        tag_ids.push(e.id);
+                    }
+                    if matched_name {
+                        name_ids.push(e.id);
+                    }
                 }
+
+                let finish = |mut ids: Vec<u32>,
+                              status: RebindStatus,
+                              msg: Option<String>|
+                 -> (Vec<u32>, RebindStatus, Option<String>) {
+                    ids.sort_unstable();
+                    ids.dedup();
+                    (ids, status, msg)
+                };
+
+                let (ids, status, msg) = match (has_tag, has_name) {
+                    (true, true) => {
+                        if !exact_ids.is_empty() {
+                            finish(exact_ids, RebindStatus::Resolved, None)
+                        } else if !tag_ids.is_empty() {
+                            finish(
+                                tag_ids,
+                                RebindStatus::Partial,
+                                Some(format!(
+                                    "原生分组标签 ({tag:?}) 匹配，但名称与 \"{clean_name}\" 不一致，请核对"
+                                )),
+                            )
+                        } else if !name_ids.is_empty() {
+                            finish(
+                                name_ids,
+                                RebindStatus::Partial,
+                                Some(format!(
+                                    "原生分组名称 (\"{clean_name}\") 匹配，但标签与 {tag:?} 不一致，请核对"
+                                )),
+                            )
+                        } else {
+                            finish(
+                                Vec::new(),
+                                RebindStatus::Unresolved,
+                                Some(format!(
+                                    "原生分组 (tag={tag:?}, name=\"{clean_name}\") 未匹配到任何拓扑实体"
+                                )),
+                            )
+                        }
+                    }
+                    (true, false) => {
+                        if !tag_ids.is_empty() {
+                            finish(tag_ids, RebindStatus::Resolved, None)
+                        } else {
+                            finish(
+                                Vec::new(),
+                                RebindStatus::Unresolved,
+                                Some(format!("原生分组 (tag={tag:?}) 未匹配到任何拓扑实体")),
+                            )
+                        }
+                    }
+                    (false, true) => {
+                        if !name_ids.is_empty() {
+                            finish(name_ids, RebindStatus::Resolved, None)
+                        } else {
+                            finish(
+                                Vec::new(),
+                                RebindStatus::Unresolved,
+                                Some(format!("原生分组 (name=\"{clean_name}\") 未匹配到任何拓扑实体")),
+                            )
+                        }
+                    }
+                    (false, false) => finish(
+                        Vec::new(),
+                        RebindStatus::Unresolved,
+                        Some("原生分组规则未指定标签或名称".into()),
+                    ),
+                };
+                self.resolved_ids = ids;
+                self.status = status;
+                self.status_message = msg;
             }
         }
     }
@@ -406,9 +491,9 @@ impl Project {
                             kind: CurrentBcKind::Ground,
                             value: "0".into(),
                             selection: eb.selection.clone(),
-                            named_selection_id: None,
+                            named_selection_id: eb.named_selection_id.clone(),
                         });
-                        next_id += 1;
+                        next_id = next_id.saturating_add(1);
                     }
                     ElectroBcKind::Potential => {
                         p.physics.current.boundaries.push(CurrentBc {
@@ -417,7 +502,7 @@ impl Project {
                             kind: CurrentBcKind::Potential,
                             value: eb.value.clone(),
                             selection: eb.selection.clone(),
-                            named_selection_id: None,
+                            named_selection_id: eb.named_selection_id.clone(),
                         });
                         next_id += 1;
                     }
@@ -452,7 +537,6 @@ impl Project {
         if p.schema_version <= 2 {
             p.migrate_legacy_selections();
         }
-        const MAX_SELECTION_ENTITIES: usize = 4096;
         if p.named_selections.len() > MAX_NAMED_SELECTIONS {
             return Err(format!(
                 "命名选择集数量 ({}) 超过上限 ({MAX_NAMED_SELECTIONS})",
@@ -573,17 +657,77 @@ impl Project {
         }
     }
 
-    /// Generate a unique stable ID for a new `NamedSelection`.
+    /// Collect all `named_selection_id` values currently referenced by any physics BC.
+    pub fn referenced_named_selection_ids(&self) -> std::collections::HashSet<&str> {
+        let mut out = std::collections::HashSet::new();
+        for id in self
+            .physics
+            .heat
+            .boundaries
+            .iter()
+            .filter_map(|b| b.named_selection_id.as_deref())
+            .chain(
+                self.physics
+                    .electro
+                    .boundaries
+                    .iter()
+                    .filter_map(|b| b.named_selection_id.as_deref()),
+            )
+            .chain(
+                self.physics
+                    .current
+                    .boundaries
+                    .iter()
+                    .filter_map(|b| b.named_selection_id.as_deref()),
+            )
+            .chain(
+                self.physics
+                    .solid
+                    .boundaries
+                    .iter()
+                    .filter_map(|b| b.named_selection_id.as_deref()),
+            )
+            .chain(
+                self.physics
+                    .fluid
+                    .boundaries
+                    .iter()
+                    .filter_map(|b| b.named_selection_id.as_deref()),
+            )
+        {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                out.insert(trimmed);
+            }
+        }
+        out
+    }
+
+    /// Return `true` if any physics boundary condition currently binds to `ns_id`.
+    pub fn is_named_selection_bound(&self, ns_id: &str) -> bool {
+        let trimmed = ns_id.trim();
+        !trimmed.is_empty() && self.referenced_named_selection_ids().contains(trimmed)
+    }
+
+    /// Generate a unique stable ID for a new `NamedSelection`, never reusing an ID
+    /// still referenced by any physics boundary condition.
     pub fn next_named_selection_id(&self) -> String {
-        let used: std::collections::HashSet<&str> =
-            self.named_selections.iter().map(|n| n.id.as_str()).collect();
-        let mut idx = self.named_selections.len() + 1;
+        let mut used = self.referenced_named_selection_ids();
+        for n in &self.named_selections {
+            used.insert(n.id.as_str());
+        }
+        let max_num = used
+            .iter()
+            .filter_map(|s| s.strip_prefix("ns_")?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        let mut idx = max_num.saturating_add(1).max(self.named_selections.len() + 1);
         loop {
             let candidate = format!("ns_{idx}");
             if !used.contains(candidate.as_str()) {
                 return candidate;
             }
-            idx += 1;
+            idx = idx.saturating_add(1);
         }
     }
 
@@ -598,10 +742,20 @@ impl Project {
         mesh: &crate::mesh::MeshData,
         params: &HashMap<String, f64>,
     ) -> Result<Project, String> {
+        self.with_resolved_selection_bcs_for_kind(self.physics.kind, mesh, params)
+    }
+
+    /// Same as [`Self::with_resolved_selection_bcs`], but expands BCs for an explicit
+    /// effective `PhysicsKind` (e.g. when Elmer export overrides the project's physics mode).
+    pub fn with_resolved_selection_bcs_for_kind(
+        &self,
+        kind: PhysicsKind,
+        mesh: &crate::mesh::MeshData,
+        params: &HashMap<String, f64>,
+    ) -> Result<Project, String> {
         let mut resolved = self.clone();
         resolved.resolve_named_selections(&mesh.topology, mesh.bbox, params);
         let mut next_id = resolved.next_bc_id();
-        let kind = resolved.physics.kind;
 
         let ns_snapshot = resolved.named_selections.clone();
         if kind.uses_heat() {
@@ -783,7 +937,6 @@ impl Project {
         }
         self.study.elmer_mpi_procs = self.study.elmer_mpi_procs.clamp(1, 64);
 
-        const MAX_SELECTION_ENTITIES: usize = 4096;
         for ns in &mut self.named_selections {
             ns.resolved_ids.truncate(MAX_SELECTION_ENTITIES);
             if let SelectionRule::ExplicitEntities { entities } = &mut ns.rule {
@@ -1209,7 +1362,7 @@ impl Project {
         for b in &self.physics.fluid.boundaries {
             max_id = max_id.max(b.id);
         }
-        max_id + 1
+        max_id.saturating_add(1)
     }
 
     /// Append sensible default boundary conditions for a domain (boundary ids
@@ -1605,7 +1758,9 @@ fn expand_bc_list<T: Clone>(
                 bc_id
             } else {
                 let id = *next_id;
-                *next_id += 1;
+                *next_id = next_id
+                    .checked_add(1)
+                    .ok_or_else(|| format!("{physics_label} 边界条件展开时 ID 超出 u32 上限"))?;
                 id
             };
             set_meta(&mut copy, copy_id, bid);
@@ -1924,5 +2079,15 @@ $EndElements
             .collect();
         p_full.sync_native_group_selections(&mesh.topology);
         assert_eq!(p_full.named_selections.len(), MAX_NAMED_SELECTIONS);
+    }
+
+    #[test]
+    fn next_named_selection_id_never_reuses_id_referenced_by_bc() {
+        let mut p = Project::demo();
+        p.named_selections.clear();
+        p.physics.heat.boundaries[0].named_selection_id = Some("ns_1".into());
+        let next = p.next_named_selection_id();
+        assert_ne!(next, "ns_1", "must not reuse ID still referenced by a physics BC");
+        assert_eq!(next, "ns_2");
     }
 }

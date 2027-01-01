@@ -55,10 +55,26 @@ impl WorkbenchApp {
         }
     }
 
+    fn bc_applies_to_boundary(
+        boundary: u32,
+        named_selection_id: Option<&str>,
+        named_selections: &[crate::model::NamedSelection],
+        bid: u32,
+    ) -> bool {
+        if let Some(ns_id) = named_selection_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(ns) = named_selections.iter().find(|n| n.id == ns_id) {
+                if ns.dim == crate::topology::EntityDim::Face && !ns.resolved_ids.is_empty() {
+                    return ns.resolved_ids.contains(&bid);
+                }
+            }
+        }
+        boundary == bid
+    }
+
     pub(super) fn bc_summary(&self, bid: u32) -> (String, bool) {
         match self.project.physics.kind {
             PhysicsKind::HeatTransfer => {
-                let list: Vec<&HeatBc> = self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid).collect();
+                let list: Vec<&HeatBc> = self.project.physics.heat.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)).collect();
                 if list.is_empty() {
                     ("默认（绝热）".to_owned(), false)
                 } else {
@@ -74,7 +90,7 @@ impl WorkbenchApp {
                 }
             }
             PhysicsKind::Electrostatics => {
-                let list: Vec<&ElectroBc> = self.project.physics.electro.boundaries.iter().filter(|b| b.boundary == bid).collect();
+                let list: Vec<&ElectroBc> = self.project.physics.electro.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)).collect();
                 if list.is_empty() {
                     ("默认（零电荷）".to_owned(), false)
                 } else {
@@ -90,7 +106,7 @@ impl WorkbenchApp {
                 }
             }
             PhysicsKind::ElectricCurrents => {
-                let list: Vec<&CurrentBc> = self.project.physics.current.boundaries.iter().filter(|b| b.boundary == bid).collect();
+                let list: Vec<&CurrentBc> = self.project.physics.current.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)).collect();
                 if list.is_empty() {
                     ("默认（电绝缘）".to_owned(), false)
                 } else {
@@ -107,14 +123,14 @@ impl WorkbenchApp {
             }
             PhysicsKind::JouleHeating => {
                 let mut parts = Vec::new();
-                for b in self.project.physics.current.boundaries.iter().filter(|b| b.boundary == bid) {
+                for b in self.project.physics.current.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                     parts.push(match b.kind {
                         CurrentBcKind::Ground => "接地 V=0".to_owned(),
                         CurrentBcKind::Potential => format!("V={}", b.value),
                         CurrentBcKind::NormalCurrentDensity => format!("Jn={}", b.value),
                     });
                 }
-                for b in self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid) {
+                for b in self.project.physics.heat.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                     parts.push(match b.kind {
                         HeatBcKind::Temperature => format!("T={}", b.value),
                         HeatBcKind::HeatFlux => format!("q={}", b.value),
@@ -133,7 +149,7 @@ impl WorkbenchApp {
                 let mut parts = Vec::new();
                 let pk = self.project.physics.kind;
                 if pk.uses_current() {
-                    for b in self.project.physics.current.boundaries.iter().filter(|b| b.boundary == bid) {
+                    for b in self.project.physics.current.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                         parts.push(match b.kind {
                             CurrentBcKind::Ground => "V=0".to_owned(),
                             CurrentBcKind::Potential => format!("V={}", b.value),
@@ -142,7 +158,7 @@ impl WorkbenchApp {
                     }
                 }
                 if pk.uses_heat() {
-                    for b in self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid) {
+                    for b in self.project.physics.heat.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                         parts.push(match b.kind {
                             HeatBcKind::Temperature => format!("T={}", b.value),
                             HeatBcKind::HeatFlux => format!("q={}", b.value),
@@ -150,7 +166,7 @@ impl WorkbenchApp {
                         });
                     }
                 }
-                for b in self.project.physics.solid.boundaries.iter().filter(|b| b.boundary == bid) {
+                for b in self.project.physics.solid.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                     parts.push(match b.kind {
                         SolidBcKind::FixedConstraint => "固定约束 u=0".to_owned(),
                         SolidBcKind::PrescribedDisplacement => format_prescribed_disp_summary(&b.values, &b.mask),
@@ -171,7 +187,7 @@ impl WorkbenchApp {
             }
             PhysicsKind::LaminarFlow | PhysicsKind::ConjugateHeatTransfer => {
                 let mut parts = Vec::new();
-                for b in self.project.physics.fluid.boundaries.iter().filter(|b| b.boundary == bid) {
+                for b in self.project.physics.fluid.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                     parts.push(match b.kind {
                         FluidBcKind::Wall => "无滑移壁面 u=0".to_owned(),
                         FluidBcKind::Inlet => format!("入口 u=({},{},{})", b.velocity[0], b.velocity[1], b.velocity[2]),
@@ -180,7 +196,7 @@ impl WorkbenchApp {
                     });
                 }
                 if self.project.physics.kind == PhysicsKind::ConjugateHeatTransfer {
-                    for b in self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid) {
+                    for b in self.project.physics.heat.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                         parts.push(match b.kind {
                             HeatBcKind::Temperature => format!("T={}", b.value),
                             HeatBcKind::HeatFlux => format!("q={}", b.value),
@@ -693,7 +709,23 @@ impl WorkbenchApp {
         params: &HashMap<String, f64>,
         sample: Option<[f64; 3]>,
     ) {
-        let mut drafts: Vec<HeatBc> = self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid).cloned().collect();
+        let mut drafts: Vec<HeatBc> = self
+            .project
+            .physics
+            .heat
+            .boundaries
+            .iter()
+            .filter(|b| {
+                Self::bc_applies_to_boundary(
+                    b.boundary,
+                    b.named_selection_id.as_deref(),
+                    &self.project.named_selections,
+                    bid,
+                )
+            })
+            .cloned()
+            .collect();
+        let matched_ids: std::collections::HashSet<u32> = drafts.iter().map(|b| b.id).collect();
         let next_id = self
             .project
             .physics
@@ -787,7 +819,7 @@ impl WorkbenchApp {
             changed = true;
         }
         if changed {
-            self.project.physics.heat.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.heat.boundaries.retain(|b| !matched_ids.contains(&b.id));
             self.project.physics.heat.boundaries.extend(drafts);
             self.solution = None;
             self.live_convergence.clear();
@@ -803,7 +835,23 @@ impl WorkbenchApp {
         params: &HashMap<String, f64>,
         sample: Option<[f64; 3]>,
     ) {
-        let mut drafts: Vec<ElectroBc> = self.project.physics.electro.boundaries.iter().filter(|b| b.boundary == bid).cloned().collect();
+        let mut drafts: Vec<ElectroBc> = self
+            .project
+            .physics
+            .electro
+            .boundaries
+            .iter()
+            .filter(|b| {
+                Self::bc_applies_to_boundary(
+                    b.boundary,
+                    b.named_selection_id.as_deref(),
+                    &self.project.named_selections,
+                    bid,
+                )
+            })
+            .cloned()
+            .collect();
+        let matched_ids: std::collections::HashSet<u32> = drafts.iter().map(|b| b.id).collect();
         let next_id = self
             .project
             .physics
@@ -892,7 +940,7 @@ impl WorkbenchApp {
             changed = true;
         }
         if changed {
-            self.project.physics.electro.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.electro.boundaries.retain(|b| !matched_ids.contains(&b.id));
             self.project.physics.electro.boundaries.extend(drafts);
             self.solution = None;
             self.live_convergence.clear();
@@ -908,7 +956,23 @@ impl WorkbenchApp {
         params: &HashMap<String, f64>,
         sample: Option<[f64; 3]>,
     ) {
-        let mut drafts: Vec<CurrentBc> = self.project.physics.current.boundaries.iter().filter(|b| b.boundary == bid).cloned().collect();
+        let mut drafts: Vec<CurrentBc> = self
+            .project
+            .physics
+            .current
+            .boundaries
+            .iter()
+            .filter(|b| {
+                Self::bc_applies_to_boundary(
+                    b.boundary,
+                    b.named_selection_id.as_deref(),
+                    &self.project.named_selections,
+                    bid,
+                )
+            })
+            .cloned()
+            .collect();
+        let matched_ids: std::collections::HashSet<u32> = drafts.iter().map(|b| b.id).collect();
         let next_id = self.project.next_bc_id();
         if drafts.is_empty() {
             hint_card(ui, pal, "该边界当前为默认条件（电绝缘，J·n = 0）。可添加接地、固定电势或法向电流密度。");
@@ -987,7 +1051,7 @@ impl WorkbenchApp {
             changed = true;
         }
         if changed {
-            self.project.physics.current.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.current.boundaries.retain(|b| !matched_ids.contains(&b.id));
             self.project.physics.current.boundaries.extend(drafts);
             self.solution = None;
             self.live_convergence.clear();
@@ -1014,9 +1078,17 @@ impl WorkbenchApp {
             .fluid
             .boundaries
             .iter()
-            .filter(|b| b.boundary == bid)
+            .filter(|b| {
+                Self::bc_applies_to_boundary(
+                    b.boundary,
+                    b.named_selection_id.as_deref(),
+                    &self.project.named_selections,
+                    bid,
+                )
+            })
             .cloned()
             .collect();
+        let matched_ids: std::collections::HashSet<u32> = drafts.iter().map(|b| b.id).collect();
         let next_id = self.project.next_bc_id();
         if drafts.is_empty() {
             hint_card(ui, pal, "该边界当前默认无滑移壁面（u = 0）。可显式添加速度入口、压力出口、壁面或对称面。");
@@ -1107,7 +1179,7 @@ impl WorkbenchApp {
             changed = true;
         }
         if changed {
-            self.project.physics.fluid.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.fluid.boundaries.retain(|b| !matched_ids.contains(&b.id));
             self.project.physics.fluid.boundaries.extend(drafts);
             self.solution = None;
             self.invalidate_results();
@@ -1128,9 +1200,17 @@ impl WorkbenchApp {
             .solid
             .boundaries
             .iter()
-            .filter(|b| b.boundary == bid)
+            .filter(|b| {
+                Self::bc_applies_to_boundary(
+                    b.boundary,
+                    b.named_selection_id.as_deref(),
+                    &self.project.named_selections,
+                    bid,
+                )
+            })
             .cloned()
             .collect();
+        let matched_ids: std::collections::HashSet<u32> = drafts.iter().map(|b| b.id).collect();
         let next_id = self.project.next_bc_id();
         if drafts.is_empty() {
             hint_card(ui, pal, "该边界当前为自由表面（t = 0）。可添加固定约束、指定位移、边界载荷或辊支承。");
@@ -1236,7 +1316,7 @@ impl WorkbenchApp {
             changed = true;
         }
         if changed {
-            self.project.physics.solid.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.solid.boundaries.retain(|b| !matched_ids.contains(&b.id));
             self.project.physics.solid.boundaries.extend(drafts);
             self.solution = None;
             self.live_convergence.clear();

@@ -4647,3 +4647,77 @@ fn wait_child_cancellable_kills_wrapper_process_tree_without_hanging() {
         t0.elapsed()
     );
 }
+
+#[test]
+fn elmer_export_expands_named_selection_bcs_for_overridden_physics_mode() {
+    use crate::model::{CurrentBc, HeatBc, NamedSelection, SelectionRule};
+    let (mut project, params, mesh) = demo_case();
+    // Project itself is set to ElectricCurrents, while Elmer export overrides to JouleHeating.
+    project.physics.kind = PhysicsKind::ElectricCurrents;
+    project.named_selections = vec![NamedSelection {
+        id: "ns_top_bot".into(),
+        name: "TopAndBottom".into(),
+        dim: crate::topology::EntityDim::Face,
+        rule: SelectionRule::ExplicitEntities {
+            entities: [1u32, 2u32]
+                .into_iter()
+                .filter_map(|id| {
+                    mesh.topology.entity(crate::topology::EntityDim::Face, id).map(|e| {
+                        crate::topology::EntityRef {
+                            entity_id: Some(e.id),
+                            signature: e.signature.clone(),
+                        }
+                    })
+                })
+                .collect(),
+        },
+        resolved_ids: Vec::new(),
+        status: crate::topology::RebindStatus::Unresolved,
+        status_message: None,
+    }];
+    project.physics.current.boundaries = vec![
+        CurrentBc {
+            id: 1,
+            boundary: 1,
+            kind: CurrentBcKind::Ground,
+            value: "0".into(),
+            selection: None,
+            named_selection_id: None,
+        },
+        CurrentBc {
+            id: 2,
+            boundary: 2,
+            kind: CurrentBcKind::Potential,
+            value: "5.0".into(),
+            selection: None,
+            named_selection_id: None,
+        },
+    ];
+    // Heat BC bound to multi-face NamedSelection (stored numeric boundary=99 should be ignored).
+    project.physics.heat.boundaries = vec![HeatBc {
+        id: 10,
+        boundary: 99,
+        kind: HeatBcKind::Temperature,
+        value: "350.0".into(),
+        h: "25".into(),
+        t_inf: "293.15".into(),
+        selection: None,
+        named_selection_id: Some("ns_top_bot".into()),
+    }];
+    let opts = ElmerExportOptions {
+        mode: ElmerPhysicsMode::JouleHeating,
+        time: ElmerTimeMode::SteadyState,
+        ..Default::default()
+    };
+    let deck = build_sif_text_with_options(&project, &params, &mesh, &opts)
+        .expect("SIF export must expand heat NamedSelection under JouleHeating override");
+    assert!(
+        !deck.contains("Target Boundaries(1) = 99"),
+        "stale stored boundary 99 must be replaced by expanded NamedSelection faces"
+    );
+    assert!(
+        deck.contains("Target Boundaries(1) = 1\n") && deck.contains("Target Boundaries(1) = 2\n"),
+        "expanded NamedSelection must apply Temperature BC to both faces 1 and 2"
+    );
+    assert!(deck.contains("Temperature = Real 350.000000000"));
+}

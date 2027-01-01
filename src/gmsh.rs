@@ -1227,14 +1227,16 @@ mod tests {
         let p = Project::demo();
         let params = p.param_map();
 
+        let step_path = std::env::temp_dir().join("bracket.step");
         let opts_ok = GmshOptions {
-            source: GmshSource::CadFile(PathBuf::from("/tmp/bracket.step")),
+            source: GmshSource::CadFile(step_path.clone()),
             target_size: Some(0.005),
             ..GmshOptions::default()
         };
         let geo = build_gmsh_geo(&p, &params, &opts_ok).unwrap();
         let unit_pos = geo.find("Geometry.OCCTargetUnit = \"M\";").expect("missing OCCTargetUnit");
-        let shape_pos = geo.find("ShapeFromFile(\"/tmp/bracket.step\")").expect("missing ShapeFromFile");
+        let step_str = step_path.to_string_lossy().replace('\\', "/");
+        let shape_pos = geo.find(&format!("ShapeFromFile(\"{step_str}\")")).expect("missing ShapeFromFile");
         assert!(unit_pos < shape_pos);
         assert!(geo.contains("vols[] = Volume{:};\nIf (#vols[] > 1)"));
         assert!(!geo.contains("Physical Volume(\"CAD_Domain\")"), "must not collapse all CAD volumes into one group");
@@ -1246,17 +1248,19 @@ mod tests {
         assert!(geo.contains("Physical Curve(Sprintf(\"Curve_%.0f\", pc_ct), pc_ct) = {pc_ct};"));
         assert!(geo.contains("Mesh.CharacteristicLengthMax = 5.00000000e-3;"));
 
+        let brep_path = std::env::temp_dir().join("housing.brep");
         let opts_brep = GmshOptions {
-            source: GmshSource::CadFile(PathBuf::from("/tmp/housing.brep")),
+            source: GmshSource::CadFile(brep_path.clone()),
             ..GmshOptions::default()
         };
         let geo_brep = build_gmsh_geo(&p, &params, &opts_brep).unwrap();
-        assert!(geo_brep.contains("ShapeFromFile(\"/tmp/housing.brep\")"));
+        let brep_str = brep_path.to_string_lossy().replace('\\', "/");
+        assert!(geo_brep.contains(&format!("ShapeFromFile(\"{brep_str}\")")));
         assert!(geo_brep.contains("Physical Surface(Sprintf(\"Surface_%.0f\", pc_st), pc_st) = {pc_st};"));
         assert!(geo_brep.contains("Physical Curve(Sprintf(\"Curve_%.0f\", pc_ct), pc_ct) = {pc_ct};"));
 
         let opts_bad = GmshOptions {
-            source: GmshSource::CadFile(PathBuf::from("/tmp/model.obj")),
+            source: GmshSource::CadFile(std::env::temp_dir().join("model.obj")),
             ..GmshOptions::default()
         };
         assert!(build_gmsh_geo(&p, &params, &opts_bad).is_err());
