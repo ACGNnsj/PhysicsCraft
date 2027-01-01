@@ -1736,3 +1736,63 @@ fn e2e_elmer_binary_vtu_matches_internal_if_installed() {
         "Elmer binary VTU temperature diverged from internal solver: max_diff={max_diff}"
     );
 }
+
+#[test]
+fn e2e_elmer_umfpack_matches_internal_if_installed() {
+    let Some(elmer_bin) = resolve_solver_or_skip("ElmerSolver", find_elmer_solver()) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("elmer_umfpack");
+    let mut p = box_project("0.10", "0.04", "0.04", PhysicsKind::HeatTransfer, MeshPreset::Coarser);
+    p.physics.heat.domain_sources.clear();
+    p.materials[0].k = "100.0".into();
+    let params = evaluate_project_parameters(&p).0;
+    let features = resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    let bx1 = bnd_by_tag(&mesh, "+X");
+    p.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+    ];
+    let opts = ElmerExportOptions {
+        linear_solver: crate::model::ElmerLinearSolver::Umfpack,
+        ..Default::default()
+    };
+    let sif_path = write_elmer_case_with_options(&p, &params, &mesh, &tmp.0, &opts)
+        .expect("write_elmer_case umfpack failed");
+    let sif = std::fs::read_to_string(&sif_path).unwrap();
+    assert!(sif.contains("Linear System Solver = Direct"));
+    assert!(sif.contains("Linear System Direct Method = UMFPACK"));
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_elmer_solver(
+        &elmer_bin,
+        &tmp.0,
+        mesh.clone(),
+        features.clone(),
+        p.physics.kind,
+        p.study.kind,
+        opts,
+        tx,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .expect("spawn_elmer_solver umfpack failed");
+    let cases = collect_cases(rx).expect("real ElmerSolver UMFPACK heat solve failed");
+    assert_eq!(cases.len(), 1);
+    let (internal_res, ..) =
+        solve_case(&p, &params, &mesh, &features, &AtomicBool::new(false), &mut |_, _, _| {})
+            .unwrap();
+    let max_diff = cases[0]
+        .result
+        .values
+        .iter()
+        .zip(internal_res.values.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff < 1e-2,
+        "Elmer UMFPACK temperature diverged from internal solver: max_diff={max_diff}"
+    );
+}
+

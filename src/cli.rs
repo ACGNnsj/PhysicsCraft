@@ -920,13 +920,19 @@ fn build_elmer_options(
     } else {
         crate::sif::ElmerTimeMode::SteadyState
     };
-    Ok(crate::sif::ElmerExportOptions {
+    let opts = crate::sif::ElmerExportOptions {
         mode: crate::sif::ElmerPhysicsMode::Auto,
         time,
         abort_not_converged: project.study.elmer_abort_not_converged,
         binary_vtu: project.study.elmer_binary_vtu,
         additional_keywords: project.study.elmer_additional_keywords.clone(),
-    })
+        linear_solver: project.study.elmer_linear_solver,
+        newton_line_search: project.study.elmer_newton_line_search,
+        nonlinear_tol: project.study.elmer_nonlinear_tol,
+        nonlinear_max_iter: project.study.elmer_nonlinear_max_iter,
+    };
+    opts.validate(project.physics.kind)?;
+    Ok(opts)
 }
 
 pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {

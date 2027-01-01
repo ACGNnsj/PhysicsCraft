@@ -237,6 +237,100 @@ impl WorkbenchApp {
             "Elmer 线性不收敛即中止 (Abort Not Converged)",
         )
         .on_hover_text("导出或运行 ElmerSolver 时写入 Linear System Abort Not Converged = True/False，避免未收敛结果被静默接受。");
+        self.ui_elmer_solver_controls(ui, pal);
+    }
+
+    /// Render Elmer linear solver strategy (BiCGStab+ILU0 vs UMFPACK) and Newton line search controls.
+    pub(super) fn ui_elmer_solver_controls(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Elmer 线性求解器")
+                    .size(11.5)
+                    .color(pal.text_muted),
+            );
+            egui::ComboBox::from_id_salt("elmer_linear_solver_combo")
+                .selected_text(self.project.study.elmer_linear_solver.label())
+                .width(208.0)
+                .show_ui(ui, |ui| {
+                    for kind in [
+                        crate::model::ElmerLinearSolver::Iterative,
+                        crate::model::ElmerLinearSolver::Umfpack,
+                    ] {
+                        ui.selectable_value(
+                            &mut self.project.study.elmer_linear_solver,
+                            kind,
+                            kind.label(),
+                        );
+                    }
+                });
+        });
+        ui.checkbox(
+            &mut self.project.study.elmer_newton_line_search,
+            "Elmer 启用牛顿法与线搜索 (Newton + Linesearch)",
+        )
+        .on_hover_text(
+            "开启后写入 Nonlinear System Newton After Iterations = 3、Newton After Tolerance = 1.0e-3 与 Linesearch Iterations = 5。",
+        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("非线性容差")
+                    .size(11.5)
+                    .color(pal.text_muted),
+            );
+            let mut tol_buf = self
+                .project
+                .study
+                .elmer_nonlinear_tol
+                .map_or_else(String::new, |v| format!("{v:.2e}"));
+            let tol_resp = ui.add(
+                egui::TextEdit::singleline(&mut tol_buf)
+                    .id_salt("elmer_nonlinear_tol")
+                    .hint_text("默认")
+                    .desired_width(86.0)
+                    .font(egui::FontId::monospace(11.5))
+                    .text_color(pal.text)
+                    .background_color(pal.input_bg),
+            );
+            if tol_resp.changed() {
+                let t = tol_buf.trim();
+                if t.is_empty() {
+                    self.project.study.elmer_nonlinear_tol = None;
+                } else if let Ok(val) = t.parse::<f64>() {
+                    if val.is_finite() && val > 0.0 {
+                        self.project.study.elmer_nonlinear_tol = Some(val);
+                    }
+                }
+            }
+            ui.label(
+                RichText::new("最大迭代")
+                    .size(11.5)
+                    .color(pal.text_muted),
+            );
+            let mut iter_buf = self
+                .project
+                .study
+                .elmer_nonlinear_max_iter
+                .map_or_else(String::new, |v| v.to_string());
+            let iter_resp = ui.add(
+                egui::TextEdit::singleline(&mut iter_buf)
+                    .id_salt("elmer_nonlinear_max_iter")
+                    .hint_text("默认")
+                    .desired_width(60.0)
+                    .font(egui::FontId::monospace(11.5))
+                    .text_color(pal.text)
+                    .background_color(pal.input_bg),
+            );
+            if iter_resp.changed() {
+                let t = iter_buf.trim();
+                if t.is_empty() {
+                    self.project.study.elmer_nonlinear_max_iter = None;
+                } else if let Ok(val) = t.parse::<usize>() {
+                    if val >= 1 {
+                        self.project.study.elmer_nonlinear_max_iter = Some(val);
+                    }
+                }
+            }
+        });
     }
 
     /// Render the Elmer binary VTU output format toggle.
@@ -1028,8 +1122,10 @@ impl WorkbenchApp {
                     .background_color(pal.input_bg),
             );
 
-            let check = crate::sif::validate_additional_elmer_keywords(
+            let check = crate::sif::validate_additional_elmer_keywords_with_options(
                 &self.project.study.elmer_additional_keywords,
+                self.project.study.elmer_linear_solver,
+                self.project.study.elmer_newton_line_search,
             );
             for err in &check.errors {
                 ui.label(RichText::new(format!("× {err}")).size(11.0).color(pal.error));

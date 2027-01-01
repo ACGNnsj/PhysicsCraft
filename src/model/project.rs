@@ -349,6 +349,16 @@ impl Project {
                 _ => {}
             }
         }
+        if let Some(tol) = self.study.elmer_nonlinear_tol {
+            if !tol.is_finite() || tol <= 0.0 {
+                self.study.elmer_nonlinear_tol = None;
+            } else {
+                self.study.elmer_nonlinear_tol = Some(tol.clamp(1e-15, 1.0));
+            }
+        }
+        if let Some(max_iter) = self.study.elmer_nonlinear_max_iter {
+            self.study.elmer_nonlinear_max_iter = Some(max_iter.clamp(1, 10_000));
+        }
     }
 
     /// Resolve parameter values into a map.

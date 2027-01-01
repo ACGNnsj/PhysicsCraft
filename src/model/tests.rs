@@ -211,3 +211,51 @@ fn from_json_defaults_missing_elmer_additional_keywords_and_roundtrips() {
     assert_eq!(migrated.study.elmer_additional_keywords, "");
 }
 
+#[test]
+fn from_json_defaults_and_sanitizes_elmer_solver_controls() {
+    let mut p = Project::demo();
+    p.study.elmer_linear_solver = ElmerLinearSolver::Umfpack;
+    p.study.elmer_newton_line_search = true;
+    p.study.elmer_nonlinear_tol = Some(1e-7);
+    p.study.elmer_nonlinear_max_iter = Some(40);
+    let saved = p.to_json().unwrap();
+    let reloaded = Project::from_json(&saved).unwrap();
+    assert_eq!(reloaded.study.elmer_linear_solver, ElmerLinearSolver::Umfpack);
+    assert!(reloaded.study.elmer_newton_line_search);
+    assert_eq!(reloaded.study.elmer_nonlinear_tol, Some(1e-7));
+    assert_eq!(reloaded.study.elmer_nonlinear_max_iter, Some(40));
+
+    // Legacy JSON lacking the new fields must default to prior Iterative behavior.
+    let mut raw: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    {
+        let study_obj = raw.get_mut("study").and_then(|st| st.as_object_mut()).unwrap();
+        study_obj.remove("elmer_linear_solver");
+        study_obj.remove("elmer_newton_line_search");
+        study_obj.remove("elmer_nonlinear_tol");
+        study_obj.remove("elmer_nonlinear_max_iter");
+    }
+    let migrated = Project::from_json(&serde_json::to_string(&raw).unwrap()).unwrap();
+    assert_eq!(migrated.study.elmer_linear_solver, ElmerLinearSolver::Iterative);
+    assert!(!migrated.study.elmer_newton_line_search);
+    assert_eq!(migrated.study.elmer_nonlinear_tol, None);
+    assert_eq!(migrated.study.elmer_nonlinear_max_iter, None);
+
+    // Extreme / invalid values must be sanitized on load.
+    {
+        let study_obj = raw.get_mut("study").and_then(|st| st.as_object_mut()).unwrap();
+        study_obj.insert("elmer_nonlinear_tol".into(), serde_json::json!(-1e-4));
+        study_obj.insert("elmer_nonlinear_max_iter".into(), serde_json::json!(0));
+    }
+    let sanitized = Project::from_json(&serde_json::to_string(&raw).unwrap()).unwrap();
+    assert_eq!(sanitized.study.elmer_nonlinear_tol, None);
+    assert_eq!(sanitized.study.elmer_nonlinear_max_iter, Some(1));
+
+    {
+        let study_obj = raw.get_mut("study").and_then(|st| st.as_object_mut()).unwrap();
+        study_obj.insert("elmer_nonlinear_tol".into(), serde_json::json!(1e-20));
+        study_obj.insert("elmer_nonlinear_max_iter".into(), serde_json::json!(999_999));
+    }
+    let clamped = Project::from_json(&serde_json::to_string(&raw).unwrap()).unwrap();
+    assert_eq!(clamped.study.elmer_nonlinear_tol, Some(1e-15));
+    assert_eq!(clamped.study.elmer_nonlinear_max_iter, Some(10_000));
+}

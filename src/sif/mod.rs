@@ -444,6 +444,21 @@ const FORBIDDEN_ELMER_OVERRIDE_KEYS: &[&str] = &[
 /// Emits non-blocking warnings when a key duplicates a built-in generated solver keyword
 /// or repeats an earlier user-supplied key.
 pub fn validate_additional_elmer_keywords(raw: &str) -> ElmerKeywordValidation {
+    validate_additional_elmer_keywords_with_options(
+        raw,
+        crate::model::ElmerLinearSolver::Iterative,
+        false,
+    )
+}
+
+/// Option-aware static validation for user-supplied additional Elmer solver keywords.
+/// In addition to [`validate_additional_elmer_keywords`], warns when user keys collide
+/// with keywords emitted by the active linear solver (`Umfpack`) or Newton line search mode.
+pub fn validate_additional_elmer_keywords_with_options(
+    raw: &str,
+    linear_solver: crate::model::ElmerLinearSolver,
+    newton_line_search: bool,
+) -> ElmerKeywordValidation {
     let mut out = ElmerKeywordValidation::default();
     let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -508,7 +523,16 @@ pub fn validate_additional_elmer_keywords(raw: &str) -> ElmerKeywordValidation {
             ));
             continue;
         }
-        if BUILTIN_ELMER_SOLVER_KEYS.contains(&norm_key.as_str()) {
+        let active_extra_builtin = (linear_solver == crate::model::ElmerLinearSolver::Umfpack
+            && norm_key == "linear system direct method")
+            || (newton_line_search
+                && matches!(
+                    norm_key.as_str(),
+                    "nonlinear system newton after iterations"
+                        | "nonlinear system newton after tolerance"
+                        | "nonlinear system linesearch iterations"
+                ));
+        if BUILTIN_ELMER_SOLVER_KEYS.contains(&norm_key.as_str()) || active_extra_builtin {
             out.warnings.push(format!(
                 "第 {line_no} 行关键字 '{key}' 与内置生成的求解器关键字重复，可能会覆盖默认行为"
             ));
@@ -533,6 +557,14 @@ pub struct ElmerExportOptions {
     pub binary_vtu: bool,
     /// Optional user-supplied `Key = Value` lines appended to each generated `Solver` section.
     pub additional_keywords: String,
+    /// Linear solver strategy (`Iterative` BiCGStab+ILU0 vs serial direct `Umfpack`).
+    pub linear_solver: crate::model::ElmerLinearSolver,
+    /// Emit Newton-Raphson + line search keywords in generated solver sections.
+    pub newton_line_search: bool,
+    /// Optional nonlinear convergence tolerance override (`Nonlinear System Convergence Tolerance`).
+    pub nonlinear_tol: Option<f64>,
+    /// Optional nonlinear max iterations override (`Nonlinear System Max Iterations`).
+    pub nonlinear_max_iter: Option<usize>,
 }
 
 impl Default for ElmerExportOptions {
@@ -543,6 +575,10 @@ impl Default for ElmerExportOptions {
             abort_not_converged: true,
             binary_vtu: false,
             additional_keywords: String::default(),
+            linear_solver: crate::model::ElmerLinearSolver::Iterative,
+            newton_line_search: false,
+            nonlinear_tol: None,
+            nonlinear_max_iter: None,
         }
     }
 }
@@ -586,7 +622,23 @@ impl ElmerExportOptions {
                 return Err("BDF 阶数必须在 1 到 5 之间".to_owned());
             }
         }
-        let kw_check = validate_additional_elmer_keywords(&self.additional_keywords);
+        if let Some(tol) = self.nonlinear_tol {
+            if !tol.is_finite() || tol <= 0.0 {
+                return Err(format!(
+                    "Elmer 非线性收敛容差必须为大于 0 的有限数值（当前为 {tol}）"
+                ));
+            }
+        }
+        if let Some(max_iter) = self.nonlinear_max_iter {
+            if max_iter == 0 {
+                return Err("Elmer 非线性最大迭代次数必须至少为 1".to_owned());
+            }
+        }
+        let kw_check = validate_additional_elmer_keywords_with_options(
+            &self.additional_keywords,
+            self.linear_solver,
+            self.newton_line_search,
+        );
         if !kw_check.is_ok() {
             return Err(format!(
                 "附加 Elmer 求解器关键字校验失败：\n{}",
