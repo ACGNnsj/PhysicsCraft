@@ -40,6 +40,7 @@ impl WorkbenchApp {
                     }
                     p.mesh.show_wireframe = true;
                 });
+                self.mesh_quality = Some(crate::mesh_quality::evaluate_mesh(&mesh));
                 self.mesh = Some(mesh);
                 self.amr_mesh_override = None;
                 self.mesh_stale = false;
@@ -818,6 +819,7 @@ impl WorkbenchApp {
             100_000,
         ) {
             Ok((refined, stats)) => {
+                self.mesh_quality = Some(crate::mesh_quality::evaluate_mesh(&refined));
                 self.mesh = Some(refined.clone());
                 self.amr_mesh_override = Some(refined);
                 self.solution = None;
