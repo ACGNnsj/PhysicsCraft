@@ -976,6 +976,72 @@ fn e2e_openfoam_kepsilon_rans_and_symmetry_bc() {
 }
 
 #[test]
+fn e2e_openfoam_cht_robin_convection_roundtrip() {
+    let solver_cht = openfoam_solver_name(PhysicsKind::ConjugateHeatTransfer, StudyKind::Stationary).unwrap();
+    let Some(cht_bin) = resolve_solver_or_skip(solver_cht, find_openfoam_solver(solver_cht, "")) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("openfoam_cht_robin");
+
+    // 1D steady conduction + Robin convection limit (stagnant fluid, zero thermal expansion):
+    // T(-X) = 350 K, -k dT/dx = h (T - 290 K) at +X, adiabatic on Y/Z.
+    // Analytical: Bi = h * L / k = 20 * 0.10 / 1.0 = 2.0 => T(+X) = (350 + 2*290)/3 = 310 K.
+    let mut p = box_project("0.10", "0.04", "0.04", PhysicsKind::ConjugateHeatTransfer, MeshPreset::Coarser);
+    p.study.initial_temp = "320".into();
+    p.materials[0].rho = "1000".into();
+    p.materials[0].mu = "0.01".into();
+    p.materials[0].k = "1.0".into();
+    p.materials[0].cp = "1000".into();
+    p.materials[0].thermal_expansion = "0".into();
+    p.physics.heat.domain_sources.clear();
+    let params = evaluate_project_parameters(&p).0;
+    let features = Arc::new(resolve_features(&p, &params).unwrap());
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    let bx1 = bnd_by_tag(&mesh, "+X");
+    p.physics.fluid.boundaries = vec![
+        FluidBc { id: 1, boundary: bx0, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 2, boundary: bx1, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 3, boundary: bnd_by_tag(&mesh, "-Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 4, boundary: bnd_by_tag(&mesh, "+Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 5, boundary: bnd_by_tag(&mesh, "-Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 6, boundary: bnd_by_tag(&mesh, "+Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+    ];
+    p.physics.heat.boundaries = vec![
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "350".into(), h: "0".into(), t_inf: "290".into(), selection: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Convection, value: "0".into(), h: "20".into(), t_inf: "290".into(), selection: None },
+    ];
+    let opts = OpenFoamOptions {
+        max_iterations: 200,
+        ..OpenFoamOptions::default()
+    };
+    let case_dir = tmp.0.join("cht_robin");
+    let cases = run_openfoam_e2e(&cht_bin, &case_dir, &p, &params, &mesh, features, &opts, "cht_robin");
+    assert_eq!(cases.len(), 1);
+    let t_txt = std::fs::read_to_string(case_dir.join("0").join("T")).unwrap();
+    assert!(t_txt.contains("externalWallHeatFluxTemperature;"));
+    assert!(case_dir.join("0").join("kappa").is_file());
+
+    let temp = &cases[0].result.values;
+    assert_eq!(temp.len(), mesh.nodes.len());
+    assert!(temp.iter().all(|v| v.is_finite()), "OpenFOAM CHT Robin temperatures must be finite");
+    let (mut t_robin_sum, mut n_robin) = (0.0f64, 0usize);
+    for (i, pt) in mesh.nodes.iter().enumerate() {
+        if pt[0] > 0.045 {
+            t_robin_sum += temp[i];
+            n_robin += 1;
+        }
+    }
+    assert!(n_robin > 0, "expected nodes near +X Robin boundary");
+    let t_robin_avg = t_robin_sum / n_robin as f64;
+    let t_exact = 310.0;
+    assert!(
+        (t_robin_avg - t_exact).abs() < 6.0,
+        "OpenFOAM CHT Robin +X mean T ({t_robin_avg:.2} K) should match analytical {t_exact:.2} K"
+    );
+}
+
+#[test]
 fn e2e_calculix_buckling_and_j2_plasticity_matches_internal() {
     let Some(ccx_bin) = resolve_solver_or_skip("ccx", find_calculix_solver("")) else {
         return;
