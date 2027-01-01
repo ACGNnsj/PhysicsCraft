@@ -311,6 +311,7 @@ impl WorkbenchApp {
         let opts = crate::sif::ElmerExportOptions {
             mode: self.elmer_mode,
             time,
+            abort_not_converged: self.project.study.elmer_abort_not_converged,
         };
         opts.validate(self.project.physics.kind)?;
         Ok(opts)

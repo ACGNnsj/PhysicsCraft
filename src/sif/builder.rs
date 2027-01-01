@@ -76,14 +76,16 @@ pub(super) fn emit_linear_solver_block(
     dofs: u8,
     extra_keywords: &str,
     has_mortar: bool,
+    abort_not_converged: bool,
 ) {
     let mortar_kw = if has_mortar {
         "  Apply Mortar BCs = Logical True\n"
     } else {
         ""
     };
+    let abort_kw = if abort_not_converged { "True" } else { "False" };
     s.push_str(&format!(
-        "Solver {solver_id}\n  Equation = {equation}\n  Procedure = \"{module}\" \"{procedure}\"\n  Variable = {variable}\n  Variable DOFs = {dofs}\n{extra_keywords}  Steady State Convergence Tolerance = 1.0e-6\n  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n{mortar_kw}  Exec Solver = Always\nEnd\n\n"
+        "Solver {solver_id}\n  Equation = {equation}\n  Procedure = \"{module}\" \"{procedure}\"\n  Variable = {variable}\n  Variable DOFs = {dofs}\n{extra_keywords}  Steady State Convergence Tolerance = 1.0e-6\n  Linear System Solver = Iterative\n  Linear System Iterative Method = BiCGStab\n  Linear System Max Iterations = 1000\n  Linear System Convergence Tolerance = 1.0e-10\n  Linear System Preconditioning = ILU0\n  Linear System Abort Not Converged = {abort_kw}\n{mortar_kw}  Exec Solver = Always\nEnd\n\n"
     ));
 }
 
@@ -1237,6 +1239,7 @@ pub(super) fn emit_sif_solvers(
     resolved: ResolvedElmerPhysics,
     time: ElmerTimeMode,
     has_mortar: bool,
+    abort_not_converged: bool,
 ) -> Result<(), String> {
     let result_solver_id = match resolved {
         ResolvedElmerPhysics::JouleHeating
@@ -1330,7 +1333,18 @@ pub(super) fn emit_sif_solvers(
         ],
     };
     for (id, eq, module, proc_name, var, dofs, extra) in specs {
-        emit_linear_solver_block(s, id, eq, module, proc_name, var, dofs, extra, has_mortar);
+        emit_linear_solver_block(
+            s,
+            id,
+            eq,
+            module,
+            proc_name,
+            var,
+            dofs,
+            extra,
+            has_mortar,
+            abort_not_converged,
+        );
     }
     Ok(())
 }
@@ -1665,7 +1679,15 @@ pub(super) fn build_sif_with_plan(
         s.push_str("End\n\n");
     }
 
-    emit_sif_solvers(&mut s, project, params, resolved, options.time, !mortar_plan.pairs.is_empty())?;
+    emit_sif_solvers(
+        &mut s,
+        project,
+        params,
+        resolved,
+        options.time,
+        !mortar_plan.pairs.is_empty(),
+        options.abort_not_converged,
+    )?;
     emit_sif_boundaries_and_mortar(&mut s, project, params, mesh, mortar_plan, options, resolved)?;
     Ok(s)
 }

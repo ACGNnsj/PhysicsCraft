@@ -17,8 +17,37 @@ pub enum ElmerLine {
     TimeStep(String),
     /// Eigenvalue line `(1-based mode index, real eigenvalue λ = ω²)`.
     Eigenvalue(usize, f64),
+    /// Non-convergence or abort warning emitted by ElmerSolver.
+    NonConverged(String),
     /// Anything else, already trimmed.
     Other(String),
+}
+
+/// Detect ElmerSolver non-convergence / abort messages from a stdout or stderr line.
+/// Avoids false positives on SIF echoes such as `Linear System Abort Not Converged = True`.
+pub fn detect_elmer_non_convergence(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("abort not converged") && lower.contains('=') {
+        return None;
+    }
+    let is_non_converged = lower.contains("did not converge")
+        || lower.contains("not converged")
+        || lower.contains("failed to converge")
+        || lower.contains("convergence not reached")
+        || lower.contains("reached maximum number of iterations")
+        || lower.contains("maximum number of iterations reached")
+        || lower.contains("max iterations reached")
+        || (lower.contains("itersolve") && lower.contains("abort"))
+        || (lower.contains("aborting") && lower.contains("converg"));
+    if is_non_converged {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
 }
 
 pub fn parse_elmer_line(line: &str) -> Option<ElmerLine> {
@@ -41,6 +70,9 @@ pub fn parse_elmer_line(line: &str) -> Option<ElmerLine> {
     }
     if let Some((mode_idx, lambda)) = parse_elmer_eigenvalue_line(line) {
         return Some(ElmerLine::Eigenvalue(mode_idx, lambda));
+    }
+    if let Some(reason) = detect_elmer_non_convergence(line) {
+        return Some(ElmerLine::NonConverged(reason));
     }
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.len() == 2 {
@@ -465,6 +497,7 @@ pub(super) struct ElmerRunStats {
     final_rel_residual: f64,
     convergence: Vec<ConvergencePoint>,
     eigen_freqs_hz: Vec<(usize, f64)>,
+    non_converged_reasons: Vec<String>,
 }
 
 /// Spawn `ElmerSolver case.sif` in a background worker thread, streaming stdout
@@ -1035,6 +1068,16 @@ pub fn spawn_elmer_solver(
                         "[Elmer] 模态 #{mode_idx}: f = {freq_hz:.3} Hz (λ = {lambda:.4e})"
                     )));
                 }
+                ElmerLine::NonConverged(reason) => {
+                    if let Ok(mut guard) = stats_out.lock() {
+                        if guard.non_converged_reasons.len() < 8
+                            && !guard.non_converged_reasons.contains(&reason)
+                        {
+                            guard.non_converged_reasons.push(reason.clone());
+                        }
+                    }
+                    let _ = tx_out.send(SolverMsg::Log(format!("[Elmer] 未收敛告警: {reason}")));
+                }
                 ElmerLine::Other(text) => {
                     let _ = tx_out.send(SolverMsg::Log(format!("[Elmer] {text}")));
                 }
@@ -1042,7 +1085,29 @@ pub fn spawn_elmer_solver(
         }
     });
 
-    let stderr_handle = spawn_stderr_forwarder(stderr, tx.clone(), "[Elmer stderr]");
+    let tx_err = tx.clone();
+    let stats_err = stats.clone();
+    let stderr_handle = std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(reason) = detect_elmer_non_convergence(trimmed) {
+                if let Ok(mut guard) = stats_err.lock() {
+                    if guard.non_converged_reasons.len() < 8
+                        && !guard.non_converged_reasons.contains(&reason)
+                    {
+                        guard.non_converged_reasons.push(reason.clone());
+                    }
+                }
+                let _ = tx_err.send(SolverMsg::Log(format!("[Elmer stderr] 未收敛告警: {reason}")));
+            } else {
+                let _ = tx_err.send(SolverMsg::Log(format!("[Elmer stderr] {trimmed}")));
+            }
+        }
+    });
 
     let worker = std::thread::spawn(move || {
         let status = match wait_child_cancellable(child, &cancel, stdout_handle, stderr_handle) {
@@ -1071,6 +1136,13 @@ pub fn spawn_elmer_solver(
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
+        let converged = run_stats.non_converged_reasons.is_empty();
+        if !converged {
+            let joined = run_stats.non_converged_reasons.join(" | ");
+            let _ = tx.send(SolverMsg::Log(format!(
+                "[Elmer] 警告：求解器退出码为 0，但日志报告未收敛（{joined}），已将 converged 标记为 false"
+            )));
+        }
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let features_arc = Arc::new(features);
 
@@ -1132,7 +1204,7 @@ pub fn spawn_elmer_solver(
                         dof: vtu_nodes,
                         nnz: 0,
                         dirichlet_nodes: 0,
-                        converged: true,
+                        converged,
                         max_iterations: ELMER_MAX_ITER,
                         external: true,
                     },
@@ -1209,7 +1281,7 @@ pub fn spawn_elmer_solver(
                 dof: vtu_nodes,
                 nnz: 0,
                 dirichlet_nodes: 0,
-                converged: true,
+                converged,
                 max_iterations: ELMER_MAX_ITER,
                 external: true,
             },
