@@ -1620,6 +1620,15 @@ fn build_mesh_data(
     let locator = TetLocator::build(&nodes, &clean_tets, bbox);
     let contact_tol = ((bbox.max - bbox.min).length() * 1e-4).max(1e-7);
 
+    let topology = crate::topology::TopologyTable::extract(
+        &nodes,
+        &clean_tets,
+        &clean_doms,
+        &boundary_faces,
+        &boundaries,
+        &domains,
+        feature_angle_deg,
+    );
     Ok(MeshData {
         nodes,
         tets: clean_tets,
@@ -1634,6 +1643,7 @@ fn build_mesh_data(
         preset,
         identity_pairs: Vec::new(),
         contact_tol,
+        topology,
     })
 }
 

@@ -3016,6 +3016,7 @@ mod tests {
             preset: crate::model::MeshPreset::Normal,
             identity_pairs: Vec::new(),
             contact_tol: 1e-6,
+            topology: crate::topology::TopologyTable::default(),
         };
         let p2 = P2Mesh::from_mesh(&mesh);
         let u_p2: Vec<[f64; 3]> = vec![[c, 0.0, 0.0]; p2.nodes.len()];

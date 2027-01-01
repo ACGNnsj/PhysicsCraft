@@ -458,6 +458,15 @@ pub fn refine_mesh_adaptive(
         mean_indicator,
     };
 
+    let topology = crate::topology::TopologyTable::extract(
+        &state.nodes,
+        &out_tets,
+        &out_doms,
+        &out_bfaces,
+        &out_boundaries,
+        &out_domains,
+        mesh.topology.feature_angle_deg,
+    );
     let refined = MeshData {
         nodes: state.nodes,
         tets: out_tets,
@@ -472,6 +481,7 @@ pub fn refine_mesh_adaptive(
         preset: mesh.preset,
         identity_pairs: mesh.identity_pairs.clone(),
         contact_tol: mesh.contact_tol,
+        topology,
     };
     Ok((Arc::new(refined), stats))
 }
