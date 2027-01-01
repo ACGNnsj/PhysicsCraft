@@ -880,7 +880,11 @@ fn run_external_solve(
         SolverBackend::Internal => unreachable!(),
     }
 
-    Ok((collect_solver_cases(rx, args)?, mesh_nodes, mesh_tets))
+    let outcome = collect_solver_cases(rx, args)?;
+    if crate::external::is_sigint_cancelled() {
+        return Err("求解已取消".to_owned());
+    }
+    Ok((outcome, mesh_nodes, mesh_tets))
 }
 
 fn build_elmer_options(

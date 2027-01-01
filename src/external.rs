@@ -567,15 +567,19 @@ impl Drop for SigintCancelGuard {
     }
 }
 
-fn is_cancel_requested(cancel: &AtomicBool) -> bool {
+pub(crate) fn is_sigint_cancelled() -> bool {
     #[cfg(unix)]
     {
-        cancel.load(Ordering::Relaxed) || SIGINT_CANCELLED.load(Ordering::Relaxed)
+        SIGINT_CANCELLED.load(Ordering::Relaxed)
     }
     #[cfg(not(unix))]
     {
-        cancel.load(Ordering::Relaxed)
+        false
     }
+}
+
+pub(crate) fn is_cancel_requested(cancel: &AtomicBool) -> bool {
+    cancel.load(Ordering::Relaxed) || is_sigint_cancelled()
 }
 
 /// Poll `child.try_wait()` until exit, cancellation, or error; always reaps the

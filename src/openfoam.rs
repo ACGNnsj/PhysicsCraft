@@ -1766,7 +1766,7 @@ pub fn spawn_openfoam_solver(
             });
 
             let exit_status = loop {
-                if cancel.load(Ordering::Relaxed) {
+                if crate::external::is_cancel_requested(&cancel) {
                     #[cfg(unix)]
                     {
                         let pgid = format!("-{}", child.id());
