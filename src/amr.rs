@@ -207,6 +207,9 @@ struct LebState {
     bfaces: Vec<Option<BoundaryFace>>,
     edge_tets: HashMap<(u32, u32), Vec<usize>>,
     edge_bfaces: HashMap<(u32, u32), Vec<usize>>,
+    curve_segs: Vec<Option<(usize, [u32; 2])>>,
+    curve_meta: Vec<(i64, Option<String>)>,
+    edge_curve_segs: HashMap<(u32, u32), Vec<usize>>,
     active_tets: usize,
 }
 
@@ -229,6 +232,22 @@ impl LebState {
                 edge_bfaces.entry(canon_edge(bf.tri[i], bf.tri[j])).or_default().push(bi);
             }
         }
+        let native_groups = mesh.topology.native_curve_groups();
+        let mut curve_meta = Vec::with_capacity(native_groups.len());
+        let mut curve_segs = Vec::new();
+        let mut edge_curve_segs: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+        for group in native_groups {
+            let gidx = curve_meta.len();
+            curve_meta.push((group.tag, group.name));
+            for seg in group.segments {
+                let sidx = curve_segs.len();
+                curve_segs.push(Some((gidx, seg)));
+                edge_curve_segs
+                    .entry(canon_edge(seg[0], seg[1]))
+                    .or_default()
+                    .push(sidx);
+            }
+        }
         Self {
             nodes: mesh.nodes.clone(),
             tets,
@@ -236,6 +255,9 @@ impl LebState {
             bfaces,
             edge_tets,
             edge_bfaces,
+            curve_segs,
+            curve_meta,
+            edge_curve_segs,
             active_tets: mesh.tets.len(),
         }
     }
@@ -258,6 +280,38 @@ impl LebState {
         for (i, j) in [(0, 1), (1, 2), (2, 0)] {
             self.edge_bfaces.entry(canon_edge(tri[i], tri[j])).or_default().push(idx);
         }
+    }
+
+    fn register_curve_seg(&mut self, gidx: usize, seg: [u32; 2]) {
+        let idx = self.curve_segs.len();
+        self.curve_segs.push(Some((gidx, seg)));
+        self.edge_curve_segs
+            .entry(canon_edge(seg[0], seg[1]))
+            .or_default()
+            .push(idx);
+    }
+
+    fn into_native_curve_groups(self) -> Vec<crate::topology::NativeCurveGroup> {
+        if self.curve_meta.is_empty() {
+            return Vec::new();
+        }
+        let mut grouped: Vec<Vec<[u32; 2]>> = vec![Vec::new(); self.curve_meta.len()];
+        for (gidx, seg) in self.curve_segs.into_iter().flatten() {
+            if let Some(bucket) = grouped.get_mut(gidx) {
+                bucket.push(seg);
+            }
+        }
+        self.curve_meta
+            .into_iter()
+            .zip(grouped)
+            .filter_map(|((tag, name), segments)| {
+                if segments.is_empty() {
+                    None
+                } else {
+                    Some(crate::topology::NativeCurveGroup { tag, name, segments })
+                }
+            })
+            .collect()
     }
 
     /// Conforming Rivara longest-edge bisection starting from `seed_tet`.
@@ -325,6 +379,13 @@ impl LebState {
                     }
                 }
             }
+            if let Some(inc_cs) = self.edge_curve_segs.remove(&e) {
+                for si in inc_cs {
+                    let Some((gidx, seg)) = self.curve_segs[si].take() else { continue };
+                    self.register_curve_seg(gidx, [seg[0], mid]);
+                    self.register_curve_seg(gidx, [mid, seg[1]]);
+                }
+            }
         }
     }
 }
@@ -377,22 +438,45 @@ pub fn refine_mesh_adaptive(
         }
     }
 
+    let out_nodes = state.nodes;
+    let out_tets_ref = state.tets;
+    let out_doms_ref = state.tet_domain;
+    let out_bfaces_ref = state.bfaces;
+    let out_curve_meta = state.curve_meta;
+    let out_curve_segs = state.curve_segs;
+
     let mut out_tets = Vec::with_capacity(state.active_tets);
     let mut out_doms = Vec::with_capacity(state.active_tets);
-    for (ti, opt) in state.tets.into_iter().enumerate() {
+    for (ti, opt) in out_tets_ref.into_iter().enumerate() {
         if let Some(t) = opt {
             out_tets.push(t);
-            out_doms.push(state.tet_domain[ti]);
+            out_doms.push(out_doms_ref[ti]);
         }
     }
-    let out_bfaces: Vec<BoundaryFace> = state.bfaces.into_iter().flatten().collect();
+    let out_bfaces: Vec<BoundaryFace> = out_bfaces_ref.into_iter().flatten().collect();
+
+    let native_curves = {
+        let tmp = LebState {
+            nodes: Vec::new(),
+            tets: Vec::new(),
+            tet_domain: Vec::new(),
+            bfaces: Vec::new(),
+            edge_tets: HashMap::new(),
+            edge_bfaces: HashMap::new(),
+            curve_segs: out_curve_segs,
+            curve_meta: out_curve_meta,
+            edge_curve_segs: HashMap::new(),
+            active_tets: 0,
+        };
+        tmp.into_native_curve_groups()
+    };
 
     // Recompute boundary areas.
     let mut area_map: HashMap<u32, f64> = HashMap::new();
     for bf in &out_bfaces {
-        let a = DVec3::from_array(state.nodes[bf.tri[0] as usize]);
-        let b = DVec3::from_array(state.nodes[bf.tri[1] as usize]);
-        let c = DVec3::from_array(state.nodes[bf.tri[2] as usize]);
+        let a = DVec3::from_array(out_nodes[bf.tri[0] as usize]);
+        let b = DVec3::from_array(out_nodes[bf.tri[1] as usize]);
+        let c = DVec3::from_array(out_nodes[bf.tri[2] as usize]);
         *area_map.entry(bf.boundary_id).or_insert(0.0) += (b - a).cross(c - a).length() * 0.5;
     }
     let out_boundaries: Vec<BoundaryInfo> = mesh
@@ -451,28 +535,29 @@ pub fn refine_mesh_adaptive(
     let mut edges: Vec<[u32; 2]> = edge_set.into_iter().map(|(a, b)| [a, b]).collect();
     edges.sort_unstable();
 
-    let locator = TetLocator::build(&state.nodes, &out_tets, mesh.bbox);
+    let locator = TetLocator::build(&out_nodes, &out_tets, mesh.bbox);
     let stats = AmrStats {
         marked_tets: marked_count,
         tets_before,
         tets_after: out_tets.len(),
         nodes_before,
-        nodes_after: state.nodes.len(),
+        nodes_after: out_nodes.len(),
         max_indicator,
         mean_indicator,
     };
 
-    let topology = crate::topology::TopologyTable::extract(
-        &state.nodes,
+    let topology = crate::topology::TopologyTable::extract_with_native_curves(
+        &out_nodes,
         &out_tets,
         &out_doms,
         &out_bfaces,
         &out_boundaries,
         &out_domains,
         mesh.topology.feature_angle_deg,
+        &native_curves,
     );
     let refined = MeshData {
-        nodes: state.nodes,
+        nodes: out_nodes,
         tets: out_tets,
         tet_domain: out_doms,
         boundary_faces: out_bfaces,
@@ -544,4 +629,66 @@ mod tests {
             "boundary area mismatch: before={area_before} after={area_after}"
         );
     }
+
+    #[test]
+    fn amr_leb_preserves_and_splits_native_curve_groups() {
+        // Two-tet unit-box slice with a physical 1D curve along edge (0,1).
+        let msh = "\
+$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$PhysicalNames
+3
+1 101 \"FrontEdge\"
+2 201 \"BottomFace\"
+3 301 \"Block\"
+$EndPhysicalNames
+$Nodes
+5
+1 0 0 0
+2 3 0 0
+3 1.5 1 0
+4 1.5 0.3 1
+5 1.5 -1 0
+$EndNodes
+$Elements
+4
+1 1 2 101 11 1 2
+2 2 2 201 21 1 2 3
+3 4 2 301 31 1 2 3 4
+4 4 2 301 31 1 5 2 4
+$EndElements
+";
+        let mesh = crate::mesh_import::parse_gmsh_msh_bytes(
+            msh.as_bytes(),
+            MeshPreset::Coarser,
+            40.0,
+        )
+        .expect("import test msh");
+        let curve_before = mesh
+            .topology
+            .entities_of_dim(crate::topology::EntityDim::Edge)
+            .iter()
+            .find(|e| e.signature.native_tag == Some(101))
+            .expect("native curve 101 must exist before AMR");
+        assert_eq!(curve_before.signature.native_name.as_deref(), Some("FrontEdge"));
+
+        // Large indicator on every tet forces bisection of the longest edge (0, 1) -> length 2.0.
+        let indicators = vec![10.0; mesh.tets.len()];
+        let (refined, stats) = refine_mesh_adaptive(&mesh, &indicators, 0.9, 1000).unwrap();
+        assert!(stats.tets_after > stats.tets_before, "AMR should refine tets");
+
+        let curve_groups = refined.topology.native_curve_groups();
+        let cg = curve_groups
+            .iter()
+            .find(|g| g.tag == 101)
+            .expect("native curve 101 must survive AMR");
+        assert_eq!(cg.name.as_deref(), Some("FrontEdge"));
+        assert!(
+            cg.segments.len() >= 2,
+            "bisected longest edge on curve 101 should split into >= 2 segments, got {}",
+            cg.segments.len()
+        );
+    }
 }
+
