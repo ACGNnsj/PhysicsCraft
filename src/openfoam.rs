@@ -803,7 +803,11 @@ pub fn write_openfoam_case(
         write_file(&dir_const.join("turbulenceProperties"), &turb)?;
         if is_cht {
             let mut g_file = foam_header("uniformDimensionedVectorField", "constant", "g");
-            g_file.push_str("dimensions      [0 1 -2 0 0 0 0];\nvalue           (0 0 -9.81);\n");
+            // When thermal expansion beta == 0, Boussinesq buoyancy vanishes identically;
+            // setting g = (0 0 0) avoids needless hydrostatic gh shifts that inject roundoff
+            // into p_rgh on stagnant pure-conduction cavities.
+            let g_vec = if beta.abs() <= 1e-15 { "(0 0 0)" } else { "(0 0 -9.81)" };
+            let _ = writeln!(g_file, "dimensions      [0 1 -2 0 0 0 0];\nvalue           {g_vec};");
             write_file(&dir_const.join("g"), &g_file)?;
         }
         write_file(&dir_sys.join("controlDict"), &control)?;
