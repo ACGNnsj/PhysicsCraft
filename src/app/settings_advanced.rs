@@ -1206,6 +1206,7 @@ impl WorkbenchApp {
             let check = crate::sif::validate_additional_elmer_keywords_with_options(
                 &self.project.study.elmer_additional_keywords,
                 self.project.study.elmer_linear_solver,
+                self.project.study.elmer_mpi_procs,
                 self.project.study.elmer_newton_line_search,
             );
             for err in &check.errors {

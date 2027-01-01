@@ -19,7 +19,7 @@
 //! Manual and ElmerGrid Manual.
 
 use crate::expr::{BinOp, Expr};
-use crate::external::{spawn_piped_command, wait_child_cancellable, ChildOutcome};
+use crate::external::{absolutize_relative_program, spawn_piped_command, spawn_piped_command_with_envs, wait_child_cancellable, ChildOutcome};
 use crate::fem::{CaseSolution, ConvergencePoint, FieldResult, SolveStats, SolverMsg};
 use crate::geometry::ResolvedFeature;
 use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, MeshData, UniformGrid3D};
@@ -101,11 +101,35 @@ pub fn find_elmer_solver_with_override(override_path: &str) -> Result<String, St
     Err("未找到 ElmerSolver：请安装 Elmer 并设置 ELMER_HOME，或把它加入 PATH".to_owned())
 }
 
+const ENV_ELMER_HOME: &str = "ELMER_HOME";
+const ENV_PROGRAM_FILES: &str = "ProgramFiles";
+const ENV_PROGRAM_FILES_X86: &str = "ProgramFiles(x86)";
+const ENV_LOCALAPPDATA: &str = "LOCALAPPDATA";
+const ENV_PROGRAMDATA: &str = "ProgramData";
+const ENV_MSMPI_BIN: &str = "MSMPI_BIN";
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn which(program: &str) -> Option<String> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
         let cand = dir.join(program);
-        if cand.is_file() {
+        if is_executable_file(&cand) {
             return Some(crate::toolchain::absolutize(&cand));
         }
     }
@@ -133,7 +157,7 @@ impl ElmerMpiTools {
 
     /// Human-readable list of missing parallel components (empty when [`Self::is_ready`]).
     pub fn missing_components(&self) -> Vec<&'static str> {
-        let mut out = Vec::new();
+        let mut out = Vec::default();
         if self.elmer_grid.is_none() {
             out.push("网格分区工具 (ElmerGrid)");
         }
@@ -147,29 +171,46 @@ impl ElmerMpiTools {
     }
 }
 
-fn find_elmer_companion_binary(elmer_solver_path: Option<&str>, names: &[&str]) -> Option<String> {
-    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+fn collect_solver_parent_dirs(elmer_solver_path: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::default();
     if let Some(solver) = elmer_solver_path {
         let p = Path::new(solver.trim());
         if let Some(parent) = p.parent() {
             if !parent.as_os_str().is_empty() {
-                candidate_dirs.push(parent.to_path_buf());
+                dirs.push(parent.to_path_buf());
             }
         }
         if let Ok(canon) = std::fs::canonicalize(p) {
             if let Some(parent) = canon.parent() {
-                if !candidate_dirs.iter().any(|d| d == parent) {
-                    candidate_dirs.push(parent.to_path_buf());
+                if !dirs.iter().any(|d| d == parent) {
+                    dirs.push(parent.to_path_buf());
                 }
             }
         }
     }
+    dirs
+}
+
+fn find_first_executable_in_dirs(dirs: &[PathBuf], names: &[&str]) -> Option<String> {
+    for dir in dirs {
+        for name in names {
+            let cand = dir.join(name);
+            if is_executable_file(&cand) {
+                return Some(crate::toolchain::absolutize(&cand));
+            }
+        }
+    }
+    None
+}
+
+fn find_elmer_companion_binary(elmer_solver_path: Option<&str>, names: &[&str]) -> Option<String> {
+    let mut candidate_dirs = collect_solver_parent_dirs(elmer_solver_path);
     if let Some(managed) = crate::toolchain::find_managed_binary(crate::toolchain::ToolchainKind::Elmer) {
         if let Some(parent) = Path::new(&managed).parent() {
             candidate_dirs.push(parent.to_path_buf());
         }
     }
-    if let Ok(home) = std::env::var("ELMER_HOME") {
+    if let Ok(home) = std::env::var(ENV_ELMER_HOME) {
         let trimmed = home.trim();
         if !trimmed.is_empty() {
             let base = PathBuf::from(trimmed);
@@ -177,13 +218,8 @@ fn find_elmer_companion_binary(elmer_solver_path: Option<&str>, names: &[&str]) 
             candidate_dirs.push(base);
         }
     }
-    for dir in &candidate_dirs {
-        for name in names {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return Some(crate::toolchain::absolutize(&cand));
-            }
-        }
+    if let Some(found) = find_first_executable_in_dirs(&candidate_dirs, names) {
+        return Some(found);
     }
     for name in names {
         if let Some(found) = which(name) {
@@ -192,12 +228,12 @@ fn find_elmer_companion_binary(elmer_solver_path: Option<&str>, names: &[&str]) 
     }
     let fallback_dirs: Vec<PathBuf> = if cfg!(windows) {
         let roots = [
-            std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into()),
-            std::env::var("ProgramFiles(x86)").unwrap_or_default(),
-            std::env::var("LOCALAPPDATA").unwrap_or_default(),
-            std::env::var("ProgramData").unwrap_or_default(),
+            std::env::var(ENV_PROGRAM_FILES).unwrap_or_else(|_| r"C:\Program Files".into()),
+            std::env::var(ENV_PROGRAM_FILES_X86).unwrap_or_default(),
+            std::env::var(ENV_LOCALAPPDATA).unwrap_or_default(),
+            std::env::var(ENV_PROGRAMDATA).unwrap_or_default(),
         ];
-        let mut out = Vec::new();
+        let mut out = Vec::default();
         for r in roots.into_iter().filter(|s| !s.is_empty()) {
             let b = PathBuf::from(r);
             out.push(b.join("Elmer").join("bin"));
@@ -212,15 +248,7 @@ fn find_elmer_companion_binary(elmer_solver_path: Option<&str>, names: &[&str]) 
             PathBuf::from("/opt/local/bin"),
         ]
     };
-    for dir in fallback_dirs {
-        for name in names {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return Some(crate::toolchain::absolutize(&cand));
-            }
-        }
-    }
-    None
+    find_first_executable_in_dirs(&fallback_dirs, names)
 }
 
 fn find_mpi_launcher_binary(elmer_solver_path: Option<&str>) -> Option<String> {
@@ -229,15 +257,9 @@ fn find_mpi_launcher_binary(elmer_solver_path: Option<&str>) -> Option<String> {
     } else {
         &["mpirun", "mpiexec"]
     };
-    if let Some(solver) = elmer_solver_path {
-        if let Some(parent) = Path::new(solver.trim()).parent() {
-            for name in names {
-                let cand = parent.join(name);
-                if cand.is_file() {
-                    return Some(crate::toolchain::absolutize(&cand));
-                }
-            }
-        }
+    let solver_dirs = collect_solver_parent_dirs(elmer_solver_path);
+    if let Some(found) = find_first_executable_in_dirs(&solver_dirs, names) {
+        return Some(found);
     }
     for name in names {
         if let Some(found) = which(name) {
@@ -245,13 +267,13 @@ fn find_mpi_launcher_binary(elmer_solver_path: Option<&str>) -> Option<String> {
         }
     }
     let fallback_dirs: Vec<PathBuf> = if cfg!(windows) {
-        let mut out = Vec::new();
-        if let Ok(msmpi) = std::env::var("MSMPI_BIN") {
+        let mut out = Vec::default();
+        if let Ok(msmpi) = std::env::var(ENV_MSMPI_BIN) {
             if !msmpi.trim().is_empty() {
                 out.push(PathBuf::from(msmpi.trim()));
             }
         }
-        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+        let pf = std::env::var(ENV_PROGRAM_FILES).unwrap_or_else(|_| r"C:\Program Files".into());
         out.push(PathBuf::from(pf).join("Microsoft MPI").join("Bin"));
         out
     } else {
@@ -262,15 +284,7 @@ fn find_mpi_launcher_binary(elmer_solver_path: Option<&str>) -> Option<String> {
             PathBuf::from("/opt/local/bin"),
         ]
     };
-    for dir in fallback_dirs {
-        for name in names {
-            let cand = dir.join(name);
-            if cand.is_file() {
-                return Some(crate::toolchain::absolutize(&cand));
-            }
-        }
-    }
-    None
+    find_first_executable_in_dirs(&fallback_dirs, names)
 }
 
 /// Discover Elmer MPI parallel components (`ElmerGrid`, `mpirun`/`mpiexec`, `ElmerSolver_mpi`),
@@ -757,16 +771,19 @@ pub fn validate_additional_elmer_keywords(raw: &str) -> ElmerKeywordValidation {
     validate_additional_elmer_keywords_with_options(
         raw,
         crate::model::ElmerLinearSolver::Iterative,
+        1,
         false,
     )
 }
 
 /// Option-aware static validation for user-supplied additional Elmer solver keywords.
 /// In addition to [`validate_additional_elmer_keywords`], warns when user keys collide
-/// with keywords emitted by the active linear solver (`Umfpack`) or Newton line search mode.
+/// with keywords emitted by the active linear solver (`Umfpack`/`Mumps`), parallel
+/// iterative mode (`Optimize Bandwidth`), or Newton line search mode.
 pub fn validate_additional_elmer_keywords_with_options(
     raw: &str,
     linear_solver: crate::model::ElmerLinearSolver,
+    mpi_procs: u32,
     newton_line_search: bool,
 ) -> ElmerKeywordValidation {
     let mut out = ElmerKeywordValidation::default();
@@ -833,10 +850,13 @@ pub fn validate_additional_elmer_keywords_with_options(
             ));
             continue;
         }
+        let parallel_iterative =
+            mpi_procs > 1 && linear_solver == crate::model::ElmerLinearSolver::Iterative;
         let active_extra_builtin = (matches!(
             linear_solver,
             crate::model::ElmerLinearSolver::Umfpack | crate::model::ElmerLinearSolver::Mumps
         ) && norm_key == "linear system direct method")
+            || (parallel_iterative && norm_key == "optimize bandwidth")
             || (newton_line_search
                 && matches!(
                     norm_key.as_str(),
@@ -1013,9 +1033,16 @@ impl ElmerExportOptions {
                 ));
             }
         }
+        if !(1..=64).contains(&self.mpi_procs) {
+            return Err(format!(
+                "Elmer MPI 进程数必须在 1 到 64 之间（当前为 {}）",
+                self.mpi_procs
+            ));
+        }
         let kw_check = validate_additional_elmer_keywords_with_options(
             &self.additional_keywords,
             self.linear_solver,
+            self.mpi_procs,
             self.newton_line_search,
         );
         if !kw_check.is_ok() {

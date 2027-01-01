@@ -3714,6 +3714,7 @@ fn elmer_sif_umfpack_newton_line_search_and_nonlinear_validation() {
     let warn_check = validate_additional_elmer_keywords_with_options(
         "Linear System Direct Method = MUMPS\nNonlinear System Linesearch = Logical False\nNonlinear System Linesearch Iterations = Integer 8\n",
         crate::model::ElmerLinearSolver::Umfpack,
+        1,
         true,
     );
     assert!(warn_check.is_ok());
@@ -4061,6 +4062,7 @@ fn elmer_mpi_mumps_and_parallel_iterative_sif_options() {
     let kw_check = validate_additional_elmer_keywords_with_options(
         "Linear System Direct Method = UMFPACK\n",
         crate::model::ElmerLinearSolver::Mumps,
+        1,
         false,
     );
     assert!(kw_check.is_ok());
@@ -4262,14 +4264,14 @@ fn elmer_mpi_missing_component_and_umfpack_degrade_honestly_via_stub() {
         )
         .unwrap();
 
-        let mut logs = Vec::new();
-        let mut sol_label = String::new();
+        let mut logs = Vec::default();
+        let mut sol_label = String::default();
         let mut finished = false;
         while let Ok(msg) = rx.recv() {
             match msg {
                 SolverMsg::Log(l) => logs.push(l),
                 SolverMsg::CaseDone { solution, .. } => {
-                    sol_label = solution.case_label.clone();
+                    sol_label.clone_from(&solution.case_label);
                     assert!((solution.result.values[0] - 310.5).abs() < 1e-9);
                 }
                 SolverMsg::Finished { .. } => {
@@ -4347,10 +4349,10 @@ fn elmer_toolchain_probe_and_doctor_report_mpi_components() {
     // Headless `doctor` plain text and JSON both expose the MPI component lines.
     let doc_text = crate::cli::execute_doctor(&crate::cli::DoctorArgs {
         json: false,
-        gmsh_bin: String::new(),
+        gmsh_bin: String::default(),
         elmer_bin: fake_elmer.to_str().unwrap().to_owned(),
-        calculix_bin: String::new(),
-        openfoam_bin: String::new(),
+        calculix_bin: String::default(),
+        openfoam_bin: String::default(),
     })
     .unwrap();
     assert!(doc_text.contains("ElmerGrid: 可用"), "doctor text missing ElmerGrid: {doc_text}");
@@ -4358,4 +4360,244 @@ fn elmer_toolchain_probe_and_doctor_report_mpi_components() {
     assert!(doc_text.contains("MPI 启动器 (mpirun/mpiexec):"), "doctor text missing MPI launcher: {doc_text}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn elmer_export_options_validates_mpi_procs_and_parallel_optimize_bandwidth_warning() {
+    for bad in [0_u32, 65_u32] {
+        let opts = ElmerExportOptions {
+            mpi_procs: bad,
+            ..ElmerExportOptions::default()
+        };
+        assert!(
+            opts.validate(PhysicsKind::HeatTransfer).is_err(),
+            "expected mpi_procs={bad} to fail validation"
+        );
+    }
+    let ok_opts = ElmerExportOptions {
+        mpi_procs: 4,
+        ..ElmerExportOptions::default()
+    };
+    assert!(ok_opts.validate(PhysicsKind::HeatTransfer).is_ok());
+
+    let par_warn = validate_additional_elmer_keywords_with_options(
+        "Optimize Bandwidth = Logical True\n",
+        crate::model::ElmerLinearSolver::Iterative,
+        2,
+        false,
+    );
+    assert!(par_warn.is_ok());
+    assert!(
+        par_warn.warnings.iter().any(|w| w.contains("Optimize Bandwidth")),
+        "expected Optimize Bandwidth collision warning in parallel iterative mode, got: {:?}",
+        par_warn.warnings
+    );
+
+    let serial_ok = validate_additional_elmer_keywords_with_options(
+        "Optimize Bandwidth = Logical True\n",
+        crate::model::ElmerLinearSolver::Iterative,
+        1,
+        false,
+    );
+    assert!(serial_ok.warnings.is_empty());
+}
+
+#[test]
+fn clear_stale_vtu_only_removes_generated_elmer_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "physiccraft_clear_stale_vtu_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let should_remove = [
+        "case.vtu",
+        "case0001.vtu",
+        "case_t0002.vtu",
+        "case.pvtu",
+        "case0001.pvtu",
+        "case_t0002.pvtu",
+        "case_2np1_t0001.vtu",
+        "case_4np3_0002.vtu",
+        "case_2np2.vtu",
+    ];
+    let should_keep = [
+        "case_reference.pvtu",
+        "case_backup_t0001.pvtu",
+        "case_notes.vtu",
+        "case_user_2np1_extra.vtu",
+        "other_t0001.pvtu",
+    ];
+    for f in should_remove.iter().chain(should_keep.iter()) {
+        std::fs::write(dir.join(f), b"dummy").unwrap();
+    }
+
+    clear_stale_vtu(&dir, "case");
+
+    for f in should_remove {
+        assert!(!dir.join(f).exists(), "expected {f} to be removed");
+    }
+    for f in should_keep {
+        assert!(dir.join(f).exists(), "expected {f} to be preserved");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn elmer_pvtu_reader_handles_omitted_empty_partition_and_nested_np_dir() {
+    let base = std::env::temp_dir().join(format!(
+        "physiccraft_pvtu_empty_part_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let part_dir = base.join("mesh").join("partitioning.4");
+    let nested_dir = base.join("run_9np8");
+    std::fs::create_dir_all(&part_dir).unwrap();
+    std::fs::create_dir_all(&nested_dir).unwrap();
+
+    // 4-part partitioning where partition 3 is empty and omitted from PVTU.
+    std::fs::write(part_dir.join("part.1.nodes"), "1 -1 0 0 0\n2 -1 1 0 0\n").unwrap();
+    std::fs::write(part_dir.join("part.2.nodes"), "3 -1 0 1 0\n").unwrap();
+    std::fs::write(part_dir.join("part.4.nodes"), "4 -1 1 1 0\n").unwrap();
+
+    let mk_vtu = |vals: &[f64]| -> String {
+        let s: String = vals.iter().map(|v| format!("{v}")).collect::<Vec<_>>().join(" ");
+        format!(
+            r#"<VTKFile type="UnstructuredGrid"><UnstructuredGrid><Piece NumberOfPoints="{}"><PointData><DataArray type="Float64" Name="temperature" format="ascii">{s}</DataArray></PointData></Piece></UnstructuredGrid></VTKFile>"#,
+            vals.len()
+        )
+    };
+    std::fs::write(nested_dir.join("case_4np1_t0001.vtu"), mk_vtu(&[10.0, 20.0])).unwrap();
+    std::fs::write(nested_dir.join("case_4np2_t0001.vtu"), mk_vtu(&[30.0])).unwrap();
+    std::fs::write(nested_dir.join("case_4np4_t0001.vtu"), mk_vtu(&[40.0])).unwrap();
+
+    let pvtu_path = base.join("case_t0001.pvtu");
+    std::fs::write(
+        &pvtu_path,
+        r#"<VTKFile type="PUnstructuredGrid"><PUnstructuredGrid>
+  <Piece Source="run_9np8/case_4np1_t0001.vtu"/>
+  <Piece Source="run_9np8/case_4np2_t0001.vtu"/>
+  <Piece Source="run_9np8/case_4np4_t0001.vtu"/>
+</PUnstructuredGrid></VTKFile>"#,
+    )
+    .unwrap();
+
+    let res = load_elmer_vtu_result_with_vtu_nodes(
+        &pvtu_path,
+        "temperature",
+        4,
+        4,
+        ResolvedElmerPhysics::HeatTransfer,
+        PhysicsKind::HeatTransfer,
+    )
+    .expect("PVTU with omitted empty partition and nested *np* dir should load");
+    assert_eq!(res.values, vec![10.0, 20.0, 30.0, 40.0]);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn elmer_mpi_degradation_reports_both_umfpack_and_missing_components() {
+    let missing_tools = ElmerMpiTools {
+        elmer_grid: None,
+        mpi_launcher: Some("/usr/bin/mpirun".to_owned()),
+        elmer_solver_mpi: None,
+    };
+    let (procs, reason) = resolve_elmer_mpi_plan(
+        4,
+        crate::model::ElmerLinearSolver::Umfpack,
+        &missing_tools,
+    );
+    assert_eq!(procs, 1);
+    let msg = reason.expect("expected combined degradation reason");
+    assert!(msg.contains("UMFPACK"), "missing UMFPACK reason: {msg}");
+    assert!(msg.contains("ElmerGrid"), "missing ElmerGrid reason: {msg}");
+    assert!(msg.contains("ElmerSolver_mpi"), "missing ElmerSolver_mpi reason: {msg}");
+}
+
+#[cfg(unix)]
+#[test]
+fn elmer_mpi_discovery_rejects_non_executable_files_and_checks_canonical_parent() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let base = std::env::temp_dir().join(format!(
+        "physiccraft_mpi_exec_perm_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let real_bin = base.join("real_bin");
+    let link_bin = base.join("link_bin");
+    std::fs::create_dir_all(&real_bin).unwrap();
+    std::fs::create_dir_all(&link_bin).unwrap();
+
+    // Non-executable files in link_bin must be skipped.
+    let non_exec_mpirun = link_bin.join("mpirun");
+    std::fs::write(&non_exec_mpirun, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut ro = std::fs::metadata(&non_exec_mpirun).unwrap().permissions();
+    ro.set_mode(0o644);
+    std::fs::set_permissions(&non_exec_mpirun, ro).unwrap();
+    assert!(!is_executable_file(&non_exec_mpirun));
+
+    // Executable ElmerSolver + mpirun in real_bin, symlinked into link_bin.
+    let real_solver = real_bin.join("ElmerSolver");
+    let real_mpirun = real_bin.join("mpirun");
+    for p in [&real_solver, &real_mpirun] {
+        std::fs::write(p, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perm = std::fs::metadata(p).unwrap().permissions();
+        perm.set_mode(0o755);
+        std::fs::set_permissions(p, perm).unwrap();
+    }
+    let linked_solver = link_bin.join("ElmerSolver");
+    symlink(&real_solver, &linked_solver).unwrap();
+
+    let found = find_mpi_launcher_binary(Some(linked_solver.to_str().unwrap()))
+        .expect("should find executable mpirun in canonical parent dir");
+    assert_eq!(
+        std::fs::canonicalize(&found).unwrap(),
+        std::fs::canonicalize(&real_mpirun).unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn wait_child_cancellable_kills_wrapper_process_tree_without_hanging() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let args = vec![
+        "-c".to_owned(),
+        "sleep 30 & echo READY; wait".to_owned(),
+    ];
+    let (child, stdout, stderr) =
+        spawn_piped_command_with_envs("/bin/sh", &args, None, &[], "test-wrapper").unwrap();
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let out_h = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if line.trim() == "READY" {
+                let _ = ready_tx.send(());
+            }
+        }
+    });
+    let err_h = std::thread::spawn(move || {
+        for _ in BufReader::new(stderr).lines().map_while(Result::ok) {}
+    });
+
+    ready_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("wrapper script should signal READY");
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+
+    let t0 = Instant::now();
+    let outcome = wait_child_cancellable(child, &cancel, out_h, err_h);
+    assert!(matches!(outcome, ChildOutcome::Cancelled));
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "process-tree cancel hung waiting on descendant pipe holders: {:?}",
+        t0.elapsed()
+    );
 }

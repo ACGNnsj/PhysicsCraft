@@ -1333,6 +1333,7 @@ pub(super) fn emit_sif_solvers(
     let kw_check = validate_additional_elmer_keywords_with_options(
         &options.additional_keywords,
         options.linear_solver,
+        options.mpi_procs,
         options.newton_line_search,
     );
     if !kw_check.is_ok() {

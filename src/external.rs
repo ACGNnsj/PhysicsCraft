@@ -371,22 +371,34 @@ pub(crate) enum ChildOutcome {
     WaitError(String),
 }
 
-/// Spawn a child process with piped stdout/stderr, null stdin, optional working
-/// directory, and hidden console window on Windows.
-pub(crate) fn spawn_piped_command(
-    program: &str,
-    args: &[String],
-    cwd: Option<&Path>,
-    label: &str,
-) -> Result<(Child, ChildStdout, ChildStderr), String> {
-    let resolved_program: std::borrow::Cow<'_, Path> = if cwd.is_some()
-        && Path::new(program).is_relative()
+/// Resolve a relative executable path containing a directory separator against the
+/// current working directory so it remains valid after `Command::current_dir`.
+pub(crate) fn absolutize_relative_program(program: &str) -> std::borrow::Cow<'_, Path> {
+    let path = Path::new(program);
+    if path.is_relative()
         && (program.contains(std::path::MAIN_SEPARATOR) || program.contains('/'))
     {
         std::env::current_dir().map_or_else(
-            |_| std::borrow::Cow::Borrowed(Path::new(program)),
-            |d| std::borrow::Cow::Owned(d.join(program)),
+            |_| std::borrow::Cow::Borrowed(path),
+            |d| std::borrow::Cow::Owned(d.join(path)),
         )
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
+/// Spawn a child process with piped stdout/stderr, null stdin, optional working
+/// directory, extra environment variables, isolated process group on Unix, and
+/// hidden console window on Windows.
+pub(crate) fn spawn_piped_command_with_envs(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    envs: &[(&str, &str)],
+    label: &str,
+) -> Result<(Child, ChildStdout, ChildStderr), String> {
+    let resolved_program: std::borrow::Cow<'_, Path> = if cwd.is_some() {
+        absolutize_relative_program(program)
     } else {
         std::borrow::Cow::Borrowed(Path::new(program))
     };
@@ -397,6 +409,14 @@ pub(crate) fn spawn_piped_command(
         .stderr(Stdio::piped());
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
+    }
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
     #[cfg(windows)]
     {
@@ -416,6 +436,54 @@ pub(crate) fn spawn_piped_command(
         .take()
         .ok_or_else(|| format!("无法读取{label} stderr"))?;
     Ok((child, stdout, stderr))
+}
+
+/// Spawn a child process with piped stdout/stderr, null stdin, optional working
+/// directory, and hidden console window on Windows.
+pub(crate) fn spawn_piped_command(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    label: &str,
+) -> Result<(Child, ChildStdout, ChildStderr), String> {
+    spawn_piped_command_with_envs(program, args, cwd, &[], label)
+}
+
+/// Terminate `child` and any descendant processes it spawned (e.g. MPI ranks
+/// launched by a wrapper script) so inherited stdout/stderr pipes close promptly.
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 0 && pid <= i32::MAX as u32 {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            // SAFETY: `child` was spawned with `process_group(0)` and has not been reaped,
+            // so `-pid` targets only the child's own process group.
+            unsafe {
+                let _ = kill(-(pid as i32), SIGKILL);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        if pid > 0 {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Forward non-empty lines from a child's stderr into `SolverMsg::Log`.
@@ -448,15 +516,13 @@ pub(crate) fn wait_child_cancellable(
             Ok(Some(status)) => break ChildOutcome::Exited(status),
             Ok(None) => {
                 if cancel.load(Ordering::Relaxed) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_tree(&mut child);
                     break ChildOutcome::Cancelled;
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child);
                 break ChildOutcome::WaitError(e.to_string());
             }
         }

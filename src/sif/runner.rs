@@ -196,14 +196,66 @@ pub fn find_latest_vtu(dir: &Path, stem: &str) -> Option<PathBuf> {
     find_all_vtus(dir, stem).into_iter().last().map(|(_, p)| p)
 }
 
-/// Remove stale `*.vtu` and `*.pvtu` files from a directory before launching a fresh run.
+fn is_elmer_step_suffix(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    let digits = s.strip_prefix("_t").or_else(|| s.strip_prefix('_')).unwrap_or(s);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Returns `true` only for Elmer-generated result files matching `<stem>[_t]NNNN.vtu`,
+/// `<stem>[_t]NNNN.pvtu`, or parallel pieces `<stem>_<N>np<P>[_tNNNN].vtu`.
+pub(super) fn is_generated_elmer_vtu_file(name: &str, stem: &str) -> bool {
+    let Some(rest) = name.strip_prefix(stem) else {
+        return false;
+    };
+    if let Some(mid) = rest.strip_suffix(".pvtu") {
+        if mid.is_empty() {
+            return true;
+        }
+        let digits = mid.strip_prefix("_t").unwrap_or(mid);
+        return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    let Some(mid) = rest.strip_suffix(".vtu") else {
+        return false;
+    };
+    if mid.is_empty() {
+        return true;
+    }
+    let serial_digits = mid.strip_prefix("_t").unwrap_or(mid);
+    if !serial_digits.is_empty() && serial_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(after_us) = mid.strip_prefix('_') {
+        let bytes = after_us.as_bytes();
+        let n_end = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if n_end > 0
+            && after_us.len() >= n_end + 3
+            && after_us[n_end..n_end + 2].eq_ignore_ascii_case("np")
+        {
+            let p_start = n_end + 2;
+            let p_end = p_start
+                + bytes[p_start..]
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+            if p_end > p_start && is_elmer_step_suffix(&after_us[p_end..]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Remove stale Elmer-generated `*.vtu` and `*.pvtu` files from a directory before launching a fresh run.
 pub(super) fn clear_stale_vtu(dir: &Path, stem: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with(stem) && (name.ends_with(".vtu") || name.ends_with(".pvtu")) {
+        if is_generated_elmer_vtu_file(&name, stem) {
             let _ = std::fs::remove_file(e.path());
         }
     }
@@ -1243,10 +1295,6 @@ pub(super) struct ElmerRunStats {
     non_converged_reasons: Vec<String>,
 }
 
-/// Spawn `ElmerSolver case.sif` in a background worker thread, streaming stdout
-/// residuals into `SolverMsg::Progress`, honoring `cancel`, and reading back
-/// the resulting ASCII `.vtu` temperature field as `SolverMsg::CaseDone`.
-#[allow(clippy::too_many_arguments)]
 /// Parse `<Piece Source="..."/>` relative filenames from an Elmer `.pvtu` file,
 /// rejecting absolute paths or `..` traversal components.
 fn parse_pvtu_pieces(pvtu_text: &str) -> Result<Vec<String>, String> {
@@ -1294,24 +1342,33 @@ fn parse_pvtu_pieces(pvtu_text: &str) -> Result<Vec<String>, String> {
     Ok(pieces)
 }
 
-/// Extract the 1-based partition number `p` from an Elmer parallel VTU filename
-/// such as `case_2np1_t0001.vtu` (`1`) or `case_4np3_t0002.vtu` (`3`).
-fn parse_elmer_vtu_part_id(filename: &str) -> Option<usize> {
-    let lower = filename.to_ascii_lowercase();
+/// Extract `(total_parts, part_id)` (1-based) from the filename component of an
+/// Elmer parallel VTU path such as `case_2np1_t0001.vtu` -> `(2, 1)` or
+/// `subdir/case_4np3_t0002.vtu` -> `(4, 3)`.
+fn parse_elmer_vtu_partition_info(rel_path: &str) -> Option<(usize, usize)> {
+    let file_name = Path::new(rel_path).file_name()?.to_str()?;
+    let lower = file_name.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     for i in 0..bytes.len().saturating_sub(2) {
         if bytes[i] == b'n' && bytes[i + 1] == b'p' {
             if i == 0 || !bytes[i - 1].is_ascii_digit() {
                 continue;
             }
-            let mut j = i + 2;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
+            let mut n_start = i;
+            while n_start > 0 && bytes[n_start - 1].is_ascii_digit() {
+                n_start -= 1;
             }
-            if j > i + 2 {
-                if let Ok(part_id) = lower[i + 2..j].parse::<usize>() {
-                    if part_id >= 1 {
-                        return Some(part_id);
+            let mut p_end = i + 2;
+            while p_end < bytes.len() && bytes[p_end].is_ascii_digit() {
+                p_end += 1;
+            }
+            if p_end > i + 2 {
+                if let (Ok(total), Ok(part_id)) = (
+                    lower[n_start..i].parse::<usize>(),
+                    lower[i + 2..p_end].parse::<usize>(),
+                ) {
+                    if total >= 1 && part_id >= 1 && part_id <= total {
+                        return Some((total, part_id));
                     }
                 }
             }
@@ -1373,24 +1430,27 @@ impl ElmerVtuSource {
         let pvtu_text = std::fs::read_to_string(path)
             .map_err(|e| format!("读取并行 PVTU {} 失败: {e}", path.display()))?;
         let rel_pieces = parse_pvtu_pieces(&pvtu_text)?;
-        let n_parts = rel_pieces.len();
+        let total_parts = rel_pieces
+            .iter()
+            .find_map(|rel| parse_elmer_vtu_partition_info(rel).map(|(n, _)| n))
+            .unwrap_or(rel_pieces.len());
         let pvtu_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let part_dir_direct = pvtu_dir.join(format!("partitioning.{n_parts}"));
-        let part_dir_mesh = pvtu_dir.join("mesh").join(format!("partitioning.{n_parts}"));
+        let part_dir_direct = pvtu_dir.join(format!("partitioning.{total_parts}"));
+        let part_dir_mesh = pvtu_dir.join("mesh").join(format!("partitioning.{total_parts}"));
         let part_dir = if part_dir_direct.is_dir() {
             part_dir_direct
         } else if part_dir_mesh.is_dir() {
             part_dir_mesh
         } else {
             return Err(format!(
-                "并行 PVTU 回读未找到分区目录 partitioning.{n_parts}（已检查 {} 与 {}）",
+                "并行 PVTU 回读未找到分区目录 partitioning.{total_parts}（已检查 {} 与 {}）",
                 part_dir_direct.display(),
                 part_dir_mesh.display()
             ));
         };
-        let mut pieces = Vec::with_capacity(n_parts);
+        let mut pieces = Vec::with_capacity(rel_pieces.len());
         for (idx, rel) in rel_pieces.iter().enumerate() {
-            let part_id = parse_elmer_vtu_part_id(rel).unwrap_or(idx + 1);
+            let part_id = parse_elmer_vtu_partition_info(rel).map_or(idx + 1, |(_, p)| p);
             let nodes_path = part_dir.join(format!("part.{part_id}.nodes"));
             let global_ids = read_partition_global_node_ids(&nodes_path, vtu_nodes)?;
             let piece_path = pvtu_dir.join(rel);
@@ -1986,38 +2046,6 @@ pub fn summarize_elmer_transient_schedule(time: &ElmerTimeMode) -> (usize, f64) 
     (frames as usize, total_t)
 }
 
-fn spawn_piped_command_with_envs(
-    program: &str,
-    args: &[String],
-    cwd: Option<&Path>,
-    envs: &[(&str, &str)],
-    label: &str,
-) -> Result<(std::process::Child, std::process::ChildStdout, std::process::ChildStderr), String> {
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    for &(k, v) in envs {
-        cmd.env(k, v);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动 {label} ({program}): {e}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| format!("{label} stdout 管道不可用"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| format!("{label} stderr 管道不可用"))?;
-    Ok((child, stdout, stderr))
-}
-
 fn run_elmer_grid_partition(
     elmer_grid: &str,
     case_dir: &Path,
@@ -2056,7 +2084,7 @@ fn run_elmer_grid_partition(
         ),
     ];
 
-    let mut last_err = String::new();
+    let mut last_err = String::default();
     for (idx, (strategy_name, args)) in strategies.iter().enumerate() {
         let _ = tx.send(SolverMsg::Log(format!(
             "[ElmerGrid] 正在执行 {procs} 分区网格划分（{strategy_name}）..."
@@ -2251,6 +2279,417 @@ pub fn spawn_elmer_solver(
     )
 }
 
+/// Resolve effective MPI process count and an explicit degradation reason when
+/// parallel execution cannot be used (reporting both UMFPACK and missing tools if both apply).
+pub(super) fn resolve_elmer_mpi_plan(
+    requested_procs: u32,
+    linear_solver: crate::model::ElmerLinearSolver,
+    mpi_tools: &ElmerMpiTools,
+) -> (u32, Option<String>) {
+    if requested_procs <= 1 {
+        return (1, None);
+    }
+    let is_umfpack = linear_solver == crate::model::ElmerLinearSolver::Umfpack;
+    let missing = mpi_tools.missing_components();
+    match (is_umfpack, missing.is_empty()) {
+        (true, false) => (
+            1,
+            Some(format!(
+                "UMFPACK 仅支持串行求解且缺失并行组件（{}），已自动降级为单进程串行执行（如需并行直接法请切换为 MUMPS 并安装缺失组件）",
+                missing.join("、")
+            )),
+        ),
+        (true, true) => (
+            1,
+            Some(
+                "UMFPACK 仅支持串行求解，已自动降级为单进程串行执行（如需并行直接法请切换为 MUMPS）"
+                    .to_owned(),
+            ),
+        ),
+        (false, false) => (
+            1,
+            Some(format!(
+                "缺失并行组件：{}，已自动降级为单进程串行求解",
+                missing.join("、")
+            )),
+        ),
+        (false, true) => (requested_procs, None),
+    }
+}
+
+fn launch_elmer_mpi_process(
+    mpi_tools: &ElmerMpiTools,
+    case_dir: &Path,
+    effective_procs: u32,
+    tx: &Sender<SolverMsg>,
+    stats: &Arc<Mutex<ElmerRunStats>>,
+    cancel: &Arc<AtomicBool>,
+    elmer_max_iter: u32,
+) -> Result<
+    (
+        std::process::Child,
+        std::thread::JoinHandle<()>,
+        std::thread::JoinHandle<()>,
+    ),
+    String,
+> {
+    let elmer_grid = mpi_tools.elmer_grid.as_deref().unwrap_or("");
+    let mpi_launcher = mpi_tools.mpi_launcher.as_deref().unwrap_or("");
+    let elmer_solver_mpi_raw = mpi_tools.elmer_solver_mpi.as_deref().unwrap_or("");
+    let elmer_solver_mpi = absolutize_relative_program(elmer_solver_mpi_raw)
+        .to_string_lossy()
+        .into_owned();
+    run_elmer_grid_partition(elmer_grid, case_dir, effective_procs, tx, cancel)?;
+    let _ = tx.send(SolverMsg::Log(format!(
+        "[Elmer] 启动 MPI 并行求解: {mpi_launcher} -n {effective_procs} {elmer_solver_mpi} case.sif"
+    )));
+    let mpi_args = vec![
+        "-n".to_owned(),
+        effective_procs.to_string(),
+        elmer_solver_mpi,
+        "case.sif".to_owned(),
+    ];
+    let mpi_envs = [
+        ("OMPI_MCA_rmaps_base_oversubscribe", "1"),
+        ("PRTE_MCA_rmaps_default_mapping_policy", ":OVERSUBSCRIBE"),
+    ];
+    let (child, out, err) = spawn_piped_command_with_envs(
+        mpi_launcher,
+        &mpi_args,
+        Some(case_dir),
+        &mpi_envs,
+        "ElmerSolver_mpi",
+    )?;
+    let (oh, eh) = spawn_elmer_log_readers(out, err, tx, stats, elmer_max_iter);
+    Ok((child, oh, eh))
+}
+
+struct ElmerPostContext {
+    case_dir: PathBuf,
+    mesh: Arc<MeshData>,
+    features: Arc<Vec<ResolvedFeature>>,
+    resolved: ResolvedElmerPhysics,
+    display_physics: PhysicsKind,
+    vtu_field: &'static str,
+    vtu_nodes: usize,
+    prefer_pvtu: bool,
+    time_mode: ElmerTimeMode,
+    case_label: String,
+    label_suffix: String,
+    elapsed_ms: f64,
+    converged: bool,
+    max_iter: u32,
+}
+
+impl ElmerPostContext {
+    fn build_stats(&self, run_stats: &ElmerRunStats) -> SolveStats {
+        SolveStats {
+            iterations: run_stats.iterations,
+            final_rel_residual: run_stats.final_rel_residual,
+            initial_residual: run_stats.initial_residual,
+            time_ms: self.elapsed_ms,
+            dof: self.vtu_nodes,
+            nnz: 0,
+            dirichlet_nodes: 0,
+            converged: self.converged,
+            max_iterations: self.max_iter,
+            external: true,
+        }
+    }
+
+    fn send_solution(
+        &self,
+        tx: &Sender<SolverMsg>,
+        index: usize,
+        result: FieldResult,
+        run_stats: &ElmerRunStats,
+        convergence: Vec<ConvergencePoint>,
+        param_value: Option<f64>,
+        case_label: String,
+    ) {
+        let sol = CaseSolution {
+            mesh: self.mesh.clone(),
+            features: self.features.clone(),
+            result,
+            stats: self.build_stats(run_stats),
+            convergence,
+            param_value,
+            physics: self.display_physics,
+            case_label,
+        };
+        let _ = tx.send(SolverMsg::CaseDone {
+            index,
+            solution: Arc::new(sol),
+        });
+    }
+}
+
+fn emit_elmer_eigen_results(
+    ctx: &ElmerPostContext,
+    run_stats: &ElmerRunStats,
+    tx: &Sender<SolverMsg>,
+) {
+    let vtus = find_all_elmer_result_files(&ctx.case_dir, "case", ctx.prefer_pvtu);
+    if vtus.is_empty() {
+        let _ = tx.send(SolverMsg::Failed {
+            message: format!(
+                "ElmerSolver 已退出，但未在 {} 或其 mesh 子目录中找到特征模态 case*.vtu 结果文件",
+                ctx.case_dir.display()
+            ),
+        });
+        return;
+    }
+    let modes = match load_elmer_eigen_vtu_results_with_vtu_nodes(
+        &vtus,
+        ctx.vtu_nodes,
+        ctx.mesh.nodes.len(),
+        ctx.display_physics,
+    ) {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = tx.send(SolverMsg::Failed { message: e });
+            return;
+        }
+    };
+    let n_modes = modes.len();
+    if !run_stats.eigen_freqs_hz.is_empty() && run_stats.eigen_freqs_hz.len() != n_modes {
+        let _ = tx.send(SolverMsg::Log(format!(
+            "[Elmer] 警告：stdout 解析到 {} 个特征值，但 VTU 回读到 {} 阶模态，请检查模态编号对齐。",
+            run_stats.eigen_freqs_hz.len(),
+            n_modes
+        )));
+    }
+    for (idx, (mode_num, mut result, vtu_path)) in modes.into_iter().enumerate() {
+        let freq_hz = run_stats
+            .eigen_freqs_hz
+            .iter()
+            .find(|(m, _)| *m == mode_num)
+            .map(|(_, f)| *f);
+        result.eigenfrequency_hz = freq_hz;
+        let label = match freq_hz {
+            Some(f) => format!("ElmerSolver 模态 #{mode_num} ({f:.2} Hz){}", ctx.label_suffix),
+            None => format!("ElmerSolver 模态 #{mode_num}{}", ctx.label_suffix),
+        };
+        let _ = tx.send(SolverMsg::Log(format!(
+            "[Elmer] 已回读模态 #{mode_num}: {}（max={:.3e} {}）",
+            vtu_path.display(),
+            result.max,
+            result.unit
+        )));
+        let conv = if idx == 0 {
+            run_stats.convergence.clone()
+        } else {
+            Vec::default()
+        };
+        ctx.send_solution(tx, idx, result, run_stats, conv, freq_hz, label);
+    }
+    let _ = tx.send(SolverMsg::Finished { cases: n_modes });
+}
+
+fn emit_elmer_harmonic_results(
+    ctx: &ElmerPostContext,
+    run_stats: &ElmerRunStats,
+    tx: &Sender<SolverMsg>,
+) {
+    let mut vtus = find_all_elmer_result_files(&ctx.case_dir, "case", ctx.prefer_pvtu);
+    if vtus.is_empty() {
+        let _ = tx.send(SolverMsg::Failed {
+            message: format!(
+                "ElmerSolver 已退出，但未在 {} 或其 mesh 子目录中找到谐响应 case*.vtu 结果文件",
+                ctx.case_dir.display()
+            ),
+        });
+        return;
+    }
+    let freqs = parse_sif_frequencies_hz(&ctx.case_dir.join("case.sif"));
+    if freqs.len() <= 1 {
+        if let Some(last) = vtus.pop() {
+            vtus = vec![last];
+        }
+    } else if vtus.len() != freqs.len() {
+        let _ = tx.send(SolverMsg::Log(format!(
+            "[Elmer] 警告：case.sif 配置了 {} 个扫频频点，但 VTU 回读到 {} 个结果文件，请检查求解日志。",
+            freqs.len(),
+            vtus.len()
+        )));
+    }
+    let n_cases = vtus.len();
+    for (idx, (_vtu_idx, vtu_path)) in vtus.into_iter().enumerate() {
+        let mut r = match load_elmer_harmonic_vtu_result_with_vtu_nodes(
+            &vtu_path,
+            ctx.vtu_nodes,
+            ctx.mesh.nodes.len(),
+            ctx.display_physics,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+                return;
+            }
+        };
+        let f_hz = freqs
+            .get(idx)
+            .copied()
+            .or_else(|| (freqs.len() == 1).then(|| freqs[0]));
+        r.frequency_hz = f_hz;
+        let final_label = match f_hz {
+            Some(f) => format!("ElmerSolver 谐响应 ({f:.2} Hz){}", ctx.label_suffix),
+            None if n_cases == 1 => format!("ElmerSolver 谐响应{}", ctx.label_suffix),
+            None => format!("ElmerSolver 谐响应 #{}{}", idx + 1, ctx.label_suffix),
+        };
+        let _ = tx.send(SolverMsg::Log(format!(
+            "[Elmer] 已回读谐响应 VTU #{}: {}（min={:.3} {}, max={:.3} {}）",
+            idx + 1,
+            vtu_path.display(),
+            r.min,
+            r.unit,
+            r.max,
+            r.unit
+        )));
+        let conv = if idx == 0 {
+            run_stats.convergence.clone()
+        } else {
+            Vec::default()
+        };
+        ctx.send_solution(tx, idx, r, run_stats, conv, f_hz, final_label);
+    }
+    let _ = tx.send(SolverMsg::Finished { cases: n_cases });
+}
+
+fn emit_elmer_transient_results(
+    ctx: &ElmerPostContext,
+    run_stats: &ElmerRunStats,
+    tx: &Sender<SolverMsg>,
+) {
+    let vtus = find_all_elmer_result_files(&ctx.case_dir, "case", ctx.prefer_pvtu);
+    if vtus.is_empty() {
+        let _ = tx.send(SolverMsg::Failed {
+            message: format!(
+                "ElmerSolver 已退出，但未在 {} 或其 mesh 子目录中找到瞬态 case*.vtu 结果文件",
+                ctx.case_dir.display()
+            ),
+        });
+        return;
+    }
+    let times = compute_elmer_transient_output_times(&ctx.time_mode);
+    let multi_frame =
+        vtus.len() > 1 || matches!(ctx.time_mode, ElmerTimeMode::TransientMulti { .. });
+    if multi_frame && !times.is_empty() && times.len() != vtus.len() {
+        let _ = tx.send(SolverMsg::Log(format!(
+            "[Elmer] 警告：按时间步计划预期输出 {} 帧，但实际回读到 {} 个 VTU 文件，请检查时间步对齐。",
+            times.len(),
+            vtus.len()
+        )));
+    }
+    let selected: Vec<(usize, PathBuf)> = if multi_frame {
+        vtus.into_iter().enumerate().map(|(i, (_, p))| (i, p)).collect()
+    } else {
+        vtus.into_iter().last().map(|(_, p)| vec![(0, p)]).unwrap_or_default()
+    };
+    let n_cases = selected.len();
+    for (idx, vtu_path) in selected {
+        let result = match load_elmer_vtu_result_with_vtu_nodes(
+            &vtu_path,
+            ctx.vtu_field,
+            ctx.vtu_nodes,
+            ctx.mesh.nodes.len(),
+            ctx.resolved,
+            ctx.display_physics,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+                return;
+            }
+        };
+        let t_val = if multi_frame {
+            times.get(idx).copied()
+        } else {
+            times.last().copied()
+        };
+        let final_label = if multi_frame {
+            match t_val {
+                Some(t) => format!(
+                    "ElmerSolver ({}·瞬态 t={t:.4} s{})",
+                    ctx.resolved.short_label(),
+                    ctx.label_suffix
+                ),
+                None => format!("{} #{}", ctx.case_label, idx + 1),
+            }
+        } else {
+            ctx.case_label.clone()
+        };
+        let _ = tx.send(SolverMsg::Log(format!(
+            "[Elmer] 已回读瞬态 VTU #{}: {}（min={:.3} {}, max={:.3} {}）",
+            idx + 1,
+            vtu_path.display(),
+            result.min,
+            result.unit,
+            result.max,
+            result.unit
+        )));
+        let conv = if idx == 0 {
+            run_stats.convergence.clone()
+        } else {
+            Vec::default()
+        };
+        ctx.send_solution(tx, idx, result, run_stats, conv, t_val, final_label);
+    }
+    let _ = tx.send(SolverMsg::Finished { cases: n_cases });
+}
+
+fn emit_elmer_steady_result(
+    ctx: &ElmerPostContext,
+    run_stats: &ElmerRunStats,
+    tx: &Sender<SolverMsg>,
+) {
+    let Some(vtu) = find_all_elmer_result_files(&ctx.case_dir, "case", ctx.prefer_pvtu)
+        .into_iter()
+        .last()
+        .map(|(_, p)| p)
+    else {
+        let _ = tx.send(SolverMsg::Failed {
+            message: format!(
+                "ElmerSolver 已退出，但未在 {} 或其 mesh 子目录中找到 case*.vtu 结果文件",
+                ctx.case_dir.display()
+            ),
+        });
+        return;
+    };
+    let result = match load_elmer_vtu_result_with_vtu_nodes(
+        &vtu,
+        ctx.vtu_field,
+        ctx.vtu_nodes,
+        ctx.mesh.nodes.len(),
+        ctx.resolved,
+        ctx.display_physics,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = tx.send(SolverMsg::Failed { message: e });
+            return;
+        }
+    };
+    let _ = tx.send(SolverMsg::Log(format!(
+        "[Elmer] 已回读 VTU 结果: {}（min={:.3} {}, max={:.3} {}）",
+        vtu.display(),
+        result.min,
+        result.unit,
+        result.max,
+        result.unit
+    )));
+    ctx.send_solution(
+        tx,
+        0,
+        result,
+        run_stats,
+        run_stats.convergence.clone(),
+        None,
+        ctx.case_label.clone(),
+    );
+    let _ = tx.send(SolverMsg::Finished { cases: 1 });
+}
+
 /// Launch ElmerSolver in serial or local MPI parallel mode using explicit [`ElmerMpiTools`].
 /// When `options.mpi_procs > 1` and any parallel component is missing (or UMFPACK is selected),
 /// transparently degrades to single-process serial execution and reports the exact reason in
@@ -2280,37 +2719,18 @@ pub fn spawn_elmer_solver_with_mpi_tools(
     }
     let vtu_field = resolved.vtu_field_name();
     let display_physics = resolved.display_physics();
-    let time_tag = match &options.time {
-        ElmerTimeMode::SteadyState => "稳态",
-        ElmerTimeMode::Transient { .. } | ElmerTimeMode::TransientMulti { .. } => "瞬态",
-    };
+    let time_tag = if options.time.is_transient() { "瞬态" } else { "稳态" };
 
     let requested_procs = options.mpi_procs.clamp(1, 64);
-    let (effective_procs, degraded_reason): (u32, Option<String>) = if requested_procs > 1 {
-        if options.linear_solver == crate::model::ElmerLinearSolver::Umfpack {
-            (
-                1,
-                Some("UMFPACK 仅支持串行求解，已自动降级为单进程串行执行（如需并行直接法请切换为 MUMPS）".to_owned()),
-            )
-        } else if !mpi_tools.is_ready() {
-            let missing = mpi_tools.missing_components().join("、");
-            (
-                1,
-                Some(format!("缺失并行组件：{missing}，已自动降级为单进程串行求解")),
-            )
-        } else {
-            (requested_procs, None)
-        }
-    } else {
-        (1, None)
-    };
+    let (effective_procs, degraded_reason) =
+        resolve_elmer_mpi_plan(requested_procs, options.linear_solver, &mpi_tools);
 
     let label_suffix = if effective_procs > 1 {
         format!(" · MPI×{effective_procs}")
     } else if let Some(ref reason) = degraded_reason {
         format!(" · 已降级串行（{reason}）")
     } else {
-        String::new()
+        String::default()
     };
     let case_label = format!(
         "ElmerSolver ({}·{time_tag}{label_suffix})",
@@ -2346,42 +2766,19 @@ pub fn spawn_elmer_solver_with_mpi_tools(
         let (child, stdout_handle, stderr_handle) = if let Some(pre) = pre_spawned {
             pre
         } else {
-            let elmer_grid = mpi_tools.elmer_grid.as_deref().unwrap_or("");
-            let mpi_launcher = mpi_tools.mpi_launcher.as_deref().unwrap_or("");
-            let elmer_solver_mpi = mpi_tools.elmer_solver_mpi.as_deref().unwrap_or("");
-            if let Err(e) =
-                run_elmer_grid_partition(elmer_grid, &case_dir, effective_procs, &tx, &cancel)
-            {
-                if e == "__CANCELLED__" {
-                    let _ = tx.send(SolverMsg::Cancelled);
-                } else {
-                    let _ = tx.send(SolverMsg::Failed { message: e });
-                }
-                return;
-            }
-            let _ = tx.send(SolverMsg::Log(format!(
-                "[Elmer] 启动 MPI 并行求解: {mpi_launcher} -n {effective_procs} {elmer_solver_mpi} case.sif"
-            )));
-            let mpi_args = vec![
-                "-n".to_owned(),
-                effective_procs.to_string(),
-                elmer_solver_mpi.to_owned(),
-                "case.sif".to_owned(),
-            ];
-            let mpi_envs = [
-                ("OMPI_MCA_rmaps_base_oversubscribe", "1"),
-                ("PRTE_MCA_rmaps_default_mapping_policy", ":OVERSUBSCRIBE"),
-            ];
-            match spawn_piped_command_with_envs(
-                mpi_launcher,
-                &mpi_args,
-                Some(&case_dir),
-                &mpi_envs,
-                "ElmerSolver_mpi",
+            match launch_elmer_mpi_process(
+                &mpi_tools,
+                &case_dir,
+                effective_procs,
+                &tx,
+                &stats,
+                &cancel,
+                ELMER_MAX_ITER,
             ) {
-                Ok((c, out, err)) => {
-                    let (oh, eh) = spawn_elmer_log_readers(out, err, &tx, &stats, ELMER_MAX_ITER);
-                    (c, oh, eh)
+                Ok(h) => h,
+                Err(e) if e == "__CANCELLED__" => {
+                    let _ = tx.send(SolverMsg::Cancelled);
+                    return;
                 }
                 Err(e) => {
                     let _ = tx.send(SolverMsg::Failed { message: e });
@@ -2418,7 +2815,9 @@ pub fn spawn_elmer_solver_with_mpi_tools(
                 )));
                 format!("ElmerSolver 因未收敛中止（退出码 {code_str}）：{joined}")
             } else {
-                format!("ElmerSolver 异常退出（退出码 {code_str}）。请检查上方 [Elmer] / [Elmer stderr] 日志。")
+                format!(
+                    "ElmerSolver 异常退出（退出码 {code_str}）。请检查上方 [Elmer] / [Elmer stderr] 日志。"
+                )
             };
             let _ = tx.send(SolverMsg::Failed { message });
             return;
@@ -2430,369 +2829,32 @@ pub fn spawn_elmer_solver_with_mpi_tools(
                 "[Elmer] 警告：求解器退出码为 0，但日志报告未收敛（{joined}），已将 converged 标记为 false"
             )));
         }
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let features_arc = Arc::new(features);
-
-        let prefer_pvtu = effective_procs > 1;
-        if study_kind == crate::model::StudyKind::Eigenfrequency {
-            let vtus = find_all_elmer_result_files(&case_dir, "case", prefer_pvtu);
-            if vtus.is_empty() {
-                let _ = tx.send(SolverMsg::Failed {
-                    message: format!(
-                        "ElmerSolver 已退出，但未在 {} 或其 mesh 子目录中找到特征模态 case*.vtu 结果文件",
-                        case_dir.display()
-                    ),
-                });
-                return;
-            }
-            let modes = match load_elmer_eigen_vtu_results_with_vtu_nodes(&vtus, vtu_nodes, mesh.nodes.len(), display_physics) {
-                Ok(m) => m,
-                Err(e) => {
-                    let _ = tx.send(SolverMsg::Failed { message: e });
-                    return;
-                }
-            };
-            let n_modes = modes.len();
-            if !run_stats.eigen_freqs_hz.is_empty() && run_stats.eigen_freqs_hz.len() != n_modes {
-                let _ = tx.send(SolverMsg::Log(format!(
-                    "[Elmer] 警告：stdout 解析到 {} 个特征值，但 VTU 回读到 {} 阶模态，请检查模态编号对齐。",
-                    run_stats.eigen_freqs_hz.len(),
-                    n_modes
-                )));
-            }
-            for (idx, (mode_num, mut result, vtu_path)) in modes.into_iter().enumerate() {
-                let freq_hz = run_stats
-                    .eigen_freqs_hz
-                    .iter()
-                    .find(|(m, _)| *m == mode_num)
-                    .map(|(_, f)| *f);
-                result.eigenfrequency_hz = freq_hz;
-                let label = match freq_hz {
-                    Some(f) => format!("ElmerSolver 模态 #{mode_num} ({f:.2} Hz){label_suffix}"),
-                    None => format!("ElmerSolver 模态 #{mode_num}{label_suffix}"),
-                };
-                let _ = tx.send(SolverMsg::Log(format!(
-                    "[Elmer] 已回读模态 #{mode_num}: {}（max={:.3e} {}）",
-                    vtu_path.display(),
-                    result.max,
-                    result.unit
-                )));
-                let sol = CaseSolution {
-                    mesh: mesh.clone(),
-                    features: features_arc.clone(),
-                    result,
-                    stats: SolveStats {
-                        iterations: run_stats.iterations,
-                        final_rel_residual: run_stats.final_rel_residual,
-                        initial_residual: run_stats.initial_residual,
-                        time_ms: elapsed_ms,
-                        dof: vtu_nodes,
-                        nnz: 0,
-                        dirichlet_nodes: 0,
-                        converged,
-                        max_iterations: ELMER_MAX_ITER,
-                        external: true,
-                    },
-                    convergence: if idx == 0 { run_stats.convergence.clone() } else { Vec::new() },
-                    param_value: freq_hz,
-                    physics: display_physics,
-                    case_label: label,
-                };
-                let _ = tx.send(SolverMsg::CaseDone {
-                    index: idx,
-                    solution: Arc::new(sol),
-                });
-            }
-            let _ = tx.send(SolverMsg::Finished { cases: n_modes });
-            return;
-        }
-
-        if study_kind == crate::model::StudyKind::FrequencyDomain {
-            let mut vtus = find_all_elmer_result_files(&case_dir, "case", prefer_pvtu);
-            if vtus.is_empty() {
-                let _ = tx.send(SolverMsg::Failed {
-                    message: format!(
-                        "ElmerSolver 已退出，但未在 {} 或其 mesh 子目录中找到谐响应 case*.vtu 结果文件",
-                        case_dir.display()
-                    ),
-                });
-                return;
-            }
-            let freqs = parse_sif_frequencies_hz(&case_dir.join("case.sif"));
-            if freqs.len() <= 1 {
-                // Single-frequency coupled steady-state runs (e.g. ThermalStress /
-                // ElectroThermalStress) may emit intermediate VTU snapshots across
-                // coupled outer iterations; keep only the final converged VTU.
-                if let Some(last) = vtus.pop() {
-                    vtus = vec![last];
-                }
-            } else if vtus.len() != freqs.len() {
-                let _ = tx.send(SolverMsg::Log(format!(
-                    "[Elmer] 警告：case.sif 配置了 {} 个扫频频点，但 VTU 回读到 {} 个结果文件，请检查求解日志。",
-                    freqs.len(),
-                    vtus.len()
-                )));
-            }
-            let n_cases = vtus.len();
-            for (idx, (_vtu_idx, vtu_path)) in vtus.into_iter().enumerate() {
-                let mut r = match load_elmer_harmonic_vtu_result_with_vtu_nodes(
-                    &vtu_path,
-                    vtu_nodes,
-                    mesh.nodes.len(),
-                    display_physics,
-                ) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        let _ = tx.send(SolverMsg::Failed { message: e });
-                        return;
-                    }
-                };
-                let f_hz = freqs.get(idx).copied().or_else(|| {
-                    if freqs.len() == 1 { Some(freqs[0]) } else { None }
-                });
-                r.frequency_hz = f_hz;
-                let final_label = match f_hz {
-                    Some(f) => format!("ElmerSolver 谐响应 ({f:.2} Hz){label_suffix}"),
-                    None if n_cases == 1 => format!("ElmerSolver 谐响应{label_suffix}"),
-                    None => format!("ElmerSolver 谐响应 #{}{label_suffix}", idx + 1),
-                };
-                let _ = tx.send(SolverMsg::Log(format!(
-                    "[Elmer] 已回读谐响应 VTU #{}: {}（min={:.3} {}, max={:.3} {}）",
-                    idx + 1,
-                    vtu_path.display(),
-                    r.min,
-                    r.unit,
-                    r.max,
-                    r.unit
-                )));
-                let sol = CaseSolution {
-                    mesh: mesh.clone(),
-                    features: features_arc.clone(),
-                    result: r,
-                    stats: SolveStats {
-                        iterations: run_stats.iterations,
-                        final_rel_residual: run_stats.final_rel_residual,
-                        initial_residual: run_stats.initial_residual,
-                        time_ms: elapsed_ms,
-                        dof: vtu_nodes,
-                        nnz: 0,
-                        dirichlet_nodes: 0,
-                        converged,
-                        max_iterations: ELMER_MAX_ITER,
-                        external: true,
-                    },
-                    convergence: if idx == 0 {
-                        run_stats.convergence.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    param_value: f_hz,
-                    physics: display_physics,
-                    case_label: final_label,
-                };
-                let _ = tx.send(SolverMsg::CaseDone {
-                    index: idx,
-                    solution: Arc::new(sol),
-                });
-            }
-            let _ = tx.send(SolverMsg::Finished { cases: n_cases });
-            return;
-        }
-
-        if options.time.is_transient() {
-            let vtus = find_all_elmer_result_files(&case_dir, "case", prefer_pvtu);
-            if vtus.is_empty() {
-                let _ = tx.send(SolverMsg::Failed {
-                    message: format!(
-                        "ElmerSolver 已退出，但未在 {} 或其 mesh 子目录中找到瞬态 case*.vtu 结果文件",
-                        case_dir.display()
-                    ),
-                });
-                return;
-            }
-            let times = compute_elmer_transient_output_times(&options.time);
-            if vtus.len() > 1 || matches!(options.time, ElmerTimeMode::TransientMulti { .. }) {
-                if !times.is_empty() && times.len() != vtus.len() {
-                    let _ = tx.send(SolverMsg::Log(format!(
-                        "[Elmer] 警告：按时间步计划预期输出 {} 帧，但实际回读到 {} 个 VTU 文件，请检查时间步对齐。",
-                        times.len(),
-                        vtus.len()
-                    )));
-                }
-                let n_cases = vtus.len();
-                for (idx, (_vtu_idx, vtu_path)) in vtus.into_iter().enumerate() {
-                    let result = match load_elmer_vtu_result_with_vtu_nodes(
-                        &vtu_path,
-                        vtu_field,
-                        vtu_nodes,
-                        mesh.nodes.len(),
-                        resolved,
-                        display_physics,
-                    ) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let _ = tx.send(SolverMsg::Failed { message: e });
-                            return;
-                        }
-                    };
-                    let t_val = times.get(idx).copied();
-                    let final_label = match t_val {
-                        Some(t) => format!("ElmerSolver ({}·瞬态 t={t:.4} s{label_suffix})", resolved.short_label()),
-                        None => format!("{case_label} #{}", idx + 1),
-                    };
-                    let _ = tx.send(SolverMsg::Log(format!(
-                        "[Elmer] 已回读瞬态 VTU #{}: {}（min={:.3} {}, max={:.3} {}）",
-                        idx + 1,
-                        vtu_path.display(),
-                        result.min,
-                        result.unit,
-                        result.max,
-                        result.unit
-                    )));
-                    let sol = CaseSolution {
-                        mesh: mesh.clone(),
-                        features: features_arc.clone(),
-                        result,
-                        stats: SolveStats {
-                            iterations: run_stats.iterations,
-                            final_rel_residual: run_stats.final_rel_residual,
-                            initial_residual: run_stats.initial_residual,
-                            time_ms: elapsed_ms,
-                            dof: vtu_nodes,
-                            nnz: 0,
-                            dirichlet_nodes: 0,
-                            converged,
-                            max_iterations: ELMER_MAX_ITER,
-                            external: true,
-                        },
-                        convergence: if idx == 0 {
-                            run_stats.convergence.clone()
-                        } else {
-                            Vec::new()
-                        },
-                        param_value: t_val,
-                        physics: display_physics,
-                        case_label: final_label,
-                    };
-                    let _ = tx.send(SolverMsg::CaseDone {
-                        index: idx,
-                        solution: Arc::new(sol),
-                    });
-                }
-                let _ = tx.send(SolverMsg::Finished { cases: n_cases });
-                return;
-            }
-            let (_vtu_idx, vtu) = vtus.into_iter().last().unwrap();
-            let result = match load_elmer_vtu_result_with_vtu_nodes(
-                &vtu,
-                vtu_field,
-                vtu_nodes,
-                mesh.nodes.len(),
-                resolved,
-                display_physics,
-            ) {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.send(SolverMsg::Failed { message: e });
-                    return;
-                }
-            };
-            let _ = tx.send(SolverMsg::Log(format!(
-                "[Elmer] 已回读 VTU 结果: {}（min={:.3} {}, max={:.3} {}）",
-                vtu.display(),
-                result.min,
-                result.unit,
-                result.max,
-                result.unit
-            )));
-            let sol = CaseSolution {
-                mesh: mesh.clone(),
-                features: features_arc,
-                result,
-                stats: SolveStats {
-                    iterations: run_stats.iterations,
-                    final_rel_residual: run_stats.final_rel_residual,
-                    initial_residual: run_stats.initial_residual,
-                    time_ms: elapsed_ms,
-                    dof: vtu_nodes,
-                    nnz: 0,
-                    dirichlet_nodes: 0,
-                    converged,
-                    max_iterations: ELMER_MAX_ITER,
-                    external: true,
-                },
-                convergence: run_stats.convergence,
-                param_value: times.last().copied(),
-                physics: display_physics,
-                case_label,
-            };
-            let _ = tx.send(SolverMsg::CaseDone {
-                index: 0,
-                solution: Arc::new(sol),
-            });
-            let _ = tx.send(SolverMsg::Finished { cases: 1 });
-            return;
-        }
-
-        let vtu = match find_all_elmer_result_files(&case_dir, "case", prefer_pvtu)
-            .into_iter()
-            .last()
-            .map(|(_, p)| p)
-        {
-            Some(p) => p,
-            None => {
-                let _ = tx.send(SolverMsg::Failed {
-                    message: format!(
-                        "ElmerSolver 已退出，但未在 {} 或其 mesh 子目录中找到 case*.vtu 结果文件",
-                        case_dir.display()
-                    ),
-                });
-                return;
-            }
-        };
-        let result = match load_elmer_vtu_result_with_vtu_nodes(&vtu, vtu_field, vtu_nodes, mesh.nodes.len(), resolved, display_physics) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = tx.send(SolverMsg::Failed { message: e });
-                return;
-            }
-        };
-        let _ = tx.send(SolverMsg::Log(format!(
-            "[Elmer] 已回读 VTU 结果: {}（min={:.3} {}, max={:.3} {}）",
-            vtu.display(),
-            result.min,
-            result.unit,
-            result.max,
-            result.unit
-        )));
-        let sol = CaseSolution {
-            mesh: mesh.clone(),
-            features: features_arc,
-            result,
-            stats: SolveStats {
-                iterations: run_stats.iterations,
-                final_rel_residual: run_stats.final_rel_residual,
-                initial_residual: run_stats.initial_residual,
-                time_ms: elapsed_ms,
-                dof: vtu_nodes,
-                nnz: 0,
-                dirichlet_nodes: 0,
-                converged,
-                max_iterations: ELMER_MAX_ITER,
-                external: true,
-            },
-            convergence: run_stats.convergence,
-            param_value: None,
-            physics: display_physics,
+        let ctx = ElmerPostContext {
+            case_dir,
+            mesh,
+            features: Arc::new(features),
+            resolved,
+            display_physics,
+            vtu_field,
+            vtu_nodes,
+            prefer_pvtu: effective_procs > 1,
+            time_mode: options.time,
             case_label,
+            label_suffix,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            converged,
+            max_iter: ELMER_MAX_ITER,
         };
-        let _ = tx.send(SolverMsg::CaseDone {
-            index: 0,
-            solution: Arc::new(sol),
-        });
-        let _ = tx.send(SolverMsg::Finished { cases: 1 });
+        if study_kind == crate::model::StudyKind::Eigenfrequency {
+            emit_elmer_eigen_results(&ctx, &run_stats, &tx);
+        } else if study_kind == crate::model::StudyKind::FrequencyDomain {
+            emit_elmer_harmonic_results(&ctx, &run_stats, &tx);
+        } else if ctx.time_mode.is_transient() {
+            emit_elmer_transient_results(&ctx, &run_stats, &tx);
+        } else {
+            emit_elmer_steady_result(&ctx, &run_stats, &tx);
+        }
     });
     drop(worker);
     Ok(())
 }
-
