@@ -326,6 +326,7 @@ impl WorkbenchApp {
             newton_line_search: self.project.study.elmer_newton_line_search,
             nonlinear_tol: self.project.study.elmer_nonlinear_tol,
             nonlinear_max_iter: self.project.study.elmer_nonlinear_max_iter,
+            mpi_procs: self.project.study.elmer_mpi_procs,
         };
         opts.validate(self.project.physics.kind)?;
         Ok(opts)

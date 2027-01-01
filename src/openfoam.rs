@@ -23,7 +23,7 @@ use std::fmt::Write as _;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1467,6 +1467,38 @@ pub fn read_openfoam_results(
     step_count: usize,
     max_iterations: usize,
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
+    read_openfoam_results_cancellable(
+        case_dir,
+        mesh,
+        features,
+        physics,
+        study,
+        rho,
+        elapsed_ms,
+        verified_converged,
+        final_residual,
+        step_count,
+        max_iterations,
+        None,
+    )?
+    .ok_or_else(|| "求解已取消".to_owned())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_openfoam_results_cancellable(
+    case_dir: &Path,
+    mesh: &Arc<MeshData>,
+    features: &Arc<Vec<ResolvedFeature>>,
+    physics: PhysicsKind,
+    study: StudyKind,
+    rho: f64,
+    elapsed_ms: f64,
+    verified_converged: bool,
+    final_residual: f64,
+    step_count: usize,
+    max_iterations: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Vec<Arc<CaseSolution>>>, String> {
     let mut time_dirs = find_openfoam_time_dirs(case_dir)?;
     if time_dirs.is_empty() {
         return Err("未在 OpenFOAM 案例目录中找到任何已输出的时间步结果目录（> 0）".to_owned());
@@ -1492,6 +1524,9 @@ pub fn read_openfoam_results(
     let mut out = Vec::with_capacity(n_snapshots);
 
     for (idx, (t_val, tdir)) in time_dirs.into_iter().enumerate() {
+        if cancel.is_some_and(crate::external::is_cancel_requested) {
+            return Ok(None);
+        }
         let u_text = std::fs::read_to_string(tdir.join("U"))
             .map_err(|e| format!("读取 OpenFOAM 速度场 {}/U 失败: {e}", tdir.display()))?;
         let u_cells = parse_openfoam_vector_field(&u_text, n_cells)?;
@@ -1581,7 +1616,7 @@ pub fn read_openfoam_results(
             }],
         }));
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Locate OpenFOAM's `etc/` directory when `WM_PROJECT_DIR` / `FOAM_ETC` are not set in the
@@ -1766,7 +1801,7 @@ pub fn spawn_openfoam_solver(
             });
 
             let exit_status = loop {
-                if cancel.load(Ordering::Relaxed) {
+                if crate::external::is_cancel_requested(&cancel) {
                     #[cfg(unix)]
                     {
                         let pgid = format!("-{}", child.id());
@@ -1823,14 +1858,14 @@ pub fn spawn_openfoam_solver(
                 }
             }
 
-            if cancel.load(Ordering::Relaxed) {
+            if crate::external::is_cancel_requested(&cancel) {
                 let _ = tx.send(SolverMsg::Cancelled);
                 return;
             }
 
             let verified_converged = study == StudyKind::Stationary && simple_converged;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            match read_openfoam_results(
+            match read_openfoam_results_cancellable(
                 &dir,
                 &mesh,
                 &features,
@@ -1842,9 +1877,14 @@ pub fn spawn_openfoam_solver(
                 final_res,
                 step_count,
                 step_budget as usize,
+                Some(&cancel),
             ) {
-                Ok(cases) => {
-                    if cancel.load(Ordering::Relaxed) {
+                Ok(None) => {
+                    let _ = tx.send(SolverMsg::Cancelled);
+                    return;
+                }
+                Ok(Some(cases)) => {
+                    if crate::external::is_cancel_requested(&cancel) {
                         let _ = tx.send(SolverMsg::Cancelled);
                         return;
                     }

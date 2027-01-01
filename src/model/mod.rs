@@ -1418,11 +1418,13 @@ impl LinearSolverKind {
 /// Linear solver strategy for Elmer external backend (`Linear System Solver`).
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ElmerLinearSolver {
-    /// Iterative BiCGStab + ILU0 (default, backward compatible).
+    /// Iterative BiCGStab + ILU0 (default, backward compatible; switches to parallel-safe Diagonal in MPI mode).
     #[default]
     Iterative,
     /// Serial direct sparse LU solver (UMFPACK).
     Umfpack,
+    /// Parallel (and serial-compatible) direct sparse solver (MUMPS).
+    Mumps,
 }
 
 impl ElmerLinearSolver {
@@ -1430,8 +1432,13 @@ impl ElmerLinearSolver {
         match self {
             ElmerLinearSolver::Iterative => "迭代法 (BiCGStab + ILU0)",
             ElmerLinearSolver::Umfpack => "串行直接求解器 (UMFPACK)",
+            ElmerLinearSolver::Mumps => "并行直接求解器 (MUMPS)",
         }
     }
+}
+
+fn default_elmer_mpi_procs() -> u32 {
+    1
 }
 
 fn default_topo_vol_frac() -> String {
@@ -1618,6 +1625,9 @@ pub struct StudyConfig {
     /// Empty (default) preserves the legacy single uniform time-step behavior.
     #[serde(default)]
     pub elmer_transient_segments: Vec<ElmerTransientSegment>,
+    /// Number of MPI processes for Elmer parallel runs (1 = serial; >1 enables ElmerGrid + mpirun + ElmerSolver_mpi with graceful serial fallback).
+    #[serde(default = "default_elmer_mpi_procs")]
+    pub elmer_mpi_procs: u32,
 }
 
 impl Default for StudyConfig {
@@ -1656,6 +1666,7 @@ impl Default for StudyConfig {
             elmer_nonlinear_tol: None,
             elmer_nonlinear_max_iter: None,
             elmer_transient_segments: Vec::new(),
+            elmer_mpi_procs: 1,
         }
     }
 }

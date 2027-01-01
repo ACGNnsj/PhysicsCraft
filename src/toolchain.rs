@@ -725,6 +725,31 @@ fn extract_recognized_version_line(kind: ToolchainKind, text: &str) -> Option<St
 }
 
 fn collect_companion_details(kind: ToolchainKind, exe: &str) -> Vec<String> {
+    if kind == ToolchainKind::Elmer {
+        let mpi = crate::sif::find_elmer_mpi_tools(Some(exe));
+        return vec![
+            format!(
+                "ElmerGrid: {}",
+                if mpi.elmer_grid.is_some() { "可用" } else { "未找到" }
+            ),
+            format!(
+                "MPI 启动器 (mpirun/mpiexec): {}",
+                if mpi.mpi_launcher.is_some() { "可用" } else { "未找到" }
+            ),
+            format!(
+                "ElmerSolver_mpi: {}",
+                if mpi.elmer_solver_mpi.is_some() { "可用" } else { "未找到" }
+            ),
+            format!(
+                "MPI 并行求解: {}",
+                if mpi.is_ready() {
+                    "就绪"
+                } else {
+                    "不可用（将自动降级串行）"
+                }
+            ),
+        ];
+    }
     let Some(dir) = Path::new(exe).parent() else {
         return Vec::new();
     };
@@ -733,7 +758,6 @@ fn collect_companion_details(kind: ToolchainKind, exe: &str) -> Vec<String> {
         ToolchainKind::OpenFoam => {
             &["pimpleFoam", "buoyantBoussinesqSimpleFoam", "chtMultiRegionSimpleFoam"]
         }
-        ToolchainKind::Elmer => &["ElmerGrid"],
         _ => &[],
     };
     let mut details = Vec::new();

@@ -1988,3 +1988,138 @@ fn e2e_elmer_multi_segment_transient_if_installed() {
     }
 }
 
+
+#[test]
+fn e2e_elmer_mpi_parallel_mumps_and_iterative_match_serial() {
+    let Some(elmer_bin) = resolve_solver_or_skip("ElmerSolver", find_elmer_solver()) else {
+        return;
+    };
+    let mpi_tools = crate::sif::find_elmer_mpi_tools(Some(&elmer_bin));
+    if !mpi_tools.is_ready() {
+        if require_external_solvers() {
+            panic!(
+                "PHYSICSCRAFT_REQUIRE_EXTERNAL_SOLVERS=1 but Elmer MPI tools are incomplete: missing {:?}",
+                mpi_tools.missing_components()
+            );
+        }
+        eprintln!(
+            "[e2e skip] Elmer MPI components missing ({:?}); skipping parallel MPI E2E",
+            mpi_tools.missing_components()
+        );
+        return;
+    }
+
+    let mut p = box_project("0.10", "0.04", "0.04", PhysicsKind::HeatTransfer, MeshPreset::Coarser);
+    p.materials[0].k = "100.0".into();
+    p.physics.heat.domain_sources.clear();
+    let params = evaluate_project_parameters(&p).0;
+    let features = resolve_features(&p, &params).unwrap();
+    let mesh = generate_mesh(&p, &params).unwrap();
+    let bx0 = bnd_by_tag(&mesh, "-X");
+    let bx1 = bnd_by_tag(&mesh, "+X");
+    p.physics.heat.boundaries = vec![
+        HeatBc {
+            id: 1,
+            boundary: bx0,
+            kind: HeatBcKind::Temperature,
+            value: "300".into(),
+            h: "0".into(),
+            t_inf: "0".into(),
+            selection: None,
+        },
+        HeatBc {
+            id: 2,
+            boundary: bx1,
+            kind: HeatBcKind::Temperature,
+            value: "400".into(),
+            h: "0".into(),
+            t_inf: "0".into(),
+            selection: None,
+        },
+    ];
+
+    let run_case = |tag: &str, opts: ElmerExportOptions| -> Arc<crate::fem::CaseSolution> {
+        let tmp = TempDirGuard::new(tag);
+        write_elmer_case_with_options(&p, &params, &mesh, &tmp.0, &opts)
+            .expect("write_elmer_case_with_options failed");
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn_elmer_solver(
+            &elmer_bin,
+            &tmp.0,
+            mesh.clone(),
+            features.clone(),
+            p.physics.kind,
+            p.study.kind,
+            opts,
+            tx,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("spawn_elmer_solver failed");
+        collect_cases(rx).unwrap_or_else(|e| panic!("[{tag}] Elmer run failed: {e}")).into_iter().next().unwrap()
+    };
+
+    // 1. Serial reference
+    let serial_sol = run_case(
+        "elmer_mpi_ref_serial",
+        ElmerExportOptions {
+            linear_solver: crate::model::ElmerLinearSolver::Iterative,
+            mpi_procs: 1,
+            ..ElmerExportOptions::default()
+        },
+    );
+    assert!(serial_sol.stats.converged, "serial Elmer reference did not converge");
+
+    // 2. Parallel MPI×2 with MUMPS direct solver
+    let mumps_sol = run_case(
+        "elmer_mpi_mumps_np2",
+        ElmerExportOptions {
+            linear_solver: crate::model::ElmerLinearSolver::Mumps,
+            mpi_procs: 2,
+            ..ElmerExportOptions::default()
+        },
+    );
+    assert!(mumps_sol.stats.converged, "MPI MUMPS solve did not converge");
+    assert!(
+        mumps_sol.case_label.contains("MPI×2"),
+        "expected MPI×2 in case_label, got: {}",
+        mumps_sol.case_label
+    );
+    let mumps_max_diff = serial_sol
+        .result
+        .values
+        .iter()
+        .zip(mumps_sol.result.values.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        mumps_max_diff < 1e-4,
+        "MPI×2 MUMPS diverged from serial reference: max |ΔT| = {mumps_max_diff:.3e} K"
+    );
+
+    // 3. Parallel MPI×2 with parallel-safe Iterative solver (Diagonal + Optimize Bandwidth = False)
+    let iter_sol = run_case(
+        "elmer_mpi_iter_np2",
+        ElmerExportOptions {
+            linear_solver: crate::model::ElmerLinearSolver::Iterative,
+            mpi_procs: 2,
+            ..ElmerExportOptions::default()
+        },
+    );
+    assert!(iter_sol.stats.converged, "MPI Iterative solve did not converge");
+    assert!(
+        iter_sol.case_label.contains("MPI×2"),
+        "expected MPI×2 in case_label, got: {}",
+        iter_sol.case_label
+    );
+    let iter_max_diff = serial_sol
+        .result
+        .values
+        .iter()
+        .zip(iter_sol.result.values.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        iter_max_diff < 1e-3,
+        "MPI×2 Iterative diverged from serial reference: max |ΔT| = {iter_max_diff:.3e} K"
+    );
+}

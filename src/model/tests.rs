@@ -289,3 +289,38 @@ fn from_json_defaults_missing_elmer_transient_segments_and_roundtrips() {
     let migrated = Project::from_json(&legacy_text).unwrap();
     assert!(migrated.study.elmer_transient_segments.is_empty());
 }
+
+#[test]
+fn from_json_defaults_missing_elmer_mpi_procs_and_roundtrips_mumps() {
+    let mut p = Project::demo();
+    p.study.elmer_linear_solver = ElmerLinearSolver::Mumps;
+    p.study.elmer_mpi_procs = 4;
+    let saved = p.to_json().unwrap();
+    let reloaded = Project::from_json(&saved).unwrap();
+    assert_eq!(reloaded.study.elmer_linear_solver, ElmerLinearSolver::Mumps);
+    assert_eq!(reloaded.study.elmer_mpi_procs, 4);
+
+    // Legacy JSON without study.elmer_mpi_procs must default to 1 (serial).
+    let mut raw: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    raw.get_mut("study")
+        .and_then(|st| st.as_object_mut())
+        .unwrap()
+        .remove("elmer_mpi_procs");
+    let migrated = Project::from_json(&serde_json::to_string(&raw).unwrap()).unwrap();
+    assert_eq!(migrated.study.elmer_mpi_procs, 1);
+
+    // Out-of-bounds elmer_mpi_procs must clamp to [1, 64] via sanitize_loaded().
+    raw.get_mut("study")
+        .and_then(|st| st.as_object_mut())
+        .unwrap()
+        .insert("elmer_mpi_procs".into(), serde_json::json!(0));
+    let low = Project::from_json(&serde_json::to_string(&raw).unwrap()).unwrap();
+    assert_eq!(low.study.elmer_mpi_procs, 1);
+
+    raw.get_mut("study")
+        .and_then(|st| st.as_object_mut())
+        .unwrap()
+        .insert("elmer_mpi_procs".into(), serde_json::json!(512));
+    let high = Project::from_json(&serde_json::to_string(&raw).unwrap()).unwrap();
+    assert_eq!(high.study.elmer_mpi_procs, 64);
+}
