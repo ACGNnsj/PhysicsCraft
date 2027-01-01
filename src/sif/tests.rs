@@ -3795,18 +3795,25 @@ fn elmer_multi_frequency_harmonic_sweep_export_parse_and_validate() {
     assert_eq!(parsed_log.len(), 3);
     assert!((parsed_log[1] - freqs_log[1]).abs() < 1e-9);
 
-    // Closely-spaced frequencies must preserve full f64 precision in SIF roundtrip.
+    // Closely-spaced frequencies must preserve all 17 significant digits in SIF roundtrip.
     p.study.freq_log_scale = false;
-    p.study.freq_start_hz = "1.0".into();
-    p.study.freq_end_hz = "1.0000000004".into();
+    p.study.freq_start_hz = "10000".into();
+    p.study.freq_end_hz = "10000.000000000002".into();
     p.study.freq_steps = 2;
+    let expected_tight = parse_elmer_frequency_sweep(&p, &params).unwrap();
     let sif_tight = build_sif(&p, &params, &mesh).unwrap();
     std::fs::write(&sif_path, &sif_tight).unwrap();
     let parsed_tight = runner::parse_sif_frequencies_hz(&sif_path);
-    assert_eq!(parsed_tight.len(), 2);
-    assert!((parsed_tight[0] - 1.0).abs() < 1e-12);
-    assert!((parsed_tight[1] - 1.0000000004).abs() < 1e-12);
-    assert!(parsed_tight[1] > parsed_tight[0]);
+    assert_eq!(parsed_tight, expected_tight);
+
+    // Single-frequency export also preserves full f64 precision.
+    p.study.freq_start_hz = "1.0000000004".into();
+    p.study.freq_end_hz = "2.0".into();
+    p.study.freq_steps = 1;
+    let sif_single = build_sif(&p, &params, &mesh).unwrap();
+    std::fs::write(&sif_path, &sif_single).unwrap();
+    let parsed_single = runner::parse_sif_frequencies_hz(&sif_path);
+    assert_eq!(parsed_single, vec![1.0000000004_f64]);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
     // Invalid sequences rejected honestly

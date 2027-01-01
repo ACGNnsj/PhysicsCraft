@@ -976,7 +976,7 @@ fn build_initial_fields(
                     HeatBcKind::Temperature => {
                         let tv = eval_f64(&hbc.value, params, &format!("边界 #{} 温度", hbc.boundary))?;
                         if let Some(prev) = fixed_temp {
-                            let tol = 1e-6 * prev.abs().max(tv.abs()).max(1.0);
+                            let tol = 1e-9 * (1.0 + prev.abs().max(tv.abs()));
                             if (prev - tv).abs() > tol {
                                 return Err(format!(
                                     "OpenFOAM 导出失败：边界 '{}'（#{}）存在冲突的定温条件（{prev} K 与 {tv} K），请移除重复或冲突的温度边界。",
@@ -1222,7 +1222,7 @@ fn build_fv_schemes(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) 
 fn build_fv_solution(is_transient: bool, is_cht: bool, turb: OpenFoamTurbulence) -> String {
     let mut buf = foam_header("dictionary", "system", "fvSolution");
     buf.push_str(
-        "solvers\n{\n    \"(p|p_rgh)\"\n    {\n        solver          PCG;\n        preconditioner  DIC;\n        tolerance       1e-06;\n        relTol          0.05;\n    }\n    \"(p|p_rgh)Final\"\n    {\n        solver          PCG;\n        preconditioner  DIC;\n        tolerance       1e-06;\n        relTol          0;\n    }\n    \"(U|T|k|omega|epsilon)\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0.1;\n    }\n    \"(U|T|k|omega|epsilon)Final\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0;\n    }\n}\n\n",
+        "solvers\n{\n    \"(p|p_rgh)\"\n    {\n        solver          PCG;\n        preconditioner  diagonal;\n        tolerance       1e-06;\n        relTol          0.05;\n    }\n    \"(p|p_rgh)Final\"\n    {\n        solver          PCG;\n        preconditioner  diagonal;\n        tolerance       1e-06;\n        relTol          0;\n    }\n    \"(U|T|k|omega|epsilon)\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0.1;\n    }\n    \"(U|T|k|omega|epsilon)Final\"\n    {\n        solver          smoothSolver;\n        smoother        symGaussSeidel;\n        tolerance       1e-06;\n        relTol          0;\n    }\n}\n\n",
     );
     if is_transient {
         buf.push_str(
@@ -1660,11 +1660,12 @@ pub fn spawn_openfoam_solver(
 
             let stdout_handle = child.stdout.take().map(|out| {
                 let tx_log = tx.clone();
-                std::thread::spawn(move || -> (bool, f64, usize) {
+                std::thread::spawn(move || -> (bool, f64, usize, String) {
                     let reader = BufReader::new(out);
                     let mut step_count = 0usize;
                     let mut last_res = 1.0_f64;
                     let mut simple_converged = false;
+                    let mut tail = Vec::new();
                     for line in reader.lines().map_while(Result::ok) {
                         if line.contains("SIMPLE solution converged") {
                             simple_converged = true;
@@ -1684,8 +1685,12 @@ pub fn spawn_openfoam_solver(
                                 param_value: Some(t_val),
                             });
                         }
+                        if tail.len() >= 30 {
+                            tail.remove(0);
+                        }
+                        tail.push(line);
                     }
-                    (simple_converged, last_res, step_count)
+                    (simple_converged, last_res, step_count, tail.join("\n"))
                 })
             });
 
@@ -1693,7 +1698,7 @@ pub fn spawn_openfoam_solver(
                 std::thread::spawn(move || {
                     let mut tail = Vec::new();
                     for line in BufReader::new(err).lines().map_while(Result::ok) {
-                        if tail.len() >= 12 {
+                        if tail.len() >= 30 {
                             tail.remove(0);
                         }
                         tail.push(line);
@@ -1732,19 +1737,23 @@ pub fn spawn_openfoam_solver(
                 }
             };
 
-            let (simple_converged, final_res, step_count) = stdout_handle
+            let (simple_converged, final_res, step_count, stdout_tail) = stdout_handle
                 .and_then(|h| h.join().ok())
-                .unwrap_or((false, 0.0, 0));
+                .unwrap_or((false, 0.0, 0, String::default()));
             let stderr_tail = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
 
             match exit_status {
                 Ok(st) if st.success() => {}
                 Ok(st) => {
-                    let msg = if stderr_tail.trim().is_empty() {
-                        format!("OpenFOAM 求解器异常退出 (code {:?})", st.code())
-                    } else {
-                        format!("OpenFOAM 求解器异常退出 (code {:?}):\n{stderr_tail}", st.code())
-                    };
+                    let mut msg = format!("OpenFOAM 求解器异常退出 (code {:?})", st.code());
+                    if !stderr_tail.trim().is_empty() {
+                        msg.push_str("\n[stderr]\n");
+                        msg.push_str(&stderr_tail);
+                    }
+                    if !stdout_tail.trim().is_empty() {
+                        msg.push_str("\n[stdout]\n");
+                        msg.push_str(&stdout_tail);
+                    }
                     let _ = tx.send(SolverMsg::Failed { message: msg });
                     return;
                 }

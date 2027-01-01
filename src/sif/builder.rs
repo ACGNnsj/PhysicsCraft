@@ -1393,15 +1393,23 @@ pub(super) fn emit_sif_solvers(
                 &owned_freqs
             }
         };
+        let fmt_freq = |f: f64| -> String {
+            let s = format!("{f}");
+            if s.contains('.') || s.contains('e') || s.contains('E') {
+                s
+            } else {
+                format!("{s}.0")
+            }
+        };
         if freqs.len() == 1 {
             stress_extra.push_str(&format!(
                 "  Harmonic Analysis = Logical True\n  Frequency = Real {}\n",
-                fmt_sif(freqs[0])
+                fmt_freq(freqs[0])
             ));
         } else {
             stress_extra.push_str("  Harmonic Analysis = Logical True\n  Frequency = Variable Time\n    Real\n");
             for (idx, &f_hz) in freqs.iter().enumerate() {
-                stress_extra.push_str(&format!("      {}.0 {f_hz:.16e}\n", idx + 1));
+                stress_extra.push_str(&format!("      {}.0 {}\n", idx + 1, fmt_freq(f_hz)));
             }
             stress_extra.push_str("    End\n");
         }
