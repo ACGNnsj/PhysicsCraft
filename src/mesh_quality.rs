@@ -257,8 +257,7 @@ fn format_quality_summary_line(
     }
     let fmt_opt = |v: Option<f64>, d: usize| {
         v.filter(|x| x.is_finite())
-            .map(|x| format!("{x:.d$}"))
-            .unwrap_or_else(|| "∞".to_owned())
+            .map_or_else(|| "∞".to_owned(), |x| format!("{x:.d$}"))
     };
     format!(
         "网格质量: {} | Skew(mean={}, max={}) | AR(mean={}, max={}) | SJ(min={}, mean={}) | 退化={} 翻转={}",
@@ -592,10 +591,14 @@ fn compute_metric_stats(metric: QualityMetric, values: &[f64]) -> MetricStats {
     }
 
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let mean = if fin_count > 0 {
-        sum / fin_count as f64
+    let mean = if fin_count == values.len() {
+        if fin_count > 0 {
+            sum / fin_count as f64
+        } else {
+            0.0
+        }
     } else {
-        max_v
+        f64::INFINITY
     };
     let p5 = percentile_sorted(&sorted, 0.05);
     let p95 = percentile_sorted(&sorted, 0.95);
@@ -791,6 +794,9 @@ fn push_tet_face(
     let mut pb = Vec3::new(b[0] as f32, b[1] as f32, b[2] as f32);
     let mut pc = Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32);
     let po = Vec3::new(opp[0] as f32, opp[1] as f32, opp[2] as f32);
+    if !pa.is_finite() || !pb.is_finite() || !pc.is_finite() || !po.is_finite() {
+        return;
+    }
     let mut n = (pb - pa).cross(pc - pa);
     let center = (pa + pb + pc) / 3.0;
     if n.dot(center - po) < 0.0 {
@@ -807,6 +813,12 @@ fn push_tet_face(
         boundary_id: 0,
         domain: 0,
     });
+}
+
+fn filter_finite_wire(wire: Vec<([f32; 3], [f32; 3])>) -> Vec<([f32; 3], [f32; 3])> {
+    wire.into_iter()
+        .filter(|(a, b)| a.iter().all(|v| v.is_finite()) && b.iter().all(|v| v.is_finite()))
+        .collect()
 }
 
 /// Named output of `build_quality_viewport_scene`.
@@ -872,7 +884,7 @@ pub fn build_quality_viewport_scene(
             }
         }
         let wire = if show_outer_wireframe {
-            mesh.wire_segments()
+            filter_finite_wire(mesh.wire_segments())
         } else {
             Vec::new()
         };
@@ -923,14 +935,16 @@ pub fn build_quality_viewport_scene(
         let pa = Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32);
         let pb = Vec3::new(b[0] as f32, b[1] as f32, b[2] as f32);
         let pc = Vec3::new(c[0] as f32, c[1] as f32, c[2] as f32);
+        if !pa.is_finite() || !pb.is_finite() || !pc.is_finite() {
+            continue;
+        }
         let n = (pb - pa).cross(pc - pa).normalize_or_zero();
         let nf = if n.length_squared() > 0.0 { n } else { Vec3::Z };
         let key = sorted_tri_key(ia, ib, ic);
         let scalar = face_owner
             .get(&key)
             .and_then(|&ti| report.per_tet.get(ti))
-            .map(|q| clamp_scalar(q.value(metric)))
-            .unwrap_or(vmin);
+            .map_or(vmin, |q| clamp_scalar(q.value(metric)));
         tris.push(SurfaceTri {
             p: [pa.to_array(), pb.to_array(), pc.to_array()],
             n: [nf.to_array(); 3],
@@ -942,7 +956,7 @@ pub fn build_quality_viewport_scene(
     }
 
     let wire = if show_outer_wireframe {
-        mesh.wire_segments()
+        filter_finite_wire(mesh.wire_segments())
     } else {
         Vec::new()
     };

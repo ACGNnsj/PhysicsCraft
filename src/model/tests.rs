@@ -39,6 +39,8 @@ fn box_selection_resolves_boundary_by_space() {
             bin,
             name: format!("{id}"),
             area: 1.0,
+            native_tag: None,
+            native_name: None,
         });
         scene.tris.push(SurfaceTri {
             p: [[c.0 as f32, c.1 as f32, -0.5], [c.0 as f32, c.1 as f32, 0.5], [0.0, 0.0, 0.5]],

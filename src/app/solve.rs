@@ -7,6 +7,26 @@ impl WorkbenchApp {
     // Mesh / solver / external actions
     // -----------------------------------------------------------------------
 
+    fn log_selection_warnings(&mut self) {
+        let mut warnings = Vec::new();
+        for ns in &self.project.named_selections {
+            match ns.status {
+                crate::topology::RebindStatus::Resolved => {}
+                crate::topology::RebindStatus::Partial => {
+                    let detail = ns.status_message.as_deref().unwrap_or("部分实体未匹配");
+                    warnings.push(format!("命名选择「{}」部分解析：{detail}", ns.name));
+                }
+                crate::topology::RebindStatus::Unresolved => {
+                    let detail = ns.status_message.as_deref().unwrap_or("未找到匹配实体");
+                    warnings.push(format!("命名选择「{}」解析失败：{detail}", ns.name));
+                }
+            }
+        }
+        for w in warnings {
+            self.push_log(LogLevel::Warn, w);
+        }
+    }
+
     pub fn do_generate_mesh(&mut self) -> bool {
         self.cancel_gmsh_background();
         self.project_rev = self.project_rev.wrapping_add(1);
@@ -61,6 +81,7 @@ impl WorkbenchApp {
                     LogLevel::Success,
                     format!("网格生成完成（{preset}）：{nodes} 节点，{tets} 四面体单元，{faces} 边界三角形{pair_note}，耗时 {ms:.1} ms"),
                 );
+                self.log_selection_warnings();
                 true
             }
             Err(e) => {
@@ -622,6 +643,7 @@ impl WorkbenchApp {
                         LogLevel::Success,
                         format!("Gmsh 网格划分完成并加载: {n_nodes} 节点 / {n_tets} 四面体"),
                     );
+                    self.log_selection_warnings();
                     let bad_bnds = self.out_of_range_boundary_ids(n_bnds as u32);
                     if !bad_bnds.is_empty() {
                         self.gmsh_bnds_need_review = true;
@@ -746,9 +768,17 @@ impl WorkbenchApp {
                     None
                 };
                 let clear_secondary = solution.result.secondary_values.is_none();
+                let rebind_mesh = if external || case_count <= 1 {
+                    Some(solution.mesh.clone())
+                } else {
+                    None
+                };
                 self.history.apply_system_mutation(&mut self.project, |p| {
                     if let Some(ip) = &sync_pairs {
                         p.sync_identity_pairs(ip.clone());
+                    }
+                    if let Some(m) = &rebind_mesh {
+                        p.resolve_named_selections(&m.topology, m.bbox, &self.params);
                     }
                     p.results.set_legacy_case(index);
                     if p.results.plot_quantity == PlotQuantity::ElectricPotential && clear_secondary {
@@ -758,6 +788,9 @@ impl WorkbenchApp {
                         p.results.mode = DisplayMode::SurfaceContour;
                     }
                 });
+                if rebind_mesh.is_some() {
+                    self.log_selection_warnings();
+                }
                 self.invalidate_results();
                 if self.screenshot.is_some() && !external {
                     self.selection = Selection::Results(if self.project.results.mode == DisplayMode::SliceContour {
@@ -843,6 +876,7 @@ impl WorkbenchApp {
                         stats.max_indicator
                     ),
                 );
+                self.log_selection_warnings();
             }
             Err(e) => {
                 self.push_log(LogLevel::Warn, format!("AMR 加密未执行：{e}"));

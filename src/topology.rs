@@ -43,6 +43,10 @@ impl EntityDim {
     }
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Deterministic geometric signature attached to every persistent entity.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GeometricSignature {
@@ -62,6 +66,9 @@ pub struct GeometricSignature {
     /// Optional native CAD / physical group name.
     #[serde(default)]
     pub native_name: Option<String>,
+    /// Marks a signature loaded with corrupted / non-finite / negative geometry (strict fail-closed).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub invalid_geometry: bool,
 }
 
 /// Reference to a persistent entity stored in a `NamedSelection`.
@@ -140,6 +147,8 @@ pub struct RebindConfig {
     pub min_confidence: f64,
     /// Minimum gap between top-1 and top-2 scores to avoid an ambiguous tie.
     pub ambiguity_margin: f64,
+    /// Minimum positional agreement score in `[0, 1]` required for geometric fallback.
+    pub min_pos_score: f64,
 }
 
 impl Default for RebindConfig {
@@ -147,6 +156,7 @@ impl Default for RebindConfig {
         Self {
             min_confidence: 0.55,
             ambiguity_margin: 0.08,
+            min_pos_score: 0.15,
         }
     }
 }
@@ -179,20 +189,37 @@ fn unit_or_none(v: DVec3) -> Option<[f64; 3]> {
 }
 
 fn signed_tet_vol6(nodes: &[[f64; 3]], tet: [u32; 4]) -> Option<f64> {
-    let p0 = vec3(*nodes.get(tet[0] as usize)?);
-    let p1 = vec3(*nodes.get(tet[1] as usize)?);
-    let p2 = vec3(*nodes.get(tet[2] as usize)?);
-    let p3 = vec3(*nodes.get(tet[3] as usize)?);
-    Some((p1 - p0).dot((p2 - p0).cross(p3 - p0)))
+    let r0 = *nodes.get(tet[0] as usize)?;
+    let r1 = *nodes.get(tet[1] as usize)?;
+    let r2 = *nodes.get(tet[2] as usize)?;
+    let r3 = *nodes.get(tet[3] as usize)?;
+    if !is_finite_arr3(r0) || !is_finite_arr3(r1) || !is_finite_arr3(r2) || !is_finite_arr3(r3) {
+        return None;
+    }
+    let p0 = vec3(r0);
+    let p1 = vec3(r1);
+    let p2 = vec3(r2);
+    let p3 = vec3(r3);
+    let v = (p1 - p0).dot((p2 - p0).cross(p3 - p0));
+    v.is_finite().then_some(v)
 }
 
 fn face_geometry(nodes: &[[f64; 3]], tri: [u32; 3]) -> Option<(f64, DVec3, DVec3)> {
-    let pa = vec3(*nodes.get(tri[0] as usize)?);
-    let pb = vec3(*nodes.get(tri[1] as usize)?);
-    let pc = vec3(*nodes.get(tri[2] as usize)?);
+    let ra = *nodes.get(tri[0] as usize)?;
+    let rb = *nodes.get(tri[1] as usize)?;
+    let rc = *nodes.get(tri[2] as usize)?;
+    if !is_finite_arr3(ra) || !is_finite_arr3(rb) || !is_finite_arr3(rc) {
+        return None;
+    }
+    let pa = vec3(ra);
+    let pb = vec3(rb);
+    let pc = vec3(rc);
     let cross = (pb - pa).cross(pc - pa);
     let area = 0.5 * cross.length();
     let centroid = (pa + pb + pc) / 3.0;
+    if !area.is_finite() || !is_finite_arr3(arr3(centroid)) {
+        return None;
+    }
     let normal = if cross.length_squared() > 1e-30 {
         cross.normalize()
     } else {
@@ -373,6 +400,15 @@ fn match_by_signature(
     config: &RebindConfig,
     method: RebindMethod,
 ) -> EntityRebindOutcome {
+    if target.invalid_geometry {
+        return EntityRebindOutcome {
+            status: RebindStatus::Unresolved,
+            matched_id: None,
+            confidence: 0.0,
+            method: RebindMethod::None,
+            reason: Some("几何签名包含非有限或无效数据，拒绝回退匹配".into()),
+        };
+    }
     if candidates.is_empty() {
         return EntityRebindOutcome {
             status: RebindStatus::Unresolved,
@@ -382,7 +418,10 @@ fn match_by_signature(
             reason: Some("无候选拓扑实体".into()),
         };
     }
-    if !config.min_confidence.is_finite() || !config.ambiguity_margin.is_finite() {
+    if !config.min_confidence.is_finite()
+        || !config.ambiguity_margin.is_finite()
+        || !config.min_pos_score.is_finite()
+    {
         return EntityRebindOutcome {
             status: RebindStatus::Unresolved,
             matched_id: None,
@@ -396,16 +435,21 @@ fn match_by_signature(
     let t_scale = if target_diag.is_finite() { target_diag } else { 0.0 };
     let scale = base_scale.max(t_scale).max(1e-9);
 
-    let mut scored: Vec<(f64, u32)> = candidates
+    let mut scored: Vec<(f64, f64, u32)> = candidates
         .iter()
         .map(|c| {
             let s = signature_similarity(target, &c.signature, scale);
-            (if s.is_finite() { s.clamp(0.0, 1.0) } else { 0.0 }, c.id)
+            let p = position_score(target, &c.signature, scale);
+            (
+                if s.is_finite() { s.clamp(0.0, 1.0) } else { 0.0 },
+                if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 },
+                c.id,
+            )
         })
         .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
 
-    let (best_score, best_id) = scored[0];
+    let (best_score, best_pos, best_id) = scored[0];
     if !best_score.is_finite() || best_score < config.min_confidence {
         let safe_conf = if best_score.is_finite() { best_score } else { 0.0 };
         return EntityRebindOutcome {
@@ -416,6 +460,19 @@ fn match_by_signature(
             reason: Some(format!(
                 "最佳匹配置信度 {:.2} 低于阈值 {:.2}",
                 safe_conf, config.min_confidence
+            )),
+        };
+    }
+    if !best_pos.is_finite() || best_pos < config.min_pos_score {
+        let safe_pos = if best_pos.is_finite() { best_pos } else { 0.0 };
+        return EntityRebindOutcome {
+            status: RebindStatus::Unresolved,
+            matched_id: None,
+            confidence: best_score,
+            method: RebindMethod::None,
+            reason: Some(format!(
+                "位置相似度 {:.2} 低于阈值 {:.2}（实体位置偏移过大）",
+                safe_pos, config.min_pos_score
             )),
         };
     }
@@ -431,7 +488,7 @@ fn match_by_signature(
                 method: RebindMethod::None,
                 reason: Some(format!(
                     "存在歧义平局：实体 #{} ({:.2}) 与实体 #{} ({:.2})",
-                    best_id, best_score, scored[1].1, second_score
+                    best_id, best_score, scored[1].2, second_score
                 )),
             };
         }
@@ -444,6 +501,19 @@ fn match_by_signature(
         method,
         reason: None,
     }
+}
+
+fn position_score(a: &GeometricSignature, b: &GeometricSignature, scale: f64) -> f64 {
+    if !scale.is_finite() || !is_finite_arr3(a.centroid) || !is_finite_arr3(b.centroid) {
+        return 0.0;
+    }
+    let s = scale.max(1e-9);
+    let dist = (vec3(a.centroid) - vec3(b.centroid)).length();
+    if !dist.is_finite() {
+        return 0.0;
+    }
+    let sigma = (0.25 * s).max(1e-9);
+    (-(dist / sigma).powi(2)).exp()
 }
 
 fn is_finite_arr3(v: [f64; 3]) -> bool {
@@ -533,6 +603,9 @@ fn extract_domains(
             let Some(&raw_p) = nodes.get(ni as usize) else {
                 continue;
             };
+            if !is_finite_arr3(raw_p) {
+                continue;
+            }
             let p = vec3(raw_p);
             c += p;
             *bmin = bmin.min(p);
@@ -560,9 +633,7 @@ fn extract_domains(
         let vol = vol_acc.get(&dom).copied().unwrap_or(0.0);
         let (bmin, bmax) = match (bmin_acc.get(&dom), bmax_acc.get(&dom)) {
             (Some(&lo), Some(&hi)) if lo.x.is_finite() && hi.x.is_finite() => (lo, hi),
-            _ => info
-                .map(|d| (d.bbox.min, d.bbox.max))
-                .unwrap_or((DVec3::ZERO, DVec3::ZERO)),
+            _ => info.map_or((DVec3::ZERO, DVec3::ZERO), |d| (d.bbox.min, d.bbox.max)),
         };
         let centroid = if vol > 1e-18 {
             cent_acc.get(&dom).copied().unwrap_or(DVec3::ZERO) / vol
@@ -573,7 +644,10 @@ fn extract_domains(
             .map(|d| d.name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("域 {}", dom + 1));
-        let native_name = info.map(|d| d.name.clone()).filter(|s| !s.is_empty());
+        let native_tag = info.and_then(|d| d.native_tag.map(i64::from));
+        let native_name = info
+            .and_then(|d| d.native_name.clone())
+            .filter(|s| !s.is_empty());
 
         out.push(PersistentEntity {
             id: dom + 1,
@@ -586,8 +660,9 @@ fn extract_domains(
                 direction: None,
                 bbox_min: arr3(bmin),
                 bbox_max: arr3(bmax),
-                native_tag: None,
+                native_tag,
                 native_name,
+                invalid_geometry: false,
             },
             members: vec![dom],
         });
@@ -631,6 +706,9 @@ fn extract_faces(
                 let Some(&raw_p) = nodes.get(ni as usize) else {
                     continue;
                 };
+                if !is_finite_arr3(raw_p) {
+                    continue;
+                }
                 let p = vec3(raw_p);
                 bmin = bmin.min(p);
                 bmax = bmax.max(p);
@@ -650,7 +728,10 @@ fn extract_faces(
             .map(|b| b.name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("面 {bid}"));
-        let native_name = info.map(|b| b.name.clone()).filter(|s| !s.is_empty());
+        let native_tag = info.and_then(|b| b.native_tag.map(i64::from));
+        let native_name = info
+            .and_then(|b| b.native_name.clone())
+            .filter(|s| !s.is_empty());
 
         out.push(PersistentEntity {
             id: bid,
@@ -663,8 +744,9 @@ fn extract_faces(
                 direction: unit_or_none(norm_sum),
                 bbox_min: arr3(if bmin.x.is_finite() { bmin } else { DVec3::ZERO }),
                 bbox_max: arr3(if bmax.x.is_finite() { bmax } else { DVec3::ZERO }),
-                native_tag: None,
+                native_tag,
                 native_name,
+                invalid_geometry: false,
             },
             members,
         });
@@ -672,11 +754,11 @@ fn extract_faces(
     out
 }
 
-fn extract_edges_and_vertices(
+fn collect_feature_segments(
     nodes: &[[f64; 3]],
     boundary_faces: &[BoundaryFace],
-    feature_angle_rad: f64,
-) -> (Vec<PersistentEntity>, Vec<TopologyEdgeSegment>, Vec<PersistentEntity>) {
+    cos_thresh: f64,
+) -> Vec<(EdgeKey, SeamLabel)> {
     let face_normals: Vec<Option<DVec3>> = boundary_faces
         .iter()
         .map(|bf| face_geometry(nodes, bf.tri).map(|g| g.2))
@@ -685,10 +767,8 @@ fn extract_edges_and_vertices(
     let mut edge_to_faces: BTreeMap<EdgeKey, Vec<usize>> = BTreeMap::new();
     for (fi, bf) in boundary_faces.iter().enumerate() {
         let [a, b, c] = bf.tri;
-        if nodes.get(a as usize).is_none()
-            || nodes.get(b as usize).is_none()
-            || nodes.get(c as usize).is_none()
-        {
+        let valid = |idx: u32| nodes.get(idx as usize).is_some_and(|&p| is_finite_arr3(p));
+        if !valid(a) || !valid(b) || !valid(c) {
             continue;
         }
         for (u, v) in [(a, b), (b, c), (c, a)] {
@@ -696,12 +776,6 @@ fn extract_edges_and_vertices(
         }
     }
 
-    // Collect topological feature segments:
-    // - open/non-manifold edges (incident != 2)
-    // - boundary-group seams (> 1 boundary_id)
-    // - domain-interface seams (> 1 domain)
-    // - sharp creases (dihedral angle > feature_angle_rad)
-    let cos_thresh = feature_angle_rad.cos();
     let mut feat_segs: Vec<(EdgeKey, SeamLabel)> = Vec::new();
     for (key, faces) in &edge_to_faces {
         if faces.is_empty() {
@@ -732,19 +806,17 @@ fn extract_edges_and_vertices(
             feat_segs.push((*key, SeamLabel { sides }));
         }
     }
+    feat_segs
+}
 
-    // Adjacency map: node -> list of indices in `feat_segs`.
-    let mut node_adj: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (si, (key, _)) in feat_segs.iter().enumerate() {
-        node_adj.entry(key.a).or_default().push(si);
-        node_adj.entry(key.b).or_default().push(si);
-    }
-
-    // Identify topological vertices:
-    // - junction / endpoint nodes where degree != 2
-    // - degree-2 nodes whose turning angle exceeds feature_angle_rad (sharp corner)
+fn find_vertex_nodes(
+    nodes: &[[f64; 3]],
+    feat_segs: &[(EdgeKey, SeamLabel)],
+    node_adj: &BTreeMap<u32, Vec<usize>>,
+    cos_thresh: f64,
+) -> BTreeSet<u32> {
     let mut vertex_nodes: BTreeSet<u32> = BTreeSet::new();
-    for (&ni, segs) in &node_adj {
+    for (&ni, segs) in node_adj {
         if segs.len() != 2 {
             vertex_nodes.insert(ni);
             continue;
@@ -753,10 +825,8 @@ fn extract_edges_and_vertices(
             vertex_nodes.insert(ni);
             continue;
         };
-        let s0 = seg0.0;
-        let s1 = seg1.0;
-        let other0 = if s0.a == ni { s0.b } else { s0.a };
-        let other1 = if s1.a == ni { s1.b } else { s1.a };
+        let other0 = if seg0.0.a == ni { seg0.0.b } else { seg0.0.a };
+        let other1 = if seg1.0.a == ni { seg1.0.b } else { seg1.0.a };
         let (Some(&p_raw), Some(&o0_raw), Some(&o1_raw)) = (
             nodes.get(ni as usize),
             nodes.get(other0 as usize),
@@ -764,18 +834,132 @@ fn extract_edges_and_vertices(
         ) else {
             continue;
         };
+        if !is_finite_arr3(p_raw) || !is_finite_arr3(o0_raw) || !is_finite_arr3(o1_raw) {
+            continue;
+        }
         let p = vec3(p_raw);
         let d0 = vec3(o0_raw) - p;
         let d1 = p - vec3(o1_raw);
         if let (Some(u0), Some(u1)) = (unit_or_none(d0), unit_or_none(d1)) {
-            let dot = vec3(u0).dot(vec3(u1)).clamp(-1.0, 1.0);
-            if dot < cos_thresh {
+            if vec3(u0).dot(vec3(u1)).clamp(-1.0, 1.0) < cos_thresh {
                 vertex_nodes.insert(ni);
             }
         }
     }
+    vertex_nodes
+}
 
-    // Walk deterministic edge chains stopping at vertex_nodes or SeamLabel changes.
+fn walk_edge_direction(
+    start_node: u32,
+    forward: bool,
+    label: &SeamLabel,
+    feat_segs: &[(EdgeKey, SeamLabel)],
+    node_adj: &BTreeMap<u32, Vec<usize>>,
+    vertex_nodes: &BTreeSet<u32>,
+    visited: &mut [bool],
+) -> Vec<[u32; 2]> {
+    let mut out = Vec::new();
+    let mut cur = start_node;
+    while !vertex_nodes.contains(&cur) {
+        let next_si = node_adj.get(&cur).and_then(|adj| {
+            adj.iter()
+                .copied()
+                .find(|&si| !visited[si] && feat_segs[si].1 == *label)
+        });
+        let Some(si) = next_si else { break };
+        visited[si] = true;
+        let k = feat_segs[si].0;
+        let nxt = if k.a == cur { k.b } else { k.a };
+        out.push(if forward { [cur, nxt] } else { [nxt, cur] });
+        cur = nxt;
+    }
+    out
+}
+
+fn build_edge_entity(
+    nodes: &[[f64; 3]],
+    edge_id: u32,
+    chain: Vec<[u32; 2]>,
+    edge_segments: &mut Vec<TopologyEdgeSegment>,
+) -> Option<PersistentEntity> {
+    let start_raw = *chain.first().and_then(|s| nodes.get(s[0] as usize))?;
+    let end_raw = *chain.last().and_then(|s| nodes.get(s[1] as usize))?;
+    if !is_finite_arr3(start_raw) || !is_finite_arr3(end_raw) {
+        return None;
+    }
+    let chain_start = vec3(start_raw);
+    let chain_end = vec3(end_raw);
+
+    let mut len_sum = 0.0;
+    let mut cent_sum = DVec3::ZERO;
+    let mut dir_sum = DVec3::ZERO;
+    let mut bmin = DVec3::splat(f64::INFINITY);
+    let mut bmax = DVec3::splat(f64::NEG_INFINITY);
+    let mut members = Vec::with_capacity(chain.len());
+
+    for seg in chain {
+        let (Some(&pa_raw), Some(&pb_raw)) = (nodes.get(seg[0] as usize), nodes.get(seg[1] as usize))
+        else {
+            continue;
+        };
+        if !is_finite_arr3(pa_raw) || !is_finite_arr3(pb_raw) {
+            continue;
+        }
+        let pa = vec3(pa_raw);
+        let pb = vec3(pb_raw);
+        let d = pb - pa;
+        let l = d.length();
+        len_sum += l;
+        cent_sum += (pa + pb) * 0.5 * l;
+        dir_sum += d;
+        bmin = bmin.min(pa).min(pb);
+        bmax = bmax.max(pa).max(pb);
+        members.push(edge_segments.len() as u32);
+        edge_segments.push(TopologyEdgeSegment { nodes: seg, edge_id });
+    }
+
+    let centroid = if len_sum > 1e-18 {
+        cent_sum / len_sum
+    } else {
+        (chain_start + chain_end) * 0.5
+    };
+    let direction = unit_or_none(chain_end - chain_start).or_else(|| unit_or_none(dir_sum));
+
+    Some(PersistentEntity {
+        id: edge_id,
+        dim: EntityDim::Edge,
+        name: format!("边 {edge_id}"),
+        signature: GeometricSignature {
+            dim: EntityDim::Edge,
+            measure: len_sum,
+            centroid: arr3(centroid),
+            direction,
+            bbox_min: arr3(if bmin.x.is_finite() { bmin } else { DVec3::ZERO }),
+            bbox_max: arr3(if bmax.x.is_finite() { bmax } else { DVec3::ZERO }),
+            native_tag: None,
+            native_name: None,
+            invalid_geometry: false,
+        },
+        members,
+    })
+}
+
+fn extract_edges_and_vertices(
+    nodes: &[[f64; 3]],
+    boundary_faces: &[BoundaryFace],
+    feature_angle_rad: f64,
+) -> (Vec<PersistentEntity>, Vec<TopologyEdgeSegment>, Vec<PersistentEntity>) {
+    let cos_thresh = feature_angle_rad.cos();
+    let feat_segs = collect_feature_segments(nodes, boundary_faces, cos_thresh);
+
+    let mut node_adj: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (si, (key, _)) in feat_segs.iter().enumerate() {
+        node_adj.entry(key.a).or_default().push(si);
+        node_adj.entry(key.b).or_default().push(si);
+    }
+
+    let vertex_nodes = find_vertex_nodes(nodes, &feat_segs, &node_adj, cos_thresh);
+
     let mut visited = vec![false; feat_segs.len()];
     let mut edge_entities = Vec::new();
     let mut edge_segments = Vec::new();
@@ -784,119 +968,37 @@ fn extract_edges_and_vertices(
         if visited[start_si] {
             continue;
         }
-        let label = feat_segs[start_si].1.clone();
+        visited[start_si] = true;
+        let (start_key, ref label) = feat_segs[start_si];
         let edge_id = (edge_entities.len() as u32) + 1;
 
-        // Extend forward from b, then backward from a so a chain started mid-edge
-        // stays intact as a single topological Edge.
-        visited[start_si] = true;
-        let start_key = feat_segs[start_si].0;
-
-        let mut forward: Vec<[u32; 2]> = Vec::new();
-        {
-            let mut cur = start_key.b;
-            while !vertex_nodes.contains(&cur) {
-                let next_si = node_adj.get(&cur).and_then(|adj| {
-                    adj.iter()
-                        .copied()
-                        .find(|&si| !visited[si] && feat_segs[si].1 == label)
-                });
-                match next_si {
-                    Some(si) => {
-                        visited[si] = true;
-                        let k = feat_segs[si].0;
-                        let nxt = if k.a == cur { k.b } else { k.a };
-                        forward.push([cur, nxt]);
-                        cur = nxt;
-                    }
-                    None => break,
-                }
-            }
-        }
-
-        let mut backward: Vec<[u32; 2]> = Vec::new();
-        {
-            let mut cur = start_key.a;
-            while !vertex_nodes.contains(&cur) {
-                let next_si = node_adj.get(&cur).and_then(|adj| {
-                    adj.iter()
-                        .copied()
-                        .find(|&si| !visited[si] && feat_segs[si].1 == label)
-                });
-                match next_si {
-                    Some(si) => {
-                        visited[si] = true;
-                        let k = feat_segs[si].0;
-                        let nxt = if k.a == cur { k.b } else { k.a };
-                        backward.push([nxt, cur]);
-                        cur = nxt;
-                    }
-                    None => break,
-                }
-            }
-        }
+        let forward = walk_edge_direction(
+            start_key.b,
+            true,
+            label,
+            &feat_segs,
+            &node_adj,
+            &vertex_nodes,
+            &mut visited,
+        );
+        let backward = walk_edge_direction(
+            start_key.a,
+            false,
+            label,
+            &feat_segs,
+            &node_adj,
+            &vertex_nodes,
+            &mut visited,
+        );
 
         let mut chain: Vec<[u32; 2]> = Vec::with_capacity(backward.len() + 1 + forward.len());
         chain.extend(backward.into_iter().rev());
         chain.push([start_key.a, start_key.b]);
         chain.extend(forward);
 
-        let mut len_sum = 0.0;
-        let mut cent_sum = DVec3::ZERO;
-        let mut dir_sum = DVec3::ZERO;
-        let mut bmin = DVec3::splat(f64::INFINITY);
-        let mut bmax = DVec3::splat(f64::NEG_INFINITY);
-        let mut members = Vec::with_capacity(chain.len());
-
-        let (Some(&start_raw), Some(&end_raw)) = (
-            chain.first().and_then(|s| nodes.get(s[0] as usize)),
-            chain.last().and_then(|s| nodes.get(s[1] as usize)),
-        ) else {
-            continue;
-        };
-        let chain_start = vec3(start_raw);
-        let chain_end = vec3(end_raw);
-
-        for seg in chain {
-            let (Some(&pa_raw), Some(&pb_raw)) = (nodes.get(seg[0] as usize), nodes.get(seg[1] as usize)) else {
-                continue;
-            };
-            let pa = vec3(pa_raw);
-            let pb = vec3(pb_raw);
-            let d = pb - pa;
-            let l = d.length();
-            len_sum += l;
-            cent_sum += (pa + pb) * 0.5 * l;
-            dir_sum += d;
-            bmin = bmin.min(pa).min(pb);
-            bmax = bmax.max(pa).max(pb);
-            members.push(edge_segments.len() as u32);
-            edge_segments.push(TopologyEdgeSegment { nodes: seg, edge_id });
+        if let Some(entity) = build_edge_entity(nodes, edge_id, chain, &mut edge_segments) {
+            edge_entities.push(entity);
         }
-
-        let centroid = if len_sum > 1e-18 {
-            cent_sum / len_sum
-        } else {
-            (chain_start + chain_end) * 0.5
-        };
-        let direction = unit_or_none(chain_end - chain_start).or_else(|| unit_or_none(dir_sum));
-
-        edge_entities.push(PersistentEntity {
-            id: edge_id,
-            dim: EntityDim::Edge,
-            name: format!("边 {edge_id}"),
-            signature: GeometricSignature {
-                dim: EntityDim::Edge,
-                measure: len_sum,
-                centroid: arr3(centroid),
-                direction,
-                bbox_min: arr3(if bmin.x.is_finite() { bmin } else { DVec3::ZERO }),
-                bbox_max: arr3(if bmax.x.is_finite() { bmax } else { DVec3::ZERO }),
-                native_tag: None,
-                native_name: None,
-            },
-            members,
-        });
     }
 
     let mut vertex_entities = Vec::with_capacity(vertex_nodes.len());
@@ -904,6 +1006,9 @@ fn extract_edges_and_vertices(
         let Some(&p) = nodes.get(ni as usize) else {
             continue;
         };
+        if !is_finite_arr3(p) {
+            continue;
+        }
         let vid = (vertex_entities.len() as u32) + 1;
         vertex_entities.push(PersistentEntity {
             id: vid,
@@ -918,6 +1023,7 @@ fn extract_edges_and_vertices(
                 bbox_max: p,
                 native_tag: None,
                 native_name: None,
+                invalid_geometry: false,
             },
             members: vec![ni],
         });
@@ -1120,6 +1226,7 @@ mod tests {
             bbox_max: [0.5, 0.5, 0.0],
             native_tag: Some(42),
             native_name: Some("Inlet_CAD".into()),
+            invalid_geometry: false,
         };
         let topo = TopologyTable {
             feature_angle_deg: 35.0,
@@ -1173,6 +1280,7 @@ mod tests {
             bbox_max: [0.5, 0.5, 0.0],
             native_tag: None,
             native_name: None,
+            invalid_geometry: false,
         };
         let topo = TopologyTable {
             feature_angle_deg: 35.0,
@@ -1364,6 +1472,7 @@ mod tests {
             bbox_max: [0.5, 0.5, 0.0],
             native_tag: None,
             native_name: None,
+            invalid_geometry: false,
         };
         let topo = TopologyTable {
             feature_angle_deg: 35.0,
@@ -1394,7 +1503,7 @@ mod tests {
         assert_eq!(out.matched_id, None);
         assert!(out.confidence.is_finite());
 
-        // Extreme float exceeding f64::MAX in JSON must never yield Resolved.
+        // Extreme float exceeding f64::MAX in JSON must fail deserialization.
         let inf_json = format!(
             r#"{{
                 "format": "{PROJECT_FORMAT}",
@@ -1424,12 +1533,10 @@ mod tests {
                 }}]
             }}"#
         );
-        if let Ok(loaded) = Project::from_json(&inf_json) {
-            if let SelectionRule::ExplicitEntities { entities } = &loaded.named_selections[0].rule {
-                let out = topo.rebind_entity_ref(&entities[0], 2.0, &RebindConfig::default());
-                assert_eq!(out.status, RebindStatus::Unresolved);
-            }
-        }
+        assert!(
+            Project::from_json(&inf_json).is_err(),
+            "JSON with 1e400 float must be rejected"
+        );
 
         let mut bad_proj = Project::blank();
         bad_proj.schema_version = PROJECT_SCHEMA_VERSION;
@@ -1454,9 +1561,13 @@ mod tests {
         }];
         bad_proj.sanitize_loaded();
         if let SelectionRule::ExplicitEntities { entities } = &bad_proj.named_selections[0].rule {
-            assert_eq!(entities[0].signature.centroid[0], 0.0);
-            assert_eq!(entities[0].signature.measure, 0.0);
-            assert_eq!(entities[0].signature.direction, None);
+            assert!(entities[0].signature.invalid_geometry);
+            assert_eq!(entities[0].entity_id, None);
+            let out = topo.rebind_entity_ref(&entities[0], 2.0, &RebindConfig::default());
+            assert_eq!(out.status, RebindStatus::Unresolved);
+            assert_eq!(out.matched_id, None);
+        } else {
+            panic!("expected ExplicitEntities");
         }
     }
 
@@ -1473,6 +1584,7 @@ mod tests {
             bbox_max: [0.2, 0.1, 0.025],
             native_tag: Some(7),
             native_name: Some("TopFace".into()),
+            invalid_geometry: false,
         };
         p.named_selections = vec![
             NamedSelection {
@@ -1507,5 +1619,188 @@ mod tests {
         let loaded = Project::from_json(&json).expect("v3 deserialize");
         assert_eq!(loaded.schema_version, PROJECT_SCHEMA_VERSION);
         assert_eq!(loaded.named_selections, p.named_selections);
+    }
+
+    #[test]
+    fn single_distant_parallel_face_is_unresolved() {
+        let target_sig = GeometricSignature {
+            dim: EntityDim::Face,
+            measure: 1.0,
+            centroid: [0.0, 0.0, 0.0],
+            direction: Some([0.0, 0.0, 1.0]),
+            bbox_min: [-0.5, -0.5, 0.0],
+            bbox_max: [0.5, 0.5, 0.0],
+            native_tag: None,
+            native_name: None,
+            invalid_geometry: false,
+        };
+        // Single candidate with identical area & normal, but far away (s_pos ≈ 0).
+        let topo = TopologyTable {
+            feature_angle_deg: 35.0,
+            faces: vec![PersistentEntity {
+                id: 1,
+                dim: EntityDim::Face,
+                name: "FarParallel".into(),
+                signature: GeometricSignature {
+                    centroid: [0.0, 0.0, 50.0],
+                    bbox_min: [-0.5, -0.5, 50.0],
+                    bbox_max: [0.5, 0.5, 50.0],
+                    ..target_sig.clone()
+                },
+                members: vec![0],
+            }],
+            ..Default::default()
+        };
+        let eref = EntityRef {
+            entity_id: Some(1),
+            signature: target_sig,
+        };
+        let out = topo.rebind_entity_ref(&eref, 2.0, &RebindConfig::default());
+        assert_eq!(out.status, RebindStatus::Unresolved);
+        assert_eq!(out.matched_id, None);
+    }
+
+    #[test]
+    fn swapped_disjoint_boxes_rebind_by_geometry_not_display_name() {
+        let make_two_boxes = |swapped: bool| {
+            let mut p = Project::blank();
+            p.mesh.preset = MeshPreset::Coarser;
+            let mut b1 = GeometryFeature::box_feature("BoxA", "0.1", "0.1", "0.1", 0);
+            b1.position = ["0.0".into(), "0.0".into(), "0.0".into()];
+            let mut b2 = GeometryFeature::box_feature("BoxB", "0.1", "0.1", "0.1", 0);
+            b2.position = ["1.0".into(), "0.0".into(), "0.0".into()];
+            p.geometry = if swapped { vec![b2, b1] } else { vec![b1, b2] };
+            let (params, _) = evaluate_project_parameters(&p);
+            (generate_mesh(&p, &params).unwrap(), params)
+        };
+
+        let (mesh_before, _) = make_two_boxes(false);
+        // Box 1 sits near x = 0.0; pick its +Z top face.
+        let box1_top = mesh_before
+            .topology
+            .faces
+            .iter()
+            .filter(|f| f.signature.centroid[0].abs() < 0.2)
+            .max_by(|a, b| a.signature.centroid[2].total_cmp(&b.signature.centroid[2]))
+            .expect("box1 top face");
+        assert!(box1_top.signature.native_name.is_none());
+
+        let mut ns = NamedSelection {
+            id: "ns_box1_top".into(),
+            name: "Box1Top".into(),
+            dim: EntityDim::Face,
+            rule: SelectionRule::ExplicitEntities {
+                entities: vec![EntityRef {
+                    entity_id: Some(box1_top.id),
+                    signature: box1_top.signature.clone(),
+                }],
+            },
+            resolved_ids: vec![box1_top.id],
+            status: RebindStatus::Resolved,
+            status_message: None,
+        };
+
+        // Swap feature ordering: Box at x = 0.0 is now domain 1 (different display name).
+        let (mesh_after, params_after) = make_two_boxes(true);
+        let diag = mesh_after.topology.bbox_diagonal(mesh_after.bbox);
+        ns.resolve(&mesh_after.topology, &params_after, diag, &RebindConfig::default());
+        assert_eq!(ns.status, RebindStatus::Resolved);
+        assert_eq!(ns.resolved_ids.len(), 1);
+        let matched = mesh_after
+            .topology
+            .entity(EntityDim::Face, ns.resolved_ids[0])
+            .expect("matched face");
+        assert!(
+            matched.signature.centroid[0].abs() < 0.2,
+            "ref to box1 top face jumped to box2 at x={}",
+            matched.signature.centroid[0]
+        );
+    }
+
+    #[test]
+    fn mismatched_dim_explicit_entity_resolves_unresolved() {
+        let p = single_box_project("0.1", "0.1", "0.1", MeshPreset::Coarser);
+        let (params, _) = evaluate_project_parameters(&p);
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let dom = &mesh.topology.domains[0];
+
+        let mut ns = NamedSelection {
+            id: "ns_dim_mismatch".into(),
+            name: "DomainInFaceSel".into(),
+            dim: EntityDim::Face,
+            rule: SelectionRule::ExplicitEntities {
+                entities: vec![EntityRef {
+                    entity_id: Some(dom.id),
+                    signature: dom.signature.clone(),
+                }],
+            },
+            resolved_ids: vec![dom.id],
+            status: RebindStatus::Resolved,
+            status_message: None,
+        };
+        let diag = mesh.topology.bbox_diagonal(mesh.bbox);
+        ns.resolve(&mesh.topology, &params, diag, &RebindConfig::default());
+        assert_eq!(ns.status, RebindStatus::Unresolved);
+        assert!(ns.resolved_ids.is_empty());
+        assert!(ns.status_message.is_some());
+        if let SelectionRule::ExplicitEntities { entities } = &ns.rule {
+            assert_eq!(entities[0].entity_id, None);
+        }
+    }
+
+    #[test]
+    fn oversized_named_selections_and_entities_rejected_by_from_json() {
+        // 1. >512 legacy v2 box_selections migrated BEFORE size validation must return Err.
+        let mut p_v2 = Project::demo();
+        p_v2.schema_version = 2;
+        p_v2.named_selections.clear();
+        p_v2.box_selections = (0..513)
+            .map(|i| BoxSelectionDef {
+                name: format!("bs_{i}"),
+                min: ["0".into(), "0".into(), "0".into()],
+                max: ["1".into(), "1".into(), "1".into()],
+                kind: HeatBcKind::Temperature,
+                value: "300".into(),
+                h: "0".into(),
+                t_inf: "0".into(),
+            })
+            .collect();
+        let json_v2 = p_v2.to_json().unwrap();
+        let err_v2 = Project::from_json(&json_v2).expect_err("513 migrated selections must fail");
+        assert!(err_v2.contains("512"), "unexpected error: {err_v2}");
+
+        // 2. >4096 explicit entity refs inside a single NamedSelection must return Err.
+        let mut p_refs = Project::blank();
+        p_refs.schema_version = PROJECT_SCHEMA_VERSION;
+        let dummy_sig = GeometricSignature {
+            dim: EntityDim::Face,
+            measure: 1.0,
+            centroid: [0.0, 0.0, 0.0],
+            direction: Some([0.0, 0.0, 1.0]),
+            bbox_min: [-0.5, -0.5, 0.0],
+            bbox_max: [0.5, 0.5, 0.0],
+            native_tag: None,
+            native_name: None,
+            invalid_geometry: false,
+        };
+        p_refs.named_selections = vec![NamedSelection {
+            id: "ns_huge".into(),
+            name: "Huge".into(),
+            dim: EntityDim::Face,
+            rule: SelectionRule::ExplicitEntities {
+                entities: (0..4097)
+                    .map(|_| EntityRef {
+                        entity_id: None,
+                        signature: dummy_sig.clone(),
+                    })
+                    .collect(),
+            },
+            resolved_ids: Vec::new(),
+            status: RebindStatus::Unresolved,
+            status_message: None,
+        }];
+        let json_refs = p_refs.to_json().unwrap();
+        let err_refs = Project::from_json(&json_refs).expect_err("4097 explicit refs must fail");
+        assert!(err_refs.contains("4096"), "unexpected error: {err_refs}");
     }
 }

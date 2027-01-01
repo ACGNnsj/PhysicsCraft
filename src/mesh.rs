@@ -28,6 +28,8 @@ pub struct DomainInfo {
     /// Explicit sorted node indices belonging to this domain (accurate even after FormUnion welding).
     pub nodes: Vec<u32>,
     pub bbox: Bounds,
+    pub native_tag: Option<i32>,
+    pub native_name: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -291,11 +293,24 @@ pub fn mesh_from_external(nodes: Vec<[f64; 3]>, tets: Vec<[u32; 4]>) -> Result<M
     let mut boundary_faces = Vec::new();
     let mut seen: HashSet<[u32; 3]> = HashSet::new();
     for tet in &tets {
-        for f in [[tet[0], tet[1], tet[2]], [tet[0], tet[1], tet[3]], [tet[0], tet[2], tet[3]], [tet[1], tet[2], tet[3]]] {
+        let local_faces = [
+            ([tet[0], tet[1], tet[2]], tet[3]),
+            ([tet[0], tet[1], tet[3]], tet[2]),
+            ([tet[0], tet[2], tet[3]], tet[1]),
+            ([tet[1], tet[2], tet[3]], tet[0]),
+        ];
+        for (mut f, opp) in local_faces {
             let mut sorted = f;
             sorted.sort_unstable();
             if face_count.get(&sorted) == Some(&1) && seen.insert(sorted) {
-                boundary_faces.push(BoundaryFace { tri: sorted, boundary_id: 0, domain: 0 });
+                let p0 = DVec3::from_array(nodes[f[0] as usize]);
+                let p1 = DVec3::from_array(nodes[f[1] as usize]);
+                let p2 = DVec3::from_array(nodes[f[2] as usize]);
+                let po = DVec3::from_array(nodes[opp as usize]);
+                if (p1 - p0).cross(p2 - p0).dot(po - p0) > 0.0 {
+                    f.swap(1, 2);
+                }
+                boundary_faces.push(BoundaryFace { tri: f, boundary_id: 0, domain: 0 });
             }
         }
     }
@@ -321,6 +336,8 @@ pub fn mesh_from_external(nodes: Vec<[f64; 3]>, tets: Vec<[u32; 4]>) -> Result<M
         node_count: nodes.len() as u32,
         nodes: (0..nodes.len() as u32).collect(),
         bbox,
+        native_tag: None,
+        native_name: None,
     }];
     let topology = crate::topology::TopologyTable::extract(
         &nodes,
@@ -553,6 +570,8 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
                 bin,
                 name: boundary_name(&feat.shape, d, bin),
                 area: *areas.get(&id).unwrap_or(&0.0),
+                native_tag: None,
+                native_name: None,
             });
         }
     }
@@ -858,6 +877,8 @@ fn mesh_box(
         node_count,
         nodes: (base..base + node_count).collect(),
         bbox: feat.bbox,
+        native_tag: None,
+        native_name: None,
     });
 }
 
@@ -952,6 +973,8 @@ fn mesh_cylinder(b: &mut MeshBuilder, feat: &ResolvedFeature, radius: f64, half_
         node_count,
         nodes: (base..base + node_count).collect(),
         bbox: feat.bbox,
+        native_tag: None,
+        native_name: None,
     });
 }
 
@@ -1043,6 +1066,8 @@ fn mesh_sphere(b: &mut MeshBuilder, feat: &ResolvedFeature, radius: f64, h: f64)
         node_count,
         nodes: (base..base + node_count).collect(),
         bbox: feat.bbox,
+        native_tag: None,
+        native_name: None,
     });
 }
 
@@ -1507,6 +1532,8 @@ fn emit_voxel_grid(
         node_count,
         nodes: (base..base + node_count).collect(),
         bbox,
+        native_tag: None,
+        native_name: None,
     });
 }
 
@@ -2937,5 +2964,39 @@ mod tests {
         );
         assert!((dist - 5.0).abs() < 1e-12);
         assert!((delta.x - 3.0).abs() < 1e-12 && (delta.y - 4.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn mesh_from_external_orients_boundary_faces_outward_without_false_crease() {
+        // 2-tet square pyramid with base on z=0 (quad 0-1-2-3 split along diagonal 0-2) and apex 4.
+        let nodes = vec![
+            [0.0, 0.0, 0.0], // 0
+            [1.0, 0.0, 0.0], // 1
+            [1.0, 1.0, 0.0], // 2
+            [0.0, 1.0, 0.0], // 3
+            [0.5, 0.5, 1.0], // 4 (apex)
+        ];
+        let tets = vec![
+            [0, 1, 2, 4],
+            [0, 2, 3, 4],
+        ];
+        let mesh = mesh_from_external(nodes, tets).expect("pyramid mesh should build");
+        // The shared coplanar base diagonal (0, 2) must NOT be extracted as a sharp crease edge.
+        let has_base_diag = mesh.topology.edge_segments.iter().any(|seg| {
+            let mut k = seg.nodes;
+            k.sort_unstable();
+            k == [0, 2]
+        });
+        assert!(
+            !has_base_diag,
+            "coplanar base diagonal [0, 2] must not be extracted as a sharp crease edge"
+        );
+        // All 8 true edges (4 base + 4 slant) should exist.
+        assert_eq!(
+            mesh.topology.edge_segments.len(),
+            8,
+            "expected exactly 8 crease edges on a square pyramid, got {}",
+            mesh.topology.edge_segments.len()
+        );
     }
 }

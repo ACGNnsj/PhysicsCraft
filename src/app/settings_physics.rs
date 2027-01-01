@@ -511,6 +511,8 @@ impl WorkbenchApp {
                         bin,
                         name: crate::geometry::boundary_name(&f.shape, d, bin),
                         area: 0.0,
+                        native_tag: None,
+                        native_name: None,
                     });
                 }
             }

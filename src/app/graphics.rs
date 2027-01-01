@@ -360,10 +360,18 @@ impl WorkbenchApp {
     fn paint_mode_and_error_pills(&self, painter: &egui::Painter, rect: Rect) {
         let pal = self.pal;
         if self.scene_cache.tris.is_empty() && !self.solving {
+            let empty_msg = if self.mesh.is_some()
+                && self.mesh_quality.view_enabled
+                && self.mesh_quality.filter_enabled
+            {
+                "当前过滤阈值下无匹配四面体"
+            } else {
+                "暂无几何\n在左侧“几何”中添加长方体 / 圆柱体 / 球体，或加载演示案例"
+            };
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "暂无几何\n在左侧“几何”中添加长方体 / 圆柱体 / 球体，或加载演示案例",
+                empty_msg,
                 FontId::proportional(15.0),
                 pal.text_muted,
             );

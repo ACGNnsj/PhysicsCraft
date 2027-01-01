@@ -404,6 +404,8 @@ pub fn refine_mesh_adaptive(
             bin: bi.bin,
             name: bi.name.clone(),
             area: *area_map.get(&bi.id).unwrap_or(&0.0),
+            native_tag: bi.native_tag,
+            native_name: bi.native_name.clone(),
         })
         .collect();
 
@@ -433,6 +435,8 @@ pub fn refine_mesh_adaptive(
                 node_count,
                 nodes: nodes_vec,
                 bbox: dom.bbox,
+                native_tag: dom.native_tag,
+                native_name: dom.native_name.clone(),
             }
         })
         .collect();

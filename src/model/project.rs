@@ -161,6 +161,15 @@ impl NamedSelection {
                 let mut resolved = Vec::new();
                 let mut unresolved_reasons = Vec::new();
                 for eref in entities.iter_mut() {
+                    if eref.signature.dim != self.dim {
+                        eref.entity_id = None;
+                        unresolved_reasons.push(format!(
+                            "实体维度不匹配：选择集要求 {}，但引用为 {}",
+                            self.dim.label(),
+                            eref.signature.dim.label()
+                        ));
+                        continue;
+                    }
                     let outcome = topology.rebind_entity_ref(eref, bbox_diag, config);
                     if let Some(id) = outcome.matched_id {
                         resolved.push(id);
@@ -433,10 +442,29 @@ impl Project {
             }
         }
         p.results.ensure_defaults();
-        p.sanitize_loaded();
         if p.schema_version <= 2 {
             p.migrate_legacy_selections();
         }
+        const MAX_NAMED_SELECTIONS: usize = 512;
+        const MAX_SELECTION_ENTITIES: usize = 4096;
+        if p.named_selections.len() > MAX_NAMED_SELECTIONS {
+            return Err(format!(
+                "命名选择集数量 ({}) 超过上限 ({MAX_NAMED_SELECTIONS})",
+                p.named_selections.len()
+            ));
+        }
+        for ns in &p.named_selections {
+            if let SelectionRule::ExplicitEntities { entities } = &ns.rule {
+                if entities.len() > MAX_SELECTION_ENTITIES {
+                    return Err(format!(
+                        "命名选择集 '{}' 的显式实体引用数量 ({}) 超过上限 ({MAX_SELECTION_ENTITIES})",
+                        ns.name,
+                        entities.len()
+                    ));
+                }
+            }
+        }
+        p.sanitize_loaded();
         p.schema_version = PROJECT_SCHEMA_VERSION;
         Ok(p)
     }
@@ -561,39 +589,35 @@ impl Project {
         }
         self.study.elmer_mpi_procs = self.study.elmer_mpi_procs.clamp(1, 64);
 
-        const MAX_NAMED_SELECTIONS: usize = 512;
         const MAX_SELECTION_ENTITIES: usize = 4096;
-        self.named_selections.truncate(MAX_NAMED_SELECTIONS);
-        let finite_or_zero = |v: f64| if v.is_finite() { v } else { 0.0 };
         for ns in &mut self.named_selections {
             ns.resolved_ids.truncate(MAX_SELECTION_ENTITIES);
             if let SelectionRule::ExplicitEntities { entities } = &mut ns.rule {
-                entities.truncate(MAX_SELECTION_ENTITIES);
                 for eref in entities.iter_mut() {
                     let sig = &mut eref.signature;
-                    sig.measure = if sig.measure.is_finite() && sig.measure >= 0.0 {
-                        sig.measure
-                    } else {
-                        0.0
-                    };
+                    let measure_bad = !sig.measure.is_finite() || sig.measure < 0.0;
+                    let centroid_bad = !sig.centroid.iter().all(|v| v.is_finite());
+                    let bmin_bad = !sig.bbox_min.iter().all(|v| v.is_finite());
+                    let bmax_bad = !sig.bbox_max.iter().all(|v| v.is_finite());
+                    let dir_bad = sig
+                        .direction
+                        .is_some_and(|d| !d.iter().all(|v| v.is_finite()));
+                    if measure_bad || centroid_bad || bmin_bad || bmax_bad || dir_bad {
+                        sig.invalid_geometry = true;
+                        eref.entity_id = None;
+                        continue;
+                    }
                     for i in 0..3 {
-                        sig.centroid[i] = finite_or_zero(sig.centroid[i]);
-                        sig.bbox_min[i] = finite_or_zero(sig.bbox_min[i]);
-                        sig.bbox_max[i] = finite_or_zero(sig.bbox_max[i]);
                         if sig.bbox_min[i] > sig.bbox_max[i] {
                             std::mem::swap(&mut sig.bbox_min[i], &mut sig.bbox_max[i]);
                         }
                     }
                     sig.direction = sig.direction.and_then(|d| {
-                        if d[0].is_finite() && d[1].is_finite() && d[2].is_finite() {
-                            let v = glam::DVec3::new(d[0], d[1], d[2]);
-                            let len = v.length();
-                            if len > 1e-12 && len.is_finite() {
-                                let u = v / len;
-                                Some([u.x, u.y, u.z])
-                            } else {
-                                None
-                            }
+                        let v = glam::DVec3::new(d[0], d[1], d[2]);
+                        let len = v.length();
+                        if len > 1e-12 && len.is_finite() {
+                            let u = v / len;
+                            Some([u.x, u.y, u.z])
                         } else {
                             None
                         }
