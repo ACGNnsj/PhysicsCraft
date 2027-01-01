@@ -232,6 +232,11 @@ impl WorkbenchApp {
                     }
                 });
         });
+        ui.checkbox(
+            &mut self.project.study.elmer_abort_not_converged,
+            "Elmer 线性不收敛即中止 (Abort Not Converged)",
+        )
+        .on_hover_text("导出或运行 ElmerSolver 时写入 Linear System Abort Not Converged = True/False，避免未收敛结果被静默接受。");
     }
 
     /// Render the SIMP 3D Topology Optimization settings card in Study settings.

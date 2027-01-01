@@ -1558,6 +1558,9 @@ pub struct StudyConfig {
     /// Maximum OC iterations for SIMP topology optimization.
     #[serde(default = "default_topo_max_iter")]
     pub topo_max_iter: u32,
+    /// Emit `Linear System Abort Not Converged = True/False` for Elmer linear solver blocks.
+    #[serde(default = "default_true")]
+    pub elmer_abort_not_converged: bool,
 }
 
 impl Default for StudyConfig {
@@ -1588,6 +1591,7 @@ impl Default for StudyConfig {
             topo_penalty: default_topo_penalty(),
             topo_filter_radius: String::new(),
             topo_max_iter: default_topo_max_iter(),
+            elmer_abort_not_converged: true,
         }
     }
 }

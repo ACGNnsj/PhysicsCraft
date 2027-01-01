@@ -478,6 +478,8 @@ pub struct SolveSummaryJson {
     pub case_count: usize,
     pub selected_case: usize,
     pub all_converged: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub convergence_warnings: Vec<String>,
     pub cases: Vec<CaseSummaryJson>,
     pub exports: Vec<ExportRecordJson>,
 }
@@ -628,12 +630,22 @@ fn log_line(args: &SolveArgs, msg: &str) {
 fn collect_solver_cases(
     rx: Receiver<SolverMsg>,
     args: &SolveArgs,
-) -> Result<Vec<Arc<CaseSolution>>, String> {
+) -> Result<(Vec<Arc<CaseSolution>>, Vec<String>), String> {
     let mut indexed: Vec<(usize, Arc<CaseSolution>)> = Vec::new();
     let mut expected_cases: Option<usize> = None;
+    let mut warnings: Vec<String> = Vec::new();
     while let Ok(msg) = rx.recv() {
         match msg {
-            SolverMsg::Log(line) => log_line(args, &line),
+            SolverMsg::Log(line) => {
+                if (line.contains("未收敛")
+                    || crate::sif::detect_elmer_non_convergence(&line).is_some())
+                    && warnings.len() < 12
+                    && !warnings.contains(&line)
+                {
+                    warnings.push(line.clone());
+                }
+                log_line(args, &line);
+            }
             SolverMsg::Progress { .. } => {}
             SolverMsg::CaseDone { index, solution } => indexed.push((index, solution)),
             SolverMsg::Finished { cases } => {
@@ -657,7 +669,7 @@ fn collect_solver_cases(
         ));
     }
     indexed.sort_by_key(|(idx, _)| *idx);
-    Ok(indexed.into_iter().map(|(_, sol)| sol).collect())
+    Ok((indexed.into_iter().map(|(_, sol)| sol).collect(), warnings))
 }
 
 static WORK_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -730,7 +742,7 @@ fn run_external_solve(
     project: &Project,
     params: &HashMap<String, f64>,
     args: &SolveArgs,
-) -> Result<Vec<Arc<CaseSolution>>, String> {
+) -> Result<(Vec<Arc<CaseSolution>>, Vec<String>), String> {
     let (features, mesh) = prepare_params_and_mesh(project, params)?;
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -848,6 +860,7 @@ fn build_elmer_options(
     Ok(crate::sif::ElmerExportOptions {
         mode: crate::sif::ElmerPhysicsMode::Auto,
         time,
+        abort_not_converged: project.study.elmer_abort_not_converged,
     })
 }
 
@@ -867,7 +880,7 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         });
     }
 
-    let cases = match args.backend {
+    let (cases, convergence_warnings) = match args.backend {
         SolverBackend::Internal => {
             let (tx, rx) = channel();
             let cancel = Arc::new(AtomicBool::new(false));
@@ -917,6 +930,7 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         case_count: cases.len(),
         selected_case,
         all_converged,
+        convergence_warnings,
         cases: case_summaries,
         exports,
     };
@@ -1103,6 +1117,11 @@ fn print_solve_summary(summary: &SolveSummaryJson) {
             if let Some(v) = d.value {
                 println!("  派生值 [{}]: {} {}", d.name, results::fmt_smart(v), d.unit);
             }
+        }
+    }
+    if !summary.all_converged {
+        for w in &summary.convergence_warnings {
+            println!("收敛告警: {w}");
         }
     }
     for exp in &summary.exports {

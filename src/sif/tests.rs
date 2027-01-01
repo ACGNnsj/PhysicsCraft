@@ -328,6 +328,7 @@ fn elmer_export_joule_heating_couples_solvers_and_merges_bcs() {
     let opts = ElmerExportOptions {
         mode: ElmerPhysicsMode::JouleHeating,
         time: ElmerTimeMode::SteadyState,
+        ..Default::default()
     };
     let deck = build_sif_with_options(&project, &params, &mesh, &opts).unwrap();
     assert!(deck.contains("Active Solvers(2) = 1 2"));
@@ -359,6 +360,7 @@ fn elmer_export_transient_bdf_and_validation() {
             output_interval: 2,
             bdf_order: 2,
         },
+        ..Default::default()
     };
     let deck = build_sif_with_options(&project, &params, &mesh, &transient_heat).unwrap();
     assert!(deck.contains("Simulation Type = Transient"));
@@ -373,6 +375,7 @@ fn elmer_export_transient_bdf_and_validation() {
     let transient_es = ElmerExportOptions {
         mode: ElmerPhysicsMode::Electrostatics,
         time: transient_heat.time,
+        ..Default::default()
     };
     assert!(build_sif_with_options(&project, &params, &mesh, &transient_es).is_err());
 
@@ -385,6 +388,7 @@ fn elmer_export_transient_bdf_and_validation() {
             output_interval: 1,
             bdf_order: 2,
         },
+        ..Default::default()
     };
     assert!(build_sif_with_options(&project, &params, &mesh, &bad_dt).is_err());
 
@@ -393,6 +397,7 @@ fn elmer_export_transient_bdf_and_validation() {
     let jh = ElmerExportOptions {
         mode: ElmerPhysicsMode::JouleHeating,
         time: ElmerTimeMode::SteadyState,
+        ..Default::default()
     };
     assert!(build_sif_with_options(&project, &params, &mesh, &jh).is_err());
 }
@@ -482,6 +487,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
         &ElmerExportOptions {
             mode: ElmerPhysicsMode::Electrostatics,
             time: ElmerTimeMode::SteadyState,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -495,6 +501,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
         &ElmerExportOptions {
             mode: ElmerPhysicsMode::JouleHeating,
             time: ElmerTimeMode::SteadyState,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -520,6 +527,7 @@ fn elmer_export_electrostatics_and_joule_mortar_bc() {
         &ElmerExportOptions {
             mode: ElmerPhysicsMode::JouleHeating,
             time: ElmerTimeMode::SteadyState,
+            ..Default::default()
         },
     )
     .is_err());
@@ -1026,6 +1034,7 @@ fn joule_heating_physics_auto_emits_coupled_elmer_solvers() {
             output_interval: 1,
             bdf_order: 1,
         },
+        ..Default::default()
     };
     let trans_sif = build_sif_with_options(&p, &params, mesh.as_ref(), &trans_opts).unwrap();
     assert!(trans_sif.contains("Temperature = Real 315.500000000"), "transient SIF must use study.initial_temp");
@@ -1256,6 +1265,7 @@ fn elmer_export_thermal_stress_electro_thermal_and_eigenfrequency() {
             output_interval: 1,
             bdf_order: 2,
         },
+        ..Default::default()
     };
     let deck_tr = build_sif_with_options(&p, &params, mesh.as_ref(), &transient_opts).unwrap();
     assert!(deck_tr.contains("Quasi Stationary = Logical True"));
@@ -2345,3 +2355,288 @@ fn elmer_p2_510_306_mesh_export_and_vtu_corner_projection() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+fn ticket60_temp_dir(name: &str) -> PathBuf {
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("target"));
+    let dir = base.join("tmp_ticket60").join(format!("{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn parse_elmer_line_detects_non_convergence_without_false_positives() {
+    let non_conv_samples = [
+        "WARNING:: IterSolve: Linear system did not converge.",
+        "IterSolve: Reached maximum number of iterations",
+        "ERROR:: Steady state iteration did not converge",
+        "Nonlinear iteration did not converge in 25 iterations",
+        "Linear system solver failed to converge",
+        "Convergence not reached before limit",
+        "Maximum number of iterations reached in BiCGStab",
+    ];
+    for line in non_conv_samples {
+        assert!(
+            matches!(parse_elmer_line(line), Some(ElmerLine::NonConverged(_))),
+            "expected NonConverged for: {line}"
+        );
+    }
+
+    let ok_samples = [
+        "Linear System Abort Not Converged = True",
+        "Linear System Abort Not Converged = False",
+        "MAIN: Steady state iteration: 1",
+        "IterSolve: Relative Change: 1.234E-12",
+        "Steady state iteration converged",
+    ];
+    for line in ok_samples {
+        assert!(
+            !matches!(parse_elmer_line(line), Some(ElmerLine::NonConverged(_))),
+            "unexpected NonConverged false positive for: {line}"
+        );
+    }
+}
+
+#[test]
+fn elmer_sif_emits_abort_not_converged_toggle_and_compat_default() {
+    let (project, params, mesh) = demo_case();
+    let sif_default = build_sif(&project, &params, &mesh).unwrap();
+    assert!(
+        sif_default.contains("Linear System Abort Not Converged = True"),
+        "default SIF must enable Linear System Abort Not Converged = True"
+    );
+
+    let opts_off = ElmerExportOptions {
+        abort_not_converged: false,
+        ..Default::default()
+    };
+    let sif_off = build_sif_with_options(&project, &params, &mesh, &opts_off).unwrap();
+    assert!(
+        sif_off.contains("Linear System Abort Not Converged = False"),
+        "disabled option must emit Linear System Abort Not Converged = False"
+    );
+
+    // Backward compatibility: legacy project JSON without `elmer_abort_not_converged`
+    let mut val = serde_json::to_value(&project).unwrap();
+    val.as_object_mut()
+        .unwrap()
+        .get_mut("study")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("elmer_abort_not_converged");
+    let loaded: Project = serde_json::from_value(val).unwrap();
+    assert!(
+        loaded.study.elmer_abort_not_converged,
+        "legacy project JSON must default elmer_abort_not_converged to true"
+    );
+}
+
+#[cfg(unix)]
+fn write_elmer_stub_script(script_path: &Path, n_nodes: usize, stdout_msg: &str, stderr_msg: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let vals = vec!["300.0"; n_nodes].join(" ");
+    let mut script = format!(
+        "#!/bin/sh\ncat << 'EOF' > case0001.vtu\n\
+<VTKFile type=\"UnstructuredGrid\" version=\"0.1\" byte_order=\"LittleEndian\">\n\
+  <UnstructuredGrid>\n\
+    <Piece NumberOfPoints=\"{n_nodes}\" NumberOfCells=\"0\">\n\
+      <PointData>\n\
+        <DataArray type=\"Float64\" Name=\"temperature\" NumberOfComponents=\"1\" format=\"ascii\">{vals}</DataArray>\n\
+      </PointData>\n\
+    </Piece>\n\
+  </UnstructuredGrid>\n\
+</VTKFile>\n\
+EOF\n\
+echo \"MAIN: Steady state iteration: 1\"\n\
+echo \"   1   1.00000E-01\"\n\
+echo \"   2   5.00000E-02\"\n"
+    );
+    if !stdout_msg.is_empty() {
+        script.push_str(&format!("echo \"{stdout_msg}\"\n"));
+    }
+    if !stderr_msg.is_empty() {
+        script.push_str(&format!("echo \"{stderr_msg}\" >&2\n"));
+    }
+    script.push_str("exit 0\n");
+    std::fs::write(script_path, script).unwrap();
+    let mut perms = std::fs::metadata(script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(script_path, perms).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn spawn_elmer_solver_marks_exit_zero_non_convergence_as_unconverged() {
+    let (project, params, mesh) = demo_case();
+    let dir = ticket60_temp_dir("stub_nonconv_stdout");
+    let stub = dir.join("fake_elmer.sh");
+    write_elmer_stub_script(
+        &stub,
+        mesh.nodes.len(),
+        "WARNING:: IterSolve: Linear system did not converge.",
+        "",
+    );
+    write_elmer_case(&project, &params, &mesh, &dir).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    spawn_elmer_solver(
+        stub.to_str().unwrap(),
+        &dir,
+        Arc::new(mesh.clone()),
+        Vec::new(),
+        project.physics.kind,
+        project.study.kind,
+        ElmerExportOptions::default(),
+        tx,
+        cancel,
+    )
+    .unwrap();
+
+    let mut logs = Vec::new();
+    let mut sol = None;
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            SolverMsg::Log(l) => logs.push(l),
+            SolverMsg::CaseDone { solution, .. } => sol = Some(solution),
+            SolverMsg::Finished { .. } => break,
+            SolverMsg::Failed { message } => panic!("unexpected failure: {message}"),
+            SolverMsg::Cancelled => panic!("unexpected cancel"),
+            SolverMsg::Progress { .. } => {}
+        }
+    }
+    let sol = sol.expect("expected CaseDone solution");
+    assert!(!sol.stats.converged, "exit 0 with non-convergence warning must set converged = false");
+    assert!(
+        logs.iter().any(|l| l.contains("未收敛") && l.contains("did not converge")),
+        "expected non-convergence reason in logs, got: {logs:?}"
+    );
+
+    // Also verify stderr-only non-convergence warning sets converged = false.
+    let dir_err = ticket60_temp_dir("stub_nonconv_stderr");
+    let stub_err = dir_err.join("fake_elmer_err.sh");
+    write_elmer_stub_script(
+        &stub_err,
+        mesh.nodes.len(),
+        "",
+        "WARNING:: Reached maximum number of iterations",
+    );
+    write_elmer_case(&project, &params, &mesh, &dir_err).unwrap();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let cancel2 = Arc::new(AtomicBool::new(false));
+    spawn_elmer_solver(
+        stub_err.to_str().unwrap(),
+        &dir_err,
+        Arc::new(mesh.clone()),
+        Vec::new(),
+        project.physics.kind,
+        project.study.kind,
+        ElmerExportOptions::default(),
+        tx2,
+        cancel2,
+    )
+    .unwrap();
+    let mut sol_err = None;
+    while let Ok(msg) = rx2.recv() {
+        match msg {
+            SolverMsg::CaseDone { solution, .. } => sol_err = Some(solution),
+            SolverMsg::Finished { .. } => break,
+            SolverMsg::Failed { message } => panic!("unexpected failure: {message}"),
+            SolverMsg::Cancelled => panic!("unexpected cancel"),
+            _ => {}
+        }
+    }
+    assert!(
+        !sol_err.expect("expected CaseDone").stats.converged,
+        "exit 0 with stderr non-convergence warning must set converged = false"
+    );
+
+    // Verify clean exit 0 without warnings still sets converged = true.
+    let dir_ok = ticket60_temp_dir("stub_conv_ok");
+    let stub_ok = dir_ok.join("fake_elmer_ok.sh");
+    write_elmer_stub_script(&stub_ok, mesh.nodes.len(), "Steady state iteration converged", "");
+    write_elmer_case(&project, &params, &mesh, &dir_ok).unwrap();
+    let (tx3, rx3) = std::sync::mpsc::channel();
+    let cancel3 = Arc::new(AtomicBool::new(false));
+    spawn_elmer_solver(
+        stub_ok.to_str().unwrap(),
+        &dir_ok,
+        Arc::new(mesh),
+        Vec::new(),
+        project.physics.kind,
+        project.study.kind,
+        ElmerExportOptions::default(),
+        tx3,
+        cancel3,
+    )
+    .unwrap();
+    let mut sol_ok = None;
+    while let Ok(msg) = rx3.recv() {
+        match msg {
+            SolverMsg::CaseDone { solution, .. } => sol_ok = Some(solution),
+            SolverMsg::Finished { .. } => break,
+            SolverMsg::Failed { message } => panic!("unexpected failure: {message}"),
+            SolverMsg::Cancelled => panic!("unexpected cancel"),
+            _ => {}
+        }
+    }
+    assert!(
+        sol_ok.expect("expected CaseDone").stats.converged,
+        "clean exit 0 must keep converged = true"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir_err);
+    let _ = std::fs::remove_dir_all(&dir_ok);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_elmer_strict_converge_returns_exit_code_3_on_non_convergence() {
+    let (project, _params, mesh) = demo_case();
+    let dir = ticket60_temp_dir("cli_strict_conv");
+    let project_path = dir.join("project.json");
+    std::fs::write(&project_path, project.to_json().unwrap()).unwrap();
+    let stub = dir.join("fake_elmer_cli.sh");
+    write_elmer_stub_script(
+        &stub,
+        mesh.nodes.len(),
+        "WARNING:: IterSolve: Linear system did not converge.",
+        "",
+    );
+    let summary_path = dir.join("summary.json");
+    let work_dir = dir.join("work");
+
+    let args = crate::cli::parse_cli_args([
+        "solve",
+        project_path.to_str().unwrap(),
+        "--backend",
+        "elmer",
+        "--solver-bin",
+        stub.to_str().unwrap(),
+        "--work-dir",
+        work_dir.to_str().unwrap(),
+        "--summary-json",
+        summary_path.to_str().unwrap(),
+        "--strict-converge",
+        "--quiet",
+    ])
+    .unwrap();
+    let code = crate::cli::run_headless(args);
+    assert_eq!(code, 3, "expected EXIT_UNCONVERGED (3) under --strict-converge");
+
+    let summary_text = std::fs::read_to_string(&summary_path).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&summary_text).unwrap();
+    assert_eq!(json["backend"], "elmer");
+    assert_eq!(json["all_converged"], false);
+    assert_eq!(json["cases"][0]["converged"], false);
+    let warnings = json["convergence_warnings"].as_array().expect("expected convergence_warnings");
+    assert!(!warnings.is_empty(), "expected non-empty convergence_warnings");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

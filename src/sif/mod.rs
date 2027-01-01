@@ -19,9 +19,7 @@
 //! Manual and ElmerGrid Manual.
 
 use crate::expr::{BinOp, Expr};
-use crate::external::{
-    spawn_piped_command, spawn_stderr_forwarder, wait_child_cancellable, ChildOutcome,
-};
+use crate::external::{spawn_piped_command, wait_child_cancellable, ChildOutcome};
 use crate::fem::{CaseSolution, ConvergencePoint, FieldResult, SolveStats, SolverMsg};
 use crate::geometry::ResolvedFeature;
 use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, MeshData, UniformGrid3D};
@@ -343,10 +341,22 @@ pub enum ElmerTimeMode {
 }
 
 /// Complete options for Elmer SIF export and execution.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ElmerExportOptions {
     pub mode: ElmerPhysicsMode,
     pub time: ElmerTimeMode,
+    /// Emit `Linear System Abort Not Converged = True/False` in generated SIF solver blocks.
+    pub abort_not_converged: bool,
+}
+
+impl Default for ElmerExportOptions {
+    fn default() -> Self {
+        Self {
+            mode: ElmerPhysicsMode::default(),
+            time: ElmerTimeMode::default(),
+            abort_not_converged: true,
+        }
+    }
 }
 
 impl ElmerExportOptions {
@@ -1312,8 +1322,8 @@ mod runner;
 #[allow(unused_imports)]
 use builder::*;
 pub use runner::{
-    find_latest_vtu, parse_elmer_line, parse_elmer_scalar_results, read_vtu_scalar,
-    read_vtu_vector3, spawn_elmer_solver, ElmerLine,
+    detect_elmer_non_convergence, find_latest_vtu, parse_elmer_line, parse_elmer_scalar_results,
+    read_vtu_scalar, read_vtu_vector3, spawn_elmer_solver, ElmerLine,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
