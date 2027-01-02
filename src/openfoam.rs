@@ -494,7 +494,7 @@ fn expr_uses_spatial_coords(ast: &crate::expr::Expr) -> bool {
     match ast {
         crate::expr::Expr::Num(_) => false,
         crate::expr::Expr::Var(name) => matches!(name.as_str(), "x" | "y" | "z"),
-        crate::expr::Expr::Neg(inner) => expr_uses_spatial_coords(inner),
+        crate::expr::Expr::Neg(inner) | crate::expr::Expr::Not(inner) => expr_uses_spatial_coords(inner),
         crate::expr::Expr::Bin(_, a, b) => {
             expr_uses_spatial_coords(a) || expr_uses_spatial_coords(b)
         }

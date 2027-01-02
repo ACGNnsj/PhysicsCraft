@@ -1064,7 +1064,16 @@ pub fn evaluate_derived_values(
 
     let mut out = Vec::with_capacity(defs.len());
     for def in defs {
-        let unit = derived_unit(def.kind, physics);
+        let custom_expr = def
+            .expression
+            .as_deref()
+            .map(str::trim)
+            .filter(|e| !e.is_empty());
+        let unit = if custom_expr.is_some() {
+            def.custom_unit.trim().to_owned()
+        } else {
+            derived_unit(def.kind, physics)
+        };
         let scope_label = derived_scope_label(def, mesh);
         let name = if def.name.trim().is_empty() {
             def.kind.label().to_owned()
@@ -1073,6 +1082,74 @@ pub fn evaluate_derived_values(
         };
         let eval = if values.len() != mesh.nodes.len() {
             (None, None, Some("结果数组长度与网格节点数不匹配".to_owned()))
+        } else if let Some(expr_str) = custom_expr {
+            match def.kind {
+                DerivedValueKind::SurfaceFluxIntegral => (
+                    None,
+                    None,
+                    Some("边界法向通量积分不支持自定义标量表达式，请改用「边界面积分」".to_owned()),
+                ),
+                DerivedValueKind::PointProbe => {
+                    let labels = ["x", "y", "z"];
+                    let mut xyz = [0.0f64; 3];
+                    let mut coord_err = None;
+                    for k in 0..3 {
+                        match expr::eval(&def.point[k], params) {
+                            Ok(v) => xyz[k] = v,
+                            Err(e) => {
+                                coord_err = Some(format!("探针坐标 {}: {e}", labels[k]));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(err) = coord_err {
+                        (None, None, Some(err))
+                    } else {
+                        match super::evaluate_point_expression(
+                            case,
+                            project,
+                            params,
+                            expr_str,
+                            DVec3::new(xyz[0], xyz[1], xyz[2]),
+                        ) {
+                            Ok(Some(v)) => (Some(v), None, None),
+                            Ok(None) => (None, None, Some("探针点位于几何域之外".to_owned())),
+                            Err(e) => (None, None, Some(e)),
+                        }
+                    }
+                }
+                DerivedValueKind::VolumeAverage
+                | DerivedValueKind::VolumeIntegral
+                | DerivedValueKind::VolumeMax
+                | DerivedValueKind::VolumeMin => {
+                    match super::evaluate_nodal_expression(case, project, params, expr_str) {
+                        Ok(expr_vals) => eval_derived_volume(
+                            def,
+                            mesh,
+                            &expr_vals,
+                            untagged_external_multi_domain,
+                            axisymmetric,
+                        ),
+                        Err(e) => (None, None, Some(e)),
+                    }
+                }
+                DerivedValueKind::SurfaceAverage
+                | DerivedValueKind::SurfaceIntegral
+                | DerivedValueKind::SurfaceMax
+                | DerivedValueKind::SurfaceMin => {
+                    match super::evaluate_nodal_expression(case, project, params, expr_str) {
+                        Ok(expr_vals) => eval_derived_surface(
+                            def,
+                            mesh,
+                            &expr_vals,
+                            &face_normals,
+                            &internal_overlaps,
+                            axisymmetric,
+                        ),
+                        Err(e) => (None, None, Some(e)),
+                    }
+                }
+            }
         } else {
             match def.kind {
                 DerivedValueKind::VolumeAverage

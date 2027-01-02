@@ -30,20 +30,19 @@ use crate::geometry::{
 use crate::mesh::{generate_mesh, MeshData};
 use crate::model::{
     evaluate_project_parameters, evaluate_variables, BoxSelectionDef, ClipAxis, CoordSystem,
-    DisplayMode, FunctionDef, GeometryFeature, GeometryKind, HeatBcKind, ParamEval, Parameter,
-    PhysicsKind, PlotGroupKind, PlotQuantity, Project, StudyKind, VariableDef,
+    CutPlaneMode, DisplayMode, FunctionDef, GeometryFeature, GeometryKind, HeatBcKind, ParamEval,
+    Parameter, PhysicsKind, PlotGroupKind, PlotQuantity, Project, StudyKind, VariableDef,
 };
 use crate::render::{FrameUniforms, ViewportRenderer};
 use crate::results::{
-    build_axisymmetric_revolved_isosurface_tris, build_axisymmetric_revolved_slice_tris,
+    build_axisymmetric_revolved_isosurface_tris, build_axisymmetric_revolved_slice_tris_plane,
     build_axisymmetric_revolved_streamline_segments, build_axisymmetric_revolved_tris,
-    build_axisymmetric_revolved_vector_arrows,
-    build_deformed_slice_tris, build_deformed_surface_tris,
-    build_deformed_wire_segments, deformed_bbox, build_isosurface_tris,
-    build_slice_tris, build_streamline_segments, build_vector_arrows, compute_auto_iso_levels,
-    compute_cut_line, compute_plot_nodal_values, evaluate_plot_group, evaluate_probes,
-    resolve_deform_scale, slice_plane_coord, CutLineResult, DatasetSource, DerivedSweepRow,
-    ProbeEval, ResolvedDataset,
+    build_axisymmetric_revolved_vector_arrows, build_deformed_slice_tris_plane,
+    build_deformed_surface_tris, build_deformed_wire_segments, build_isosurface_tris,
+    build_slice_tris_plane, build_streamline_segments, build_vector_arrows,
+    compute_auto_iso_levels, compute_cut_line, compute_plot_nodal_values, deformed_bbox,
+    evaluate_plot_group, evaluate_probes, resolve_deform_scale, CutLineResult, DatasetSource,
+    DerivedSweepRow, ProbeEval, ResolvedClipPlane, ResolvedDataset,
 };
 use crate::theme::{apply_theme, Palette, ThemeMode};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Vec2};
@@ -336,7 +335,8 @@ pub struct SceneCache {
     pub vmax: f32,
     pub mode: DisplayMode,
     pub clip_active: bool,
-    pub clip_plane: Option<(ClipAxis, f32, Bounds)>,
+    pub clip_plane: Option<(ResolvedClipPlane, Bounds)>,
+    pub clip_plane_ortho: Option<(ClipAxis, f32)>,
     pub display_bbox: Option<Bounds>,
     pub raw_topology_transformed: bool,
     pub wire_color: [f32; 4],
@@ -360,6 +360,7 @@ impl Default for SceneCache {
             mode: DisplayMode::Geometry,
             clip_active: false,
             clip_plane: None,
+            clip_plane_ortho: None,
             display_bbox: None,
             raw_topology_transformed: false,
             wire_color: [1.0, 1.0, 1.0, 0.3],
@@ -1391,6 +1392,13 @@ impl WorkbenchApp {
     }
 
     pub(super) fn dataset_source(&self) -> DatasetSource<'_> {
+        self.dataset_source_with_custom(None)
+    }
+
+    pub(super) fn dataset_source_with_custom<'a>(
+        &'a self,
+        custom_field: Option<(&'a [f64], &'a str, &'a str)>,
+    ) -> DatasetSource<'a> {
         let cases = self
             .solution
             .as_ref()
@@ -1415,6 +1423,7 @@ impl WorkbenchApp {
             fallback_mesh: self.mesh.as_deref(),
             sweep_parameter,
             axisym_revolve,
+            custom_field,
         }
     }
 
@@ -1439,6 +1448,24 @@ impl WorkbenchApp {
                 legacy_params.insert(name.to_owned(), val);
             }
         }
+        let custom_field_owned: Option<(Vec<f64>, String, String)> =
+            if self.solution_active() && self.project.results.plot_quantity != PlotQuantity::Primary {
+                self.active_case().and_then(|case| {
+                    compute_plot_nodal_values(
+                        case,
+                        &self.project,
+                        &legacy_params,
+                        self.project.results.plot_quantity,
+                    )
+                    .ok()
+                    .filter(|(vals, _, _)| vals.len() == case.mesh.nodes.len())
+                })
+            } else {
+                None
+            };
+        let custom_field_failed = self.solution_active()
+            && self.project.results.plot_quantity == PlotQuantity::CustomExpression
+            && custom_field_owned.is_none();
         let probes_def = self.project.results.probes.clone();
         let cut_def = self.project.results.cut_line.clone();
         let (mut probes, mut cut) = {
@@ -1447,13 +1474,20 @@ impl WorkbenchApp {
             } else {
                 self.mesh.as_deref()
             };
-            let values: Option<&[f64]> = if self.solution_active() {
-                self.active_case().map(|c| c.result.values.as_slice())
-            } else {
+            let values: Option<&[f64]> = if !self.solution_active() || custom_field_failed {
                 None
+            } else if let Some((vals, _, _)) = custom_field_owned.as_ref() {
+                Some(vals.as_slice())
+            } else {
+                self.active_case().map(|c| c.result.values.as_slice())
             };
             let probes = evaluate_probes(&probes_def, &legacy_params, mesh, values);
-            let cut = compute_cut_line(&cut_def, &legacy_params, mesh, values);
+            let mut cut = compute_cut_line(&cut_def, &legacy_params, mesh, values);
+            if custom_field_failed {
+                if let Some(err) = self.plot_eval_error.clone() {
+                    cut.message = Some(err);
+                }
+            }
             (probes, cut)
         };
         let mut active_cut_def = self.project.results.cut_line.clone();
@@ -1471,8 +1505,16 @@ impl WorkbenchApp {
                 .find(|p| p.id == pg_id)
                 .map(|p| p.kind.clone());
             if matches!(pg_kind, Some(PlotGroupKind::LineGraph1D | PlotGroupKind::PointEval)) {
-                let res = {
-                    let src = self.dataset_source();
+                let res = if custom_field_failed {
+                    Err(self
+                        .plot_eval_error
+                        .clone()
+                        .unwrap_or_else(|| "自定义表达式求值失败".to_owned()))
+                } else {
+                    let cf = custom_field_owned
+                        .as_ref()
+                        .map(|(v, s, u)| (v.as_slice(), s.as_str(), u.as_str()));
+                    let src = self.dataset_source_with_custom(cf);
                     evaluate_plot_group(&pg_id, &self.project.results, &src, &params)
                 };
                 match res {
@@ -1554,7 +1596,7 @@ impl WorkbenchApp {
         DisplayMode,
         Arc<CaseSolution>,
         HashMap<String, f64>,
-        Option<(ClipAxis, f32, Vec<SurfaceTri>)>,
+        Option<(CutPlaneMode, ClipAxis, f32, ResolvedClipPlane, Vec<SurfaceTri>)>,
     )> {
         let active_3d_pg = results.active_plot_group.as_deref().filter(|pg_id| {
             results
@@ -1577,9 +1619,18 @@ impl WorkbenchApp {
                             let eff = case_params.unwrap_or_else(|| self.effective_case_params(&case));
                             Some((out.mode, case, eff, None))
                         }
-                        ResolvedDataset::Slice { case, case_params, axis, offset, tris, .. } => {
+                        ResolvedDataset::Slice {
+                            case,
+                            case_params,
+                            mode,
+                            axis,
+                            offset,
+                            plane,
+                            tris,
+                            ..
+                        } => {
                             let eff = case_params.unwrap_or_else(|| self.effective_case_params(&case));
-                            Some((out.mode, case, eff, Some((axis, offset, tris))))
+                            Some((out.mode, case, eff, Some((mode, axis, offset, plane, tris))))
                         }
                         _ => None,
                     }
@@ -1620,7 +1671,8 @@ impl WorkbenchApp {
         let mut vmin = 0.0f32;
         let mut vmax = 1.0f32;
         let mut clip_active = false;
-        let mut clip_plane: Option<(ClipAxis, f32, Bounds)> = None;
+        let mut clip_plane: Option<(ResolvedClipPlane, Bounds)> = None;
+        let mut clip_plane_ortho: Option<(ClipAxis, f32)> = None;
         let mut display_bbox: Option<Bounds> = None;
         let mut raw_topology_transformed = false;
         let mut mode = DisplayMode::Geometry;
@@ -1647,8 +1699,18 @@ impl WorkbenchApp {
                             field_unit = unit;
                             custom_qty_applied = true;
                         }
-                        Ok(_) => {}
-                        Err(e) => self.plot_eval_error = Some(e),
+                        Ok(_) => {
+                            if results.plot_quantity == PlotQuantity::CustomExpression {
+                                self.plot_eval_error = Some("自定义表达式节点数与网格不匹配".to_owned());
+                                contour = false;
+                            }
+                        }
+                        Err(e) => {
+                            self.plot_eval_error = Some(e);
+                            if results.plot_quantity == PlotQuantity::CustomExpression {
+                                contour = false;
+                            }
+                        }
                     }
                 }
                 (vmin, vmax) = if custom_qty_applied {
@@ -1754,9 +1816,26 @@ impl WorkbenchApp {
                     }
                     tris = iso_tris;
                     display_bbox = Some(rev_bbox);
-                    clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
-                    if clip_active {
-                        clip_plane = Some((results.clip_axis, results.clip_offset, rev_bbox));
+                    let want_clip = results.clip_enabled || mode == DisplayMode::SliceContour;
+                    if want_clip {
+                        match ResolvedClipPlane::resolve(
+                            rev_bbox,
+                            results.clip_mode,
+                            results.clip_axis,
+                            results.clip_offset,
+                            &results.clip_arbitrary,
+                            &eff_params,
+                        ) {
+                            Ok(pl) => {
+                                clip_active = true;
+                                clip_plane = Some((pl, rev_bbox));
+                                clip_plane_ortho = (results.clip_mode == CutPlaneMode::Orthogonal)
+                                    .then_some((results.clip_axis, results.clip_offset));
+                            }
+                            Err(e) => {
+                                self.plot_eval_error = Some(e);
+                            }
+                        }
                     }
                 } else if results.isosurface_enabled {
                     let levels = compute_auto_iso_levels(&active_values, results.isosurface_levels);
@@ -1771,9 +1850,26 @@ impl WorkbenchApp {
                     } else {
                         mesh.bbox
                     };
-                    clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
-                    if clip_active {
-                        clip_plane = Some((results.clip_axis, results.clip_offset, active_bbox));
+                    let want_clip = results.clip_enabled || mode == DisplayMode::SliceContour;
+                    if want_clip {
+                        match ResolvedClipPlane::resolve(
+                            active_bbox,
+                            results.clip_mode,
+                            results.clip_axis,
+                            results.clip_offset,
+                            &results.clip_arbitrary,
+                            &eff_params,
+                        ) {
+                            Ok(pl) => {
+                                clip_active = true;
+                                clip_plane = Some((pl, active_bbox));
+                                clip_plane_ortho = (results.clip_mode == CutPlaneMode::Orthogonal)
+                                    .then_some((results.clip_axis, results.clip_offset));
+                            }
+                            Err(e) => {
+                                self.plot_eval_error = Some(e);
+                            }
+                        }
                     }
                 } else if revolve_3d_active {
                     let (rev_tris, rev_bbox) = build_axisymmetric_revolved_tris(
@@ -1794,33 +1890,50 @@ impl WorkbenchApp {
                     }
                     tris = rev_tris;
                     display_bbox = Some(rev_bbox);
-                    let make_rev_slice = |axis: ClipAxis, offset: f32| {
-                        build_axisymmetric_revolved_slice_tris(
+                    let make_rev_slice = |plane: ResolvedClipPlane| {
+                        build_axisymmetric_revolved_slice_tris_plane(
                             mesh,
                             &active_values,
                             disp_pair,
                             results.axisym_revolve_angle_deg,
                             results.axisym_revolve_segments,
-                            rev_bbox,
-                            axis,
-                            offset,
+                            plane,
                         )
                     };
-                    if let Some((s_axis, s_offset, slice_tris)) = precomputed_slice {
+                    if let Some((s_mode, s_axis, s_offset, s_plane, slice_tris)) = precomputed_slice {
                         clip_active = true;
-                        clip_plane = Some((s_axis, s_offset, rev_bbox));
+                        clip_plane = Some((s_plane, rev_bbox));
+                        clip_plane_ortho = (s_mode == CutPlaneMode::Orthogonal)
+                            .then_some((s_axis, s_offset));
                         if custom_qty_applied || deform_active {
-                            tris.extend(make_rev_slice(s_axis, s_offset));
+                            tris.extend(make_rev_slice(s_plane));
                         } else {
                             tris.extend(slice_tris);
                         }
                     } else {
-                        clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
-                        if clip_active {
-                            clip_plane = Some((results.clip_axis, results.clip_offset, rev_bbox));
-                        }
-                        if clip_active && (results.clip_show_slice || mode == DisplayMode::SliceContour) {
-                            tris.extend(make_rev_slice(results.clip_axis, results.clip_offset));
+                        let want_clip = results.clip_enabled || mode == DisplayMode::SliceContour;
+                        if want_clip {
+                            match ResolvedClipPlane::resolve(
+                                rev_bbox,
+                                results.clip_mode,
+                                results.clip_axis,
+                                results.clip_offset,
+                                &results.clip_arbitrary,
+                                &eff_params,
+                            ) {
+                                Ok(pl) => {
+                                    clip_active = true;
+                                    clip_plane = Some((pl, rev_bbox));
+                                    clip_plane_ortho = (results.clip_mode == CutPlaneMode::Orthogonal)
+                                        .then_some((results.clip_axis, results.clip_offset));
+                                    if results.clip_show_slice || mode == DisplayMode::SliceContour {
+                                        tris.extend(make_rev_slice(pl));
+                                    }
+                                }
+                                Err(e) => {
+                                    self.plot_eval_error = Some(e);
+                                }
+                            }
                         }
                     }
                 } else {
@@ -1857,28 +1970,53 @@ impl WorkbenchApp {
                     } else {
                         mesh.bbox
                     };
-                    let make_slice = |axis: ClipAxis, offset: f32| {
+                    let make_slice = |plane: ResolvedClipPlane| {
                         if deform_active {
-                            build_deformed_slice_tris(mesh, &active_values, axis, offset, disp_ref.unwrap(), eff_deform_scale)
+                            build_deformed_slice_tris_plane(
+                                mesh,
+                                &active_values,
+                                plane,
+                                disp_ref.unwrap(),
+                                eff_deform_scale,
+                            )
                         } else {
-                            build_slice_tris(mesh, &active_values, axis, offset)
+                            build_slice_tris_plane(mesh, &active_values, plane)
                         }
                     };
-                    if let Some((s_axis, s_offset, slice_tris)) = precomputed_slice {
+                    if let Some((s_mode, s_axis, s_offset, s_plane, slice_tris)) = precomputed_slice {
                         clip_active = true;
-                        clip_plane = Some((s_axis, s_offset, active_bbox));
+                        clip_plane = Some((s_plane, active_bbox));
+                        clip_plane_ortho = (s_mode == CutPlaneMode::Orthogonal)
+                            .then_some((s_axis, s_offset));
                         if custom_qty_applied || deform_active {
-                            tris.extend(make_slice(s_axis, s_offset));
+                            tris.extend(make_slice(s_plane));
                         } else {
                             tris.extend(slice_tris);
                         }
                     } else {
-                        clip_active = results.clip_enabled || mode == DisplayMode::SliceContour;
-                        if clip_active {
-                            clip_plane = Some((results.clip_axis, results.clip_offset, active_bbox));
-                        }
-                        if clip_active && (results.clip_show_slice || mode == DisplayMode::SliceContour) {
-                            tris.extend(make_slice(results.clip_axis, results.clip_offset));
+                        let want_clip = results.clip_enabled || mode == DisplayMode::SliceContour;
+                        if want_clip {
+                            match ResolvedClipPlane::resolve(
+                                active_bbox,
+                                results.clip_mode,
+                                results.clip_axis,
+                                results.clip_offset,
+                                &results.clip_arbitrary,
+                                &eff_params,
+                            ) {
+                                Ok(pl) => {
+                                    clip_active = true;
+                                    clip_plane = Some((pl, active_bbox));
+                                    clip_plane_ortho = (results.clip_mode == CutPlaneMode::Orthogonal)
+                                        .then_some((results.clip_axis, results.clip_offset));
+                                    if results.clip_show_slice || mode == DisplayMode::SliceContour {
+                                        tris.extend(make_slice(pl));
+                                    }
+                                }
+                                Err(e) => {
+                                    self.plot_eval_error = Some(e);
+                                }
+                            }
                         }
                     }
                 }
@@ -2020,6 +2158,7 @@ impl WorkbenchApp {
             mode,
             clip_active,
             clip_plane,
+            clip_plane_ortho,
             display_bbox,
             raw_topology_transformed,
             wire_color,
@@ -2032,29 +2171,29 @@ impl WorkbenchApp {
         }
     }
 
+    /// Authoritative camera-oriented clip half-space `(normal, d)` shared by GPU clipping
+    /// (`FrameUniforms`) and CPU viewport ray-picking / overlay culling.
+    pub fn effective_clip_plane_for_camera(&self) -> Option<(Vec3, f32)> {
+        if !self.scene_cache.clip_active {
+            return None;
+        }
+        let (plane, bbox) = self.scene_cache.clip_plane?;
+        if bbox.is_empty() {
+            return None;
+        }
+        Some(plane.oriented_for_camera(self.camera.eye(), bbox.center()))
+    }
+
     /// Build the wgpu frame uniforms from the current camera, clip plane and scene.
     pub fn frame_uniforms(&self, aspect: f32) -> FrameUniforms {
-        let (axis, clip_offset, bbox) = self
-            .scene_cache
-            .clip_plane
-            .unwrap_or_else(|| (self.project.results.clip_axis, self.project.results.clip_offset, self.active_bbox()));
         let eye = self.camera.eye();
         let light_dir = (self.camera.eye() - self.camera.target).normalize_or_zero() * 0.45
             + Vec3::new(-0.35, -0.55, 0.75);
         let light_dir = light_dir.normalize_or_zero();
-        let mut clip_normal = [1.0f32, 0.0, 0.0];
-        let mut clip_d = 0.0f32;
-        let active = self.scene_cache.clip_active;
-        if active && !bbox.is_empty() {
-            let ai = axis.index();
-            let center = bbox.center();
-            let plane_coord = slice_plane_coord(bbox, axis, clip_offset);
-            let eye_axis = [eye.x as f64, eye.y as f64, eye.z as f64][ai];
-            let s = if eye_axis >= center[ai] { 1.0 } else { -1.0 };
-            clip_normal = [0.0; 3];
-            clip_normal[ai] = s as f32;
-            clip_d = (s * plane_coord) as f32;
-        }
+        let (active, clip_normal, clip_d) = match self.effective_clip_plane_for_camera() {
+            Some((n, d)) => (true, [n.x, n.y, n.z], d),
+            None => (false, [1.0f32, 0.0, 0.0], 0.0f32),
+        };
         FrameUniforms {
             view_proj: self.camera.view_proj(aspect).to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z],

@@ -251,7 +251,320 @@ pub fn compute_plot_nodal_values(
             }
             Err("当前工况无压力场（仅层流或共轭传热求解包含）".to_owned())
         }
+        PlotQuantity::CustomExpression => {
+            let expr_src = project.results.custom_expr.trim();
+            let vals = evaluate_nodal_expression(case, project, params, expr_src)?;
+            let unit = project.results.custom_expr_unit.trim().to_owned();
+            Ok((vals, expr_src.to_owned(), unit))
+        }
     }
+}
+
+fn is_case_axisymmetric(project: &Project, physics: PhysicsKind) -> bool {
+    if physics.is_structural() {
+        project.physics.solid.formulation == crate::model::SolidFormulation::Axisymmetric2D
+    } else if matches!(physics, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) {
+        project.physics.heat.axisymmetric
+    } else {
+        false
+    }
+}
+
+fn install_project_user_functions(project: &Project) {
+    let defs: Vec<(String, Vec<String>, String)> = project
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f.args.clone(), f.expression.clone()))
+        .collect();
+    expr::set_user_functions(&defs);
+}
+
+struct PostFieldRefs<'a> {
+    physics: PhysicsKind,
+    axisymmetric: bool,
+    primary: &'a [f64],
+    temperature: Option<&'a [f64]>,
+    potential: Option<&'a [f64]>,
+    pressure: Option<&'a [f64]>,
+    displacement: Option<&'a [[f64; 3]]>,
+    velocity: Option<&'a [[f64; 3]]>,
+    von_mises: Option<&'a [f64]>,
+    plastic_strain: Option<&'a [f64]>,
+    topology_density: Option<&'a [f64]>,
+    grad_mag: Option<Vec<f64>>,
+    flux_mag: Option<Vec<f64>>,
+    study_time: Option<f64>,
+    study_freq: Option<f64>,
+}
+
+impl<'a> PostFieldRefs<'a> {
+    fn build(
+        case: &'a CaseSolution,
+        project: &Project,
+        params: &HashMap<String, f64>,
+        used_vars: &HashSet<String>,
+    ) -> Result<Self, String> {
+        let n = case.mesh.nodes.len();
+        if case.result.values.len() != n {
+            return Err("结果数组长度与网格节点数不匹配".to_owned());
+        }
+        let physics = case.physics;
+        let axisymmetric = is_case_axisymmetric(project, physics);
+        let temperature: Option<&[f64]> = case
+            .result
+            .temperature
+            .as_deref()
+            .map(Vec::as_slice)
+            .filter(|v| v.len() == n)
+            .or_else(|| {
+                matches!(
+                    physics,
+                    PhysicsKind::HeatTransfer
+                        | PhysicsKind::JouleHeating
+                        | PhysicsKind::ConjugateHeatTransfer
+                )
+                .then_some(case.result.values.as_slice())
+            });
+        let potential: Option<&[f64]> = case
+            .result
+            .secondary_values
+            .as_deref()
+            .map(Vec::as_slice)
+            .filter(|v| v.len() == n)
+            .or_else(|| {
+                matches!(
+                    physics,
+                    PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents
+                )
+                .then_some(case.result.values.as_slice())
+            });
+        let pressure = case.result.pressure.as_deref().map(Vec::as_slice).filter(|v| v.len() == n);
+        let displacement = case.result.displacement.as_deref().map(Vec::as_slice).filter(|v| v.len() == n);
+        let velocity = case.result.velocity.as_deref().map(Vec::as_slice).filter(|v| v.len() == n);
+        let von_mises = case.result.von_mises.as_deref().map(Vec::as_slice).filter(|v| v.len() == n);
+        let plastic_strain = case.result.plastic_strain.as_deref().map(Vec::as_slice).filter(|v| v.len() == n);
+        let topology_density = case.result.topology_density.as_deref().map(Vec::as_slice).filter(|v| v.len() == n);
+
+        let grad_mag = if used_vars.contains("grad_mag") {
+            Some(compute_gradient_or_flux_nodal(case, project, params, false)?.0)
+        } else {
+            None
+        };
+        let flux_mag = if used_vars.contains("flux_mag") {
+            Some(compute_gradient_or_flux_nodal(case, project, params, true)?.0)
+        } else {
+            None
+        };
+        let study_time = if project.study.kind == crate::model::StudyKind::Transient {
+            Some(case.param_value.unwrap_or(0.0))
+        } else {
+            None
+        };
+        let study_freq = if matches!(
+            project.study.kind,
+            crate::model::StudyKind::FrequencyDomain | crate::model::StudyKind::Eigenfrequency
+        ) {
+            Some(case.param_value.unwrap_or(0.0))
+        } else {
+            None
+        };
+        Ok(Self {
+            physics,
+            axisymmetric,
+            primary: &case.result.values,
+            temperature,
+            potential,
+            pressure,
+            displacement,
+            velocity,
+            von_mises,
+            plastic_strain,
+            topology_density,
+            grad_mag,
+            flux_mag,
+            study_time,
+            study_freq,
+        })
+    }
+
+    fn lookup_at_node(
+        &self,
+        name: &str,
+        pos: [f64; 3],
+        idx: usize,
+        params: &HashMap<String, f64>,
+    ) -> Option<f64> {
+        match name {
+            "x" => Some(pos[0]),
+            "y" => Some(pos[1]),
+            "z" => Some(pos[2]),
+            "r" => Some(if self.axisymmetric {
+                pos[0]
+            } else {
+                pos[0].hypot(pos[1])
+            }),
+            "phi" => Some(self.primary[idx]),
+            "T" => self.temperature.map(|v| v[idx]),
+            "V" => self.potential.map(|v| v[idx]),
+            "p" => self.pressure.map(|v| v[idx]),
+            "ux" => self.displacement.map(|d| d[idx][0]),
+            "uy" => self.displacement.map(|d| d[idx][1]),
+            "uz" => self.displacement.map(|d| d[idx][2]),
+            "vx" => self.velocity.map(|v| v[idx][0]),
+            "vy" => self.velocity.map(|v| v[idx][1]),
+            "vz" => self.velocity.map(|v| v[idx][2]),
+            "u" => {
+                if let Some(vel) = self.velocity {
+                    let v = vel[idx];
+                    Some((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+                } else if let Some(disp) = self.displacement {
+                    let d = disp[idx];
+                    Some((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt())
+                } else if self.physics == PhysicsKind::LaminarFlow || self.physics.is_structural() {
+                    Some(self.primary[idx])
+                } else {
+                    None
+                }
+            }
+            "vm" => self.von_mises.map(|v| v[idx]),
+            "ep" => self.plastic_strain.map(|v| v[idx]),
+            "rho" => self.topology_density.map(|v| v[idx]),
+            "grad_mag" => self.grad_mag.as_deref().map(|v| v[idx]),
+            "flux_mag" => self.flux_mag.as_deref().map(|v| v[idx]),
+            "t" => self.study_time.or_else(|| params.get("t").copied()),
+            "freq" => self.study_freq.or_else(|| params.get("freq").copied()),
+            _ => expr::builtin_constant(name).or_else(|| params.get(name).copied()),
+        }
+    }
+}
+
+/// Evaluate a custom post-processing expression across all mesh nodes.
+/// Fails closed on empty expression, syntax errors, unavailable field variables,
+/// division by zero, or non-finite values.
+pub fn evaluate_nodal_expression(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    expr_str: &str,
+) -> Result<Vec<f64>, String> {
+    let trimmed = expr_str.trim();
+    if trimmed.is_empty() {
+        return Err("自定义表达式不能为空".to_owned());
+    }
+    install_project_user_functions(project);
+    let ast = expr::parse(trimmed).map_err(|e| format!("自定义表达式语法错误: {e}"))?;
+    let mut used = HashSet::new();
+    expr::collect_vars(&ast, &mut used);
+    let refs = PostFieldRefs::build(case, project, params, &used)?;
+    let nodes = &case.mesh.nodes;
+    let mut out = Vec::with_capacity(nodes.len());
+    for (i, &pos) in nodes.iter().enumerate() {
+        let v = expr::eval_ast(&ast, &mut |name| refs.lookup_at_node(name, pos, i, params))
+            .map_err(|e| format!("表达式求值失败（节点 #{i}）: {e}"))?;
+        if !v.is_finite() {
+            return Err(format!("表达式在节点 #{i} 产生非有限值"));
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+/// Evaluate a custom post-processing expression at a specific 3D world point by
+/// interpolating referenced nodal fields at `point`. Returns `Ok(None)` when `point`
+/// lies outside the mesh domain, and `Err(...)` on syntax/domain/variable errors.
+pub fn evaluate_point_expression(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    expr_str: &str,
+    point: DVec3,
+) -> Result<Option<f64>, String> {
+    let trimmed = expr_str.trim();
+    if trimmed.is_empty() {
+        return Err("自定义表达式不能为空".to_owned());
+    }
+    install_project_user_functions(project);
+    let ast = expr::parse(trimmed).map_err(|e| format!("自定义表达式语法错误: {e}"))?;
+    let mut used = HashSet::new();
+    expr::collect_vars(&ast, &mut used);
+    let refs = PostFieldRefs::build(case, project, params, &used)?;
+    let mesh = case.mesh.as_ref();
+    let Some(phi_at_pt) = mesh.interpolate(refs.primary, point) else {
+        return Ok(None);
+    };
+    let interp_scalar = |opt: Option<&[f64]>| -> Option<f64> {
+        opt.and_then(|s| mesh.interpolate(s, point))
+    };
+    let interp_vec3 = |opt: Option<&[[f64; 3]]>| -> Option<[f64; 3]> {
+        let v = opt?;
+        let xs: Vec<f64> = v.iter().map(|a| a[0]).collect();
+        let ys: Vec<f64> = v.iter().map(|a| a[1]).collect();
+        let zs: Vec<f64> = v.iter().map(|a| a[2]).collect();
+        Some([
+            mesh.interpolate(&xs, point)?,
+            mesh.interpolate(&ys, point)?,
+            mesh.interpolate(&zs, point)?,
+        ])
+    };
+    let temp_p = if used.contains("T") { interp_scalar(refs.temperature) } else { None };
+    let pot_p = if used.contains("V") { interp_scalar(refs.potential) } else { None };
+    let pres_p = if used.contains("p") { interp_scalar(refs.pressure) } else { None };
+    let disp_p = if used.contains("ux") || used.contains("uy") || used.contains("uz") || used.contains("u") {
+        interp_vec3(refs.displacement)
+    } else {
+        None
+    };
+    let vel_p = if used.contains("vx") || used.contains("vy") || used.contains("vz") || used.contains("u") {
+        interp_vec3(refs.velocity)
+    } else {
+        None
+    };
+    let vm_p = if used.contains("vm") { interp_scalar(refs.von_mises) } else { None };
+    let ep_p = if used.contains("ep") { interp_scalar(refs.plastic_strain) } else { None };
+    let rho_p = if used.contains("rho") { interp_scalar(refs.topology_density) } else { None };
+    let grad_p = if used.contains("grad_mag") { interp_scalar(refs.grad_mag.as_deref()) } else { None };
+    let flux_p = if used.contains("flux_mag") { interp_scalar(refs.flux_mag.as_deref()) } else { None };
+
+    let val = expr::eval_ast(&ast, &mut |name| match name {
+        "x" => Some(point.x),
+        "y" => Some(point.y),
+        "z" => Some(point.z),
+        "r" => Some(if refs.axisymmetric { point.x } else { point.x.hypot(point.y) }),
+        "phi" => Some(phi_at_pt),
+        "T" => temp_p,
+        "V" => pot_p,
+        "p" => pres_p,
+        "ux" => disp_p.map(|d| d[0]),
+        "uy" => disp_p.map(|d| d[1]),
+        "uz" => disp_p.map(|d| d[2]),
+        "vx" => vel_p.map(|v| v[0]),
+        "vy" => vel_p.map(|v| v[1]),
+        "vz" => vel_p.map(|v| v[2]),
+        "u" => {
+            if let Some(v) = vel_p {
+                Some((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+            } else if let Some(d) = disp_p {
+                Some((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt())
+            } else if refs.physics == PhysicsKind::LaminarFlow || refs.physics.is_structural() {
+                Some(phi_at_pt)
+            } else {
+                None
+            }
+        }
+        "vm" => vm_p,
+        "ep" => ep_p,
+        "rho" => rho_p,
+        "grad_mag" => grad_p,
+        "flux_mag" => flux_p,
+        "t" => refs.study_time.or_else(|| params.get("t").copied()),
+        "freq" => refs.study_freq.or_else(|| params.get("freq").copied()),
+        _ => expr::builtin_constant(name).or_else(|| params.get(name).copied()),
+    })
+    .map_err(|e| format!("表达式求值失败: {e}"))?;
+    if !val.is_finite() {
+        return Err("表达式产生非有限值".to_owned());
+    }
+    Ok(Some(val))
 }
 
 pub(super) fn append_arrow_segments(
@@ -504,6 +817,40 @@ pub fn deformed_bbox(mesh: &MeshData, disp: &[[f64; 3]], scale: f32) -> crate::g
     crate::geometry::Bounds { min: bmin, max: bmax }
 }
 
+pub fn build_deformed_slice_tris_plane(
+    mesh: &MeshData,
+    values: &[f64],
+    plane: super::ResolvedClipPlane,
+    disp: &[[f64; 3]],
+    scale: f32,
+) -> Vec<SurfaceTri> {
+    if values.len() != mesh.nodes.len() || disp.len() != mesh.nodes.len() {
+        return super::build_slice_tris_plane(mesh, values, plane);
+    }
+    let s = scale as f64;
+    let mut out = Vec::new();
+    for (ti, tet) in mesh.tets.iter().enumerate() {
+        let pts = [
+            displaced_node_pos(mesh, disp, tet[0], s),
+            displaced_node_pos(mesh, disp, tet[1], s),
+            displaced_node_pos(mesh, disp, tet[2], s),
+            displaced_node_pos(mesh, disp, tet[3], s),
+        ];
+        let vals = [
+            values[tet[0] as usize],
+            values[tet[1] as usize],
+            values[tet[2] as usize],
+            values[tet[3] as usize],
+        ];
+        if !vals.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0);
+        slice_tet_by_plane(pts, vals, plane, dom, &mut out);
+    }
+    out
+}
+
 pub fn build_deformed_slice_tris(
     mesh: &MeshData,
     values: &[f64],
@@ -516,70 +863,8 @@ pub fn build_deformed_slice_tris(
         return build_slice_tris(mesh, values, axis, offset);
     }
     let bbox = deformed_bbox(mesh, disp, scale);
-    let plane = slice_plane_coord(bbox, axis, offset);
-    let ai = axis.index();
-    let s = scale as f64;
-    let mut nrm = [0.0f32; 3];
-    nrm[ai] = 1.0;
-    let mut out = Vec::new();
-    for tet in &mesh.tets {
-        let pts = [
-            displaced_node_pos(mesh, disp, tet[0], s),
-            displaced_node_pos(mesh, disp, tet[1], s),
-            displaced_node_pos(mesh, disp, tet[2], s),
-            displaced_node_pos(mesh, disp, tet[3], s),
-        ];
-        let coords = [pts[0][ai], pts[1][ai], pts[2][ai], pts[3][ai]];
-        let cmin = coords[0].min(coords[1]).min(coords[2]).min(coords[3]);
-        let cmax = coords[0].max(coords[1]).max(coords[2]).max(coords[3]);
-        if !(plane > cmin && plane <= cmax) {
-            continue;
-        }
-        let vals = [
-            values[tet[0] as usize],
-            values[tet[1] as usize],
-            values[tet[2] as usize],
-            values[tet[3] as usize],
-        ];
-        let (mut above, mut below, mut na, mut nb) = ([0usize; 4], [0usize; 4], 0, 0);
-        for i in 0..4 {
-            if coords[i] >= plane {
-                above[na] = i;
-                na += 1;
-            } else {
-                below[nb] = i;
-                nb += 1;
-            }
-        }
-        let interp = |a: usize, b: usize| -> ([f32; 3], f32) {
-            let denom = coords[b] - coords[a];
-            let t = if denom.abs() > 1e-18 { ((plane - coords[a]) / denom).clamp(0.0, 1.0) } else { 0.5 };
-            let p = pts[a] + (pts[b] - pts[a]) * t;
-            let v = vals[a] + (vals[b] - vals[a]) * t;
-            ([p.x as f32, p.y as f32, p.z as f32], v as f32)
-        };
-        let push = |out: &mut Vec<SurfaceTri>, a: ([f32; 3], f32), b: ([f32; 3], f32), c: ([f32; 3], f32)| {
-            out.push(SurfaceTri {
-                p: [a.0, b.0, c.0],
-                n: [nrm; 3],
-                boundary_id: 0,
-                domain: 0,
-                color: [0.78, 0.80, 0.84],
-                scalar: [a.1, b.1, c.1],
-            });
-        };
-        if na == 1 {
-            push(&mut out, interp(above[0], below[0]), interp(above[0], below[1]), interp(above[0], below[2]));
-        } else if nb == 1 {
-            push(&mut out, interp(below[0], above[0]), interp(below[0], above[1]), interp(below[0], above[2]));
-        } else if na == 2 {
-            let (q00, q01) = (interp(above[0], below[0]), interp(above[0], below[1]));
-            let (q11, q10) = (interp(above[1], below[1]), interp(above[1], below[0]));
-            push(&mut out, q00, q01, q11);
-            push(&mut out, q00, q11, q10);
-        }
-    }
-    out
+    let plane = super::ResolvedClipPlane::from_axis_offset(bbox, axis, offset);
+    build_deformed_slice_tris_plane(mesh, values, plane, disp, scale)
 }
 
 pub fn compute_auto_iso_levels(values: &[f64], count: usize) -> Vec<f64> {
@@ -1434,6 +1719,184 @@ fn slice_tet_by_axis_plane(
         push_tri(q00, q01, q11);
         push_tri(q00, q11, q10);
     }
+}
+
+/// Intersect a single tetrahedron with an arbitrary [`ResolvedClipPlane`] (`p · normal = d`)
+/// and emit 1 or 2 oriented contour triangles into `out`.
+pub(super) fn slice_tet_by_plane(
+    pts: [DVec3; 4],
+    vals: [f64; 4],
+    plane: super::ResolvedClipPlane,
+    domain: u32,
+    out: &mut Vec<SurfaceTri>,
+) {
+    let d = [
+        pts[0].dot(plane.normal) - plane.d,
+        pts[1].dot(plane.normal) - plane.d,
+        pts[2].dot(plane.normal) - plane.d,
+        pts[3].dot(plane.normal) - plane.d,
+    ];
+    let dmin = d[0].min(d[1]).min(d[2]).min(d[3]);
+    let dmax = d[0].max(d[1]).max(d[2]).max(d[3]);
+    if !(dmin < 0.0 && dmax >= 0.0) {
+        return;
+    }
+    let (mut above, mut below, mut na, mut nb) = ([0usize; 4], [0usize; 4], 0, 0);
+    for i in 0..4 {
+        if d[i] >= 0.0 {
+            above[na] = i;
+            na += 1;
+        } else {
+            below[nb] = i;
+            nb += 1;
+        }
+    }
+    if na == 0 || nb == 0 {
+        return;
+    }
+    let lerp_pt = |i: usize, j: usize| -> (DVec3, f32) {
+        let denom = d[j] - d[i];
+        let t = if denom.abs() > 1e-30 {
+            (-d[i] / denom).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let p = pts[i] + (pts[j] - pts[i]) * t;
+        let s = (vals[i] + (vals[j] - vals[i]) * t) as f32;
+        (p, s)
+    };
+    let n_vec = plane.normal;
+    let normal = [n_vec.x as f32, n_vec.y as f32, n_vec.z as f32];
+    let mut push_tri = |a: (DVec3, f32), b: (DVec3, f32), c: (DVec3, f32)| {
+        let cross = (b.0 - a.0).cross(c.0 - a.0);
+        if cross.length_squared() <= 1e-28 {
+            return;
+        }
+        let (p0, p1, p2, s0, s1, s2) = if cross.dot(n_vec) >= 0.0 {
+            (a.0, b.0, c.0, a.1, b.1, c.1)
+        } else {
+            (a.0, c.0, b.0, a.1, c.1, b.1)
+        };
+        out.push(SurfaceTri {
+            p: [
+                [p0.x as f32, p0.y as f32, p0.z as f32],
+                [p1.x as f32, p1.y as f32, p1.z as f32],
+                [p2.x as f32, p2.y as f32, p2.z as f32],
+            ],
+            n: [normal; 3],
+            boundary_id: 0,
+            domain,
+            color: [0.75, 0.78, 0.82],
+            scalar: [s0, s1, s2],
+        });
+    };
+
+    if na == 1 {
+        let a = above[0];
+        push_tri(lerp_pt(a, below[0]), lerp_pt(a, below[1]), lerp_pt(a, below[2]));
+    } else if nb == 1 {
+        let b = below[0];
+        push_tri(lerp_pt(b, above[0]), lerp_pt(b, above[1]), lerp_pt(b, above[2]));
+    } else {
+        let q00 = lerp_pt(above[0], below[0]);
+        let q01 = lerp_pt(above[0], below[1]);
+        let q11 = lerp_pt(above[1], below[1]);
+        let q10 = lerp_pt(above[1], below[0]);
+        push_tri(q00, q01, q11);
+        push_tri(q00, q11, q10);
+    }
+}
+
+/// Build filled arbitrary-plane contour triangles across the 3D revolved volume of a 2D
+/// axisymmetric `(r, z)` mesh using a conforming 3-tetrahedron prism decomposition.
+pub fn build_axisymmetric_revolved_slice_tris_plane(
+    mesh: &MeshData,
+    scalars: &[f64],
+    displacement: Option<(&[[f64; 3]], f32)>,
+    angle_deg: f32,
+    segments: usize,
+    plane: super::ResolvedClipPlane,
+) -> Vec<SurfaceTri> {
+    if scalars.len() != mesh.nodes.len() || mesh.boundary_faces.is_empty() {
+        return Vec::new();
+    }
+    let angle_clamped = if angle_deg.is_finite() {
+        angle_deg.clamp(15.0, 360.0) as f64
+    } else {
+        270.0
+    };
+    let segs = segments.clamp(8, 128);
+    let closed_full = angle_clamped >= 359.5;
+    let angle_rad = if closed_full {
+        std::f64::consts::TAU
+    } else {
+        angle_clamped.to_radians()
+    };
+    let disp_valid = displacement.and_then(|(d, s)| {
+        if d.len() == mesh.nodes.len() && s.is_finite() {
+            Some((d, s as f64))
+        } else {
+            None
+        }
+    });
+    let node_rz = |idx: u32| -> (f64, f64) { axisym_node_rz(mesh, disp_valid, idx) };
+    let sec_tris = collect_axisymmetric_section_tris(mesh, &[], &node_rz);
+    if sec_tris.is_empty() {
+        return Vec::new();
+    }
+
+    let mut trig = Vec::with_capacity(segs + 1);
+    for k in 0..=segs {
+        if closed_full && k == segs {
+            trig.push((1.0, 0.0));
+        } else {
+            let theta = angle_rad * (k as f64) / (segs as f64);
+            trig.push((theta.cos(), theta.sin()));
+        }
+    }
+
+    let mut out = Vec::new();
+    for &(a, b, c, domain, _, _) in &sec_tris {
+        let mut ids = [a, b, c];
+        ids.sort_unstable();
+        let (r0, z0) = node_rz(ids[0]);
+        let (r1, z1) = node_rz(ids[1]);
+        let (r2, z2) = node_rz(ids[2]);
+        let s0 = scalars[ids[0] as usize];
+        let s1 = scalars[ids[1] as usize];
+        let s2 = scalars[ids[2] as usize];
+        if !s0.is_finite() || !s1.is_finite() || !s2.is_finite() {
+            continue;
+        }
+        for k in 0..segs {
+            let (c0, sn0) = trig[k];
+            let (c1, sn1) = trig[k + 1];
+            let p0 = DVec3::new(r0 * c0, r0 * sn0, z0);
+            let p1 = DVec3::new(r1 * c0, r1 * sn0, z1);
+            let p2 = DVec3::new(r2 * c0, r2 * sn0, z2);
+            let q0 = DVec3::new(r0 * c1, r0 * sn1, z0);
+            let q1 = DVec3::new(r1 * c1, r1 * sn1, z1);
+            let q2 = DVec3::new(r2 * c1, r2 * sn1, z2);
+
+            let sd = [
+                p0.dot(plane.normal) - plane.d,
+                p1.dot(plane.normal) - plane.d,
+                p2.dot(plane.normal) - plane.d,
+                q0.dot(plane.normal) - plane.d,
+                q1.dot(plane.normal) - plane.d,
+                q2.dot(plane.normal) - plane.d,
+            ];
+            let smin = sd.iter().copied().fold(f64::INFINITY, f64::min);
+            let smax = sd.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if smax < 0.0 || smin > 0.0 {
+                continue;
+            }
+            slice_tet_by_plane([p0, p1, p2, q2], [s0, s1, s2, s2], plane, domain, &mut out);
+            slice_tet_by_plane([p0, p1, q2, q1], [s0, s1, s2, s1], plane, domain, &mut out);
+            slice_tet_by_plane([p0, q1, q2, q0], [s0, s1, s2, s0], plane, domain, &mut out);
+        }
+    }
+    out
 }
 
 /// Build filled clip-plane contour triangles across the 3D revolved volume of a 2D

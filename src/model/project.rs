@@ -1034,10 +1034,41 @@ impl Project {
         };
         self.results.axisym_revolve_segments = self.results.axisym_revolve_segments.clamp(8, 128);
         self.results.cut_line.samples = self.results.cut_line.samples.clamp(2, 1000);
+        let cap_str = |s: &mut String, max_chars: usize| {
+            let trimmed = s.trim();
+            if trimmed.chars().count() > max_chars {
+                *s = trimmed.chars().take(max_chars).collect();
+            } else if trimmed.len() != s.len() {
+                *s = trimmed.to_owned();
+            }
+        };
+        cap_str(&mut self.results.custom_expr, 512);
+        cap_str(&mut self.results.custom_expr_unit, 32);
+        for c in &mut self.results.clip_arbitrary.point {
+            cap_str(c, 128);
+        }
+        for c in &mut self.results.clip_arbitrary.normal {
+            cap_str(c, 128);
+        }
+        for dv in &mut self.results.derived_values {
+            cap_str(&mut dv.custom_unit, 32);
+            if let Some(expr) = &mut dv.expression {
+                cap_str(expr, 512);
+                if expr.is_empty() {
+                    dv.expression = None;
+                }
+            }
+        }
         for ds in &mut self.results.datasets {
             match &mut ds.kind {
-                DatasetKind::CutPlane { offset, .. } => {
+                DatasetKind::CutPlane { offset, arbitrary, .. } => {
                     *offset = if offset.is_finite() { offset.clamp(-1.0, 1.0) } else { 0.0 };
+                    for c in &mut arbitrary.point {
+                        cap_str(c, 128);
+                    }
+                    for c in &mut arbitrary.normal {
+                        cap_str(c, 128);
+                    }
                 }
                 DatasetKind::CutLine3D { cut_line, .. } => {
                     cut_line.samples = cut_line.samples.clamp(2, 1000);
@@ -1969,6 +2000,8 @@ mod schema_tests {
                 source: "ds1".into(),
                 axis: ClipAxis::X,
                 offset: 0.0,
+                mode: CutPlaneMode::Orthogonal,
+                arbitrary: ArbitraryPlaneDef::default(),
             },
         });
         let mut v: serde_json::Value = serde_json::to_value(&p).unwrap();
@@ -2485,5 +2518,44 @@ $EndElements
         assert_ne!(p2.mesh.local_size_rules[0].id, "lsr_1");
         assert!(!p2.mesh.local_size_rules[0].enabled, "Domain target must be disabled on load");
         assert!(p2.mesh.local_size_rules[1].enabled);
+    }
+
+    #[test]
+    fn phase2_1_backward_compat_and_sanitize_caps() {
+        let mut proj = Project::demo();
+        // Simulate oversized fields & whitespace-only derived expression
+        proj.results.custom_expr = " ".repeat(10) + &"T".repeat(600);
+        proj.results.custom_expr_unit = " ".repeat(4) + &"K".repeat(50);
+        proj.results.clip_arbitrary.normal[0] = " ".repeat(4) + &"1".repeat(200);
+        proj.results.derived_values.push(DerivedValueDef {
+            id: "dv_empty".into(),
+            name: "Empty".into(),
+            kind: DerivedValueKind::VolumeAverage,
+            domain: None,
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: Some("   ".into()),
+            custom_unit: "U".repeat(50),
+        });
+        let json = proj.to_json().unwrap();
+        let loaded = Project::from_json(&json).unwrap();
+        assert_eq!(loaded.results.custom_expr.len(), 512);
+        assert_eq!(loaded.results.custom_expr_unit.len(), 32);
+        assert_eq!(loaded.results.clip_arbitrary.normal[0].len(), 128);
+        let last_dv = loaded.results.derived_values.last().unwrap();
+        assert_eq!(last_dv.expression, None);
+        assert_eq!(last_dv.custom_unit.len(), 32);
+
+        // Backward compat: strip new Phase 2.1 keys from serialized JSON
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        if let Some(res) = v.get_mut("results").and_then(|r| r.as_object_mut()) {
+            res.remove("clip_mode");
+            res.remove("clip_arbitrary");
+            res.remove("custom_expr");
+            res.remove("custom_expr_unit");
+        }
+        let legacy_loaded = Project::from_json(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(legacy_loaded.results.clip_mode, CutPlaneMode::Orthogonal);
+        assert_eq!(legacy_loaded.results.custom_expr, "");
     }
 }

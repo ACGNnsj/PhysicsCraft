@@ -1370,6 +1370,8 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     }
     let selection_warnings = collect_selection_warnings(&project);
 
+    validate_postproc_expressions(&project, &params, &cases, active_case)?;
+
     run_exports(args, &project, &params, &cases, active_case, &mut exports)?;
 
     let case_summaries: Vec<CaseSummaryJson> = cases
@@ -1377,6 +1379,22 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         .enumerate()
         .map(|(index, case)| summarize_case(index, &project, &params, case))
         .collect();
+    for cs in &case_summaries {
+        for (def, ev) in project.results.derived_values.iter().zip(cs.derived_values.iter()) {
+            if def
+                .expression
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+                && ev.value.is_none()
+            {
+                let msg = ev.message.as_deref().unwrap_or("求值失败");
+                return Err(format!(
+                    "派生值「{}」自定义表达式求值失败 (工况 {}): {msg}",
+                    def.name, cs.label
+                ));
+            }
+        }
+    }
     let all_converged = case_summaries.iter().all(|c| c.converged);
 
     let mesh_quality = crate::mesh_quality::evaluate_mesh(&active_case.mesh).to_summary_json();
@@ -1407,6 +1425,42 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     }
 
     Ok(summary)
+}
+
+
+fn validate_postproc_expressions(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    cases: &[Arc<CaseSolution>],
+    active_case: &CaseSolution,
+) -> Result<(), String> {
+    let active_params = build_case_params(project, params, active_case);
+    if project.results.plot_quantity == crate::model::PlotQuantity::CustomExpression {
+        results::compute_plot_nodal_values(
+            active_case,
+            project,
+            &active_params,
+            crate::model::PlotQuantity::CustomExpression,
+        )?;
+    }
+    if project.results.clip_enabled
+        && project.results.clip_mode == crate::model::CutPlaneMode::Arbitrary
+    {
+        results::ResolvedClipPlane::from_arbitrary(&project.results.clip_arbitrary, &active_params)?;
+    }
+    for ds in &project.results.datasets {
+        if let crate::model::DatasetKind::CutPlane {
+            mode: crate::model::CutPlaneMode::Arbitrary,
+            arbitrary,
+            ..
+        } = &ds.kind
+        {
+            results::ResolvedClipPlane::from_arbitrary(arbitrary, &active_params)
+                .map_err(|e| format!("截平面数据集「{}」({}): {e}", ds.name, ds.id))?;
+        }
+    }
+    let _ = cases;
+    Ok(())
 }
 
 fn run_exports(
@@ -2250,5 +2304,88 @@ mod tests {
             base_val.tets
         );
         assert_eq!(ref_val.mesh_quality.inverted_count, 0);
+    }
+
+    #[test]
+    fn cli_solve_custom_expression_derived_value_and_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "physiccraft_phase2_1_cli_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let entry = find_library_entry("heat-block").unwrap();
+        let mut proj = (entry.build)();
+        proj.results.derived_values.push(crate::model::DerivedValueDef {
+            id: "dv_c".into(),
+            name: "AvgCelsius".into(),
+            kind: crate::model::DerivedValueKind::VolumeAverage,
+            domain: None,
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: Some("T - 273.15".into()),
+            custom_unit: "°C".into(),
+        });
+        let ok_path = dir.join("ok.json");
+        let csv_path = dir.join("derived.csv");
+        fs::write(&ok_path, proj.to_json().unwrap()).unwrap();
+
+        let summary = execute_solve(&SolveArgs {
+            project_file: Some(ok_path),
+            export_derived_csv: Some(csv_path.clone()),
+            quiet: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let dv = summary.cases[0]
+            .derived_values
+            .iter()
+            .find(|d| d.id == "dv_c")
+            .unwrap();
+        assert!(dv.value.is_some());
+        assert_eq!(dv.unit, "°C");
+        // AvgCelsius should be roughly avg(T) - 273.15
+        let avg_k = summary.cases[0].avg.unwrap();
+        assert!((dv.value.unwrap() - (avg_k - 273.15)).abs() < 5.0);
+        let csv = fs::read_to_string(&csv_path).unwrap();
+        assert!(csv.contains("AvgCelsius"));
+
+        // Invalid custom expression must fail closed
+        let mut bad_expr_proj = (entry.build)();
+        bad_expr_proj.results.derived_values.push(crate::model::DerivedValueDef {
+            id: "dv_bad".into(),
+            name: "BadExpr".into(),
+            kind: crate::model::DerivedValueKind::VolumeAverage,
+            domain: None,
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: Some("nonexistent_var + 1".into()),
+            custom_unit: String::new(),
+        });
+        let bad_expr_path = dir.join("bad_expr.json");
+        fs::write(&bad_expr_path, bad_expr_proj.to_json().unwrap()).unwrap();
+        assert!(execute_solve(&SolveArgs {
+            project_file: Some(bad_expr_path),
+            quiet: true,
+            ..Default::default()
+        })
+        .is_err());
+
+        // Zero-normal arbitrary cut-plane must fail closed
+        let mut bad_plane_proj = (entry.build)();
+        bad_plane_proj.results.clip_enabled = true;
+        bad_plane_proj.results.clip_mode = crate::model::CutPlaneMode::Arbitrary;
+        bad_plane_proj.results.clip_arbitrary.normal = ["0".into(), "0".into(), "0".into()];
+        let bad_plane_path = dir.join("bad_plane.json");
+        fs::write(&bad_plane_path, bad_plane_proj.to_json().unwrap()).unwrap();
+        assert!(execute_solve(&SolveArgs {
+            project_file: Some(bad_plane_path),
+            quiet: true,
+            ..Default::default()
+        })
+        .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

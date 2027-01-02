@@ -174,7 +174,9 @@ impl WorkbenchApp {
                     Rect::from_min_size(Pos2::new(preset_x + 38.0, preset_y), Vec2::new(34.0, 24.0)),
                     Rect::from_min_size(Pos2::new(preset_x + 76.0, preset_y), Vec2::new(34.0, 24.0)),
                 ];
-                let clip_active = self.scene_cache.clip_active && !self.active_bbox().is_empty();
+                let clip_active = self.scene_cache.clip_active
+                    && self.scene_cache.clip_plane.is_some()
+                    && !self.active_bbox().is_empty();
                 let slider_rect = if clip_active {
                     Rect::from_min_size(Pos2::new(rect.center().x - 170.0, rect.bottom() - 46.0), Vec2::new(340.0, 34.0))
                 } else {
@@ -1072,7 +1074,7 @@ impl WorkbenchApp {
         let track_left = slider_rect.left() + 82.0;
         let track_right = slider_rect.right() - 54.0;
         let track_y = slider_rect.center().y;
-        if resp.dragged() || resp.clicked() {
+        if self.scene_cache.clip_plane_ortho.is_some() && (resp.dragged() || resp.clicked()) {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let t = ((pos.x - track_left) / (track_right - track_left)).clamp(0.0, 1.0);
                 let offset = t * 2.0 - 1.0;
@@ -1087,23 +1089,39 @@ impl WorkbenchApp {
         painter.rect_filled(slider_rect, CornerRadius::same(8), pal.overlay_bg);
         painter.rect_stroke(slider_rect.shrink(0.5), CornerRadius::same(8), Stroke::new(1.0, if hovered { pal.accent } else { pal.overlay_stroke }), StrokeKind::Inside);
         draw_icon(painter, Pos2::new(slider_rect.left() + 17.0, track_y), 14.0, Icon::Slice, pal.accent);
-        let (disp_axis, disp_offset, disp_bbox) = self
-            .scene_cache
-            .clip_plane
-            .unwrap_or_else(|| (self.project.results.clip_axis, self.project.results.clip_offset, self.active_bbox()));
-        painter.text(Pos2::new(slider_rect.left() + 28.0, track_y), Align2::LEFT_CENTER, format!("{} 剖切", disp_axis.label()), FontId::proportional(12.0), pal.text);
-        painter.line_segment([Pos2::new(track_left, track_y), Pos2::new(track_right, track_y)], Stroke::new(3.0, pal.stroke_strong));
-        let hx = track_left + (disp_offset + 1.0) * 0.5 * (track_right - track_left);
-        painter.line_segment([Pos2::new(track_left, track_y), Pos2::new(hx, track_y)], Stroke::new(3.0, pal.accent));
-        painter.circle_filled(Pos2::new(hx, track_y), 7.5, pal.accent_text);
-        painter.circle_stroke(Pos2::new(hx, track_y), 7.5, Stroke::new(2.5, pal.accent));
-        let coord_text = if !disp_bbox.is_empty() {
-            fmt_smart(slice_plane_coord(disp_bbox, disp_axis, disp_offset) * 1000.0) + "mm"
-        } else {
-            format!("{:+.0}%", disp_offset * 100.0)
-        };
-        painter.text(Pos2::new(slider_rect.right() - 10.0, track_y), Align2::RIGHT_CENTER, coord_text, FontId::proportional(11.0), pal.text_muted);
-        resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
+        if let Some((disp_axis, disp_offset)) = self.scene_cache.clip_plane_ortho {
+            let disp_bbox = self
+                .scene_cache
+                .clip_plane
+                .map(|(_, b)| b)
+                .unwrap_or_else(|| self.active_bbox());
+            painter.text(Pos2::new(slider_rect.left() + 28.0, track_y), Align2::LEFT_CENTER, format!("{} 剖切", disp_axis.label()), FontId::proportional(12.0), pal.text);
+            painter.line_segment([Pos2::new(track_left, track_y), Pos2::new(track_right, track_y)], Stroke::new(3.0, pal.stroke_strong));
+            let hx = track_left + (disp_offset + 1.0) * 0.5 * (track_right - track_left);
+            painter.line_segment([Pos2::new(track_left, track_y), Pos2::new(hx, track_y)], Stroke::new(3.0, pal.accent));
+            painter.circle_filled(Pos2::new(hx, track_y), 7.5, pal.accent_text);
+            painter.circle_stroke(Pos2::new(hx, track_y), 7.5, Stroke::new(2.5, pal.accent));
+            let coord_text = if !disp_bbox.is_empty() {
+                fmt_smart(slice_plane_coord(disp_bbox, disp_axis, disp_offset) * 1000.0) + "mm"
+            } else {
+                format!("{:+.0}%", disp_offset * 100.0)
+            };
+            painter.text(Pos2::new(slider_rect.right() - 10.0, track_y), Align2::RIGHT_CENTER, coord_text, FontId::proportional(11.0), pal.text_muted);
+            resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
+        } else if let Some((plane, _)) = self.scene_cache.clip_plane {
+            let n = plane.normal;
+            let info = format!(
+                "斜切面 n=({:.2}, {:.2}, {:.2})",
+                n.x, n.y, n.z
+            );
+            painter.text(
+                Pos2::new(slider_rect.left() + 28.0, track_y),
+                Align2::LEFT_CENTER,
+                info,
+                FontId::proportional(12.0),
+                pal.text,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

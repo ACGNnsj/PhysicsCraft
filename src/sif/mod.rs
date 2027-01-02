@@ -1608,7 +1608,7 @@ fn uses_spatial_coords(ast: &Expr) -> bool {
     match ast {
         Expr::Num(_) => false,
         Expr::Var(name) => matches!(name.as_str(), "x" | "y" | "z"),
-        Expr::Neg(inner) => uses_spatial_coords(inner),
+        Expr::Neg(inner) | Expr::Not(inner) => uses_spatial_coords(inner),
         Expr::Bin(_, a, b) => uses_spatial_coords(a) || uses_spatial_coords(b),
         Expr::Call(_, args) => args.iter().any(uses_spatial_coords),
     }
@@ -1647,6 +1647,7 @@ pub fn expr_to_matc(ast: &Expr, params: &HashMap<String, f64>) -> Result<String,
             }
         },
         Expr::Neg(inner) => Ok(format!("(-({}))", expr_to_matc(inner, params)?)),
+        Expr::Not(_) => Err("MATC 空间表达式暂不支持逻辑非运算符 (!)".to_owned()),
         Expr::Bin(op, a, b) => {
             let ma = expr_to_matc(a, params)?;
             let mb = expr_to_matc(b, params)?;
@@ -1657,6 +1658,16 @@ pub fn expr_to_matc(ast: &Expr, params: &HashMap<String, f64>) -> Result<String,
                 BinOp::Div => format!("({ma} / {mb})"),
                 BinOp::Pow => format!("({ma} ^ {mb})"),
                 BinOp::Rem => return Err("MATC 空间表达式暂不支持取余运算 (%)".to_owned()),
+                BinOp::Lt
+                | BinOp::Le
+                | BinOp::Gt
+                | BinOp::Ge
+                | BinOp::Eq
+                | BinOp::Ne
+                | BinOp::And
+                | BinOp::Or => {
+                    return Err("MATC 空间表达式暂不支持关系/逻辑运算符".to_owned())
+                }
             };
             Ok(out)
         }

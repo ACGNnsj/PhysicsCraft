@@ -1083,6 +1083,8 @@ mod tests {
             domain: None,
             boundary: Some(2),
             point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::new(),
         }];
         let evals = evaluate_derived_values(&defs, &p, &params, &case);
         let force = evals[0].value.expect("PlaneStress surface force should evaluate");
@@ -1213,11 +1215,11 @@ mod tests {
             convergence: vec![],
         };
         let defs = vec![
-            DerivedValueDef { id: "v".into(), name: "V".into(), kind: DerivedValueKind::VolumeAverage, domain: None, boundary: None, point: ["0".into(), "0".into(), "0".into()] },
-            DerivedValueDef { id: "si".into(), name: "Si".into(), kind: DerivedValueKind::SurfaceIntegral, domain: None, boundary: Some(1), point: ["0".into(), "0".into(), "0".into()] },
-            DerivedValueDef { id: "sa".into(), name: "Sa".into(), kind: DerivedValueKind::SurfaceAverage, domain: None, boundary: None, point: ["0".into(), "0".into(), "0".into()] },
-            DerivedValueDef { id: "sy".into(), name: "Sy".into(), kind: DerivedValueKind::SurfaceAverage, domain: None, boundary: Some(3), point: ["0".into(), "0".into(), "0".into()] },
-            DerivedValueDef { id: "q".into(), name: "Q".into(), kind: DerivedValueKind::SurfaceFluxIntegral, domain: None, boundary: Some(2), point: ["0".into(), "0".into(), "0".into()] },
+            DerivedValueDef { id: "v".into(), name: "V".into(), kind: DerivedValueKind::VolumeAverage, domain: None, boundary: None, point: ["0".into(), "0".into(), "0".into()], expression: None, custom_unit: String::new() },
+            DerivedValueDef { id: "si".into(), name: "Si".into(), kind: DerivedValueKind::SurfaceIntegral, domain: None, boundary: Some(1), point: ["0".into(), "0".into(), "0".into()], expression: None, custom_unit: String::new() },
+            DerivedValueDef { id: "sa".into(), name: "Sa".into(), kind: DerivedValueKind::SurfaceAverage, domain: None, boundary: None, point: ["0".into(), "0".into(), "0".into()], expression: None, custom_unit: String::new() },
+            DerivedValueDef { id: "sy".into(), name: "Sy".into(), kind: DerivedValueKind::SurfaceAverage, domain: None, boundary: Some(3), point: ["0".into(), "0".into(), "0".into()], expression: None, custom_unit: String::new() },
+            DerivedValueDef { id: "q".into(), name: "Q".into(), kind: DerivedValueKind::SurfaceFluxIntegral, domain: None, boundary: Some(2), point: ["0".into(), "0".into(), "0".into()], expression: None, custom_unit: String::new() },
         ];
         let evals = evaluate_derived_values(&defs, &p, &params, &case);
 
@@ -1360,6 +1362,8 @@ mod tests {
             domain: None,
             boundary: Some(1),
             point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::new(),
         }];
         let evals_l = evaluate_derived_values(&defs_l, &p_lame, &params_l, &case_l);
         let f_exact = -p_i * std::f64::consts::TAU * r_i * h;
@@ -1419,6 +1423,8 @@ mod tests {
             domain: None,
             boundary: Some(6),
             point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::new(),
         }];
         let evals_a = evaluate_derived_values(&defs_a, &p_ax, &params_a, &case_a);
         let fz_exact = sigma_z * std::f64::consts::PI * (r_o * r_o - r_i * r_i);
@@ -1543,6 +1549,8 @@ mod tests {
         let eval_m = evaluate_derived_values(
             &[DerivedValueDef {
                 id: "v".into(), name: "V".into(), kind: DerivedValueKind::VolumeIntegral, domain: Some(0), boundary: None, point: ["0".into(), "0".into(), "0".into()],
+                expression: None,
+                custom_unit: String::new(),
             }],
             &p_multi,
             &params_m,
@@ -2161,6 +2169,8 @@ mod tests {
             domain: None,
             boundary: Some(2),
             point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::new(),
         }];
         let ps_case = crate::fem::CaseSolution {
             mesh: mesh.clone(),
@@ -2258,6 +2268,8 @@ mod tests {
             domain: None,
             boundary: Some(1),
             point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::new(),
         }];
         let flux_below = evaluate_derived_values(&axi_flux_def, &p_axi, &pr_axi, &below_case);
         assert!(flux_below[0].message.is_none(), "Elastic-only J2 solve must allow surface flux: {:?}", flux_below[0]);
@@ -2404,6 +2416,8 @@ mod tests {
             domain: None,
             boundary: Some(2),
             point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::new(),
         }];
         let flux_p2 = evaluate_derived_values(&flux_p2_def, &p_beam, &pr_b, &p2_case);
         let f_p2_tip = flux_p2[0].value.expect("Internal 2D P2 surface flux must succeed");
@@ -2727,6 +2741,8 @@ mod tests {
             domain: None,
             boundary: Some(2),
             point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::new(),
         }];
         let eval_p2_orig = evaluate_derived_values(&flux_def, &p_loc, &pr_loc, &loc_case);
         let eval_snap = evaluate_derived_values(&flux_def, &p_toggled, &pr_loc, &loc_case);
@@ -2934,6 +2950,8 @@ mod tests {
             domain: None,
             boundary: Some(b_top),
             point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::new(),
         }];
         let eval_axi_flux = evaluate_derived_values(&axi_flux_def, &p_axi, &pr_axi, &axi_case);
         let f_axi_val = eval_axi_flux[0].value.expect("Axisymmetric2D P2 surface flux must succeed");
