@@ -186,19 +186,6 @@ pub(super) fn solve_bicgstab(
     Ok((x, max_iter as usize, rel, rel <= tol))
 }
 
-/// Apply non-symmetric row-elimination Dirichlet conditions (`row i -> identity`, preserve column couplings cleanly).
-fn apply_dirichlet_nonsym(a: &mut Csr, is_dir: &[bool], g: &[f64], rhs: &mut [f64]) {
-    for i in 0..a.n {
-        if is_dir[i] {
-            let start = a.row_ptr[i];
-            let end = a.row_ptr[i + 1];
-            for k in start..end {
-                a.values[k] = if a.col_idx[k] as usize == i { 1.0 } else { 0.0 };
-            }
-            rhs[i] = g[i];
-        }
-    }
-}
 
 #[inline]
 fn is_fluid_domain(project: &Project, dom: usize) -> bool {
@@ -525,6 +512,8 @@ fn solve_laminar_flow_impl(
     let mut last_nnz = 0usize;
     let max_picard = if inv_dt > 0.0 { 12 } else { 25 };
 
+    let mut last_solver_used: Option<String> = None;
+    let mut solver_diag: Option<String> = None;
     for picard in 1..=max_picard {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED_MSG.to_owned());
@@ -635,23 +624,32 @@ fn solve_laminar_flow_impl(
                 }
             }
         }
-        let mut a_mat = Csr::from_triplets(dof, triplets)?;
-        apply_dirichlet_nonsym(&mut a_mat, &is_dir, &dir_val, &mut rhs);
+        let a_mat = Csr::from_triplets(dof, triplets)?;
         last_nnz = a_mat.values.len();
-        let blocks = extract_block4_precond(&a_mat, n);
-        let (next, iters, lin_rel, lin_ok) = solve_bicgstab(
+        let solved = super::solver::solve_linear_nonsymmetric(
+            project.study.linear_solver,
             &a_mat,
             &rhs,
+            Some(&is_dir),
+            Some(&dir_val),
             Some(&state),
             lin_tol,
-            max_lin_iter,
+            max_lin_iter as usize,
             cancel,
-            |r, z| apply_block4_precond(&blocks, r, z),
         )?;
+        let next = solved.x;
+        let iters = solved.iterations;
+        let lin_rel = solved.rel_residual;
+        let lin_ok = solved.converged;
+        last_solver_used = Some(solved.solver_used.to_owned());
+        if solver_diag.is_none() {
+            solver_diag = solved.diagnostic;
+        }
         total_iters += iters;
         if !lin_ok && lin_rel > 1e-2 {
             return Err(format!(
-                "层流线性子问题未收敛（Picard {picard}，相对残差 {lin_rel:.3e}）"
+                "层流线性子问题未收敛（Picard {picard}，求解器 {}，相对残差 {lin_rel:.3e}）",
+                solved.solver_used
             ));
         }
 
@@ -707,6 +705,8 @@ fn solve_laminar_flow_impl(
         converged,
         max_iterations: max_picard as u32,
         external: false,
+        linear_solver_used: last_solver_used,
+        solver_diagnostic: solver_diag,
     };
     Ok((result, stats, conv, state))
 }
@@ -996,9 +996,7 @@ fn solve_cht_energy_step(
         )?;
     }
 
-    let mut a_mat = Csr::from_triplets(n, triplets)?;
-    apply_dirichlet_nonsym(&mut a_mat, &is_dir, &dir_val, &mut rhs);
-    let precond = super::solver::RealPrecond::from_csr(&a_mat);
+    let a_mat = Csr::from_triplets(n, triplets)?;
     let tol = expr::eval(&project.study.tolerance, params)
         .unwrap_or(1e-8)
         .clamp(1e-12, 1e-2);
@@ -1012,15 +1010,21 @@ fn solve_cht_energy_step(
         }
         g
     });
-    let (temp, h_iters, h_rel, h_ok) = solve_bicgstab(
+    let solved = super::solver::solve_linear_nonsymmetric(
+        project.study.linear_solver,
         &a_mat,
         &rhs,
+        Some(&is_dir),
+        Some(&dir_val),
         x_init_owned.as_deref(),
         tol,
-        max_iter,
+        max_iter as usize,
         cancel,
-        |r, z| precond.apply(r, z),
     )?;
+    let temp = solved.x;
+    let h_iters = solved.iterations;
+    let h_rel = solved.rel_residual;
+    let h_ok = solved.converged;
 
     let mut result = FieldResult::from_values(temp.clone(), PhysicsKind::ConjugateHeatTransfer)?;
     result.temperature = Some(Arc::new(temp));
@@ -1038,6 +1042,8 @@ fn solve_cht_energy_step(
         converged: h_ok,
         max_iterations: max_iter,
         external: false,
+        linear_solver_used: Some(solved.solver_used.to_owned()),
+        solver_diagnostic: solved.diagnostic,
     };
     Ok((result, stats))
 }
@@ -1079,6 +1085,7 @@ pub(super) fn solve_fluid_transient_cases(
     res0.pressure = Some(Arc::new(vec![0.0; n]));
     let case0 = Arc::new(CaseSolution {
         param_value: Some(0.0),
+        param_values: Vec::new(),
         case_label: "t = 0 s".to_owned(),
         mesh: Arc::clone(mesh),
         features: Arc::clone(&shared_features),
@@ -1094,6 +1101,7 @@ pub(super) fn solve_fluid_transient_cases(
             converged: true,
             max_iterations: 0,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         physics: kind,
@@ -1153,6 +1161,7 @@ pub(super) fn solve_fluid_transient_cases(
 
         let case = Arc::new(CaseSolution {
             param_value: Some(time_s),
+            param_values: Vec::new(),
             case_label: format!("t = {} s", fmt_num(time_s)),
             mesh: Arc::clone(mesh),
             features: Arc::clone(&shared_features),

@@ -54,7 +54,7 @@ fn solve_topology_fe(
     max_cg_iter: u32,
     cancel: &AtomicBool,
     step_label: &str,
-) -> Result<(Vec<f64>, usize), String> {
+) -> Result<(Vec<f64>, usize, &'static str, Option<String>), String> {
     let mut triplets = Vec::with_capacity(tets_data.len() * 144 + bc_triplets.len() + dof);
     for d in 0..dof {
         triplets.push((d as u32, d as u32, 0.0));
@@ -90,7 +90,7 @@ fn solve_topology_fe(
     let mut rhs = f_total.to_vec();
     k_mat.apply_dirichlet(is_dirichlet, dir_value, &mut rhs);
     let nnz = k_mat.values.len();
-    let (sol, _, ok) = super::solve_linear_solid_symmetric(
+    let solved = super::solve_linear_solid_symmetric(
         project,
         &k_mat,
         &rhs,
@@ -101,10 +101,12 @@ fn solve_topology_fe(
         cancel,
         &mut |_, _, _| {},
     )?;
+    let sol = solved.x;
+    let ok = solved.converged;
     if !ok {
         return Err(format!("拓扑优化{step_label}线性求解未收敛"));
     }
-    Ok((sol, nnz))
+    Ok((sol, nnz, solved.solver_used, solved.diagnostic))
 }
 
 fn external_work_compliance(f_total: &[f64], u: &[f64], is_dirichlet: &[bool]) -> f64 {
@@ -423,7 +425,7 @@ pub fn solve_topology_optimization(
 
         // 1 & 2. Assemble K(ρ) and solve K(ρ) u = f
         let step_lbl = format!("第 {iter} 步");
-        let (u_iter, _) = solve_topology_fe(
+        let (u_iter, _, _, _) = solve_topology_fe(
             project,
             dof,
             &tets_data,
@@ -541,7 +543,7 @@ pub fn solve_topology_optimization(
 
     // Re-solve displacement at the final updated density ρ so displacement, stress,
     // compliance, and topology density all correspond to the exact same state.
-    let (u, last_nnz) = solve_topology_fe(
+    let (u, last_nnz, last_solver_used, last_solver_diag) = solve_topology_fe(
         project,
         dof,
         &tets_data,
@@ -657,6 +659,9 @@ pub fn solve_topology_optimization(
         converged,
         max_iterations: max_opt_iter as u32,
         external: false,
+        linear_solver_used: Some(last_solver_used.to_owned()),
+        solver_diagnostic: last_solver_diag,
+        ..Default::default()
     };
 
     let final_vf = tets_data
@@ -669,6 +674,7 @@ pub fn solve_topology_optimization(
     let case = Arc::new(CaseSolution {
         physics: project.physics.kind,
         param_value: Some(final_compliance),
+        param_values: Vec::new(),
         case_label: format!("拓扑优化 (Vf={:.0}%, c={:.3e} J)", final_vf * 100.0, final_compliance),
         mesh: Arc::clone(mesh),
         features: Arc::new(features.to_vec()),

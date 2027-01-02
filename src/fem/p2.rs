@@ -1346,7 +1346,7 @@ pub(super) fn solve_solid_p2_steady(
         .unwrap_or(1e-8)
         .clamp(1e-12, 1e-2);
     let max_iter = project.study.max_iterations.clamp(50, 50_000);
-    let (u_p2, conv, converged) = super::solve_linear_solid_symmetric(
+    let solved = super::solve_linear_solid_symmetric(
         project,
         &k_mat,
         &sys.rhs,
@@ -1357,6 +1357,9 @@ pub(super) fn solve_solid_p2_steady(
         cancel,
         on_progress,
     )?;
+    let u_p2 = solved.x;
+    let conv = solved.convergence;
+    let converged = solved.converged;
     let n = mesh.nodes.len();
     let mut disp = Vec::with_capacity(n);
     let mut mag = Vec::with_capacity(n);
@@ -1391,6 +1394,9 @@ pub(super) fn solve_solid_p2_steady(
         converged,
         max_iterations: max_iter,
         external: false,
+        linear_solver_used: Some(solved.solver_used.to_owned()),
+        solver_diagnostic: solved.diagnostic,
+        ..Default::default()
     };
     Ok((result, stats, conv))
 }

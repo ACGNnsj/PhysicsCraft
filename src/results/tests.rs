@@ -86,6 +86,7 @@ fn dataset_and_plot_group_decoupling_works() {
         stats,
         convergence: conv,
         param_value: None,
+        param_values: Vec::new(),
         physics: project.physics.kind,
         case_label: "稳态".into(),
     });
@@ -242,6 +243,7 @@ fn derived_values_volume_surface_flux_and_csv_match_analytical() {
         stats,
         convergence: conv,
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::ElectricCurrents,
         case_label: "稳态".into(),
     });
@@ -415,6 +417,7 @@ fn derived_values_form_assembly_excludes_internal_contact_faces() {
         stats,
         convergence: conv,
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::ElectricCurrents,
         case_label: "稳态".into(),
     });
@@ -499,6 +502,7 @@ fn derived_values_form_assembly_excludes_internal_contact_faces() {
         stats: stats2,
         convergence: conv2,
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::ElectricCurrents,
         case_label: "稳态".into(),
     });
@@ -577,6 +581,7 @@ fn derived_nodal_flux_and_vector_arrows_match_analytical() {
         stats,
         convergence: conv,
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::JouleHeating,
         case_label: "稳态".into(),
     };
@@ -665,6 +670,7 @@ fn deformed_mesh_solid_quantities_and_surface_traction_work() {
         stats,
         convergence: conv,
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::SolidMechanics,
         case_label: "稳态".into(),
     };
@@ -772,6 +778,7 @@ fn isosurface_marching_tetrahedra_and_thin_plate_streamlines_work() {
         stats: tstats,
         convergence: tconv,
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "稳态".into(),
     };
@@ -1043,9 +1050,11 @@ fn cutplane_dataset_matches_revolved_axisymmetric_bounds_and_csv_export() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "axisym".into(),
     });
@@ -1157,9 +1166,11 @@ fn axisymmetric_revolved_vector_arrows_preserve_meridian_geometry_and_deform() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "axisym_heat".into(),
     };
@@ -1250,6 +1261,7 @@ fn axisymmetric_revolved_vector_arrows_preserve_meridian_geometry_and_deform() {
         stats: case.stats.clone(),
         convergence: Vec::new(),
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::SolidMechanics,
         case_label: "axisym_solid".into(),
     };
@@ -1335,9 +1347,11 @@ fn axisymmetric_revolved_streamlines_follow_meridians_and_respect_cutaway() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "axisym_stream".into(),
     };
@@ -1732,9 +1746,11 @@ fn custom_expression_nodal_cutline_point_probe_and_derived_values() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "base".into(),
     });
@@ -1952,9 +1968,11 @@ fn custom_expression_axisymmetric_2pi_r_integral() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "axi".into(),
     });
@@ -2107,9 +2125,11 @@ fn arbitrary_cut_plane_45_degree_area_interpolation_deformed_and_axisym() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "cube".into(),
     });
@@ -2223,9 +2243,11 @@ fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "稳态".into(),
     });
@@ -2615,6 +2637,7 @@ fn conditional_filter_3d_surface_slice_deformed_and_fail_closed() {
     let case = CaseSolution {
         case_label: "test".into(),
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         mesh: mesh.clone(),
         features: Arc::new(feats.clone()),
@@ -2630,6 +2653,7 @@ fn conditional_filter_3d_surface_slice_deformed_and_fail_closed() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
     };
@@ -2756,6 +2780,7 @@ fn conditional_filter_derived_values_analytical_axisym_scoped_singularity_and_em
     let case = CaseSolution {
         case_label: "axi".into(),
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         mesh: mesh.clone(),
         features: Arc::new(feats.clone()),
@@ -2771,6 +2796,7 @@ fn conditional_filter_derived_values_analytical_axisym_scoped_singularity_and_em
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
     };
@@ -2918,6 +2944,7 @@ fn conditional_filter_round2_deformed_multi_tet_non_dyadic_nan_and_fail_closed_s
     let case = CaseSolution {
         case_label: "r2".into(),
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         mesh: mesh.clone(),
         features: Arc::new(feats.clone()),
@@ -2933,6 +2960,7 @@ fn conditional_filter_round2_deformed_multi_tet_non_dyadic_nan_and_fail_closed_s
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
     };

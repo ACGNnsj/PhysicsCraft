@@ -886,6 +886,7 @@ pub fn parse_external_result_json(
         converged: true,
         max_iterations: 0,
         external: true,
+        ..Default::default()
     };
     Ok(CaseSolution {
         mesh,
@@ -894,6 +895,7 @@ pub fn parse_external_result_json(
         stats,
         convergence: Vec::new(),
         param_value: None,
+        param_values: Vec::new(),
         physics,
         case_label: "外部求解器".to_owned(),
     })

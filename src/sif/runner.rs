@@ -2412,6 +2412,7 @@ impl ElmerPostContext {
             converged: self.converged,
             max_iterations: self.max_iter,
             external: true,
+            ..Default::default()
         }
     }
 
@@ -2432,6 +2433,7 @@ impl ElmerPostContext {
             stats: self.build_stats(run_stats),
             convergence,
             param_value,
+            param_values: Vec::new(),
             physics: self.display_physics,
             case_label,
         };

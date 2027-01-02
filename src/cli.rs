@@ -9,7 +9,9 @@ use crate::fem::{self, CaseSolution, SolverMsg};
 use crate::geometry;
 use crate::mesh;
 use crate::model::library::{application_library, AppLibraryEntry};
-use crate::model::{evaluate_project_parameters, Parameter, Project, StudyKind, TimeStepperKind};
+use crate::model::{
+    evaluate_project_parameters, LinearSolverKind, Parameter, Project, StudyKind, TimeStepperKind,
+};
 use crate::results;
 use crate::toolchain::{self, ToolHealth, ToolProbeReport};
 use crate::vtu_export;
@@ -63,6 +65,7 @@ pub struct SolveArgs {
     pub project_file: Option<PathBuf>,
     pub library_id: Option<String>,
     pub backend: SolverBackend,
+    pub linear_solver: Option<LinearSolverKind>,
     pub solver_bin: String,
     pub work_dir: Option<PathBuf>,
     pub params: Vec<(String, String)>,
@@ -89,10 +92,11 @@ impl Default for SolveArgs {
             project_file: None,
             library_id: None,
             backend: SolverBackend::Internal,
-            solver_bin: String::new(),
+            linear_solver: None,
+            solver_bin: Default::default(),
             work_dir: None,
-            params: Vec::new(),
-            local_sizes: Vec::new(),
+            params: Default::default(),
+            local_sizes: Default::default(),
             curvature_elements: None,
             curvature_min_size: None,
             case_index: None,
@@ -166,6 +170,7 @@ GUI 选项:
 无头求解 (solve) 选项:
   --library <id>               直接加载内置案例库模型（与 <project.json> 二选一）
   --backend <name>             求解后端: internal (默认) | elmer | calculix | openfoam
+  --linear-solver <name>       内置线性求解器: cg | gmres | ldlt | lu | auto
   --solver-bin <path>          外部求解器可执行文件或安装目录覆盖路径
   --work-dir <dir>             外部求解器临时工作目录
   --param <NAME=EXPR>          覆盖或新增全局参数（可重复指定）
@@ -302,6 +307,9 @@ fn parse_solve_args(args: &[String]) -> Result<SolveArgs, String> {
         match flag {
             "--library" => out.library_id = Some(take_val("--library")?),
             "--backend" => out.backend = SolverBackend::parse(&take_val("--backend")?)?,
+            "--linear-solver" => {
+                out.linear_solver = Some(LinearSolverKind::parse_cli(&take_val("--linear-solver")?)?);
+            }
             "--solver-bin" => out.solver_bin = take_val("--solver-bin")?,
             "--work-dir" => out.work_dir = Some(PathBuf::from(take_val("--work-dir")?)),
             "--param" => out.params.push(parse_param_assignment(&take_val("--param")?)?),
@@ -644,6 +652,8 @@ pub struct SolveSummaryJson {
     pub physics: String,
     pub study: String,
     pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_solver: Option<String>,
     pub nodes: usize,
     pub tets: usize,
     pub case_count: usize,
@@ -660,13 +670,25 @@ pub struct SolveSummaryJson {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct ParamValueJson {
+    pub name: String,
+    pub value: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct CaseSummaryJson {
     pub index: usize,
     pub label: String,
     pub param_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_values: Vec<ParamValueJson>,
     pub converged: bool,
     pub iterations: usize,
     pub final_rel_residual: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_solver_used: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solver_diagnostic: Option<String>,
     pub time_ms: Option<f64>,
     pub dof: usize,
     pub field: String,
@@ -948,6 +970,8 @@ fn finalize_non_converged_abort(
             physics: project.physics.kind.label().to_owned(),
             study: project.study.kind.label().to_owned(),
             backend: args.backend.as_str().to_owned(),
+            linear_solver: (args.backend == SolverBackend::Internal)
+                .then(|| project.study.linear_solver.cli_name().to_owned()),
             nodes: fallback_nodes,
             tets: fallback_tets,
             case_count: 0,
@@ -1099,14 +1123,14 @@ fn prepare_params_and_mesh(
     Ok((features, mesh))
 }
 
-fn run_external_solve(
+fn run_external_single_case(
     project: &mut Project,
     params: &HashMap<String, f64>,
     args: &SolveArgs,
+    work_dir: &Path,
 ) -> Result<(CollectOutcome, Arc<mesh::MeshData>), String> {
     let (features, mesh) = prepare_params_and_mesh(project, params)?;
     let mesh_for_summary = mesh.clone();
-    let _sigint_guard = crate::external::SigintCancelGuard::install();
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
 
@@ -1114,11 +1138,10 @@ fn run_external_solve(
         SolverBackend::Elmer => {
             let opts = build_elmer_options(project, params)?;
             let solver = crate::sif::find_elmer_solver_with_override(&args.solver_bin)?;
-            let work_dir = resolve_work_dir(args, "elmer");
-            crate::sif::write_elmer_case_with_options(project, params, &mesh, &work_dir, &opts)?;
+            crate::sif::write_elmer_case_with_options(project, params, &mesh, work_dir, &opts)?;
             crate::sif::spawn_elmer_solver(
                 &solver,
-                &work_dir,
+                work_dir,
                 mesh,
                 features,
                 project.physics.kind,
@@ -1131,15 +1154,14 @@ fn run_external_solve(
         SolverBackend::Calculix => {
             crate::calculix::validate_calculix_project(project)?;
             let solver = crate::calculix::find_calculix_solver(&args.solver_bin)?;
-            let work_dir = resolve_work_dir(args, "calculix");
             let opts = crate::calculix::CalculixOptions {
                 nlgeom: false,
                 solver_path: args.solver_bin.clone(),
             };
-            crate::calculix::write_calculix_case(project, params, &mesh, &work_dir, &opts)?;
+            crate::calculix::write_calculix_case(project, params, &mesh, work_dir, &opts)?;
             crate::calculix::spawn_calculix_solver(
                 &solver,
-                &work_dir,
+                work_dir,
                 mesh,
                 Arc::new(features),
                 project.physics.kind,
@@ -1155,17 +1177,16 @@ fn run_external_solve(
                 crate::openfoam::openfoam_solver_name(project.physics.kind, project.study.kind)?;
             let solver_bin =
                 crate::openfoam::find_openfoam_solver(solver_name, &args.solver_bin)?;
-            let work_dir = resolve_work_dir(args, "openfoam");
             let opts = crate::openfoam::OpenFoamOptions {
                 turbulence: crate::openfoam::OpenFoamTurbulence::Laminar,
                 max_iterations: project.study.max_iterations.clamp(50, 5000),
                 bin_dir_override: args.solver_bin.clone(),
             };
             let summary =
-                crate::openfoam::write_openfoam_case(project, params, &mesh, &work_dir, &opts)?;
+                crate::openfoam::write_openfoam_case(project, params, &mesh, work_dir, &opts)?;
             crate::openfoam::spawn_openfoam_solver(
                 &solver_bin,
-                &work_dir,
+                work_dir,
                 mesh,
                 Arc::new(features),
                 project.physics.kind,
@@ -1184,6 +1205,75 @@ fn run_external_solve(
         return Err("求解已取消".to_owned());
     }
     Ok((outcome, mesh_for_summary))
+}
+
+fn run_external_solve(
+    project: &mut Project,
+    params: &HashMap<String, f64>,
+    args: &SolveArgs,
+) -> Result<(CollectOutcome, Arc<mesh::MeshData>), String> {
+    let _sigint_guard = crate::external::SigintCancelGuard::install();
+    let backend_tag = match args.backend {
+        SolverBackend::Elmer => "elmer",
+        SolverBackend::Calculix => "calculix",
+        SolverBackend::OpenFoam => "openfoam",
+        SolverBackend::Internal => unreachable!(),
+    };
+    let base_work_dir = resolve_work_dir(args, backend_tag);
+
+    if project.study.kind != StudyKind::Parametric {
+        return run_external_single_case(project, params, args, &base_work_dir);
+    }
+
+    let combos = crate::model::expand_sweep_combinations(&project.study, params)?;
+    let mut all_cases: Vec<Arc<CaseSolution>> = Vec::with_capacity(combos.len());
+    let mut all_warnings: Vec<String> = Vec::new();
+    let mut last_mesh: Option<Arc<mesh::MeshData>> = None;
+    for (idx, tuple) in combos.into_iter().enumerate() {
+        if crate::external::is_sigint_cancelled() {
+            return Err("求解已取消".to_owned());
+        }
+        let mut case_project = project.clone();
+        case_project.study.kind = StudyKind::Stationary;
+        let label = crate::model::format_param_tuple_label(&tuple);
+        let (case_params, evals) =
+            crate::model::evaluate_project_parameters_with_overrides(project, &tuple);
+        crate::model::validate_sweep_param_evals(project, &case_params, &evals, &label)?;
+        let param_value = tuple.first().map(|(_, v)| *v);
+        let case_dir = base_work_dir.join(format!("case_{idx}"));
+        let (outcome, mesh) =
+            run_external_single_case(&mut case_project, &case_params, args, &case_dir)?;
+        last_mesh = Some(mesh.clone());
+        match outcome {
+            CollectOutcome::Solved { cases, warnings } => {
+                all_warnings.extend(warnings);
+                if let Some(mut sol) = cases.into_iter().last().map(|c| (*c).clone()) {
+                    sol.param_value = param_value;
+                    sol.param_values = tuple;
+                    sol.case_label = label;
+                    all_cases.push(Arc::new(sol));
+                }
+            }
+            CollectOutcome::NonConvergedAbort { message, warnings } => {
+                all_warnings.extend(warnings);
+                return Ok((
+                    CollectOutcome::NonConvergedAbort {
+                        message: format!("工况 '{label}' 未收敛: {message}"),
+                        warnings: all_warnings,
+                    },
+                    mesh,
+                ));
+            }
+        }
+    }
+    let mesh = last_mesh.ok_or_else(|| "参数扫描未产生任何工况".to_owned())?;
+    Ok((
+        CollectOutcome::Solved {
+            cases: all_cases,
+            warnings: all_warnings,
+        },
+        mesh,
+    ))
 }
 
 fn build_elmer_options(
@@ -1256,14 +1346,10 @@ fn build_case_params(
     params: &HashMap<String, f64>,
     case: &CaseSolution,
 ) -> HashMap<String, f64> {
-    let mut case_params = params.clone();
-    if let Some(pv) = case.param_value {
-        let sweep_name = project.study.sweep_parameter.trim();
-        if !sweep_name.is_empty() && project.study.kind == StudyKind::Parametric {
-            case_params.insert(sweep_name.to_owned(), pv);
-        }
-    }
-    case_params
+    let legacy = (project.study.kind == StudyKind::Parametric)
+        .then(|| project.study.sweep_parameter.trim())
+        .filter(|s| !s.is_empty());
+    case.apply_params_for_project(project, params, legacy)
 }
 
 fn dispatch_cli_solve(
@@ -1319,6 +1405,9 @@ fn select_active_case_index(args: &SolveArgs, case_len: usize) -> Result<usize, 
 
 pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     let mut project = load_solve_project(args)?;
+    if let Some(ls) = args.linear_solver {
+        project.study.linear_solver = ls;
+    }
     let params = validate_project_params(&project)?;
     let mut exports = Vec::new();
 
@@ -1407,6 +1496,8 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         physics: project.physics.kind.label().to_owned(),
         study: project.study.kind.label().to_owned(),
         backend: args.backend.as_str().to_owned(),
+        linear_solver: (args.backend == SolverBackend::Internal)
+            .then(|| project.study.linear_solver.cli_name().to_owned()),
         nodes: active_case.mesh.nodes.len(),
         tets: active_case.mesh.tets.len(),
         case_count: cases.len(),
@@ -1645,9 +1736,21 @@ fn summarize_case(
         index,
         label: case.case_label.clone(),
         param_value: case.param_value.and_then(finite_opt),
+        param_values: case
+            .param_values
+            .iter()
+            .filter_map(|(name, v)| {
+                finite_opt(*v).map(|value| ParamValueJson {
+                    name: name.clone(),
+                    value,
+                })
+            })
+            .collect(),
         converged: case.stats.converged,
         iterations: case.stats.iterations,
         final_rel_residual: finite_opt(case.stats.final_rel_residual),
+        linear_solver_used: case.stats.linear_solver_used.clone(),
+        solver_diagnostic: case.stats.solver_diagnostic.clone(),
         time_ms: finite_opt(case.stats.time_ms),
         dof: case.stats.dof,
         field: case.result.field.clone(),
@@ -2178,6 +2281,64 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn cli_multiparam_sweep_emits_tuple_json_and_derived_csv() {
+        let dir = test_scratch_dir("multiparam_sweep");
+        let proj_path = dir.join("proj.json");
+        let json_path = dir.join("summary.json");
+        let derived_csv_path = dir.join("derived.csv");
+        let mut p = crate::model::Project::demo();
+        p.mesh.preset = crate::model::MeshPreset::Coarser;
+        p.study.kind = StudyKind::Parametric;
+        p.study.sweep_combine_mode = crate::model::SweepCombineMode::Specified;
+        p.study.sweep_params = vec![
+            crate::model::SweepParamSpec {
+                parameter: "h_conv".into(),
+                values: "10, 50".into(),
+            },
+            crate::model::SweepParamSpec {
+                parameter: "T_amb".into(),
+                values: "290, 310".into(),
+            },
+        ];
+        p.results.derived_values.push(crate::model::DerivedValueDef {
+            id: "dv_max".into(),
+            name: "T_max".into(),
+            kind: crate::model::DerivedValueKind::VolumeMax,
+            domain: None,
+            boundary: None,
+            point: [String::new(), String::new(), String::new()],
+            expression: None,
+            custom_unit: String::new(),
+            filter_enabled: false,
+            filter_expr: String::new(),
+        });
+        fs::write(&proj_path, p.to_json().unwrap()).unwrap();
+        let report = execute_solve(&SolveArgs {
+            project_file: Some(proj_path),
+            summary_json: Some(json_path.clone()),
+            export_derived_csv: Some(derived_csv_path.clone()),
+            quiet: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(report.all_converged);
+        assert_eq!(report.cases.len(), 2);
+        assert_eq!(report.cases[0].label, "h_conv=10, T_amb=290");
+        assert_eq!(report.cases[1].label, "h_conv=50, T_amb=310");
+        assert_eq!(report.cases[0].param_values.len(), 2);
+        assert_eq!(report.cases[0].param_values[0].name, "h_conv");
+        assert_eq!(report.cases[0].param_values[1].name, "T_amb");
+        let summary_text = fs::read_to_string(&json_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&summary_text).unwrap();
+        assert_eq!(parsed["cases"][0]["param_values"].as_array().unwrap().len(), 2);
+        let csv_text = fs::read_to_string(&derived_csv_path).unwrap();
+        let header = csv_text.lines().next().unwrap();
+        assert!(header.starts_with("case,h_conv,T_amb,"), "unexpected header: {header}");
+        assert_eq!(csv_text.lines().count(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
     #[test]
     fn non_converged_abort_with_summary_json_without_strict_converge_still_errors() {
         let dir = test_scratch_dir("non_conv_abort");
@@ -2627,5 +2788,23 @@ mod tests {
         .is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_linear_solver_flag_parses_and_rejects_invalid() {
+        for (raw, expected) in [
+            ("cg", LinearSolverKind::IterativeCg),
+            ("gmres", LinearSolverKind::Gmres),
+            ("ldlt", LinearSolverKind::DirectLdlt),
+            ("lu", LinearSolverKind::DirectLu),
+            ("auto", LinearSolverKind::Auto),
+        ] {
+            let cmd = parse_cli_args(["solve", "--library", "heat_sink", "--linear-solver", raw]).unwrap();
+            match cmd {
+                CliCommand::Solve(args) => assert_eq!(args.linear_solver, Some(expected)),
+                other => panic!("expected Solve command, got {other:?}"),
+            }
+        }
+        assert!(parse_cli_args(["solve", "--library", "heat_sink", "--linear-solver", "unknown"]).is_err());
     }
 }

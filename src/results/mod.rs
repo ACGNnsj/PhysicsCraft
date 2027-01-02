@@ -863,13 +863,17 @@ fn evaluate_dataset_body<'a>(
                     source.cases.len()
                 )));
             };
-            let case_params = match (source.sweep_parameter, case.param_value) {
-                (Some(name), Some(val)) if !name.is_empty() => {
-                    let mut m = params.clone();
-                    m.insert(name.to_owned(), val);
-                    Some(m)
-                }
-                _ => None,
+            let case_params = if !case.param_values.is_empty()
+                || matches!((source.sweep_parameter, case.param_value), (Some(name), Some(_)) if !name.is_empty())
+            {
+                Some(match source.plot_quantity_ctx {
+                    Some((project, _)) => {
+                        case.apply_params_for_project(project, params, source.sweep_parameter)
+                    }
+                    None => case.apply_params(params, source.sweep_parameter),
+                })
+            } else {
+                None
             };
             Ok(EvalOutput {
                 resolved: ResolvedDataset::Volume {

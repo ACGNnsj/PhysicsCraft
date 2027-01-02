@@ -12,6 +12,48 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Maximum skyline storage entries (~64M f64 ≈ 512 MB) before refusing direct factorization.
 const MAX_SKYLINE_ENTRIES: usize = 64_000_000;
 
+/// Maximum banded LU storage entries (~64M f64 ≈ 512 MB) before refusing direct factorization.
+pub(super) const MAX_BAND_LU_ENTRIES: usize = 64_000_000;
+
+/// Typed error returned by non-symmetric RCM + banded LU direct solver.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum DirectLuError {
+    MemoryLimit {
+        needed: usize,
+        limit: usize,
+        dof: usize,
+        half_bw: usize,
+    },
+    Singular {
+        row: usize,
+        pivot_abs: f64,
+    },
+    InvalidInput(String),
+    Cancelled,
+}
+
+impl std::fmt::Display for DirectLuError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DirectLuError::MemoryLimit {
+                needed,
+                limit,
+                dof,
+                half_bw,
+            } => write!(
+                f,
+                "非对称稀疏直接求解器 LU 所需带状存储过大（条目 {needed} > 上限 {limit}，自由度 {dof}，半带宽 {half_bw}）；请改用 GMRES + ILUT 迭代求解器"
+            ),
+            DirectLuError::Singular { row, pivot_abs } => write!(
+                f,
+                "非对称稀疏直接求解器 LU 遇到奇异或近零主元（行 {row}，|U_ii| = {pivot_abs:.3e}）；请检查边界约束是否充分"
+            ),
+            DirectLuError::InvalidInput(msg) => f.write_str(msg),
+            DirectLuError::Cancelled => f.write_str(CANCELLED_MSG),
+        }
+    }
+}
+
 /// Compute a Reverse Cuthill-McKee (RCM) permutation for an undirected adjacency list
 /// of size `n`. Returns `perm` where `perm[new_idx] = old_idx`.
 pub fn rcm_ordering(adj: &[Vec<usize>]) -> Vec<usize> {
@@ -350,6 +392,406 @@ pub(super) fn solve_direct_ldlt(
     Ok(x_global)
 }
 
+/// Solve a general non-symmetric linear system `A x = rhs` directly via RCM ordering
+/// on the symmetrized graph `A + A^T` and banded LU factorization with partial pivoting.
+///
+/// Marks fixed DOFs with `is_dirichlet[i] == true` whose values come from `dir_value[i]`.
+pub(super) fn solve_direct_lu(
+    a: &Csr,
+    rhs: &[f64],
+    is_dirichlet: &[bool],
+    dir_value: &[f64],
+    cancel: &AtomicBool,
+) -> Result<Vec<f64>, DirectLuError> {
+    solve_direct_lu_with_limit(a, rhs, is_dirichlet, dir_value, MAX_BAND_LU_ENTRIES, cancel)
+}
+
+/// Solve a pre-eliminated non-symmetric linear system `A x = rhs` directly via RCM + banded LU.
+pub(super) fn solve_direct_lu_active(
+    a: &Csr,
+    rhs: &[f64],
+    cancel: &AtomicBool,
+) -> Result<Vec<f64>, DirectLuError> {
+    solve_direct_lu_active_with_limit(a, rhs, MAX_BAND_LU_ENTRIES, cancel)
+}
+
+/// Configurable-memory-limit variant of `solve_direct_lu` (used for testing memory-cap fallback).
+pub(super) fn solve_direct_lu_with_limit(
+    a: &Csr,
+    rhs: &[f64],
+    is_dirichlet: &[bool],
+    dir_value: &[f64],
+    max_entries: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<f64>, DirectLuError> {
+    let n_total = a.n;
+    if rhs.len() != n_total || is_dirichlet.len() != n_total || dir_value.len() != n_total {
+        return Err(DirectLuError::InvalidInput(
+            "非对称直接求解器输入维度不匹配".to_owned(),
+        ));
+    }
+    if n_total == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut active_to_global = Vec::with_capacity(n_total);
+    let mut global_to_active = vec![usize::MAX; n_total];
+    let mut x_global = vec![0.0f64; n_total];
+    for i in 0..n_total {
+        if is_dirichlet[i] {
+            x_global[i] = dir_value[i];
+        } else {
+            global_to_active[i] = active_to_global.len();
+            active_to_global.push(i);
+        }
+    }
+    let m = active_to_global.len();
+    if m == 0 {
+        return Ok(x_global);
+    }
+
+    // Build reduced CSR on active DOFs and subtract Dirichlet contributions from RHS.
+    let mut row_ptr = Vec::with_capacity(m + 1);
+    let mut col_idx = Vec::new();
+    let mut values = Vec::new();
+    let mut red_rhs = vec![0.0f64; m];
+    row_ptr.push(0usize);
+    for (ai, &gi) in active_to_global.iter().enumerate() {
+        let mut bi = rhs[gi];
+        for k in a.row_ptr[gi]..a.row_ptr[gi + 1] {
+            let gj = a.col_idx[k] as usize;
+            let val = a.values[k];
+            if val == 0.0 {
+                continue;
+            }
+            if is_dirichlet[gj] {
+                bi -= val * dir_value[gj];
+                continue;
+            }
+            let aj = global_to_active[gj];
+            if aj != usize::MAX {
+                col_idx.push(aj as u32);
+                values.push(val);
+            }
+        }
+        red_rhs[ai] = bi;
+        row_ptr.push(col_idx.len());
+    }
+    // Ensure every active row has a diagonal index placeholder (even if zero, for pivoting).
+    let mut diag = vec![0usize; m];
+    for i in 0..m {
+        let rs = row_ptr[i];
+        let re = row_ptr[i + 1];
+        diag[i] = (rs..re).find(|&k| col_idx[k] as usize == i).unwrap_or(rs);
+    }
+    let red_csr = Csr {
+        n: m,
+        row_ptr,
+        col_idx,
+        values,
+        diag,
+    };
+
+    let x_active = solve_direct_lu_active_with_limit(&red_csr, &red_rhs, max_entries, cancel)?;
+    for (ai, &gi) in active_to_global.iter().enumerate() {
+        x_global[gi] = x_active[ai];
+    }
+    Ok(x_global)
+}
+
+struct BandedLuSystem {
+    m: usize,
+    kl: usize,
+    klku: usize,
+    ldab: usize,
+    perm: Vec<usize>,
+    ab: Vec<f64>,
+    b: Vec<f64>,
+    col_scales: Vec<f64>,
+}
+
+fn assemble_rcm_band(
+    a: &Csr,
+    rhs: &[f64],
+    max_entries: usize,
+    cancel: &AtomicBool,
+) -> Result<BandedLuSystem, DirectLuError> {
+    let m = a.n;
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); m];
+    for i in 0..m {
+        for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+            let j = a.col_idx[k] as usize;
+            if j != i && a.values[k] != 0.0 {
+                adj[i].push(j);
+                adj[j].push(i);
+            }
+        }
+    }
+    for nbrs in &mut adj {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    }
+
+    let perm = rcm_ordering(&adj);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DirectLuError::Cancelled);
+    }
+    let mut inv_perm = vec![0usize; m];
+    for (new_i, &old_i) in perm.iter().enumerate() {
+        inv_perm[old_i] = new_i;
+    }
+
+    let mut kl = 0usize;
+    let mut ku = 0usize;
+    for (new_i, &old_i) in perm.iter().enumerate() {
+        for k in a.row_ptr[old_i]..a.row_ptr[old_i + 1] {
+            if a.values[k] == 0.0 {
+                continue;
+            }
+            let new_j = inv_perm[a.col_idx[k] as usize];
+            if new_i > new_j {
+                kl = kl.max(new_i - new_j);
+            } else if new_j > new_i {
+                ku = ku.max(new_j - new_i);
+            }
+        }
+    }
+
+    let half_bw = kl.max(ku);
+    let ldab = (2usize)
+        .checked_mul(kl)
+        .and_then(|v| v.checked_add(ku))
+        .and_then(|v| v.checked_add(1))
+        .ok_or(DirectLuError::MemoryLimit {
+            needed: usize::MAX,
+            limit: max_entries,
+            dof: m,
+            half_bw,
+        })?;
+    let total_entries = ldab.checked_mul(m).ok_or(DirectLuError::MemoryLimit {
+        needed: usize::MAX,
+        limit: max_entries,
+        dof: m,
+        half_bw,
+    })?;
+    if total_entries > max_entries {
+        return Err(DirectLuError::MemoryLimit {
+            needed: total_entries,
+            limit: max_entries,
+            dof: m,
+            half_bw,
+        });
+    }
+
+    // Column-major band storage (LAPACK DGBTRF convention):
+    // Entry (i, j) with -(kl + ku) <= i - j <= kl is stored at ab[j * ldab + (kl + ku + i - j)].
+    let klku = kl + ku;
+    let mut ab = vec![0.0f64; total_entries];
+    let mut b = vec![0.0f64; m];
+    let mut col_scales = vec![0.0f64; m];
+    let mut row_scales = vec![0.0f64; m];
+    let mut max_abs = 0.0f64;
+
+    for (new_i, &old_i) in perm.iter().enumerate() {
+        b[new_i] = rhs[old_i];
+        for k in a.row_ptr[old_i]..a.row_ptr[old_i + 1] {
+            let val = a.values[k];
+            if val == 0.0 {
+                continue;
+            }
+            let new_j = inv_perm[a.col_idx[k] as usize];
+            let slot = klku + new_i - new_j;
+            ab[new_j * ldab + slot] += val;
+            let av = ab[new_j * ldab + slot].abs();
+            if av > col_scales[new_j] {
+                col_scales[new_j] = av;
+            }
+            if av > row_scales[new_i] {
+                row_scales[new_i] = av;
+            }
+            if av > max_abs {
+                max_abs = av;
+            }
+        }
+    }
+
+    if !max_abs.is_finite() || max_abs == 0.0 {
+        return Err(DirectLuError::Singular {
+            row: 0,
+            pivot_abs: 0.0,
+        });
+    }
+    for j in 0..m {
+        if col_scales[j] == 0.0 {
+            col_scales[j] = row_scales[j];
+        }
+    }
+
+    Ok(BandedLuSystem {
+        m,
+        kl,
+        klku,
+        ldab,
+        perm,
+        ab,
+        b,
+        col_scales,
+    })
+}
+
+fn column_pivot_tol(col_scale: f64) -> f64 {
+    (1e-15 * col_scale).max(f64::MIN_POSITIVE * 1e6)
+}
+
+fn factorize_banded_lu(
+    sys: &mut BandedLuSystem,
+    cancel: &AtomicBool,
+) -> Result<Vec<usize>, DirectLuError> {
+    let m = sys.m;
+    let kl = sys.kl;
+    let klku = sys.klku;
+    let ldab = sys.ldab;
+    let mut ipiv = vec![0usize; m];
+
+    for j in 0..m {
+        if j & 63 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(DirectLuError::Cancelled);
+        }
+        let i_max = (j + kl).min(m - 1);
+        let j_base = j * ldab;
+        let pivot_tol = column_pivot_tol(sys.col_scales[j]);
+
+        let mut piv_row = j;
+        let mut piv_abs = sys.ab[j_base + klku].abs();
+        for i in (j + 1)..=i_max {
+            let av = sys.ab[j_base + (klku + i - j)].abs();
+            if av > piv_abs {
+                piv_abs = av;
+                piv_row = i;
+            }
+        }
+        let piv_val = sys.ab[j_base + (klku + piv_row - j)];
+        if !piv_val.is_finite() || piv_abs <= pivot_tol {
+            return Err(DirectLuError::Singular {
+                row: j,
+                pivot_abs: piv_abs,
+            });
+        }
+        ipiv[j] = piv_row;
+
+        let c_max = (j + klku).min(m - 1);
+        if piv_row != j {
+            for c in j..=c_max {
+                let c_base = c * ldab;
+                let idx_j = c_base + (klku + j - c);
+                let idx_p = c_base + (klku + piv_row - c);
+                sys.ab.swap(idx_j, idx_p);
+            }
+        }
+
+        let inv_piv = 1.0 / sys.ab[j_base + klku];
+        for i in (j + 1)..=i_max {
+            let l_idx = j_base + (klku + i - j);
+            let l_ij = sys.ab[l_idx] * inv_piv;
+            sys.ab[l_idx] = l_ij;
+            if l_ij == 0.0 {
+                continue;
+            }
+            for c in (j + 1)..=c_max {
+                let c_base = c * ldab;
+                let u_jc = sys.ab[c_base + (klku + j - c)];
+                if u_jc != 0.0 {
+                    sys.ab[c_base + (klku + i - c)] -= l_ij * u_jc;
+                }
+            }
+        }
+    }
+    Ok(ipiv)
+}
+
+fn solve_banded_lu_triangular(
+    sys: &mut BandedLuSystem,
+    ipiv: &[usize],
+    cancel: &AtomicBool,
+) -> Result<Vec<f64>, DirectLuError> {
+    let m = sys.m;
+    let kl = sys.kl;
+    let klku = sys.klku;
+    let ldab = sys.ldab;
+
+    // Forward substitution: P L y = b.
+    for j in 0..m {
+        if j & 255 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(DirectLuError::Cancelled);
+        }
+        let p = ipiv[j];
+        if p != j {
+            sys.b.swap(j, p);
+        }
+        let yj = sys.b[j];
+        if yj != 0.0 {
+            let i_max = (j + kl).min(m - 1);
+            let j_base = j * ldab;
+            for i in (j + 1)..=i_max {
+                sys.b[i] -= sys.ab[j_base + (klku + i - j)] * yj;
+            }
+        }
+    }
+
+    // Back substitution: U x = y.
+    for i in (0..m).rev() {
+        if i & 255 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(DirectLuError::Cancelled);
+        }
+        let c_max = (i + klku).min(m - 1);
+        let mut sum = sys.b[i];
+        for c in (i + 1)..=c_max {
+            let u_ic = sys.ab[c * ldab + (klku + i - c)];
+            sum -= u_ic * sys.b[c];
+        }
+        let diag_val = sys.ab[i * ldab + klku];
+        let pivot_tol = column_pivot_tol(sys.col_scales[i]);
+        if !diag_val.is_finite() || diag_val.abs() <= pivot_tol {
+            return Err(DirectLuError::Singular {
+                row: i,
+                pivot_abs: diag_val.abs(),
+            });
+        }
+        sys.b[i] = sum / diag_val;
+    }
+
+    let mut x = vec![0.0f64; m];
+    for (new_i, &old_i) in sys.perm.iter().enumerate() {
+        x[old_i] = sys.b[new_i];
+    }
+    Ok(x)
+}
+
+/// Core non-symmetric RCM + LAPACK-style banded LU (`DGBTRF`/`DGBTRS`) with partial pivoting.
+pub(super) fn solve_direct_lu_active_with_limit(
+    a: &Csr,
+    rhs: &[f64],
+    max_entries: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<f64>, DirectLuError> {
+    let m = a.n;
+    if rhs.len() != m {
+        return Err(DirectLuError::InvalidInput(
+            "非对称直接求解器输入维度不匹配".to_owned(),
+        ));
+    }
+    if m == 0 {
+        return Ok(Vec::new());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DirectLuError::Cancelled);
+    }
+
+    let mut sys = assemble_rcm_band(a, rhs, max_entries, cancel)?;
+    let ipiv = factorize_banded_lu(&mut sys, cancel)?;
+    solve_banded_lu_triangular(&mut sys, &ipiv, cancel)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,5 +867,94 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert_eq!(max_bw, 1, "RCM on a chain must yield exact bandwidth 1");
+    }
+
+    #[test]
+    fn direct_lu_handles_partial_pivoting_zero_diagonal_and_dirichlet() {
+        // Non-symmetric 4x4 with zero diagonal entries requiring row swaps:
+        // [ 0  2  0  0 ]
+        // [ 3  0 -1  0 ]
+        // [ 0  1  0  4 ]
+        // [ 0  0  5  1 ]
+        let trips = vec![
+            (0, 0, 0.0),
+            (0, 1, 2.0),
+            (1, 0, 3.0),
+            (1, 1, 0.0),
+            (1, 2, -1.0),
+            (2, 1, 1.0),
+            (2, 2, 0.0),
+            (2, 3, 4.0),
+            (3, 2, 5.0),
+            (3, 3, 1.0),
+        ];
+        let a = Csr::from_triplets(4, trips).unwrap();
+        let x_true = [1.5, -2.0, 0.75, 3.0];
+        let mut rhs = vec![0.0; 4];
+        a.matvec(&x_true, &mut rhs);
+        let cancel = AtomicBool::new(false);
+
+        let x_active = solve_direct_lu_active(&a, &rhs, &cancel).unwrap();
+        for i in 0..4 {
+            assert!(
+                (x_active[i] - x_true[i]).abs() < 1e-12,
+                "Active LU mismatch at {i}: {} vs {}",
+                x_active[i],
+                x_true[i]
+            );
+        }
+
+        // Also test with Dirichlet elimination on row 0.
+        let is_dir = [true, false, false, false];
+        let dir_val = [x_true[0], 0.0, 0.0, 0.0];
+        let x_dir = solve_direct_lu(&a, &rhs, &is_dir, &dir_val, &cancel).unwrap();
+        for i in 0..4 {
+            assert!(
+                (x_dir[i] - x_true[i]).abs() < 1e-12,
+                "Dirichlet LU mismatch at {i}: {} vs {}",
+                x_dir[i],
+                x_true[i]
+            );
+        }
+    }
+
+    #[test]
+    fn direct_lu_fails_closed_on_singular_and_memory_limit() {
+        let cancel = AtomicBool::new(false);
+        // Singular matrix: row 1 == 2 * row 0.
+        let sing = Csr::from_triplets(
+            3,
+            vec![
+                (0, 0, 1.0),
+                (0, 1, 2.0),
+                (1, 0, 2.0),
+                (1, 1, 4.0),
+                (2, 2, 3.0),
+            ],
+        )
+        .unwrap();
+        let err = solve_direct_lu_active(&sing, &[1.0, 2.0, 3.0], &cancel).unwrap_err();
+        assert!(
+            matches!(err, DirectLuError::Singular { .. }),
+            "expected Singular error, got {err:?}"
+        );
+
+        // Memory-limit check with tiny cap.
+        let a = Csr::from_triplets(
+            5,
+            vec![
+                (0, 0, 4.0), (0, 1, -1.0), (0, 4, 0.5),
+                (1, 0, -2.0), (1, 1, 4.0), (1, 2, -1.0),
+                (2, 1, -2.0), (2, 2, 4.0), (2, 3, -1.0),
+                (3, 2, -2.0), (3, 3, 4.0), (3, 4, -1.0),
+                (4, 0, 0.25), (4, 3, -2.0), (4, 4, 4.0),
+            ],
+        )
+        .unwrap();
+        let mem_err = solve_direct_lu_active_with_limit(&a, &[1.0; 5], 8, &cancel).unwrap_err();
+        assert!(
+            matches!(mem_err, DirectLuError::MemoryLimit { .. }),
+            "expected MemoryLimit error, got {mem_err:?}"
+        );
     }
 }

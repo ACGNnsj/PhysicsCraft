@@ -268,20 +268,14 @@ impl WorkbenchApp {
                                     changed |= expr_edit(ui, pal, ("ds_cpl_n", idx, *k), v, 56.0).changed();
                                 }
                             });
+                            let arb_snapshot = arbitrary.clone();
                             let bound_res = {
                                 let case_idx = crate::results::resolve_dataset_case_index(&ds_snapshot, source);
                                 let mut p = self.params.clone();
                                 let mut oob_err = None;
                                 if let (Some(sol), Some(ci)) = (&self.solution, case_idx) {
                                     if let Some(target) = sol.cases.get(ci) {
-                                        if let (Some(sw), Some(pval)) = (
-                                            sol.sweep_parameter.as_deref(),
-                                            target.param_value,
-                                        ) {
-                                            if !sw.is_empty() {
-                                                p.insert(sw.to_owned(), pval);
-                                            }
-                                        }
+                                        p = target.apply_params(&self.params, sol.sweep_parameter.as_deref());
                                     } else {
                                         oob_err = Some(format!(
                                             "绑定的工况 #{ci} 不存在（当前共 {} 个工况）",
@@ -291,7 +285,7 @@ impl WorkbenchApp {
                                 }
                                 match oob_err {
                                     Some(e) => Err(e),
-                                    None => ResolvedClipPlane::from_arbitrary(arbitrary, &p),
+                                    None => ResolvedClipPlane::from_arbitrary(&arb_snapshot, &p),
                                 }
                             };
                             match bound_res {
@@ -1601,6 +1595,13 @@ impl WorkbenchApp {
         sol.cases.len().hash(&mut h);
         std::mem::discriminant(&sol.physics).hash(&mut h);
         sol.sweep_parameter.hash(&mut h);
+        for case in &sol.cases {
+            case.param_values.len().hash(&mut h);
+            for (k, v) in &case.param_values {
+                k.hash(&mut h);
+                v.to_bits().hash(&mut h);
+            }
+        }
         for def in &self.project.results.derived_values {
             def.id.hash(&mut h);
             def.name.hash(&mut h);

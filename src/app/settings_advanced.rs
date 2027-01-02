@@ -221,11 +221,13 @@ impl WorkbenchApp {
             );
             egui::ComboBox::from_id_salt("linear_solver_kind_combo")
                 .selected_text(self.project.study.linear_solver.label())
-                .width(196.0)
+                .width(232.0)
                 .show_ui(ui, |ui| {
                     for kind in [
                         LinearSolverKind::IterativeCg,
+                        LinearSolverKind::Gmres,
                         LinearSolverKind::DirectLdlt,
+                        LinearSolverKind::DirectLu,
                         LinearSolverKind::Auto,
                     ] {
                         ui.selectable_value(&mut self.project.study.linear_solver, kind, kind.label());

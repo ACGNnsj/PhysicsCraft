@@ -100,6 +100,89 @@ pub fn evaluate_project_parameters(project: &Project) -> (HashMap<String, f64>, 
     (map, evals)
 }
 
+/// Evaluate a project's parameters and variables with swept parameter overrides applied
+/// before dependency resolution, so dependent parameters and user variables update for
+/// every sweep combination.
+pub fn evaluate_project_parameters_with_overrides(
+    project: &Project,
+    overrides: &[(String, f64)],
+) -> (HashMap<String, f64>, Vec<ParamEval>) {
+    if overrides.is_empty() {
+        return evaluate_project_parameters(project);
+    }
+    let funcs: Vec<(String, Vec<String>, String)> = project
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f.args.clone(), f.expression.clone()))
+        .collect();
+    expr::set_user_functions(&funcs);
+
+    let mut params = project.parameters.clone();
+    for (name, val) in overrides {
+        let key = name.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let expr_str = format!("{val:.17e}");
+        if let Some(p) = params.iter_mut().find(|p| p.name.trim() == key) {
+            p.expression = expr_str;
+        } else {
+            params.push(Parameter {
+                name: key.to_owned(),
+                expression: expr_str,
+                description: String::new(),
+            });
+        }
+    }
+
+    let (mut map, evals) = evaluate_parameters(&params);
+    for (name, val) in overrides {
+        let key = name.trim();
+        if !key.is_empty() {
+            map.insert(key.to_owned(), *val);
+        }
+    }
+    for v in &project.variables {
+        let name = v.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Ok(val) = expr::eval(&v.expression, &map) {
+            map.insert(name.to_owned(), val);
+        }
+    }
+    (map, evals)
+}
+
+/// Fail-closed check for `evaluate_project_parameters_with_overrides`: returns an actionable
+/// error if any parameter expression failed to evaluate (e.g., division by zero or domain error)
+/// at a parametric sweep combination.
+pub fn validate_sweep_param_evals(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    evals: &[ParamEval],
+    case_label: &str,
+) -> Result<(), String> {
+    for (param, ev) in project.parameters.iter().zip(evals.iter()) {
+        if let Some(err) = ev.error.as_deref() {
+            return Err(format!(
+                "参数扫描算例 ({case_label}) 中依赖参数 '{}' 求值失败: {err}",
+                param.name.trim()
+            ));
+        }
+    }
+    let var_evals = evaluate_variables(&project.variables, params);
+    for (var, ev) in project.variables.iter().zip(var_evals.iter()) {
+        if let Some(err) = ev.error.as_deref() {
+            return Err(format!(
+                "参数扫描算例 ({case_label}) 中变量 '{}' 求值失败: {err}",
+                var.name.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate the user-defined variables against an already resolved parameter
 /// map (each variable sees the parameters, the functions and earlier variables).
 pub fn evaluate_variables(vars: &[VariableDef], base: &HashMap<String, f64>) -> Vec<ParamEval> {
@@ -253,6 +336,177 @@ pub fn parse_sweep_values(text: &str, vars: &HashMap<String, f64>) -> Result<Vec
         out.push(v);
     }
     Ok(out)
+}
+
+/// Default safety cap on the total number of combinations in a parametric sweep.
+pub const MAX_SWEEP_COMBINATIONS: usize = 256;
+
+/// How multiple sweep parameter lists are combined into study cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SweepCombineMode {
+    /// Full Cartesian product of all parameter value lists.
+    #[default]
+    Cartesian,
+    /// Row-wise zip: all parameter value lists must have equal length.
+    Specified,
+}
+
+impl SweepCombineMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SweepCombineMode::Cartesian => "全组合 (Cartesian)",
+            SweepCombineMode::Specified => "按行配对 (Specified)",
+        }
+    }
+}
+
+/// One parameter row in a multi-parameter sweep definition.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SweepParamSpec {
+    pub parameter: String,
+    pub values: String,
+}
+
+/// Resolve effective sweep parameter specs, falling back to legacy single-parameter
+/// fields when `sweep_params` is empty.
+pub fn effective_sweep_specs(study: &StudyConfig) -> Vec<SweepParamSpec> {
+    if !study.sweep_params.is_empty() {
+        study.sweep_params.clone()
+    } else {
+        vec![SweepParamSpec {
+            parameter: study.sweep_parameter.clone(),
+            values: study.sweep_values.clone(),
+        }]
+    }
+}
+
+/// Keep legacy `sweep_parameter` / `sweep_values` synced with row 0 of `sweep_params`.
+pub fn sync_legacy_sweep_fields(study: &mut StudyConfig) {
+    if let Some(first) = study.sweep_params.first() {
+        study.sweep_parameter.clone_from(&first.parameter);
+        study.sweep_values.clone_from(&first.values);
+    }
+}
+
+/// Short summary label listing the swept parameter name(s).
+pub fn sweep_summary_label(study: &StudyConfig) -> String {
+    let specs = effective_sweep_specs(study);
+    let names: Vec<&str> = specs
+        .iter()
+        .map(|s| s.parameter.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        "未选择".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// Format a parameter tuple into a compact, unambiguous case label such as `h_conv=10, q_src=500`.
+pub fn format_param_tuple_label(tuple: &[(String, f64)]) -> String {
+    tuple
+        .iter()
+        .map(|(k, v)| {
+            let v_str = if v.abs() != 0.0 && (v.abs() < 1e-3 || v.abs() >= 1e6) {
+                let s = format!("{v:.6e}");
+                if let Some((mant, exp)) = s.split_once('e') {
+                    format!("{}e{exp}", mant.trim_end_matches('0').trim_end_matches('.'))
+                } else {
+                    s
+                }
+            } else {
+                let s = format!("{v:.6}");
+                s.trim_end_matches('0').trim_end_matches('.').to_owned()
+            };
+            format!("{k}={v_str}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Expand the configured parametric sweep into concrete `(param_name, value)` tuples.
+///
+/// Validates duplicate parameter names, missing/unresolvable parameters, equal list
+/// lengths in `Specified` mode, and enforces `MAX_SWEEP_COMBINATIONS`.
+pub fn expand_sweep_combinations(
+    study: &StudyConfig,
+    params: &HashMap<String, f64>,
+) -> Result<Vec<Vec<(String, f64)>>, String> {
+    let specs = effective_sweep_specs(study);
+    if specs.is_empty() {
+        return Err("请至少添加一个扫描参数".to_owned());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut columns: Vec<(String, Vec<f64>)> = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        let name = spec.parameter.trim();
+        if name.is_empty() {
+            return Err("请选择要扫描的参数".to_owned());
+        }
+        if !seen.insert(name.to_owned()) {
+            return Err(format!("扫描参数 '{name}' 重复，请移除重复项"));
+        }
+        if !params.contains_key(name) {
+            return Err(format!("扫描参数 '{name}' 不存在或无法求值"));
+        }
+        let values = parse_sweep_values(&spec.values, params)
+            .map_err(|e| format!("参数 '{name}' 取值无效: {e}"))?;
+        columns.push((name.to_owned(), values));
+    }
+
+    match study.sweep_combine_mode {
+        SweepCombineMode::Cartesian => {
+            let mut total: usize = 1;
+            for (_, vals) in &columns {
+                total = total.saturating_mul(vals.len());
+                if total > MAX_SWEEP_COMBINATIONS {
+                    return Err(format!(
+                        "参数扫描组合总数超过安全上限 {MAX_SWEEP_COMBINATIONS} 组，请减少参数数量或取值个数"
+                    ));
+                }
+            }
+            let mut combos: Vec<Vec<(String, f64)>> = vec![Vec::with_capacity(columns.len())];
+            for (name, vals) in &columns {
+                let mut next = Vec::with_capacity(combos.len() * vals.len());
+                for prefix in &combos {
+                    for &v in vals {
+                        let mut row = prefix.clone();
+                        row.push((name.clone(), v));
+                        next.push(row);
+                    }
+                }
+                combos = next;
+            }
+            Ok(combos)
+        }
+        SweepCombineMode::Specified => {
+            let (first_name, first_vals) = &columns[0];
+            let expected = first_vals.len();
+            for (name, vals) in &columns[1..] {
+                if vals.len() != expected {
+                    return Err(format!(
+                        "按行配对模式下各参数取值数量必须一致：'{first_name}' 有 {expected} 个，'{name}' 有 {} 个",
+                        vals.len()
+                    ));
+                }
+            }
+            if expected > MAX_SWEEP_COMBINATIONS {
+                return Err(format!(
+                    "参数扫描组合总数 {expected} 超过安全上限 {MAX_SWEEP_COMBINATIONS} 组，请减少取值个数"
+                ));
+            }
+            let mut combos = Vec::with_capacity(expected);
+            for row_idx in 0..expected {
+                let row = columns
+                    .iter()
+                    .map(|(name, vals)| (name.clone(), vals[row_idx]))
+                    .collect();
+                combos.push(row);
+            }
+            Ok(combos)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1677,7 +1931,9 @@ impl StudyKind {
 pub enum LinearSolverKind {
     #[default]
     IterativeCg,
+    Gmres,
     DirectLdlt,
+    DirectLu,
     Auto,
 }
 
@@ -1685,8 +1941,33 @@ impl LinearSolverKind {
     pub fn label(self) -> &'static str {
         match self {
             LinearSolverKind::IterativeCg => "迭代法 (Jacobi-CG)",
+            LinearSolverKind::Gmres => "迭代法 (GMRES + ILUT)",
             LinearSolverKind::DirectLdlt => "稀疏直接求解器 (RCM + LDLᵀ)",
+            LinearSolverKind::DirectLu => "非对称稀疏直接求解器 (RCM + LU)",
             LinearSolverKind::Auto => "自动 (DOF ≤ 2500 直接法)",
+        }
+    }
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            LinearSolverKind::IterativeCg => "cg",
+            LinearSolverKind::Gmres => "gmres",
+            LinearSolverKind::DirectLdlt => "ldlt",
+            LinearSolverKind::DirectLu => "lu",
+            LinearSolverKind::Auto => "auto",
+        }
+    }
+
+    pub fn parse_cli(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cg" | "iterative" | "iterativecg" => Ok(Self::IterativeCg),
+            "gmres" | "ilut" | "gmres-ilut" | "gmres_ilut" => Ok(Self::Gmres),
+            "ldlt" | "directldlt" | "skyline" => Ok(Self::DirectLdlt),
+            "lu" | "directlu" | "direct" | "direct-lu" | "direct_lu" => Ok(Self::DirectLu),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!(
+                "不支持的线性求解器 `{other}`（可选: cg, gmres, ldlt, lu, auto）"
+            )),
         }
     }
 }
@@ -1817,6 +2098,12 @@ pub struct StudyConfig {
     pub kind: StudyKind,
     pub sweep_parameter: String,
     pub sweep_values: String,
+    /// Multi-parameter sweep specifications; when empty, falls back to legacy `sweep_parameter` / `sweep_values`.
+    #[serde(default)]
+    pub sweep_params: Vec<SweepParamSpec>,
+    /// Combination mode for multi-parameter sweeps (`Cartesian` full product or `Specified` row-wise zip).
+    #[serde(default)]
+    pub sweep_combine_mode: SweepCombineMode,
     pub tolerance: String,
     pub max_iterations: u32,
     #[serde(default = "default_time_step")]
@@ -1912,6 +2199,8 @@ impl Default for StudyConfig {
             kind: StudyKind::Stationary,
             sweep_parameter: "h_conv".into(),
             sweep_values: "10, 25, 50, 100".into(),
+            sweep_params: Vec::new(),
+            sweep_combine_mode: SweepCombineMode::Cartesian,
             tolerance: "1e-8".into(),
             max_iterations: 4000,
             time_step: default_time_step(),

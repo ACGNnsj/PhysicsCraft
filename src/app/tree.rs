@@ -694,7 +694,10 @@ impl WorkbenchApp {
         if study_open {
             let label = match kind {
                 StudyKind::Stationary => "步骤 1：稳态".to_owned(),
-                StudyKind::Parametric => format!("步骤 1：参数扫描 ({})", self.project.study.sweep_parameter),
+                StudyKind::Parametric => format!(
+                    "步骤 1：参数扫描 ({})",
+                    crate::model::sweep_summary_label(&self.project.study)
+                ),
                 StudyKind::Transient => format!(
                     "步骤 1：瞬态 (Δt={} s, {} 步)",
                     self.project.study.time_step, self.project.study.time_steps

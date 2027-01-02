@@ -131,8 +131,8 @@ impl WorkbenchApp {
         self.live_residual = 1.0;
         self.live_param_value = None;
         self.active_solve_sweep_param = if self.project.study.kind == StudyKind::Parametric {
-            let trimmed = self.project.study.sweep_parameter.trim();
-            if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
+            let label = crate::model::sweep_summary_label(&self.project.study);
+            if label == "未选择" { None } else { Some(label) }
         } else if self.project.study.kind == StudyKind::FrequencyDomain {
             Some("频率 f [Hz]".to_owned())
         } else {
@@ -284,6 +284,13 @@ impl WorkbenchApp {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
             return;
         }
+        if self.project.study.kind == StudyKind::Parametric {
+            self.push_log(
+                LogLevel::Error,
+                "GUI 暂不支持 Elmer 外部参数化多工况扫描；请切换至内置求解器，或使用 CLI（physiccraft solve --backend elmer）执行多参数扫描",
+            );
+            return;
+        }
         if self.toolchain_deploying == Some(crate::toolchain::ToolchainKind::Elmer) {
             self.push_log(LogLevel::Warn, "Elmer 便携工具链正在部署中，请等待部署完成后再启动求解");
             return;
@@ -370,6 +377,13 @@ impl WorkbenchApp {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
             return;
         }
+        if self.project.study.kind == StudyKind::Parametric {
+            self.push_log(
+                LogLevel::Error,
+                "GUI 暂不支持 CalculiX 外部参数化多工况扫描；请切换至内置求解器，或使用 CLI（physiccraft solve --backend calculix）执行多参数扫描",
+            );
+            return;
+        }
         let solver = match crate::calculix::find_calculix_solver(&self.calculix_bin) {
             Ok(p) => p,
             Err(e) => {
@@ -450,6 +464,13 @@ impl WorkbenchApp {
         }
         if self.solving {
             self.push_log(LogLevel::Warn, "已有求解任务正在运行");
+            return;
+        }
+        if self.project.study.kind == StudyKind::Parametric {
+            self.push_log(
+                LogLevel::Error,
+                "GUI 暂不支持 OpenFOAM 外部参数化多工况扫描；请切换至内置求解器，或使用 CLI（physiccraft solve --backend openfoam）执行多参数扫描",
+            );
             return;
         }
         let solver_name = match crate::openfoam::openfoam_solver_name(
@@ -748,7 +769,11 @@ impl WorkbenchApp {
             }
             SolverMsg::CaseDone { index, solution } => {
                 let external = solution.stats.external;
-                let sweep_param = if external { None } else { self.active_solve_sweep_param.clone() };
+                let sweep_param = if external && solution.param_values.is_empty() {
+                    None
+                } else {
+                    self.active_solve_sweep_param.clone()
+                };
                 let is_transient = self.active_solve_is_transient;
                 let mut sol = self.solution.take().unwrap_or(SolutionData {
                     generation: 0,

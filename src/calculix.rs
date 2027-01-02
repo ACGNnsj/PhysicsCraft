@@ -2312,10 +2312,12 @@ pub fn build_solutions_from_frd(
             converged: true,
             max_iterations: 1,
             external: true,
+            ..Default::default()
         };
         out.push(Arc::new(CaseSolution {
             physics,
             param_value: param_val,
+            param_values: Vec::new(),
             case_label: label,
             mesh: Arc::clone(mesh),
             features: Arc::clone(features),

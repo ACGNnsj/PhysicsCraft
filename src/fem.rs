@@ -7,7 +7,7 @@ use crate::geometry::{resolve_features, ResolvedFeature};
 use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, generate_mesh, triangle_barycentric, MeshData, UniformGrid3D};
 use crate::model::{
     SolidFormulation,
-    evaluate_project_parameters, parse_sweep_values, CurrentBcKind, ElectroBcKind, HeatBcKind,
+    evaluate_project_parameters, expand_sweep_combinations, format_param_tuple_label, CurrentBcKind, ElectroBcKind, HeatBcKind,
     PhysicsKind, Project, SolidBcKind, EPS0,
 };
 use glam::DVec3;
@@ -138,7 +138,7 @@ impl FieldResult {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SolveStats {
     pub iterations: usize,
     pub final_rel_residual: f64,
@@ -150,6 +150,8 @@ pub struct SolveStats {
     pub converged: bool,
     pub max_iterations: u32,
     pub external: bool,
+    pub linear_solver_used: Option<String>,
+    pub solver_diagnostic: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -167,8 +169,73 @@ pub struct CaseSolution {
     pub stats: SolveStats,
     pub convergence: Vec<ConvergencePoint>,
     pub param_value: Option<f64>,
+    /// Full parameter tuple for multi-parameter sweeps (empty for non-parametric studies or legacy cases).
+    pub param_values: Vec<(String, f64)>,
     pub physics: PhysicsKind,
     pub case_label: String,
+}
+
+impl CaseSolution {
+    /// Effective parameter overrides for this case (tuple or legacy single parameter).
+    pub fn effective_param_overrides(&self, legacy_sweep_param: Option<&str>) -> Vec<(String, f64)> {
+        if !self.param_values.is_empty() {
+            self.param_values.clone()
+        } else if let (Some(name), Some(val)) = (legacy_sweep_param, self.param_value) {
+            if !name.is_empty() {
+                vec![(name.to_owned(), val)]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Return `base` overridden by this case's parameter tuple (or legacy single `sweep_parameter` + `param_value`).
+    pub fn apply_params(
+        &self,
+        base: &HashMap<String, f64>,
+        legacy_sweep_param: Option<&str>,
+    ) -> HashMap<String, f64> {
+        let mut eff = base.clone();
+        for (k, v) in self.effective_param_overrides(legacy_sweep_param) {
+            eff.insert(k, v);
+        }
+        eff
+    }
+
+    /// Return `base` updated by re-evaluating the project's full parameter dependency graph
+    /// and user variables with this case's swept parameter overrides applied.
+    pub fn apply_params_for_project(
+        &self,
+        project: &Project,
+        base: &HashMap<String, f64>,
+        legacy_sweep_param: Option<&str>,
+    ) -> HashMap<String, f64> {
+        let overrides = self.effective_param_overrides(legacy_sweep_param);
+        if overrides.is_empty() {
+            return base.clone();
+        }
+        let mut eff = base.clone();
+        for p in &project.parameters {
+            let name = p.name.trim();
+            if !name.is_empty() {
+                eff.remove(name);
+            }
+        }
+        for v in &project.variables {
+            let name = v.name.trim();
+            if !name.is_empty() {
+                eff.remove(name);
+            }
+        }
+        let (re_eval, _) =
+            crate::model::evaluate_project_parameters_with_overrides(project, &overrides);
+        for (k, v) in re_eval {
+            eff.insert(k, v);
+        }
+        eff
+    }
 }
 
 #[derive(Debug)]
@@ -1385,7 +1452,7 @@ fn solve_single_steady(
     let nnz = matrix.values.len();
     matrix.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut sys.rhs);
 
-    let (values, convergence, converged) = solve_linear_symmetric(
+    let solved = solve_linear_symmetric(
         project,
         &matrix,
         &sys.rhs,
@@ -1396,6 +1463,9 @@ fn solve_single_steady(
         cancel,
         progress,
     )?;
+    let values = solved.x;
+    let convergence = solved.convergence;
+    let converged = solved.converged;
     let result = FieldResult::from_values(values, kind)?;
     let stats = SolveStats {
         iterations: convergence.last().map(|c| c.iter).unwrap_or(0),
@@ -1408,6 +1478,8 @@ fn solve_single_steady(
         converged,
         max_iterations: max_iter,
         external: false,
+        linear_solver_used: Some(solved.solver_used.to_owned()),
+        solver_diagnostic: solved.diagnostic,
     };
     Ok((result, stats, convergence))
 }
@@ -1631,6 +1703,22 @@ pub fn solve_case(
 /// existing mesh, returning `(t = 0, t = dt, ..., t = N*dt)` results.
 pub use transient::solve_transient_cases;
 
+pub(super) struct SymSolveResult {
+    pub x: Vec<f64>,
+    pub convergence: Vec<ConvergencePoint>,
+    pub converged: bool,
+    pub solver_used: &'static str,
+    pub diagnostic: Option<String>,
+}
+
+pub(super) fn gmres_precond_solver_label(precond_label: &str) -> &'static str {
+    match precond_label {
+        "ILUT" => "GMRES(ILUT)",
+        "ILU0" => "GMRES(ILU0)",
+        _ => "GMRES(Jacobi)",
+    }
+}
+
 pub(self) fn solve_linear_symmetric(
     project: &Project,
     a: &Csr,
@@ -1641,51 +1729,130 @@ pub(self) fn solve_linear_symmetric(
     max_iter: u32,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
-) -> Result<(Vec<f64>, Vec<ConvergencePoint>, bool), String> {
-    let use_direct = match project.study.linear_solver {
-        crate::model::LinearSolverKind::DirectLdlt => true,
-        crate::model::LinearSolverKind::Auto => a.n <= 2500,
-        crate::model::LinearSolverKind::IterativeCg => false,
-    };
-    if use_direct {
-        match direct::solve_direct_ldlt(a, rhs, is_dirichlet, dir_value, cancel) {
-            Ok(x) => {
-                // Compute true relative residual for reporting.
-                let mut ax = vec![0.0; a.n];
-                a.matvec(&x, &mut ax);
-                let mut r_sq = 0.0;
-                let mut b_sq = 0.0;
-                for i in 0..a.n {
-                    if !is_dirichlet[i] {
-                        let ri = rhs[i] - ax[i];
-                        r_sq += ri * ri;
-                        b_sq += rhs[i] * rhs[i];
+) -> Result<SymSolveResult, String> {
+    let mut fallback_diag = None;
+    match project.study.linear_solver {
+        crate::model::LinearSolverKind::DirectLu => {
+            let x = direct::solve_direct_lu(a, rhs, is_dirichlet, dir_value, cancel)
+                .map_err(|e| e.to_string())?;
+            let (res, rel) = compute_masked_residual(a, &x, rhs, is_dirichlet);
+            progress(1, res, rel);
+            return Ok(SymSolveResult {
+                x,
+                convergence: vec![ConvergencePoint {
+                    iter: 1,
+                    residual: res,
+                    rel_residual: rel,
+                }],
+                converged: rel.is_finite() && rel <= tol,
+                solver_used: "DirectLU",
+                diagnostic: None,
+            });
+        }
+        crate::model::LinearSolverKind::Gmres => {
+            let (x, iters, res, true_rel, ok, precond_label) = solver::solve_gmres_dirichlet_reduced(
+                a,
+                rhs,
+                is_dirichlet,
+                dir_value,
+                None,
+                tol,
+                max_iter as usize,
+                cancel,
+            )?;
+            progress(iters.max(1), res, true_rel);
+            let solver_used = gmres_precond_solver_label(precond_label);
+            let diagnostic = if precond_label != "ILUT" {
+                Some(format!("GMRES 预条件已自动降级为 {precond_label}"))
+            } else {
+                None
+            };
+            return Ok(SymSolveResult {
+                x,
+                convergence: vec![ConvergencePoint {
+                    iter: iters.max(1),
+                    residual: res,
+                    rel_residual: true_rel,
+                }],
+                converged: ok,
+                solver_used,
+                diagnostic,
+            });
+        }
+        crate::model::LinearSolverKind::DirectLdlt => {
+            let x = direct::solve_direct_ldlt(a, rhs, is_dirichlet, dir_value, cancel)?;
+            let (res, rel) = compute_masked_residual(a, &x, rhs, is_dirichlet);
+            progress(1, res, rel);
+            return Ok(SymSolveResult {
+                x,
+                convergence: vec![ConvergencePoint {
+                    iter: 1,
+                    residual: res,
+                    rel_residual: rel,
+                }],
+                converged: rel.is_finite() && rel <= tol,
+                solver_used: "DirectLDLT",
+                diagnostic: None,
+            });
+        }
+        crate::model::LinearSolverKind::Auto if a.n <= 2500 => {
+            match direct::solve_direct_ldlt(a, rhs, is_dirichlet, dir_value, cancel) {
+                Ok(x) => {
+                    let (res, rel) = compute_masked_residual(a, &x, rhs, is_dirichlet);
+                    progress(1, res, rel);
+                    return Ok(SymSolveResult {
+                        x,
+                        convergence: vec![ConvergencePoint {
+                            iter: 1,
+                            residual: res,
+                            rel_residual: rel,
+                        }],
+                        converged: rel.is_finite() && rel <= tol,
+                        solver_used: "DirectLDLT",
+                        diagnostic: None,
+                    });
+                }
+                Err(e) => {
+                    if e == CANCELLED_MSG {
+                        return Err(e);
                     }
+                    fallback_diag = Some(format!("Auto 模式 DirectLDLT 回退至 CG：{e}"));
                 }
-                let res = r_sq.sqrt();
-                let rel = res / b_sq.sqrt().max(1e-30);
-                progress(1, res, rel);
-                return Ok((
-                    x,
-                    vec![ConvergencePoint {
-                        iter: 1,
-                        residual: res,
-                        rel_residual: rel,
-                    }],
-                    rel.is_finite() && rel <= tol,
-                ));
-            }
-            Err(e) => {
-                if e == CANCELLED_MSG
-                    || project.study.linear_solver == crate::model::LinearSolverKind::DirectLdlt
-                {
-                    return Err(e);
-                }
-                // Auto mode falls back gracefully to CG if direct skyline exceeds memory limit.
             }
         }
+        crate::model::LinearSolverKind::Auto | crate::model::LinearSolverKind::IterativeCg => {}
     }
-    solve_cg(a, rhs, is_dirichlet, dir_value, tol, max_iter, cancel, progress)
+    let (x, convergence, converged) =
+        solve_cg(a, rhs, is_dirichlet, dir_value, tol, max_iter, cancel, progress)?;
+    Ok(SymSolveResult {
+        x,
+        convergence,
+        converged,
+        solver_used: "CG",
+        diagnostic: fallback_diag,
+    })
+}
+
+pub(self) fn compute_masked_residual(
+    a: &Csr,
+    x: &[f64],
+    rhs: &[f64],
+    is_dirichlet: &[bool],
+) -> (f64, f64) {
+    let mut ax = vec![0.0; a.n];
+    a.matvec(x, &mut ax);
+    let mut r_sq = 0.0;
+    let mut b_sq = 0.0;
+    for i in 0..a.n {
+        if !is_dirichlet[i] {
+            let ri = rhs[i] - ax[i];
+            r_sq += ri * ri;
+            b_sq += rhs[i] * rhs[i];
+        }
+    }
+    let res = r_sq.sqrt();
+    let rel = res / b_sq.sqrt().max(1e-30);
+    (res, rel)
 }
 
 fn fmt_num(v: f64) -> String {
@@ -2013,7 +2180,7 @@ pub fn run_study_with_mesh(
         });
         return;
     }
-    let mut cases: Vec<(Option<f64>, HashMap<String, f64>, String)> = Vec::new();
+    let mut cases: Vec<(Option<f64>, Vec<(String, f64)>, HashMap<String, f64>, String)> = Vec::new();
     if project.study.kind == crate::model::StudyKind::Transient {
         let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "瞬态求解网格", initial_mesh.as_ref(), &tx) else {
             return;
@@ -2254,7 +2421,7 @@ pub fn run_study_with_mesh(
     }
     match project.study.kind {
         crate::model::StudyKind::Stationary => {
-            cases.push((None, params.clone(), "稳态".to_owned()));
+            cases.push((None, Vec::new(), params.clone(), "稳态".to_owned()));
         }
         crate::model::StudyKind::Transient
         | crate::model::StudyKind::Eigenfrequency
@@ -2262,33 +2429,28 @@ pub fn run_study_with_mesh(
         | crate::model::StudyKind::LinearBuckling
         | crate::model::StudyKind::TopologyOptimization => unreachable!(),
         crate::model::StudyKind::Parametric => {
-            let pname = project.study.sweep_parameter.trim().to_owned();
-            if pname.is_empty() {
-                let _ = tx.send(SolverMsg::Failed { message: "请选择要扫描的参数".to_owned() });
-                return;
-            }
-            if !params.contains_key(&pname) {
-                let _ = tx.send(SolverMsg::Failed {
-                    message: format!("扫描参数 '{pname}' 不存在或无法求值"),
-                });
-                return;
-            }
-            let values = match parse_sweep_values(&project.study.sweep_values, &params) {
-                Ok(v) => v,
+            let combos = match expand_sweep_combinations(&project.study, &params) {
+                Ok(c) => c,
                 Err(e) => {
-                    let _ = tx.send(SolverMsg::Failed { message: format!("参数扫描取值无效: {e}") });
+                    let _ = tx.send(SolverMsg::Failed { message: e });
                     return;
                 }
             };
-            for v in values {
-                let mut case_params = params.clone();
-                case_params.insert(pname.clone(), v);
-                cases.push((Some(v), case_params, format!("{pname} = {}", fmt_num(v))));
+            for tuple in combos {
+                let label = format_param_tuple_label(&tuple);
+                let (case_params, evals) =
+                    crate::model::evaluate_project_parameters_with_overrides(&project, &tuple);
+                if let Err(e) = crate::model::validate_sweep_param_evals(&project, &case_params, &evals, &label) {
+                    let _ = tx.send(SolverMsg::Failed { message: e });
+                    return;
+                }
+                let param_value = tuple.first().map(|(_, v)| *v);
+                cases.push((param_value, tuple, case_params, label));
             }
         }
     }
     let total = cases.len();
-    for (idx, (param_value, case_params, case_label)) in cases.into_iter().enumerate() {
+    for (idx, (param_value, param_values, case_params, case_label)) in cases.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             let _ = tx.send(SolverMsg::Cancelled);
             return;
@@ -2370,6 +2532,7 @@ pub fn run_study_with_mesh(
                     stats,
                     convergence,
                     param_value,
+                    param_values,
                     physics: project.physics.kind,
                     case_label,
                 };

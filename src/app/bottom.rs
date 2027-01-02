@@ -348,12 +348,18 @@ impl WorkbenchApp {
             .get(dv_idx)
             .map(|d| d.name.clone())
             .unwrap_or_else(|| "衍生值".to_owned());
+        let is_multi_param = rows.iter().any(|r| r.param_values.len() > 1);
         for (ci, row) in rows.iter().enumerate() {
             if let Some(ev) = row.evals.get(dv_idx) {
                 y_unit = ev.unit.clone();
                 y_name = ev.name.clone();
                 if let Some(yv) = ev.value {
-                    pts.push([row.param_value.unwrap_or(ci as f64), yv]);
+                    let x = if is_multi_param {
+                        (ci + 1) as f64
+                    } else {
+                        row.param_value.unwrap_or(ci as f64)
+                    };
+                    pts.push([x, yv]);
                 }
             }
         }
@@ -403,10 +409,11 @@ impl WorkbenchApp {
                 let step = (sol.cases.len() / 6).max(1);
                 for (ci, case) in sol.cases.iter().enumerate() {
                     if ci % step == 0 || ci + 1 == sol.cases.len() || ci == sol.active_case {
-                        let mut case_params = self.params.clone();
-                        if let (Some(sw_name), Some(val)) = (sol.sweep_parameter.as_deref(), case.param_value) {
-                            case_params.insert(sw_name.to_owned(), val);
-                        }
+                        let case_params = case.apply_params_for_project(
+                            &self.project,
+                            &self.params,
+                            sol.sweep_parameter.as_deref(),
+                        );
                         let c = if qty == crate::model::PlotQuantity::CustomExpression {
                             match crate::results::compute_cut_line_expression(
                                 &active_cut_def,
@@ -575,7 +582,7 @@ impl WorkbenchApp {
             .solution
             .as_ref()
             .and_then(|s| s.sweep_parameter.clone())
-            .unwrap_or_else(|| self.project.study.sweep_parameter.clone());
+            .unwrap_or_else(|| crate::model::sweep_summary_label(&self.project.study));
         let has_multi = self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false);
         let is_freq = self.solution.as_ref()
             .and_then(|s| s.cases.first())
@@ -642,10 +649,16 @@ impl WorkbenchApp {
         } else {
             (series_pts, format!("{series_name} [{series_unit}]"), series_name.to_owned())
         };
+        let is_multi_param = self
+            .solution
+            .as_ref()
+            .is_some_and(|s| s.cases.iter().any(|c| c.param_values.len() > 1));
         let x_axis_label = if is_transient {
             "时间 t [s]".to_owned()
         } else if is_freq {
             "频率 f [Hz]".to_owned()
+        } else if is_multi_param {
+            format!("算例序号 ({sweep_param})")
         } else {
             format!("参数 {sweep_param}")
         };

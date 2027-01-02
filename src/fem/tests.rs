@@ -68,6 +68,80 @@ fn parametric_sweep_runs_all_cases() {
 }
 
 #[test]
+fn multiparam_sweep_cartesian_solves_all_cases_and_exports_csv() {
+    let mut project = Project::demo();
+    project.mesh.preset = MeshPreset::Coarser;
+    project.study.kind = crate::model::StudyKind::Parametric;
+    project.study.sweep_combine_mode = crate::model::SweepCombineMode::Cartesian;
+    project.study.sweep_params = vec![
+        crate::model::SweepParamSpec {
+            parameter: "h_conv".into(),
+            values: "10, 50".into(),
+        },
+        crate::model::SweepParamSpec {
+            parameter: "T_amb".into(),
+            values: "290, 310".into(),
+        },
+    ];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    run_study(project.clone(), tx, cancel);
+    let mut solved = Vec::new();
+    let mut finished = false;
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            SolverMsg::CaseDone { index, solution } => {
+                assert_eq!(index, solved.len());
+                solved.push(solution);
+            }
+            SolverMsg::Finished { cases: n } => {
+                assert_eq!(n, 4);
+                finished = true;
+            }
+            SolverMsg::Failed { message } => panic!("multi-param sweep failed: {message}"),
+            _ => {}
+        }
+    }
+    assert!(finished);
+    assert_eq!(solved.len(), 4);
+    assert_eq!(solved[0].case_label, "h_conv=10, T_amb=290");
+    assert_eq!(solved[3].case_label, "h_conv=50, T_amb=310");
+    assert_eq!(solved[0].param_values.len(), 2);
+    // Higher T_amb must raise peak temperature at fixed h_conv.
+    assert!(solved[1].result.max > solved[0].result.max);
+    // Higher h_conv must lower peak temperature at fixed T_amb.
+    assert!(solved[2].result.max < solved[0].result.max);
+
+    // Derived values CSV export must contain both swept parameter columns.
+    let base_params = crate::model::evaluate_project_parameters(&project).0;
+    let defs = vec![crate::model::DerivedValueDef {
+        id: "dv_max".into(),
+        name: "T_max".into(),
+        kind: crate::model::DerivedValueKind::VolumeMax,
+        domain: None,
+        boundary: None,
+        point: [String::new(), String::new(), String::new()],
+        expression: None,
+        custom_unit: String::new(),
+        filter_enabled: false,
+        filter_expr: String::new(),
+    }];
+    let rows = crate::results::evaluate_derived_values_sweep(
+        &defs,
+        &project,
+        &base_params,
+        &solved,
+        None,
+    );
+    let mut buf = Vec::new();
+    crate::results::write_derived_values_csv(&mut buf, &rows).unwrap();
+    let csv_text = String::from_utf8(buf).unwrap();
+    let header = csv_text.lines().next().unwrap();
+    assert!(header.starts_with("case,h_conv,T_amb,"), "unexpected header: {header}");
+    assert_eq!(csv_text.lines().count(), 5);
+}
+
+#[test]
 fn electrostatics_solve() {
     let mut project = Project::demo();
     project.mesh.preset = MeshPreset::Coarser;
@@ -776,6 +850,7 @@ fn thermal_stress_free_expansion_and_constrained_bar_match_analytical() {
         stats: stats_c,
         convergence: Vec::new(),
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::ThermalStress,
         case_label: "稳态".into(),
     };
@@ -847,6 +922,7 @@ fn electro_thermal_stress_three_way_coupling_works() {
         stats,
         convergence: Vec::new(),
         param_value: None,
+        param_values: Vec::new(),
         physics: PhysicsKind::ElectroThermalStress,
         case_label: "稳态".into(),
     };
@@ -1249,6 +1325,7 @@ fn local_mesh_refinement_templates_and_html_report_export() {
     assert!(stats.converged);
     let case = CaseSolution {
         param_value: None,
+        param_values: Vec::new(),
         case_label: "稳态".into(),
         mesh: Arc::clone(&mesh),
         features: Arc::new(feats),
@@ -2062,3 +2139,35 @@ fn topology_optimization_rejects_unresolved_named_selection_bc() {
     let msg = failed_msg.expect("TopologyOptimization must fail closed on unresolved NamedSelection BC");
     assert!(msg.contains("未解析"), "expected unresolved error, got: {msg}");
 }
+
+#[test]
+fn multiparam_sweep_fails_closed_on_dependent_param_eval_error() {
+    let mut project = Project::demo();
+    project.parameters.push(crate::model::Parameter {
+        name: "inv_k".to_owned(),
+        expression: "1 / k_mat".to_owned(),
+        description: "dependent param that divides by zero when k_mat=0".to_owned(),
+    });
+    project.study.kind = crate::model::StudyKind::Parametric;
+    project.study.sweep_params = vec![crate::model::SweepParamSpec {
+        parameter: "k_mat".to_owned(),
+        values: "10, 0".to_owned(),
+    }];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    run_study_with_mesh(project, None, tx, cancel);
+
+    let mut failed_msg = None;
+    while let Ok(msg) = rx.try_recv() {
+        if let SolverMsg::Failed { message } = msg {
+            failed_msg = Some(message);
+        }
+    }
+    let msg = failed_msg
+        .expect("parametric sweep must fail closed on dependent parameter div-by-zero");
+    assert!(
+        msg.contains("inv_k"),
+        "error should name failing dependent parameter, got: {msg}"
+    );
+}
+
