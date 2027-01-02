@@ -1853,9 +1853,10 @@ impl WorkbenchApp {
         ui.add_space(4.0);
         section_title(ui, pal, "单元阶次（结构力学）");
         let mut new_order: Option<crate::model::ElementOrder> = None;
+        let mesh_editable = !self.solving && !self.gmsh_running && self.frame_export.is_none();
         ui.horizontal_wrapped(|ui| {
             for ord in crate::model::ElementOrder::ALL {
-                if pill_button(ui, pal, ord.label(), self.project.mesh.element_order == ord, true).clicked() {
+                if pill_button(ui, pal, ord.label(), self.project.mesh.element_order == ord, mesh_editable).clicked() {
                     new_order = Some(ord);
                 }
             }
@@ -1878,7 +1879,7 @@ impl WorkbenchApp {
                 let mut fac = self.project.mesh.domain_factor(d);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("域 {} · {}", d + 1, gname)).size(11.5).color(pal.text_muted));
-                    if ui.add(egui::Slider::new(&mut fac, 0.25..=2.0).fixed_decimals(2).suffix("x")).changed() {
+                    if ui.add_enabled(mesh_editable, egui::Slider::new(&mut fac, 0.25..=2.0).fixed_decimals(2).suffix("x")).changed() {
                         self.project.mesh.set_domain_factor(d, fac);
                         dom_changed = true;
                     }
@@ -1902,7 +1903,7 @@ impl WorkbenchApp {
         let mut import_clicked = false;
         let mut clear_clicked = false;
         ui.horizontal(|ui| {
-            if ui.add_enabled(!self.solving, egui::Button::new("导入外部网格…")).clicked() {
+            if ui.add_enabled(mesh_editable, egui::Button::new("导入外部网格…")).clicked() {
                 import_clicked = true;
             }
             if !self.project.mesh.imported_mesh_path.is_empty()
@@ -2047,7 +2048,7 @@ impl WorkbenchApp {
 
         section_title(ui, pal, "局部尺寸场控制（面 / 边 / 点 / 命名选择）");
         let mut sizing_changed = false;
-        let editable = !self.solving && !self.gmsh_running;
+        let editable = !self.solving && !self.gmsh_running && self.frame_export.is_none();
         let non_domain_sels: Vec<(String, String, EntityDim)> = if self.project.mesh.local_size_rules.is_empty() {
             Vec::new()
         } else {
@@ -2756,7 +2757,7 @@ impl WorkbenchApp {
 
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            let solve_clicked = ui.add_enabled(!self.solving, egui::Button::new(RichText::new("▶ 计算").strong())).clicked();
+            let solve_clicked = ui.add_enabled(!self.history_locked(), egui::Button::new(RichText::new("▶ 计算").strong())).clicked();
             let stop_clicked = ui.add_enabled(self.solving, egui::Button::new("■ 停止")).clicked();
             if solve_clicked {
                 self.start_internal_solve(&ctx);
@@ -2851,7 +2852,7 @@ impl WorkbenchApp {
                 if ui.button("导出 job.json").clicked() {
                     self.action_export_job();
                 }
-                if ui.add_enabled(!self.solving, egui::Button::new("运行外部求解器")).clicked() {
+                if ui.add_enabled(!self.history_locked(), egui::Button::new("运行外部求解器")).clicked() {
                     self.start_external_solve(&ctx);
                 }
             });

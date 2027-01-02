@@ -28,6 +28,10 @@ impl WorkbenchApp {
     }
 
     pub fn do_generate_mesh(&mut self) -> bool {
+        if self.frame_export.is_some() {
+            self.push_log(LogLevel::Warn, "正在导出动画，请等待完成或先取消后再重新划分网格");
+            return false;
+        }
         self.cancel_gmsh_background();
         self.project_rev = self.project_rev.wrapping_add(1);
         let has_import = !self.project.mesh.imported_mesh_path.trim().is_empty();
@@ -95,6 +99,10 @@ impl WorkbenchApp {
     }
 
     pub fn start_internal_solve(&mut self, ctx: &egui::Context) {
+        if self.frame_export.is_some() {
+            self.push_log(LogLevel::Warn, "正在导出动画，请等待完成或先取消后再求解");
+            return;
+        }
         if self.gmsh_running {
             self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
             return;
@@ -162,6 +170,10 @@ impl WorkbenchApp {
     }
 
     pub fn start_external_solve(&mut self, ctx: &egui::Context) {
+        if self.frame_export.is_some() {
+            self.push_log(LogLevel::Warn, "正在导出动画，请等待完成或先取消后再求解");
+            return;
+        }
         if self.gmsh_running {
             self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
             return;
@@ -257,6 +269,10 @@ impl WorkbenchApp {
     }
 
     pub fn start_elmer_solve(&mut self, ctx: &egui::Context) {
+        if self.frame_export.is_some() {
+            self.push_log(LogLevel::Warn, "正在导出动画，请等待完成或先取消后再求解");
+            return;
+        }
         if self.gmsh_running {
             self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
             return;
@@ -339,6 +355,10 @@ impl WorkbenchApp {
     }
 
     pub fn start_calculix_solve(&mut self, ctx: &egui::Context) {
+        if self.frame_export.is_some() {
+            self.push_log(LogLevel::Warn, "正在导出动画，请等待完成或先取消后再求解");
+            return;
+        }
         if self.gmsh_running {
             self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
             return;
@@ -417,6 +437,10 @@ impl WorkbenchApp {
     }
 
     pub fn start_openfoam_solve(&mut self, ctx: &egui::Context) {
+        if self.frame_export.is_some() {
+            self.push_log(LogLevel::Warn, "正在导出动画，请等待完成或先取消后再求解");
+            return;
+        }
         if self.gmsh_running {
             self.push_log(LogLevel::Warn, "Gmsh 网格划分正在后台运行，请等待完成或取消后再求解");
             return;
@@ -542,7 +566,7 @@ impl WorkbenchApp {
     }
 
     pub fn action_import_mesh(&mut self) {
-        if self.solving {
+        if self.solving || self.frame_export.is_some() {
             return;
         }
         let Some(path) = rfd::FileDialog::new()
@@ -562,7 +586,7 @@ impl WorkbenchApp {
     }
 
     pub fn action_clear_imported_mesh(&mut self) {
-        if self.solving || self.project.mesh.imported_mesh_path.is_empty() {
+        if self.solving || self.frame_export.is_some() || self.project.mesh.imported_mesh_path.is_empty() {
             return;
         }
         self.project_rev = self.project_rev.wrapping_add(1);
@@ -851,6 +875,10 @@ impl WorkbenchApp {
     // -----------------------------------------------------------------------
 
     pub fn action_amr_refine_now(&mut self) {
+        if self.frame_export.is_some() {
+            self.push_log(LogLevel::Warn, "正在导出动画，请等待完成或先取消后再执行 AMR 加密".to_owned());
+            return;
+        }
         let Some(case) = self.active_case().cloned() else {
             self.push_log(LogLevel::Warn, "请先完成一次求解后再执行自适应网格加密 (AMR)".to_owned());
             return;
@@ -891,139 +919,434 @@ impl WorkbenchApp {
         }
     }
 
-    pub fn start_frame_export(&mut self) {
-        let Some(sol) = self.solution.as_ref() else {
-            self.push_log(LogLevel::Warn, "当前无求解结果可导出动画帧".to_owned());
-            return;
-        };
-        let Some(dir) = rfd::FileDialog::new()
-            .set_title("选择动画 PNG 帧序列输出目录")
-            .pick_folder()
-        else {
-            return;
-        };
+    pub fn animation_source_availability(&self) -> Option<crate::results::AnimationSourceAvailability> {
+        let sol = self.solution.as_ref()?;
         let has_disp = self
             .active_case()
             .map(|c| c.result.displacement.is_some())
             .unwrap_or(false);
-        let phase_mode = has_disp
-            && (sol.cases.len() <= 1
-                || self.deform_anim_active
-                || self.deform_anim_playing
-                || matches!(
-                    self.project.study.kind,
-                    StudyKind::Eigenfrequency | StudyKind::LinearBuckling
-                ));
-        let total_frames = if phase_mode { 24 } else { sol.cases.len() };
-        if total_frames == 0 {
-            return;
-        }
-        let mut out_dir = dir.join("anim_001");
-        for idx in 1u32..=9999 {
-            let candidate = dir.join(format!("anim_{idx:03}"));
-            if !candidate.exists() {
-                out_dir = candidate;
-                break;
+        Some(crate::results::AnimationSourceAvailability::from_solution(
+            self.project.study.kind,
+            sol.is_transient,
+            sol.cases.len(),
+            has_disp,
+        ))
+    }
+
+    pub fn abort_frame_export_discard(&mut self) {
+        if let Some(mut fe) = self.frame_export.take() {
+            if let Some(writer) = fe.writer.take() {
+                writer.abort();
             }
         }
-        if let Err(e) = std::fs::create_dir_all(&out_dir) {
-            self.push_log(LogLevel::Error, format!("无法创建动画输出目录 {}: {e}", out_dir.display()));
-            return;
+    }
+
+    fn restore_frame_export_state(
+        &mut self,
+        restore: FrameExportRestoreState,
+        expected_solution_gen: u64,
+        switched_cases: bool,
+    ) {
+        let same_solution = self
+            .solution
+            .as_ref()
+            .map(|s| s.generation)
+            == Some(expected_solution_gen);
+        if same_solution && switched_cases {
+            if let Some(sol) = &mut self.solution {
+                if !sol.cases.is_empty() {
+                    sol.active_case = restore.active_case.min(sol.cases.len() - 1);
+                }
+            }
         }
-        self.transient_playing = false;
-        self.deform_anim_playing = false;
-        if phase_mode {
-            self.project.results.deform_enabled = true;
-            self.deform_anim_active = true;
-            self.deform_anim_phase = 0.0;
-            self.deform_anim_case_ptr = self
-                .active_case()
-                .map_or(0, |c| Arc::as_ptr(c) as usize);
-            self.scene_rev = self.scene_rev.wrapping_add(1);
-        } else if let Some(s) = &mut self.solution {
-            s.active_case = 0;
-                self.clear_click_eval_history();
-            self.history.apply_system_mutation(&mut self.project, |p| {
-                p.results.set_legacy_case(0);
-            });
-            self.invalidate_results();
-        }
-        self.frame_export = Some(FrameExportState {
-            dir: out_dir.clone(),
-            total_frames,
-            current_frame: 0,
-            phase_mode,
-            wait_frames: 0,
-            requested: false,
+        self.history.apply_system_mutation(&mut self.project, |p| {
+            if switched_cases {
+                p.results
+                    .restore_legacy_and_dset1_case(restore.legacy_case, restore.dset1_case);
+            }
+            p.results.deform_enabled = restore.deform_enabled;
         });
+        self.deform_anim_active = restore.deform_anim_active;
+        self.deform_anim_playing = restore.deform_anim_playing;
+        self.deform_anim_phase = restore.deform_anim_phase;
+        self.deform_anim_case_ptr = restore.deform_anim_case_ptr;
+        self.transient_playing = restore.transient_playing;
+        if !same_solution {
+            self.clear_click_eval_history();
+        } else if switched_cases {
+            self.active_click_eval = restore.active_click_eval;
+            self.click_eval_history = restore.click_eval_history;
+        }
+        self.invalidate_results();
+        self.scene_rev = self.scene_rev.wrapping_add(1);
+    }
+
+    pub fn cancel_frame_export(&mut self) {
+        let Some(mut fe) = self.frame_export.take() else {
+            return;
+        };
+        if let Some(writer) = fe.writer.take() {
+            writer.abort();
+        }
+        let done = fe.current_frame;
+        let total = fe.total_frames;
+        let path = fe.output_path.clone();
+        let switched = fe.source != crate::model::AnimationFrameSource::HarmonicPhase;
+        self.restore_frame_export_state(fe.restore, fe.solution_generation, switched);
         self.push_log(
-            LogLevel::Info,
-            format!("开始导出 {} 帧 PNG 动画序列至 {}", total_frames, out_dir.display()),
+            LogLevel::Warn,
+            format!(
+                "已取消动画导出（已完成 {done}/{total} 帧），已清理临时文件并恢复视口状态（目标：{}）",
+                path.display()
+            ),
         );
     }
 
+    fn open_animation_writer_from_dialog(
+        &mut self,
+        cfg: &crate::model::AnimationExportConfig,
+    ) -> Option<(PathBuf, crate::results::AnimationWriter)> {
+        match cfg.format {
+            crate::model::AnimationFormat::Gif => {
+                let mut file = rfd::FileDialog::new()
+                    .set_title("导出原生 GIF 动画")
+                    .add_filter("GIF 动画 (.gif)", &["gif"])
+                    .set_file_name("animation.gif")
+                    .save_file()?;
+                if file.extension().is_none() {
+                    file.set_extension("gif");
+                }
+                match crate::results::AnimationWriter::new_gif(
+                    file.clone(),
+                    cfg.fps,
+                    cfg.loop_count,
+                    cfg.resolution_scale,
+                ) {
+                    Ok(w) => Some((file, w)),
+                    Err(e) => {
+                        self.push_log(LogLevel::Error, format!("初始化动画写入器失败：{e}"));
+                        None
+                    }
+                }
+            }
+            crate::model::AnimationFormat::PngSequence => {
+                let dir = rfd::FileDialog::new()
+                    .set_title("选择动画 PNG 帧序列输出目录")
+                    .pick_folder()?;
+                for idx in 1u32..=9999 {
+                    let candidate = dir.join(format!("anim_{idx:03}"));
+                    match crate::results::AnimationWriter::new_png_sequence(
+                        candidate.clone(),
+                        cfg.resolution_scale,
+                    ) {
+                        Ok(w) => return Some((candidate, w)),
+                        Err(_) if candidate.exists() => continue,
+                        Err(e) => {
+                            self.push_log(LogLevel::Error, format!("初始化动画写入器失败：{e}"));
+                            return None;
+                        }
+                    }
+                }
+                let fallback = dir.join(format!("anim_{}", std::process::id()));
+                match crate::results::AnimationWriter::new_png_sequence(
+                    fallback.clone(),
+                    cfg.resolution_scale,
+                ) {
+                    Ok(w) => Some((fallback, w)),
+                    Err(e) => {
+                        self.push_log(
+                            LogLevel::Error,
+                            format!("目标目录下动画序列目录已满或无法创建：{e}"),
+                        );
+                        None
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn start_frame_export(&mut self, auto_fallback_source: bool) {
+        if self.frame_export.is_some() {
+            self.push_log(LogLevel::Warn, "已有动画导出任务正在进行中".to_owned());
+            return;
+        }
+        if self.solving || self.gmsh_running {
+            self.push_log(
+                LogLevel::Warn,
+                "当前正在求解或划分网格，请等待完成后再导出动画".to_owned(),
+            );
+            return;
+        }
+        if !self.solution_active() {
+            self.push_log(
+                LogLevel::Warn,
+                "当前视口未显示求解结果（如处于几何模式），请先切换到结果显示后再导出动画".to_owned(),
+            );
+            return;
+        }
+        let Some(sol) = self.solution.as_ref() else {
+            self.push_log(LogLevel::Warn, "当前无求解结果可导出动画".to_owned());
+            return;
+        };
+        let active = self.active_case();
+        let has_disp = active.map(|c| c.result.displacement.is_some()).unwrap_or(false);
+        let active_case_ptr = active.map_or(0, |c| Arc::as_ptr(c) as usize);
+        let (is_transient, case_count, active_case_idx, solution_generation) =
+            (sol.is_transient, sol.cases.len(), sol.active_case, sol.generation);
+
+        let mut cfg = self.project.results.animation.clone();
+        cfg.sanitize();
+        let avail = crate::results::AnimationSourceAvailability::from_solution(
+            self.project.study.kind,
+            is_transient,
+            case_count,
+            has_disp,
+        );
+        if auto_fallback_source && !avail.is_supported(cfg.source) {
+            if let Some(best) = avail.preferred_source(self.project.study.kind) {
+                cfg.source = best;
+            }
+        }
+        let plan = match crate::results::resolve_animation_frame_plan(
+            &cfg,
+            self.project.study.kind,
+            is_transient,
+            case_count,
+            has_disp,
+        ) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.push_log(LogLevel::Warn, format!("无法启动动画导出：{e}"));
+                return;
+            }
+        };
+
+        let Some((output_path, writer)) = self.open_animation_writer_from_dialog(&cfg) else {
+            return;
+        };
+
+        let restore = FrameExportRestoreState {
+            active_case: active_case_idx,
+            legacy_case: self.project.results.active_case,
+            dset1_case: self.project.results.dset1_case_index(),
+            deform_enabled: self.project.results.deform_enabled,
+            deform_anim_active: self.deform_anim_active,
+            deform_anim_playing: self.deform_anim_playing,
+            deform_anim_phase: self.deform_anim_phase,
+            deform_anim_case_ptr: self.deform_anim_case_ptr,
+            transient_playing: self.transient_playing,
+            active_click_eval: self.active_click_eval.clone(),
+            click_eval_history: self.click_eval_history.clone(),
+        };
+
+        self.transient_playing = false;
+        self.deform_anim_playing = false;
+        self.position_export_frame(0, plan.source, plan.total_frames, active_case_ptr);
+
+        self.frame_export = Some(FrameExportState {
+            config: cfg.clone(),
+            source: plan.source,
+            solution_generation,
+            output_path: output_path.clone(),
+            writer: Some(writer),
+            total_frames: plan.total_frames,
+            current_frame: 0,
+            wait_frames: 0,
+            requested: false,
+            restore,
+        });
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "开始导出 {}（帧源：{}，共 {} 帧，分辨率倍率 {:.2}x）至 {}",
+                cfg.format.label(),
+                plan.source.label(),
+                plan.total_frames,
+                cfg.resolution_scale,
+                output_path.display()
+            ),
+        );
+    }
+
+    fn position_export_frame(
+        &mut self,
+        idx: usize,
+        source: crate::model::AnimationFrameSource,
+        total: usize,
+        active_case_ptr: usize,
+    ) {
+        match source {
+            crate::model::AnimationFrameSource::HarmonicPhase => {
+                if idx == 0 {
+                    self.history.apply_system_mutation(&mut self.project, |p| {
+                        p.results.deform_enabled = true;
+                    });
+                    self.deform_anim_active = true;
+                    self.deform_anim_case_ptr = active_case_ptr;
+                }
+                self.deform_anim_phase =
+                    (idx as f32 / total.max(1) as f32) * std::f32::consts::TAU;
+                self.scene_rev = self.scene_rev.wrapping_add(1);
+            }
+            crate::model::AnimationFrameSource::TransientSteps
+            | crate::model::AnimationFrameSource::ParametricSweep => {
+                if idx == 0 {
+                    self.deform_anim_active = false;
+                    self.deform_anim_phase = 0.0;
+                    self.deform_anim_case_ptr = 0;
+                }
+                if let Some(sol) = &mut self.solution {
+                    let target_case = idx.min(sol.cases.len().saturating_sub(1));
+                    sol.active_case = target_case;
+                    self.clear_click_eval_history();
+                    self.history.apply_system_mutation(&mut self.project, |p| {
+                        p.results.set_legacy_case(target_case);
+                    });
+                    self.invalidate_results();
+                }
+            }
+        }
+    }
+
+    fn finalize_frame_export(&mut self, ok: bool, err_msg: Option<String>) {
+        let Some(mut fe) = self.frame_export.take() else {
+            return;
+        };
+        let (lvl, msg) = if ok {
+            match fe.writer.take() {
+                Some(writer) => match writer.finish() {
+                    Ok(summary) => (
+                        LogLevel::Success,
+                        format!(
+                            "已成功导出 {}（{} 帧，{}×{}）至 {}",
+                            summary.format.label(),
+                            summary.frames_written,
+                            summary.width,
+                            summary.height,
+                            summary.output_path.display()
+                        ),
+                    ),
+                    Err(e) => (LogLevel::Error, format!("动画封装/落盘失败：{e}")),
+                },
+                None => (LogLevel::Error, "动画写入器缺失，导出失败".to_owned()),
+            }
+        } else {
+            if let Some(writer) = fe.writer.take() {
+                writer.abort();
+            }
+            (
+                LogLevel::Error,
+                format!(
+                    "动画帧导出失败：{}（已清理临时文件）",
+                    err_msg.unwrap_or_else(|| "未知错误".to_owned())
+                ),
+            )
+        };
+        let switched = fe.source != crate::model::AnimationFrameSource::HarmonicPhase;
+        self.restore_frame_export_state(fe.restore, fe.solution_generation, switched);
+        self.push_log(lvl, msg);
+    }
+
+    fn crop_screenshot_to_viewport(
+        img: &egui::ColorImage,
+        viewport_rect: Option<egui::Rect>,
+        ppp: f32,
+    ) -> Result<crate::results::RgbaFrame, String> {
+        let rect = viewport_rect
+            .ok_or_else(|| "3D 图形视口当前不可见，已中止导出以避免截取无关面板".to_owned())?;
+        let raw_rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+        let full = crate::results::RgbaFrame::new(img.size[0] as u32, img.size[1] as u32, raw_rgba)?;
+        let x = (rect.min.x * ppp).floor().max(0.0) as u32;
+        let y = (rect.min.y * ppp).floor().max(0.0) as u32;
+        let w = (rect.width() * ppp).round().max(1.0) as u32;
+        let h = (rect.height() * ppp).round().max(1.0) as u32;
+        full.crop(x, y, w, h)
+    }
+
     pub(super) fn frame_export_tick(&mut self, ctx: &egui::Context) {
-        let mut finished_msg: Option<(LogLevel, String)> = None;
-        let mut advance_to: Option<(usize, bool)> = None;
-        {
-            let Some(fe) = self.frame_export.as_mut() else { return };
+        let expected_gen = self.frame_export.as_ref().map(|f| f.solution_generation);
+        let cur_gen = self.solution.as_ref().map(|s| s.generation);
+        if expected_gen.is_some() && cur_gen != expected_gen {
+            self.finalize_frame_export(
+                false,
+                Some("源求解结果在导出期间发生变化或被清空，已中止导出".to_owned()),
+            );
+            return;
+        }
+        if !self.solution_active() {
+            self.finalize_frame_export(
+                false,
+                Some("视口在导出期间已切换离开结果显示（如几何模式），已中止导出".to_owned()),
+            );
+            return;
+        }
+
+        let viewport_rect = self.last_viewport_rect;
+        let ppp = ctx.pixels_per_point();
+        let mut finalize_outcome: Option<(bool, Option<String>)> = None;
+        let mut advance_to: Option<(usize, crate::model::AnimationFrameSource, usize)> = None;
+
+        if let Some(fe) = self.frame_export.as_mut() {
             if !fe.requested {
                 fe.wait_frames += 1;
-                if fe.wait_frames >= 2 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+                if fe.wait_frames >= 2 && viewport_rect.is_some() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                        egui::UserData::default(),
+                    ));
                     fe.requested = true;
+                    fe.wait_frames = 0;
+                } else if fe.wait_frames >= 30 {
+                    finalize_outcome = Some((
+                        false,
+                        Some("3D 图形视口当前不可见（请保持“图形”标签页打开后重试）".to_owned()),
+                    ));
                 }
             } else {
-                let mut image: Option<Arc<egui::ColorImage>> = None;
-                ctx.input(|i| {
-                    for ev in &i.events {
-                        if let egui::Event::Screenshot { image: img, .. } = ev {
-                            image = Some(img.clone());
-                        }
-                    }
+                let image = ctx.input(|i| {
+                    i.events.iter().rev().find_map(|ev| match ev {
+                        egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                        _ => None,
+                    })
                 });
                 if let Some(img) = image {
-                    let path = fe.dir.join(format!("frame_{:03}.png", fe.current_frame));
-                    if let Err(e) = save_png(&path, &img) {
-                        finished_msg = Some((LogLevel::Error, format!("帧导出失败: {e}")));
-                    } else {
-                        fe.current_frame += 1;
-                        if fe.current_frame >= fe.total_frames {
-                            finished_msg = Some((
-                                LogLevel::Success,
-                                format!(
-                                    "已成功导出 {} 帧 PNG 序列至 {}",
-                                    fe.total_frames,
-                                    fe.dir.display()
-                                ),
-                            ));
-                        } else {
-                            fe.requested = false;
-                            fe.wait_frames = 0;
-                            advance_to = Some((fe.current_frame, fe.phase_mode));
+                    let res = Self::crop_screenshot_to_viewport(&img, viewport_rect, ppp).and_then(
+                        |frame| {
+                            fe.writer
+                                .as_mut()
+                                .ok_or_else(|| "动画写入器已关闭".to_owned())?
+                                .push_frame(&frame)
+                        },
+                    );
+                    match res {
+                        Err(e) => finalize_outcome = Some((false, Some(e))),
+                        Ok(_) => {
+                            fe.current_frame += 1;
+                            if fe.current_frame >= fe.total_frames {
+                                finalize_outcome = Some((true, None));
+                            } else {
+                                fe.requested = false;
+                                fe.wait_frames = 0;
+                                advance_to = Some((fe.current_frame, fe.source, fe.total_frames));
+                            }
                         }
+                    }
+                } else {
+                    fe.wait_frames += 1;
+                    if fe.wait_frames >= 180 {
+                        finalize_outcome = Some((
+                            false,
+                            Some("等待视口截图返回超时（窗口可能最小化或事件丢失），已中止导出".to_owned()),
+                        ));
                     }
                 }
             }
         }
-        if let Some((idx, phase_mode)) = advance_to {
-            if phase_mode {
-                let total = self.frame_export.as_ref().map(|f| f.total_frames).unwrap_or(24).max(1);
-                self.deform_anim_phase = (idx as f32 / total as f32) * std::f32::consts::TAU;
-                self.scene_rev = self.scene_rev.wrapping_add(1);
-            } else if let Some(sol) = &mut self.solution {
-                let target_case = idx.min(sol.cases.len().saturating_sub(1));
-                sol.active_case = target_case;
-                self.clear_click_eval_history();
-                self.history.apply_system_mutation(&mut self.project, |p| {
-                    p.results.set_legacy_case(target_case);
-                });
-                self.invalidate_results();
-            }
+
+        if let Some((idx, source, total)) = advance_to {
+            self.position_export_frame(idx, source, total, 0);
         }
-        if let Some((lvl, msg)) = finished_msg {
-            self.frame_export = None;
-            self.push_log(lvl, msg);
+        if let Some((ok, err_msg)) = finalize_outcome {
+            self.finalize_frame_export(ok, err_msg);
         }
     }
 

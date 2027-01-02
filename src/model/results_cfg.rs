@@ -538,7 +538,155 @@ pub struct ResultsConfig {
     /// Rescale colorbar range `(vmin, vmax)` to the filtered triangle subset when filtering is active.
     #[serde(default = "default_true")]
     pub filter_rescale_colorbar: bool,
+    /// Native GIF / PNG sequence animation export settings (#85).
+    #[serde(default)]
+    pub animation: AnimationExportConfig,
 }
+
+pub const ANIM_MIN_FPS: u16 = 1;
+/// Capped at 50 FPS so GIF frame delays stay >= 2 centiseconds (20 ms).
+pub const ANIM_MAX_FPS: u16 = 50;
+pub const ANIM_DEFAULT_FPS: u16 = 12;
+pub const ANIM_MAX_LOOP_COUNT: u16 = 100;
+pub const ANIM_MIN_RES_SCALE: f32 = 0.25;
+pub const ANIM_MAX_RES_SCALE: f32 = 2.0;
+pub const ANIM_DEFAULT_RES_SCALE: f32 = 1.0;
+pub const ANIM_MIN_PHASE_FRAMES: usize = 4;
+pub const ANIM_MAX_PHASE_FRAMES: usize = 120;
+pub const ANIM_DEFAULT_PHASE_FRAMES: usize = 24;
+
+fn default_anim_fps() -> u16 {
+    ANIM_DEFAULT_FPS
+}
+
+fn default_anim_res_scale() -> f32 {
+    ANIM_DEFAULT_RES_SCALE
+}
+
+fn default_anim_phase_frames() -> usize {
+    ANIM_DEFAULT_PHASE_FRAMES
+}
+
+/// Output format for animation export (#85).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AnimationFormat {
+    #[default]
+    Gif,
+    PngSequence,
+}
+
+impl AnimationFormat {
+    pub const ALL: [Self; 2] = [Self::Gif, Self::PngSequence];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AnimationFormat::Gif => "GIF 动图",
+            AnimationFormat::PngSequence => "PNG 序列",
+        }
+    }
+}
+
+/// Frame source for offscreen animation export (#85).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AnimationFrameSource {
+    #[default]
+    TransientSteps,
+    HarmonicPhase,
+    ParametricSweep,
+}
+
+impl AnimationFrameSource {
+    pub const ALL: [Self; 3] = [Self::TransientSteps, Self::HarmonicPhase, Self::ParametricSweep];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AnimationFrameSource::TransientSteps => "瞬态时间步",
+            AnimationFrameSource::HarmonicPhase => "谐响应/变形相位",
+            AnimationFrameSource::ParametricSweep => "参数扫描/多算例",
+        }
+    }
+}
+
+/// Persistent animation export configuration stored in `ResultsConfig` (#85).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct AnimationExportConfig {
+    #[serde(default)]
+    pub format: AnimationFormat,
+    #[serde(default)]
+    pub source: AnimationFrameSource,
+    /// Target frames per second (`1..=50`, GIF 20 ms minimum delay).
+    #[serde(default = "default_anim_fps")]
+    pub fps: u16,
+    /// GIF loop count: `0` = infinite loop, `1..=100` = finite repeat count.
+    #[serde(default)]
+    pub loop_count: u16,
+    /// Resolution multiplier (`0.25..=2.0`) applied to captured viewport frames.
+    #[serde(default = "default_anim_res_scale")]
+    pub resolution_scale: f32,
+    /// Number of phase frames (`4..=120`) for `HarmonicPhase` animation export.
+    #[serde(default = "default_anim_phase_frames")]
+    pub phase_frame_count: usize,
+}
+
+impl Default for AnimationExportConfig {
+    fn default() -> Self {
+        Self {
+            format: AnimationFormat::Gif,
+            source: AnimationFrameSource::TransientSteps,
+            fps: ANIM_DEFAULT_FPS,
+            loop_count: 0,
+            resolution_scale: ANIM_DEFAULT_RES_SCALE,
+            phase_frame_count: ANIM_DEFAULT_PHASE_FRAMES,
+        }
+    }
+}
+
+impl AnimationExportConfig {
+    pub fn sanitize(&mut self) {
+        self.fps = self.fps.clamp(ANIM_MIN_FPS, ANIM_MAX_FPS);
+        self.loop_count = self.loop_count.min(ANIM_MAX_LOOP_COUNT);
+        self.resolution_scale = if self.resolution_scale.is_finite() {
+            self.resolution_scale.clamp(ANIM_MIN_RES_SCALE, ANIM_MAX_RES_SCALE)
+        } else {
+            ANIM_DEFAULT_RES_SCALE
+        };
+        self.phase_frame_count = self
+            .phase_frame_count
+            .clamp(ANIM_MIN_PHASE_FRAMES, ANIM_MAX_PHASE_FRAMES);
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !(ANIM_MIN_FPS..=ANIM_MAX_FPS).contains(&self.fps) {
+            return Err(format!(
+                "动画帧率 FPS ({}) 超出允许范围 {}..={}",
+                self.fps, ANIM_MIN_FPS, ANIM_MAX_FPS
+            ));
+        }
+        if self.loop_count > ANIM_MAX_LOOP_COUNT {
+            return Err(format!(
+                "GIF 循环次数 ({}) 超出上限 {}",
+                self.loop_count, ANIM_MAX_LOOP_COUNT
+            ));
+        }
+        if !self.resolution_scale.is_finite()
+            || !(ANIM_MIN_RES_SCALE..=ANIM_MAX_RES_SCALE).contains(&self.resolution_scale)
+        {
+            return Err(format!(
+                "分辨率倍率 ({}) 必须位于 {}..={} 之间",
+                self.resolution_scale, ANIM_MIN_RES_SCALE, ANIM_MAX_RES_SCALE
+            ));
+        }
+        if !(ANIM_MIN_PHASE_FRAMES..=ANIM_MAX_PHASE_FRAMES).contains(&self.phase_frame_count) {
+            return Err(format!(
+                "相位帧数 ({}) 超出允许范围 {}..={}",
+                self.phase_frame_count, ANIM_MIN_PHASE_FRAMES, ANIM_MAX_PHASE_FRAMES
+            ));
+        }
+        Ok(())
+    }
+}
+
+
 
 impl Default for ResultsConfig {
     fn default() -> Self {
@@ -582,6 +730,7 @@ impl Default for ResultsConfig {
             filter_enabled: false,
             filter_expr: String::default(),
             filter_rescale_colorbar: true,
+            animation: AnimationExportConfig::default(),
         }
     }
 }
@@ -781,6 +930,30 @@ impl ResultsConfig {
             }
         }
         None
+    }
+
+    /// Read the canonical `dset1` solution dataset's bound case index, if present.
+    pub fn dset1_case_index(&self) -> Option<usize> {
+        self.datasets.iter().find_map(|d| {
+            if d.id == "dset1" {
+                if let DatasetKind::Solution { case_index } = d.kind {
+                    return Some(case_index);
+                }
+            }
+            None
+        })
+    }
+
+    /// Restore `active_case` and `dset1`'s bound case index independently.
+    pub fn restore_legacy_and_dset1_case(&mut self, active_case: usize, dset1_case: Option<usize>) {
+        self.active_case = active_case;
+        if let Some(target_idx) = dset1_case {
+            if let Some(ds) = self.datasets.iter_mut().find(|d| d.id == "dset1") {
+                if let DatasetKind::Solution { case_index } = &mut ds.kind {
+                    *case_index = target_idx;
+                }
+            }
+        }
     }
 
     /// Update only the legacy active case and the canonical `dset1` solution dataset.

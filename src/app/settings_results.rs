@@ -49,6 +49,8 @@ impl WorkbenchApp {
                 let labels: Vec<String> = sol.cases.iter().map(|c| c.case_label.clone()).collect();
                 let cur = sol.active_case.min(labels.len() - 1);
                 let is_trans = sol.is_transient;
+                let exporting = self.frame_export.is_some();
+                ui.add_enabled_ui(!exporting, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(if is_trans { "时间步" } else { "工况" }).size(12.5).color(pal.text_muted));
                     egui::ComboBox::from_id_salt("result_case_combo")
@@ -66,6 +68,7 @@ impl WorkbenchApp {
                         self.transient_playing = !self.transient_playing;
                         self.transient_last_tick = Instant::now();
                     }
+                });
                 });
             }
         }
@@ -819,8 +822,12 @@ impl WorkbenchApp {
             let mut vec_changed = false;
             if has_disp || physics.is_structural() {
                 ui.add_space(3.0);
+                let exporting_deform = self.frame_export.is_some();
                 vec_changed |= ui
-                    .checkbox(&mut self.project.results.deform_enabled, "3D 变形云图 (x + s·u)")
+                    .add_enabled(
+                        !exporting_deform,
+                        egui::Checkbox::new(&mut self.project.results.deform_enabled, "3D 变形云图 (x + s·u)"),
+                    )
                     .changed();
                 if self.project.results.deform_enabled {
                     ui.horizontal(|ui| {
@@ -837,6 +844,8 @@ impl WorkbenchApp {
                     vec_changed |= ui
                         .checkbox(&mut self.project.results.deform_show_undeformed, "显示未变形轮廓线")
                         .changed();
+                    let exporting = self.frame_export.is_some();
+                    ui.add_enabled_ui(!exporting, |ui| {
                     ui.horizontal(|ui| {
                         let anim_lbl = if self.deform_anim_playing { "⏸ 暂停动画" } else { "▶ 振型/变形动画" };
                         if ui.button(anim_lbl).clicked() {
@@ -859,6 +868,7 @@ impl WorkbenchApp {
                         if self.deform_anim_playing {
                             ui.add(egui::Slider::new(&mut self.deform_anim_speed, 0.2..=3.0).fixed_decimals(1).text("倍速"));
                         }
+                    });
                     });
                 }
             }
@@ -1352,7 +1362,193 @@ impl WorkbenchApp {
         ui.label(RichText::new("剖线沿线段等间距采样，使用四面体线性插值得到场值；位于几何域外的采样点会被忽略。").size(11.0).color(pal.text_faint));
     }
 
+    fn animation_source_option_label(
+        &self,
+        avail: Option<crate::results::AnimationSourceAvailability>,
+        src: crate::model::AnimationFrameSource,
+    ) -> String {
+        use crate::model::AnimationFrameSource;
+        let suffix = match (avail, src) {
+            (Some(a), AnimationFrameSource::TransientSteps) => a
+                .transient_steps
+                .map_or_else(|| " (不可用)".to_owned(), |n| format!(" ({n} 步)")),
+            (Some(a), AnimationFrameSource::HarmonicPhase) => {
+                if a.harmonic_phase {
+                    format!(" ({} 帧)", self.project.results.animation.phase_frame_count)
+                } else {
+                    " (无位移场)".to_owned()
+                }
+            }
+            (Some(a), AnimationFrameSource::ParametricSweep) => a
+                .parametric_sweep
+                .map_or_else(|| " (少于2算例)".to_owned(), |n| format!(" ({n} 算例)")),
+            (None, _) => " (无结果)".to_owned(),
+        };
+        format!("{}{suffix}", src.label())
+    }
+
+    fn results_animation_params_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        avail: Option<crate::results::AnimationSourceAvailability>,
+    ) {
+        use crate::model::{
+            AnimationFormat, AnimationFrameSource, ANIM_MAX_FPS, ANIM_MAX_LOOP_COUNT,
+            ANIM_MAX_PHASE_FRAMES, ANIM_MAX_RES_SCALE, ANIM_MIN_FPS, ANIM_MIN_PHASE_FRAMES,
+            ANIM_MIN_RES_SCALE,
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("输出格式").size(12.0).color(pal.text_muted));
+            for fmt in AnimationFormat::ALL {
+                let sel = self.project.results.animation.format == fmt;
+                if ui.selectable_label(sel, fmt.label()).clicked() {
+                    self.project.results.animation.format = fmt;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("帧源模式").size(12.0).color(pal.text_muted));
+            let cur_src = self.project.results.animation.source;
+            egui::ComboBox::from_id_salt("anim_frame_source_combo")
+                .selected_text(cur_src.label())
+                .width(165.0)
+                .show_ui(ui, |ui| {
+                    for src in AnimationFrameSource::ALL {
+                        let label = self.animation_source_option_label(avail, src);
+                        if ui.selectable_label(cur_src == src, label).clicked() {
+                            self.project.results.animation.source = src;
+                        }
+                    }
+                });
+        });
+        if self.project.results.animation.format == AnimationFormat::Gif {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("帧率 (FPS)").size(12.0).color(pal.text_muted));
+                let mut fps = self.project.results.animation.fps;
+                if ui
+                    .add(egui::Slider::new(&mut fps, ANIM_MIN_FPS..=ANIM_MAX_FPS).suffix(" fps"))
+                    .changed()
+                {
+                    self.project.results.animation.fps = fps;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("循环次数").size(12.0).color(pal.text_muted));
+                let mut lc = self.project.results.animation.loop_count;
+                if ui
+                    .add(egui::DragValue::new(&mut lc).range(0..=ANIM_MAX_LOOP_COUNT).speed(0.2))
+                    .changed()
+                {
+                    self.project.results.animation.loop_count = lc;
+                }
+                let hint = if lc == 0 { "0 = 无限循环" } else { "次循环" };
+                ui.label(RichText::new(hint).size(11.0).color(pal.text_muted));
+            });
+        }
+        if self.project.results.animation.source == AnimationFrameSource::HarmonicPhase {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("相位帧数").size(12.0).color(pal.text_muted));
+                let mut n = self.project.results.animation.phase_frame_count;
+                if ui
+                    .add(egui::Slider::new(&mut n, ANIM_MIN_PHASE_FRAMES..=ANIM_MAX_PHASE_FRAMES).suffix(" 帧"))
+                    .changed()
+                {
+                    self.project.results.animation.phase_frame_count = n;
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("分辨率倍率").size(12.0).color(pal.text_muted));
+            let mut scale = self.project.results.animation.resolution_scale;
+            if ui
+                .add(
+                    egui::Slider::new(&mut scale, ANIM_MIN_RES_SCALE..=ANIM_MAX_RES_SCALE)
+                        .fixed_decimals(2)
+                        .suffix("x"),
+                )
+                .changed()
+            {
+                self.project.results.animation.resolution_scale = scale;
+            }
+        });
+    }
+
     pub(super) fn results_export_section(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        use crate::model::AnimationFormat;
+
+        ui.add_space(4.0);
+        section_title(ui, pal, "动画导出（GIF / PNG 序列）");
+        let export_status = self
+            .frame_export
+            .as_ref()
+            .map(|f| (f.current_frame, f.total_frames, f.config.format, f.source));
+        let exporting = export_status.is_some();
+        let avail = self.animation_source_availability();
+        let mut start_clicked = false;
+        let mut cancel_clicked = false;
+
+        card(ui, pal, |ui| {
+            ui.add_enabled_ui(!exporting, |ui| {
+                self.results_animation_params_ui(ui, pal, avail);
+            });
+            ui.add_space(4.0);
+            if let Some((cur, total, fmt, src)) = export_status {
+                let frac = if total > 0 { (cur as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .text(format!("{} · {} ({}/{})", fmt.label(), src.label(), cur.min(total), total))
+                        .animate(true),
+                );
+                ui.add_space(3.0);
+                if ui.button(RichText::new("取消导出").color(pal.error)).clicked() {
+                    cancel_clicked = true;
+                }
+            } else {
+                let plan_preview = if !self.solution_active() && self.solution.is_some() {
+                    Some(Err("当前处于几何显示模式，请切换至结果显示".to_owned()))
+                } else {
+                    self.solution.as_ref().map(|sol| {
+                        let has_disp = self.active_case().map(|c| c.result.displacement.is_some()).unwrap_or(false);
+                        crate::results::resolve_animation_frame_plan(
+                            &self.project.results.animation,
+                            self.project.study.kind,
+                            sol.is_transient,
+                            sol.cases.len(),
+                            has_disp,
+                        )
+                    })
+                };
+                let can_start = !self.solving && !self.gmsh_running && matches!(plan_preview, Some(Ok(_)));
+                ui.horizontal(|ui| {
+                    let btn_txt = match self.project.results.animation.format {
+                        AnimationFormat::Gif => "导出 GIF 动画",
+                        AnimationFormat::PngSequence => "导出 PNG 帧序列",
+                    };
+                    if ui.add_enabled(can_start, egui::Button::new(btn_txt)).clicked() {
+                        start_clicked = true;
+                    }
+                    match &plan_preview {
+                        Some(Ok(plan)) => {
+                            ui.label(RichText::new(format!("预计 {} 帧", plan.total_frames)).size(11.5).color(pal.text_muted));
+                        }
+                        Some(Err(reason)) => {
+                            ui.label(RichText::new(reason).size(11.0).color(pal.warning));
+                        }
+                        None => {
+                            ui.label(RichText::new("请先运行求解").size(11.0).color(pal.text_muted));
+                        }
+                    }
+                });
+            }
+        });
+
+        if cancel_clicked {
+            self.cancel_frame_export();
+        } else if start_clicked {
+            self.start_frame_export(false);
+        }
+
         ui.add_space(4.0);
         section_title(ui, pal, "导出结果");
         ui.horizontal_wrapped(|ui| {
@@ -1366,7 +1562,7 @@ impl WorkbenchApp {
                 self.action_export_cutline_csv();
             }
         });
-        hint_card(ui, pal, "CSV 包含节点坐标与场值；VTK 为 legacy ASCII UNSTRUCTURED_GRID（4 节点四面体，单元类型 10），可在 ParaView 中直接打开。");
+        hint_card(ui, pal, "动画导出自动兼容当前自定义表达式云图、条件过滤与任意法向斜剖面；GIF 延迟按 10 ms 精度累计分配（最高 50 FPS），导出结束后自动恢复原视口帧状态。");
     }
 
     pub(super) fn ensure_derived_eval_cache(&mut self) -> Vec<DerivedSweepRow> {

@@ -255,6 +255,9 @@ impl WorkbenchApp {
                     }
                 }
 
+                // Record viewport rect for animation export cropping.
+                self.last_viewport_rect = Some(rect);
+
                 // Render offscreen and blit the texture through egui.
                 let uniforms = self.frame_uniforms(aspect);
                 let ppp = ctx.pixels_per_point();
@@ -1399,6 +1402,10 @@ impl WorkbenchApp {
             return;
         }
         let pal = self.pal;
+        // Exclude the interactive animation bar (and any export controls) from captured frames.
+        if self.frame_export.is_some() {
+            return;
+        }
         let bar_w = (rect.width() - 40.0).clamp(320.0, 520.0);
         let bar_h = 30.0;
         let bottom_offset = if has_clip_slider { 82.0 } else { 36.0 };
@@ -1421,6 +1428,13 @@ impl WorkbenchApp {
         );
         child.spacing_mut().item_spacing.x = 5.0;
 
+        let export_info = self
+            .frame_export
+            .as_ref()
+            .map(|f| (f.current_frame, f.total_frames, f.config.format));
+        let exporting = export_info.is_some();
+
+        child.add_enabled_ui(!exporting, |child| {
         if case_count > 1 {
             let active_idx = self.solution.as_ref().map(|s| s.active_case).unwrap_or(0);
             let play_txt = if self.transient_playing { "⏸" } else { "▶" };
@@ -1516,15 +1530,43 @@ impl WorkbenchApp {
             }
         }
 
-        let exporting = self.frame_export.is_some();
-        let exp_lbl = if exporting { "导出中…" } else { "帧PNG" };
-        if child
-            .add_enabled(!exporting, egui::Button::new(egui::RichText::new(exp_lbl).size(11.0)).small())
-            .on_hover_text("将当前动画序列导出为编号 PNG 帧文件")
-            .clicked()
-        {
-            self.start_frame_export();
-            ctx.request_repaint();
+        });
+
+        if let Some((cur, total, _fmt)) = export_info {
+            let shown = cur.min(total);
+            child.label(
+                egui::RichText::new(format!("导出 {shown}/{total}"))
+                    .size(11.0)
+                    .strong()
+                    .color(pal.accent),
+            );
+            if child
+                .add(egui::Button::new(egui::RichText::new("取消").size(11.0).color(pal.error)).small())
+                .on_hover_text("取消动画导出并清理临时文件")
+                .clicked()
+            {
+                self.cancel_frame_export();
+                ctx.request_repaint();
+            }
+        } else {
+            let fmt = self.project.results.animation.format;
+            let exp_lbl = match fmt {
+                crate::model::AnimationFormat::Gif => "导出GIF",
+                crate::model::AnimationFormat::PngSequence => "帧PNG",
+            };
+            let tip = match fmt {
+                crate::model::AnimationFormat::Gif => "按当前动画配置导出原生 GIF 动画（可在结果面板调整帧源、FPS 与倍率）",
+                crate::model::AnimationFormat::PngSequence => "按当前动画配置导出编号 PNG 帧序列（可在结果面板调整帧源与倍率）",
+            };
+            let can_export = !self.solving && !self.gmsh_running;
+            if child
+                .add_enabled(can_export, egui::Button::new(egui::RichText::new(exp_lbl).size(11.0)).small())
+                .on_hover_text(tip)
+                .clicked()
+            {
+                self.start_frame_export(true);
+                ctx.request_repaint();
+            }
         }
     }
 }

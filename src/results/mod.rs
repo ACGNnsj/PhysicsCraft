@@ -1201,8 +1201,15 @@ pub fn export_resolved_dataset_csv(path: &Path, resolved: &ResolvedDataset) -> R
 // ---------------------------------------------------------------------------
 // Derived Values (Volume / Surface / Outward Normal Flux / Point Probe) & CSV
 
+pub mod animation;
 mod derived;
 mod fields;
+#[allow(unused_imports)]
+pub use animation::{
+    encode_gif_bytes, encode_png_bytes, inspect_gif_bytes, resolve_animation_frame_plan,
+    AnimationExportSummary, AnimationFramePlan, AnimationSourceAvailability, AnimationWriter,
+    GifMetadata, RgbaFrame,
+};
 #[allow(unused_imports)]
 pub use derived::{
     evaluate_derived_values, evaluate_derived_values_sweep, export_derived_values_csv,
