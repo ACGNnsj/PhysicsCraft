@@ -1004,6 +1004,32 @@ fn benchmark_local_and_curvature_refinement_radial_cylinder_convergence() {
     let (dof_coarse, err_coarse, rep_coarse) =
         solve_cyl(MeshPreset::ExtremelyCoarse, CurvatureRefinement::default(), Vec::new());
 
+    // Dynamically pick a lateral cylindrical wall face (centroid near z=0, r>0) instead of hardcoding IDs.
+    let probe_mesh = {
+        let mut p = Project::blank();
+        p.mesh.preset = MeshPreset::ExtremelyCoarse;
+        p.geometry = vec![GeometryFeature {
+            name: "Cyl".into(),
+            kind: GeometryKind::Cylinder {
+                radius: format!("{r_outer}"),
+                height: format!("{height}"),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        crate::mesh::generate_mesh(&p, &HashMap::new()).unwrap()
+    };
+    let wall_face_id = probe_mesh
+        .topology
+        .faces
+        .iter()
+        .find(|f| {
+            let r_xy = (f.signature.centroid[0].powi(2) + f.signature.centroid[1].powi(2)).sqrt();
+            r_xy > r_outer * 0.4 && f.signature.centroid[2].abs() < height * 0.25
+        })
+        .expect("expected lateral wall face on cylinder")
+        .id;
+
     // 2. Local + curvature refined from the same coarse base
     let (dof_local, err_local, rep_local) = solve_cyl(
         MeshPreset::ExtremelyCoarse,
@@ -1018,7 +1044,7 @@ fn benchmark_local_and_curvature_refinement_radial_cylinder_convergence() {
             enabled: true,
             target: LocalSizeTarget::Entity {
                 dim: EntityDim::Face,
-                entity_id: 3,
+                entity_id: wall_face_id,
             },
             h_min: 0.012,
             dist_max: 0.02,
@@ -1026,11 +1052,12 @@ fn benchmark_local_and_curvature_refinement_radial_cylinder_convergence() {
     );
 
     // 3. Global uniform fine reference
-    let (dof_fine, _err_fine, _rep_fine) =
+    let (dof_fine, err_fine, rep_fine) =
         solve_cyl(MeshPreset::Finer, CurvatureRefinement::default(), Vec::new());
 
     assert_eq!(rep_coarse.inverted_count, 0);
     assert_eq!(rep_local.inverted_count, 0);
+    assert_eq!(rep_fine.inverted_count, 0);
     assert!(
         rep_local.scaled_jacobian.min > 0.15,
         "locally refined min Scaled Jacobian {:.3} fell below healthy threshold 0.15",
@@ -1039,6 +1066,10 @@ fn benchmark_local_and_curvature_refinement_radial_cylinder_convergence() {
     assert!(
         err_local < err_coarse * 0.85,
         "local+curvature refined rel L2 error ({err_local:.4e}, {dof_local} DOFs) should be < 0.85x coarse ({err_coarse:.4e}, {dof_coarse} DOFs)"
+    );
+    assert!(
+        err_fine < err_coarse,
+        "uniform fine error ({err_fine:.4e}) should improve over coarse ({err_coarse:.4e})"
     );
     assert!(
         dof_local < dof_fine,

@@ -1527,19 +1527,27 @@ impl MeshSettings {
         self.curvature_refinement.enabled || self.local_size_rules.iter().any(|r| r.enabled)
     }
 
-    /// Allocate a deterministic unique local size rule ID (`lsr_<n>`) strictly above existing suffixes.
+    /// Allocate a deterministic unique local size rule ID (`lsr_<n>`) strictly above existing suffixes,
+    /// wrapping safely to the lowest free slot if an untrusted rule carries `lsr_{usize::MAX}`.
     pub fn next_local_size_rule_id(&self) -> String {
-        let max_n = self
-            .local_size_rules
+        let used: std::collections::HashSet<&str> =
+            self.local_size_rules.iter().map(|r| r.id.as_str()).collect();
+        let max_n = used
             .iter()
-            .filter_map(|r| r.id.strip_prefix("lsr_").and_then(|s| s.parse::<usize>().ok()))
+            .filter_map(|s| s.strip_prefix("lsr_")?.parse::<usize>().ok())
             .max()
             .unwrap_or(0);
-        let mut candidate = max_n.saturating_add(1).max(self.local_size_rules.len().saturating_add(1));
-        while self.local_size_rules.iter().any(|r| r.id == format!("lsr_{candidate}")) {
-            candidate = candidate.saturating_add(1);
+        let mut idx = max_n
+            .checked_add(1)
+            .map(|n| n.max(self.local_size_rules.len().saturating_add(1)))
+            .unwrap_or(1);
+        loop {
+            let candidate = format!("lsr_{idx}");
+            if !used.contains(candidate.as_str()) {
+                return candidate;
+            }
+            idx = idx.checked_add(1).unwrap_or(1);
         }
-        format!("lsr_{candidate}")
     }
 
     /// Smallest active local size floor across enabled local size rules and curvature refinement.

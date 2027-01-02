@@ -2312,10 +2312,16 @@ fn e2e_gmsh_local_size_field_and_curvature_refinement() {
         run_gmsh_mesher(&p_cyl, &std::collections::HashMap::new(), &tmp.0.join("cyl_curv"), &opts)
             .unwrap();
     assert!(
-        m_cyl_curv.tets.len() > m_cyl_base.tets.len(),
-        "Gmsh curvature refinement should increase cylinder tets ({} vs {})",
+        m_cyl_curv.tets.len() * 10 > m_cyl_base.tets.len() * 11,
+        "Gmsh curvature refinement should noticeably refine cylinder tets ({} vs {})",
         m_cyl_curv.tets.len(),
         m_cyl_base.tets.len()
     );
-    assert_eq!(crate::mesh_quality::evaluate_mesh(&m_cyl_curv).inverted_count, 0);
+    let rep_curv = crate::mesh_quality::evaluate_mesh(&m_cyl_curv);
+    assert_eq!(rep_curv.inverted_count, 0);
+    assert!(
+        rep_curv.scaled_jacobian.min > 0.15,
+        "Gmsh curvature-refined cylinder min SJ {:.3} too low",
+        rep_curv.scaled_jacobian.min
+    );
 }

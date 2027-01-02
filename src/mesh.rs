@@ -436,6 +436,17 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
                 .unwrap_or(0);
             dom.material = if mat_idx < project.materials.len() { mat_idx } else { 0 };
         }
+        if project.mesh.has_active_local_refinement() {
+            let (refined, _) = crate::amr::refine_mesh_by_size_field(
+                &mesh,
+                project,
+                params,
+                &[],
+                4,
+                120_000,
+            )?;
+            mesh = (*refined).clone();
+        }
         populate_imported_identity_pairs(&mut mesh, project, params);
         return Ok(Arc::new(mesh));
     }

@@ -563,10 +563,8 @@ impl WorkbenchApp {
         };
         let diag = topo.bbox_diagonal(bbox);
         ns.resolve(&topo, &params, diag, &crate::topology::RebindConfig::default());
-        if ns_id_bound.as_deref().is_some_and(|id| self.project.is_named_selection_bound(id)) {
-            self.solution = None;
-            self.live_convergence.clear();
-            self.invalidate_results();
+        if let Some(id) = ns_id_bound.as_deref() {
+            self.on_bound_named_selection_mutated(id);
         }
         self.push_log(LogLevel::Success, "已将当前视口选中实体追加到命名选择集");
     }

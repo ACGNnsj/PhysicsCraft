@@ -169,6 +169,9 @@ GUI 选项:
   --solver-bin <path>          外部求解器可执行文件或安装目录覆盖路径
   --work-dir <dir>             外部求解器临时工作目录
   --param <NAME=EXPR>          覆盖或新增全局参数（可重复指定）
+  --local-size <SPEC>          添加局部尺寸规则 <face|edge|vertex|ns>:<id>:<h_min>:<dist_max>（可重复）
+  --curvature-elements <N>     启用曲率自适应加密并设置每 2π 弧度单元数 (4..=256)
+  --curvature-min-size <H>     设置曲率自适应加密最小尺寸下限 [m]（需配合启用曲率加密）
   --case <index>               单工况导出使用的 0 基索引（默认最后一个工况）
   --export-vtu <file.vtu>      导出所选工况的 VTU 场文件
   --export-pvd <dir>           导出全部工况为 ParaView PVD + VTU 序列
@@ -785,6 +788,12 @@ fn load_solve_project(args: &SolveArgs) -> Result<Project, String> {
         project.mesh.curvature_refinement.elements_per_2pi = n;
     }
     if let Some(ms_raw) = &args.curvature_min_size {
+        if !project.mesh.curvature_refinement.enabled {
+            return Err(
+                "--curvature-min-size 需要同时指定 --curvature-elements 或在工程中已启用曲率自适应加密"
+                    .to_owned(),
+            );
+        }
         let ms: f64 = ms_raw
             .parse()
             .map_err(|_| format!("无效的 --curvature-min-size `{ms_raw}`"))?;
@@ -795,28 +804,32 @@ fn load_solve_project(args: &SolveArgs) -> Result<Project, String> {
 }
 
 /// Parse `--local-size <face|edge|vertex|ns>:<id>:<h_min>:<dist_max>`.
+/// Splits `kind` from the left and `h_min:dist_max` from the right so legacy `selection_id`
+/// values containing `:` remain intact.
 fn parse_local_size_spec(spec: &str) -> Result<crate::model::LocalSizeRule, String> {
-    let parts: Vec<&str> = spec.split(':').collect();
-    if parts.len() != 4 {
-        return Err(format!(
+    let fmt_err = || {
+        format!(
             "--local-size 格式应为 <face|edge|vertex|ns>:<id>:<h_min>:<dist_max>，收到 `{spec}`"
-        ));
-    }
-    let kind = parts[0].trim().to_ascii_lowercase();
-    let id_str = parts[1].trim();
-    let h_min: f64 = parts[2]
+        )
+    };
+    let (kind_raw, rest) = spec.split_once(':').ok_or_else(fmt_err)?;
+    let (id_and_h, dist_raw) = rest.rsplit_once(':').ok_or_else(fmt_err)?;
+    let (id_raw, h_raw) = id_and_h.rsplit_once(':').ok_or_else(fmt_err)?;
+    let kind = kind_raw.trim().to_ascii_lowercase();
+    let id_str = id_raw.trim();
+    let h_min: f64 = h_raw
         .trim()
         .parse()
-        .map_err(|_| format!("--local-size h_min 无效: `{}`", parts[2]))?;
-    let dist_max: f64 = parts[3]
+        .map_err(|_| format!("--local-size h_min 无效: `{h_raw}`"))?;
+    let dist_max: f64 = dist_raw
         .trim()
         .parse()
-        .map_err(|_| format!("--local-size dist_max 无效: `{}`", parts[3]))?;
+        .map_err(|_| format!("--local-size dist_max 无效: `{dist_raw}`"))?;
     if !h_min.is_finite() || h_min <= 0.0 {
-        return Err(format!("--local-size h_min 必须为正有限数，收到 `{}`", parts[2]));
+        return Err(format!("--local-size h_min 必须为正有限数，收到 `{h_raw}`"));
     }
     if !dist_max.is_finite() || dist_max <= 0.0 {
-        return Err(format!("--local-size dist_max 必须为正有限数，收到 `{}`", parts[3]));
+        return Err(format!("--local-size dist_max 必须为正有限数，收到 `{dist_raw}`"));
     }
     let target = match kind.as_str() {
         "ns" | "selection" => {
@@ -2174,6 +2187,19 @@ mod tests {
         assert_eq!(ok.local_sizes.len(), 1);
         assert_eq!(ok.curvature_elements, Some(16));
         assert_eq!(ok.curvature_min_size.as_deref(), Some("0.002"));
+        let colon_ns = parse_local_size_spec("ns:ns_box:hot:0.005:0.02").unwrap();
+        assert_eq!(
+            colon_ns.target,
+            crate::model::LocalSizeTarget::NamedSelection {
+                selection_id: "ns_box:hot".into()
+            }
+        );
+        let lonely_ms = SolveArgs {
+            library_id: Some("heat-block".into()),
+            curvature_min_size: Some("0.003".into()),
+            ..SolveArgs::default()
+        };
+        assert!(load_solve_project(&lonely_ms).is_err());
 
         // Reject invalid local-size and curvature inputs
         assert!(parse_solve_args(&[

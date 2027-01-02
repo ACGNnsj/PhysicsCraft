@@ -718,6 +718,10 @@ impl Project {
                     .iter()
                     .filter_map(|b| b.named_selection_id.as_deref()),
             )
+            .chain(self.mesh.local_size_rules.iter().filter_map(|r| match &r.target {
+                LocalSizeTarget::NamedSelection { selection_id } => Some(selection_id.as_str()),
+                LocalSizeTarget::Entity { .. } => None,
+            }))
         {
             let trimmed = id.trim();
             if !trimmed.is_empty() {
@@ -727,10 +731,20 @@ impl Project {
         out
     }
 
-    /// Return `true` if any physics boundary condition currently binds to `ns_id`.
+    /// Return `true` if any physics boundary condition or local size rule currently binds to `ns_id`.
     pub fn is_named_selection_bound(&self, ns_id: &str) -> bool {
         let trimmed = ns_id.trim();
         !trimmed.is_empty() && self.referenced_named_selection_ids().contains(trimmed)
+    }
+
+    /// Return `true` if any local mesh size rule references `ns_id`.
+    pub fn is_named_selection_used_by_local_sizing(&self, ns_id: &str) -> bool {
+        let trimmed = ns_id.trim();
+        !trimmed.is_empty()
+            && self.mesh.local_size_rules.iter().any(|r| match &r.target {
+                LocalSizeTarget::NamedSelection { selection_id } => selection_id.trim() == trimmed,
+                LocalSizeTarget::Entity { .. } => false,
+            })
     }
 
     /// Generate a unique stable ID for a new `NamedSelection`, never reusing an ID
@@ -918,23 +932,51 @@ impl Project {
             *factor = if factor.is_finite() { factor.clamp(0.25, 2.0) } else { 1.0 };
         }
         self.mesh.local_size_rules.truncate(MAX_LOCAL_SIZE_RULES);
-        let mut used_lsr_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let ns_dims: HashMap<String, crate::topology::EntityDim> = self
+            .named_selections
+            .iter()
+            .map(|ns| (ns.id.trim().to_owned(), ns.dim))
+            .collect();
+        let mut reserved_lsr_ids: std::collections::HashSet<String> = self
+            .mesh
+            .local_size_rules
+            .iter()
+            .map(|r| r.id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let mut seen_lsr_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut next_lsr = 1usize;
         for rule in &mut self.mesh.local_size_rules {
             let trimmed = rule.id.trim().to_owned();
-            if trimmed.is_empty() || used_lsr_ids.contains(&trimmed) {
-                while used_lsr_ids.contains(&format!("lsr_{next_lsr}")) {
-                    next_lsr = next_lsr.saturating_add(1);
+            if trimmed.is_empty() || !seen_lsr_ids.insert(trimmed.clone()) {
+                loop {
+                    let cand = format!("lsr_{next_lsr}");
+                    next_lsr = next_lsr.checked_add(1).unwrap_or(1);
+                    if !reserved_lsr_ids.contains(&cand) {
+                        reserved_lsr_ids.insert(cand.clone());
+                        seen_lsr_ids.insert(cand.clone());
+                        rule.id = cand;
+                        break;
+                    }
                 }
-                rule.id = format!("lsr_{next_lsr}");
-                next_lsr = next_lsr.saturating_add(1);
             } else {
                 rule.id = trimmed;
             }
-            used_lsr_ids.insert(rule.id.clone());
             let bad_h = !rule.h_min.is_finite() || rule.h_min <= 0.0;
             let bad_d = !rule.dist_max.is_finite() || rule.dist_max <= 0.0;
-            if bad_h || bad_d {
+            let bad_target = match &rule.target {
+                LocalSizeTarget::Entity { dim, entity_id } => {
+                    *dim == crate::topology::EntityDim::Domain || *entity_id == 0
+                }
+                LocalSizeTarget::NamedSelection { selection_id } => {
+                    let sid = selection_id.trim();
+                    sid.is_empty()
+                        || !ns_dims
+                            .get(sid)
+                            .is_some_and(|&d| d != crate::topology::EntityDim::Domain)
+                }
+            };
+            if bad_h || bad_d || bad_target {
                 rule.enabled = false;
                 if bad_h {
                     rule.h_min = 0.005;
@@ -2370,5 +2412,71 @@ $EndElements
             });
         }
         assert!(Project::from_json(&over.to_json().unwrap()).is_err());
+    }
+
+    #[test]
+    fn sizing_ns_id_not_reused_and_lsr_id_dedup_and_usize_max_safe() {
+        let mut p = Project::blank();
+        p.named_selections.push(NamedSelection {
+            id: "ns_1".into(),
+            name: "HotFace".into(),
+            dim: crate::topology::EntityDim::Face,
+            rule: SelectionRule::BoundingBox {
+                min: ["-1".into(), "-1".into(), "-1".into()],
+                max: ["1".into(), "1".into(), "1".into()],
+            },
+            resolved_ids: Vec::new(),
+            status: crate::topology::RebindStatus::Unresolved,
+            status_message: None,
+        });
+        p.mesh.local_size_rules.push(LocalSizeRule {
+            id: format!("lsr_{}", usize::MAX),
+            name: "MaxRule".into(),
+            enabled: true,
+            target: LocalSizeTarget::NamedSelection {
+                selection_id: "ns_1".into(),
+            },
+            h_min: 0.005,
+            dist_max: 0.02,
+        });
+        // next_local_size_rule_id must wrap cleanly without infinite loop
+        assert_eq!(p.mesh.next_local_size_rule_id(), "lsr_1");
+
+        // Deleting sizing-only ns_1 must not allow next_named_selection_id to reuse ns_1
+        p.named_selections.clear();
+        assert!(p.is_named_selection_bound("ns_1"));
+        assert_ne!(p.next_named_selection_id(), "ns_1");
+
+        // sanitize_loaded: earlier empty ID must not steal later explicit "lsr_1", and invalid targets disable
+        let mut p2 = Project::blank();
+        p2.mesh.local_size_rules = vec![
+            LocalSizeRule {
+                id: "".into(),
+                name: "MissingId".into(),
+                enabled: true,
+                target: LocalSizeTarget::Entity {
+                    dim: crate::topology::EntityDim::Domain,
+                    entity_id: 1,
+                },
+                h_min: 0.005,
+                dist_max: 0.02,
+            },
+            LocalSizeRule {
+                id: "lsr_1".into(),
+                name: "ExplicitLsr1".into(),
+                enabled: true,
+                target: LocalSizeTarget::Entity {
+                    dim: crate::topology::EntityDim::Face,
+                    entity_id: 1,
+                },
+                h_min: 0.005,
+                dist_max: 0.02,
+            },
+        ];
+        p2.sanitize_loaded();
+        assert_eq!(p2.mesh.local_size_rules[1].id, "lsr_1");
+        assert_ne!(p2.mesh.local_size_rules[0].id, "lsr_1");
+        assert!(!p2.mesh.local_size_rules[0].enabled, "Domain target must be disabled on load");
+        assert!(p2.mesh.local_size_rules[1].enabled);
     }
 }
