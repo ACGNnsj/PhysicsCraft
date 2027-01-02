@@ -401,6 +401,9 @@ pub(super) fn exposed_triangle_contribution(
     Ok(Some((exposed_area, exposed_int, smin, smax)))
 }
 
+/// Diagnostic message prefix used when a valid conditional filter matches 0 entities.
+pub const EMPTY_FILTER_HIT_PREFIX: &str = "条件过滤命中为空";
+
 pub(super) type DerivedEvalTuple = (Option<f64>, Option<f64>, Option<String>);
 
 pub(super) struct DerivedFluxContext<'a> {
@@ -457,6 +460,7 @@ pub(super) fn eval_derived_volume(
     values: &[f64],
     untagged_external_multi_domain: bool,
     axisymmetric: bool,
+    tet_mask: Option<&[bool]>,
 ) -> DerivedEvalTuple {
     if def.domain.is_some() && untagged_external_multi_domain {
         return (
@@ -479,6 +483,9 @@ pub(super) fn eval_derived_volume(
     let mut vmax = f64::NEG_INFINITY;
     let mut count = 0usize;
     for (ti, tet) in mesh.tets.iter().enumerate() {
+        if tet_mask.is_some_and(|m| !m.get(ti).copied().unwrap_or(false)) {
+            continue;
+        }
         let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
         if def.domain.is_some_and(|target| dom != target) {
             continue;
@@ -520,6 +527,13 @@ pub(super) fn eval_derived_volume(
         count += 1;
     }
     if count == 0 || vol_sum <= 0.0 {
+        if tet_mask.is_some() {
+            return (
+                None,
+                Some(0.0),
+                Some(format!("{EMPTY_FILTER_HIT_PREFIX}（0 个有效单元满足过滤条件）")),
+            );
+        }
         return (None, None, Some("选定域内没有有效单元".to_owned()));
     }
     let v = match def.kind {
@@ -543,6 +557,7 @@ pub(super) fn eval_derived_surface(
     face_normals: &[Option<DVec3>],
     internal_overlaps: &[Vec<Vec<DVec3>>],
     axisymmetric: bool,
+    face_mask: Option<&[bool]>,
 ) -> DerivedEvalTuple {
     let inv_ty = if axisymmetric {
         match axisymmetric_inv_ty(mesh) {
@@ -559,6 +574,9 @@ pub(super) fn eval_derived_surface(
     let mut count = 0usize;
     let mut skipped_slab_faces = 0usize;
     for (fi, face) in mesh.boundary_faces.iter().enumerate() {
+        if face_mask.is_some_and(|m| !m.get(fi).copied().unwrap_or(false)) {
+            continue;
+        }
         if def.boundary.is_some_and(|target| face.boundary_id != target) {
             continue;
         }
@@ -608,6 +626,13 @@ pub(super) fn eval_derived_surface(
         count += 1;
     }
     if count == 0 || area_sum <= 0.0 {
+        if face_mask.is_some() {
+            return (
+                None,
+                Some(0.0),
+                Some(format!("{EMPTY_FILTER_HIT_PREFIX}（0 个有效边界面满足过滤条件）")),
+            );
+        }
         let msg = if axisymmetric && skipped_slab_faces > 0 && def.boundary.is_some() {
             "选定边界为 2D 轴对称虚拟截面（±Y 平面），不参与 2πr 旋转边界积分"
         } else {
@@ -728,6 +753,7 @@ pub(super) fn eval_derived_surface_flux(
     case: &CaseSolution,
     params: &HashMap<String, f64>,
     ctx: &DerivedFluxContext<'_>,
+    face_mask: Option<&[bool]>,
 ) -> DerivedEvalTuple {
     if ctx.untagged_external_multi_domain {
         return (
@@ -846,6 +872,9 @@ pub(super) fn eval_derived_surface_flux(
     let mut count = 0usize;
     let mut skipped_slab_faces = 0usize;
     for (fi, face) in mesh.boundary_faces.iter().enumerate() {
+        if face_mask.is_some_and(|m| !m.get(fi).copied().unwrap_or(false)) {
+            continue;
+        }
         if def.boundary.is_some_and(|target| face.boundary_id != target) {
             continue;
         }
@@ -990,6 +1019,13 @@ pub(super) fn eval_derived_surface_flux(
         count += 1;
     }
     if count == 0 || area_sum <= 0.0 {
+        if face_mask.is_some() {
+            return (
+                None,
+                Some(0.0),
+                Some(format!("{EMPTY_FILTER_HIT_PREFIX}（0 个有效边界面满足过滤条件）")),
+            );
+        }
         let msg = if ctx.axisymmetric && skipped_slab_faces > 0 && def.boundary.is_some() {
             "选定边界为 2D 轴对称虚拟截面（±Y 平面），不参与 2πr 旋转边界通量/合力积分"
         } else {
@@ -1003,6 +1039,7 @@ pub(super) fn eval_derived_surface_flux(
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn eval_derived_point_probe(
     def: &DerivedValueDef,
     mesh: &MeshData,
@@ -1106,135 +1143,299 @@ pub fn evaluate_derived_values(
         };
         let eval = if values.len() != mesh.nodes.len() {
             (None, None, Some("结果数组长度与网格节点数不匹配".to_owned()))
-        } else if let Some(expr_str) = custom_expr {
-            match def.kind {
-                DerivedValueKind::SurfaceFluxIntegral => (
-                    None,
-                    None,
-                    Some("边界法向通量积分不支持自定义标量表达式，请改用「边界面积分」".to_owned()),
-                ),
-                DerivedValueKind::PointProbe => {
-                    let labels = ["x", "y", "z"];
-                    let mut xyz = [0.0f64; 3];
-                    let mut coord_err = None;
-                    for k in 0..3 {
-                        match expr::eval(&def.point[k], params) {
-                            Ok(v) => xyz[k] = v,
-                            Err(e) => {
-                                coord_err = Some(format!("探针坐标 {}: {e}", labels[k]));
-                                break;
+        } else if custom_expr.is_some() && def.kind == DerivedValueKind::SurfaceFluxIntegral {
+            (
+                None,
+                None,
+                Some("边界法向通量积分不支持自定义标量表达式，请改用「边界面积分」".to_owned()),
+            )
+        } else {
+            let mut filter_eval = if def.filter_enabled {
+                let f_trimmed = def.filter_expr.trim();
+                if f_trimmed.is_empty() {
+                    Err("已启用条件过滤，但过滤表达式为空".to_owned())
+                } else {
+                    super::fields::PointExpressionEvaluator::new(case, project, params, f_trimmed)
+                        .map(Some)
+                        .map_err(|e| format!("条件过滤表达式错误: {e}"))
+                }
+            } else {
+                Ok(None)
+            };
+            match &mut filter_eval {
+                Err(e) => (None, None, Some(e.clone())),
+                Ok(f_opt) => match def.kind {
+                    DerivedValueKind::PointProbe => {
+                        let labels = ["x", "y", "z"];
+                        let mut xyz = [0.0f64; 3];
+                        let mut coord_err = None;
+                        for k in 0..3 {
+                            match expr::eval(&def.point[k], params) {
+                                Ok(v) => xyz[k] = v,
+                                Err(e) => {
+                                    coord_err = Some(format!("探针坐标 {}: {e}", labels[k]));
+                                    break;
+                                }
                             }
                         }
-                    }
-                    if let Some(err) = coord_err {
-                        (None, None, Some(err))
-                    } else {
-                        match super::evaluate_point_expression(
-                            case,
-                            project,
-                            params,
-                            expr_str,
-                            DVec3::new(xyz[0], xyz[1], xyz[2]),
-                        ) {
-                            Ok(Some(v)) => (Some(v), None, None),
-                            Ok(None) => (None, None, Some("探针点位于几何域之外".to_owned())),
-                            Err(e) => (None, None, Some(e)),
-                        }
-                    }
-                }
-                DerivedValueKind::VolumeAverage
-                | DerivedValueKind::VolumeIntegral
-                | DerivedValueKind::VolumeMax
-                | DerivedValueKind::VolumeMin => {
-                    let mut mask = vec![false; mesh.nodes.len()];
-                    for (ti, &tet) in mesh.tets.iter().enumerate() {
-                        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
-                        if def.domain.is_none_or(|target| dom == target) {
-                            for ni in tet {
-                                if let Some(slot) = mask.get_mut(ni as usize) {
-                                    *slot = true;
+                        if let Some(err) = coord_err {
+                            (None, None, Some(err))
+                        } else {
+                            let pt = DVec3::new(xyz[0], xyz[1], xyz[2]);
+                            let mut filter_pass = Ok(true);
+                            if let Some(fe) = f_opt.as_mut() {
+                                filter_pass = match fe.eval_at(pt) {
+                                    Ok(Some(v)) => Ok(v != 0.0),
+                                    Ok(None) => Err((None, None, Some("探针点位于几何域之外".to_owned()))),
+                                    Err(e) => Err((None, None, Some(format!("条件过滤表达式错误: {e}")))),
+                                };
+                            }
+                            match filter_pass {
+                                Err(res) => res,
+                                Ok(false) => (
+                                    None,
+                                    Some(0.0),
+                                    Some(format!("{EMPTY_FILTER_HIT_PREFIX}（探针点不满足过滤条件）")),
+                                ),
+                                Ok(true) => {
+                                    if let Some(expr_str) = custom_expr {
+                                        match super::evaluate_point_expression(case, project, params, expr_str, pt) {
+                                            Ok(Some(v)) => (Some(v), None, None),
+                                            Ok(None) => (None, None, Some("探针点位于几何域之外".to_owned())),
+                                            Err(e) => (None, None, Some(e)),
+                                        }
+                                    } else {
+                                        match mesh.interpolate(values, pt) {
+                                            Some(v) => (Some(v), None, None),
+                                            None => (None, None, Some("探针点位于几何域之外".to_owned())),
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
-                    match super::evaluate_nodal_expression_subset(
-                        case,
-                        project,
-                        params,
-                        expr_str,
-                        Some(&mask),
-                    ) {
-                        Ok(expr_vals) => eval_derived_volume(
-                            def,
-                            mesh,
-                            &expr_vals,
-                            untagged_external_multi_domain,
-                            axisymmetric,
-                        ),
-                        Err(e) => (None, None, Some(e)),
-                    }
-                }
-                DerivedValueKind::SurfaceAverage
-                | DerivedValueKind::SurfaceIntegral
-                | DerivedValueKind::SurfaceMax
-                | DerivedValueKind::SurfaceMin => {
-                    let mut mask = vec![false; mesh.nodes.len()];
-                    for (fi, face) in mesh.boundary_faces.iter().enumerate() {
-                        if def.boundary.is_some_and(|target| face.boundary_id != target) {
-                            continue;
-                        }
-                        if axisymmetric
-                            && face_normals
-                                .get(fi)
-                                .copied()
-                                .flatten()
-                                .is_some_and(|n| n.y.abs() > 0.5)
-                        {
-                            continue;
-                        }
-                        for ni in face.tri {
-                            if let Some(slot) = mask.get_mut(ni as usize) {
-                                *slot = true;
+                    DerivedValueKind::VolumeAverage
+                    | DerivedValueKind::VolumeIntegral
+                    | DerivedValueKind::VolumeMax
+                    | DerivedValueKind::VolumeMin => {
+                        let tet_mask_res: Result<Option<Vec<bool>>, DerivedEvalTuple> =
+                            if let Some(fe) = f_opt.as_mut() {
+                                let mut tmask = vec![false; mesh.tets.len()];
+                                let mut matched = 0usize;
+                                let mut err_tuple = None;
+                                for (ti, &tet) in mesh.tets.iter().enumerate() {
+                                    let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+                                    if def.domain.is_some_and(|target| dom != target) {
+                                        continue;
+                                    }
+                                    let p0 = mesh.node_vec(tet[0]);
+                                    let p1 = mesh.node_vec(tet[1]);
+                                    let p2 = mesh.node_vec(tet[2]);
+                                    let p3 = mesh.node_vec(tet[3]);
+                                    let vol = (p1 - p0).dot((p2 - p0).cross(p3 - p0)).abs() / 6.0;
+                                    if vol < 1e-26 || !vol.is_finite() {
+                                        continue;
+                                    }
+                                    let c = (p0 + p1 + p2 + p3) * 0.25;
+                                    match fe.eval_at(c) {
+                                        Ok(Some(v)) if v != 0.0 => {
+                                            tmask[ti] = true;
+                                            matched += 1;
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            err_tuple = Some((None, None, Some(format!("条件过滤表达式错误: {e}"))));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(err) = err_tuple {
+                                    Err(err)
+                                } else if matched == 0 {
+                                    Err((
+                                        None,
+                                        Some(0.0),
+                                        Some(format!("{EMPTY_FILTER_HIT_PREFIX}（0 个单元满足过滤条件）")),
+                                    ))
+                                } else {
+                                    Ok(Some(tmask))
+                                }
+                            } else {
+                                Ok(None)
+                            };
+                        match tet_mask_res {
+                            Err(res) => res,
+                            Ok(tet_mask) => {
+                                if let Some(expr_str) = custom_expr {
+                                    let mut nmask = vec![false; mesh.nodes.len()];
+                                    for (ti, &tet) in mesh.tets.iter().enumerate() {
+                                        if tet_mask.as_ref().is_some_and(|m| !m[ti]) {
+                                            continue;
+                                        }
+                                        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+                                        if def.domain.is_none_or(|target| dom == target) {
+                                            for ni in tet {
+                                                if let Some(slot) = nmask.get_mut(ni as usize) {
+                                                    *slot = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    match super::evaluate_nodal_expression_subset(
+                                        case,
+                                        project,
+                                        params,
+                                        expr_str,
+                                        Some(&nmask),
+                                    ) {
+                                        Ok(expr_vals) => eval_derived_volume(
+                                            def,
+                                            mesh,
+                                            &expr_vals,
+                                            untagged_external_multi_domain,
+                                            axisymmetric,
+                                            tet_mask.as_deref(),
+                                        ),
+                                        Err(e) => (None, None, Some(e)),
+                                    }
+                                } else {
+                                    eval_derived_volume(
+                                        def,
+                                        mesh,
+                                        values,
+                                        untagged_external_multi_domain,
+                                        axisymmetric,
+                                        tet_mask.as_deref(),
+                                    )
+                                }
                             }
                         }
                     }
-                    match super::evaluate_nodal_expression_subset(
-                        case,
-                        project,
-                        params,
-                        expr_str,
-                        Some(&mask),
-                    ) {
-                        Ok(expr_vals) => eval_derived_surface(
-                            def,
-                            mesh,
-                            &expr_vals,
-                            &face_normals,
-                            &internal_overlaps,
-                            axisymmetric,
-                        ),
-                        Err(e) => (None, None, Some(e)),
+                    DerivedValueKind::SurfaceAverage
+                    | DerivedValueKind::SurfaceIntegral
+                    | DerivedValueKind::SurfaceMax
+                    | DerivedValueKind::SurfaceMin
+                    | DerivedValueKind::SurfaceFluxIntegral => {
+                        let face_mask_res: Result<Option<Vec<bool>>, DerivedEvalTuple> =
+                            if let Some(fe) = f_opt.as_mut() {
+                                let mut fmask = vec![false; mesh.boundary_faces.len()];
+                                let mut matched = 0usize;
+                                let mut err_tuple = None;
+                                for (fi, face) in mesh.boundary_faces.iter().enumerate() {
+                                    if def.boundary.is_some_and(|target| face.boundary_id != target) {
+                                        continue;
+                                    }
+                                    if axisymmetric
+                                        && face_normals
+                                            .get(fi)
+                                            .copied()
+                                            .flatten()
+                                            .is_some_and(|n| n.y.abs() > 0.5)
+                                    {
+                                        continue;
+                                    }
+                                    let p0 = mesh.node_vec(face.tri[0]);
+                                    let p1 = mesh.node_vec(face.tri[1]);
+                                    let p2 = mesh.node_vec(face.tri[2]);
+                                    let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+                                    if area < 1e-26 || !area.is_finite() {
+                                        continue;
+                                    }
+                                    let c = (p0 + p1 + p2) / 3.0;
+                                    match fe.eval_at(c) {
+                                        Ok(Some(v)) if v != 0.0 => {
+                                            fmask[fi] = true;
+                                            matched += 1;
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            err_tuple = Some((None, None, Some(format!("条件过滤表达式错误: {e}"))));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(err) = err_tuple {
+                                    Err(err)
+                                } else if matched == 0 {
+                                    Err((
+                                        None,
+                                        Some(0.0),
+                                        Some(format!("{EMPTY_FILTER_HIT_PREFIX}（0 个边界面满足过滤条件）")),
+                                    ))
+                                } else {
+                                    Ok(Some(fmask))
+                                }
+                            } else {
+                                Ok(None)
+                            };
+                        match face_mask_res {
+                            Err(res) => res,
+                            Ok(face_mask) => {
+                                if def.kind == DerivedValueKind::SurfaceFluxIntegral {
+                                    eval_derived_surface_flux(
+                                        def,
+                                        case,
+                                        params,
+                                        &flux_ctx,
+                                        face_mask.as_deref(),
+                                    )
+                                } else if let Some(expr_str) = custom_expr {
+                                    let mut nmask = vec![false; mesh.nodes.len()];
+                                    for (fi, face) in mesh.boundary_faces.iter().enumerate() {
+                                        if face_mask.as_ref().is_some_and(|m| !m[fi]) {
+                                            continue;
+                                        }
+                                        if def.boundary.is_some_and(|target| face.boundary_id != target) {
+                                            continue;
+                                        }
+                                        if axisymmetric
+                                            && face_normals
+                                                .get(fi)
+                                                .copied()
+                                                .flatten()
+                                                .is_some_and(|n| n.y.abs() > 0.5)
+                                        {
+                                            continue;
+                                        }
+                                        for ni in face.tri {
+                                            if let Some(slot) = nmask.get_mut(ni as usize) {
+                                                *slot = true;
+                                            }
+                                        }
+                                    }
+                                    match super::evaluate_nodal_expression_subset(
+                                        case,
+                                        project,
+                                        params,
+                                        expr_str,
+                                        Some(&nmask),
+                                    ) {
+                                        Ok(expr_vals) => eval_derived_surface(
+                                            def,
+                                            mesh,
+                                            &expr_vals,
+                                            &face_normals,
+                                            &internal_overlaps,
+                                            axisymmetric,
+                                            face_mask.as_deref(),
+                                        ),
+                                        Err(e) => (None, None, Some(e)),
+                                    }
+                                } else {
+                                    eval_derived_surface(
+                                        def,
+                                        mesh,
+                                        values,
+                                        &face_normals,
+                                        &internal_overlaps,
+                                        axisymmetric,
+                                        face_mask.as_deref(),
+                                    )
+                                }
+                            }
+                        }
                     }
-                }
-            }
-        } else {
-            match def.kind {
-                DerivedValueKind::VolumeAverage
-                | DerivedValueKind::VolumeIntegral
-                | DerivedValueKind::VolumeMax
-                | DerivedValueKind::VolumeMin => {
-                    eval_derived_volume(def, mesh, values, untagged_external_multi_domain, axisymmetric)
-                }
-                DerivedValueKind::SurfaceAverage
-                | DerivedValueKind::SurfaceIntegral
-                | DerivedValueKind::SurfaceMax
-                | DerivedValueKind::SurfaceMin => {
-                    eval_derived_surface(def, mesh, values, &face_normals, &internal_overlaps, axisymmetric)
-                }
-                DerivedValueKind::SurfaceFluxIntegral => {
-                    eval_derived_surface_flux(def, case, params, &flux_ctx)
-                }
-                DerivedValueKind::PointProbe => eval_derived_point_probe(def, mesh, values, params),
+                },
             }
         };
         out.push(DerivedValueEval {

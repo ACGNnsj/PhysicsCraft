@@ -788,6 +788,8 @@ fn thermal_stress_free_expansion_and_constrained_bar_match_analytical() {
         point: ["0".into(), "0".into(), "0".into()],
         expression: None,
         custom_unit: String::new(),
+        filter_enabled: false,
+        filter_expr: String::new(),
     };
     let evals = crate::results::evaluate_derived_values(&[dv], &p, &params, &case);
     let f_n = evals[0].value.expect("surface force should evaluate");
@@ -1985,6 +1987,8 @@ fn derived_surface_flux_simp_topology_satisfies_global_force_equilibrium() {
             point: ["0".into(), "0".into(), "0".into()],
             expression: None,
             custom_unit: String::new(),
+            filter_enabled: false,
+            filter_expr: String::new(),
         },
         DerivedValueDef {
             id: "2".into(),
@@ -1995,6 +1999,8 @@ fn derived_surface_flux_simp_topology_satisfies_global_force_equilibrium() {
             point: ["0".into(), "0".into(), "0".into()],
             expression: None,
             custom_unit: String::new(),
+            filter_enabled: false,
+            filter_expr: String::new(),
         },
     ];
     let evals = evaluate_derived_values(&defs, &p, &params, sol);

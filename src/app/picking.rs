@@ -11,9 +11,16 @@ pub const EDGE_PICK_RADIUS_PX: f32 = 8.0;
 /// Default screen-space hit tolerance for picking 0D vertices [px].
 pub const VERTEX_PICK_RADIUS_PX: f32 = 10.0;
 
-/// Moller-Trumbore ray-triangle intersection returning positive hit distance `t`.
+/// Moller-Trumbore ray-triangle intersection returning positive hit distance `t`
+/// and barycentric coordinates `[w0, w1, w2]` corresponding to `(p0, p1, p2)`.
 /// Rejects non-finite inputs and near-parallel/degenerate triangles.
-pub fn ray_triangle(origin: Vec3, dir: Vec3, p0: Vec3, p1: Vec3, p2: Vec3) -> Option<f32> {
+pub fn ray_triangle_bary(
+    origin: Vec3,
+    dir: Vec3,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+) -> Option<(f32, [f32; 3])> {
     if !origin.is_finite() || !dir.is_finite() || !p0.is_finite() || !p1.is_finite() || !p2.is_finite()
     {
         return None;
@@ -40,10 +47,24 @@ pub fn ray_triangle(origin: Vec3, dir: Vec3, p0: Vec3, p1: Vec3, p2: Vec3) -> Op
     }
     let t = e2.dot(qvec) * inv;
     if t.is_finite() && t > 0.0 {
-        Some(t)
+        let w0 = (1.0 - u - v).max(0.0);
+        let w1 = u.max(0.0);
+        let w2 = v.max(0.0);
+        let sum = w0 + w1 + w2;
+        if sum > 0.0 && sum.is_finite() {
+            Some((t, [w0 / sum, w1 / sum, w2 / sum]))
+        } else {
+            None
+        }
     } else {
         None
     }
+}
+
+/// Moller-Trumbore ray-triangle intersection returning positive hit distance `t`.
+/// Rejects non-finite inputs and near-parallel/degenerate triangles.
+pub fn ray_triangle(origin: Vec3, dir: Vec3, p0: Vec3, p1: Vec3, p2: Vec3) -> Option<f32> {
+    ray_triangle_bary(origin, dir, p0, p1, p2).map(|(t, _)| t)
 }
 
 /// Squared Euclidean distance from 2D point `p` to segment `[a, b]` in screen pixels.
@@ -78,6 +99,59 @@ pub struct PickedEntity {
     pub id: u32,
     pub boundary_id: u32,
     pub domain: u32,
+}
+
+/// Result of a 3D viewport result surface/slice click-to-evaluate ray pick (#84).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickedSurfaceHit {
+    pub tri_index: usize,
+    pub t: f32,
+    pub world_pos: Vec3,
+    pub bary: [f32; 3],
+    pub scalar: f64,
+    pub boundary_id: u32,
+    pub domain: u32,
+}
+
+/// Ray-pick the closest visible surface or slice triangle in `tris`, returning
+/// the world hit position, barycentric coordinates, and barycentric-interpolated
+/// scalar value. Strictly respects the active clip plane (`p·n <= d`).
+pub fn pick_surface_point(
+    origin: Vec3,
+    dir: Vec3,
+    tris: &[SurfaceTri],
+    clip_plane: Option<(Vec3, f32)>,
+) -> Option<PickedSurfaceHit> {
+    if tris.is_empty() || !origin.is_finite() || !dir.is_finite() || dir.length_squared() < 0.25 {
+        return None;
+    }
+    let mut best: Option<PickedSurfaceHit> = None;
+    for (ti, tri) in tris.iter().enumerate() {
+        let p0 = Vec3::from_array(tri.p[0]);
+        let p1 = Vec3::from_array(tri.p[1]);
+        let p2 = Vec3::from_array(tri.p[2]);
+        if let Some((t, bary)) = ray_triangle_bary(origin, dir, p0, p1, p2) {
+            let hit_p = origin + dir * t;
+            if point_clipped(hit_p, clip_plane) {
+                continue;
+            }
+            if best.is_none_or(|b| t < b.t) {
+                let scalar = bary[0] as f64 * tri.scalar[0] as f64
+                    + bary[1] as f64 * tri.scalar[1] as f64
+                    + bary[2] as f64 * tri.scalar[2] as f64;
+                best = Some(PickedSurfaceHit {
+                    tri_index: ti,
+                    t,
+                    world_pos: hit_p,
+                    bary,
+                    scalar,
+                    boundary_id: tri.boundary_id,
+                    domain: tri.domain,
+                });
+            }
+        }
+    }
+    best
 }
 
 /// Ray-pick a `Domain` (returns persistent ID `domain + 1`) or `Face` (returns `boundary_id`).
@@ -633,4 +707,82 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn pick_surface_point_barycentric_surface_and_deformed() {
+        let tri = SurfaceTri {
+            p: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            n: [[0.0, 0.0, 1.0]; 3],
+            boundary_id: 1,
+            domain: 0,
+            color: [0.8, 0.8, 0.8],
+            scalar: [300.0, 400.0, 500.0],
+        };
+        // Barycentric (0.25, 0.50, 0.25) -> world (0.5, 0.25, 0.0), scalar = 400.0
+        let hit = pick_surface_point(
+            Vec3::new(0.5, 0.25, 2.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            &[tri.clone()],
+            None,
+        )
+        .expect("should hit undeformed surface");
+        assert_eq!(hit.tri_index, 0);
+        assert_eq!(hit.boundary_id, 1);
+        assert!((hit.bary[0] - 0.25).abs() < 1e-5);
+        assert!((hit.bary[1] - 0.50).abs() < 1e-5);
+        assert!((hit.bary[2] - 0.25).abs() < 1e-5);
+        assert!((hit.scalar - 400.0).abs() < 1e-4);
+
+        // Deformed triangle shifted by (+0.3, +0.2, +0.4) preserves barycentric scalar at displaced point
+        let mut def_tri = tri;
+        for v in &mut def_tri.p {
+            v[0] += 0.3;
+            v[1] += 0.2;
+            v[2] += 0.4;
+        }
+        let dhit = pick_surface_point(
+            Vec3::new(0.8, 0.45, 2.0),
+            Vec3::new(0.0, 0.0, -1.0),
+            &[def_tri],
+            None,
+        )
+        .expect("should hit deformed surface");
+        assert!((dhit.world_pos.z - 0.4).abs() < 1e-5);
+        assert!((dhit.scalar - 400.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pick_surface_point_oblique_slice_and_clip_plane_culling() {
+        let make_yz_tri = |x: f32, boundary_id: u32, scalar: f32| SurfaceTri {
+            p: [[x, -1.0, -1.0], [x, 1.0, -1.0], [x, 0.0, 1.0]],
+            n: [[1.0, 0.0, 0.0]; 3],
+            boundary_id,
+            domain: 0,
+            color: [0.8, 0.8, 0.8],
+            scalar: [scalar; 3],
+        };
+        let tris = vec![
+            make_yz_tri(0.8, 1, 500.0), // front surface (clipped when x <= 0.5)
+            make_yz_tri(0.5, 0, 350.0), // oblique/cut slice (boundary_id == 0)
+            make_yz_tri(0.1, 2, 300.0), // back surface
+        ];
+        let origin = Vec3::new(2.0, 0.0, 0.0);
+        let dir = Vec3::new(-1.0, 0.0, 0.0);
+
+        // Without clip plane: hits front surface
+        let h_unclipped = pick_surface_point(origin, dir, &tris, None).unwrap();
+        assert_eq!(h_unclipped.boundary_id, 1);
+        assert!((h_unclipped.scalar - 500.0).abs() < 1e-4);
+
+        // With clip plane x <= 0.5: clipped front face is rejected, slice (boundary_id=0) is picked
+        let clip = Some((Vec3::new(1.0, 0.0, 0.0), 0.5));
+        let h_clipped = pick_surface_point(origin, dir, &tris, clip).unwrap();
+        assert_eq!(h_clipped.boundary_id, 0);
+        assert!((h_clipped.world_pos.x - 0.5).abs() < 1e-5);
+        assert!((h_clipped.scalar - 350.0).abs() < 1e-4);
+
+        // Ray hitting only a clipped-away face must return None
+        let only_clipped = vec![make_yz_tri(0.8, 1, 500.0)];
+        assert!(pick_surface_point(origin, dir, &only_clipped, clip).is_none());
+    }
 }

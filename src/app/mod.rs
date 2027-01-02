@@ -41,14 +41,16 @@ use crate::results::{
     build_deformed_surface_tris, build_deformed_wire_segments, build_isosurface_tris,
     build_slice_tris_plane, build_streamline_segments, build_vector_arrows,
     compute_auto_iso_levels, compute_cut_line, compute_cut_line_expression,
-    compute_plot_nodal_values, deformed_bbox, evaluate_probes_expression,
+    compute_plot_nodal_values, deformed_bbox, evaluate_point_expression, evaluate_probes_expression,
+    filter_tris_by_expression, fmt_smart, map_deformed_point_to_undeformed, tris_scalar_minmax,
+    FilterStats,
     evaluate_plot_group, evaluate_probes, resolve_deform_scale, CutLineResult, DatasetSource,
     DerivedSweepRow, ProbeEval, ResolvedClipPlane, ResolvedDataset,
 };
 use crate::theme::{apply_theme, Palette, ThemeMode};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Vec2};
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
-use glam::{Mat4, Vec3};
+use glam::{DVec3, Mat4, Vec3};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -342,6 +344,24 @@ pub struct SceneCache {
     pub raw_topology_transformed: bool,
     pub wire_color: [f32; 4],
     pub highlight: f32,
+    pub filter_stats: Option<FilterStats>,
+}
+
+/// Single 3D viewport click-to-evaluate record (#84).
+#[derive(Clone, Debug)]
+pub struct ClickEvalRecord {
+    pub world_pos: [f64; 3],
+    /// Material (undeformed) coordinate for pinning as a persistent `ProbeDef`.
+    pub probe_pos: [f64; 3],
+    pub primary_label: String,
+    pub primary_value: Option<f64>,
+    pub primary_unit: String,
+    pub active_label: String,
+    pub active_value: Option<f64>,
+    pub active_unit: String,
+    pub active_error: Option<String>,
+    pub boundary_id: u32,
+    pub domain: u32,
 }
 
 impl Default for SceneCache {
@@ -366,6 +386,7 @@ impl Default for SceneCache {
             raw_topology_transformed: false,
             wire_color: [1.0, 1.0, 1.0, 0.3],
             highlight: 0.0,
+            filter_stats: None,
         }
     }
 }
@@ -531,6 +552,9 @@ pub struct WorkbenchApp {
     pub derived_eval_cache: Option<(u64, u64, Vec<DerivedSweepRow>)>,
     pub plot_eval_error: Option<String>,
     pub sample_eval_error: Option<String>,
+    pub result_click_eval_mode: bool,
+    pub active_click_eval: Option<ClickEvalRecord>,
+    pub click_eval_history: Vec<ClickEvalRecord>,
     pub active_solve_sweep_param: Option<String>,
     pub active_solve_is_transient: bool,
     pub deform_anim_playing: bool,
@@ -730,6 +754,9 @@ impl WorkbenchApp {
             derived_eval_cache: None,
             plot_eval_error: None,
             sample_eval_error: None,
+            result_click_eval_mode: true,
+            active_click_eval: None,
+            click_eval_history: Vec::new(),
             active_solve_sweep_param: None,
             active_solve_is_transient: false,
             deform_anim_playing: false,
@@ -1240,6 +1267,164 @@ impl WorkbenchApp {
         self.solution.is_some() && self.project.results.mode != DisplayMode::Geometry
     }
 
+    /// True when primary viewport clicks should evaluate 3D result values instead of
+    /// picking topology entities (#84). Strictly isolated to Results views.
+    pub fn is_result_click_eval_active(&self) -> bool {
+        self.solution_active()
+            && self.result_click_eval_mode
+            && self.scene_cache.contour
+            && matches!(self.selection, Selection::Results(_))
+    }
+
+    pub fn clear_click_eval_history(&mut self) {
+        self.active_click_eval = None;
+        self.click_eval_history.clear();
+    }
+
+    /// Evaluate the primary field and active plot quantity / custom expression at a
+    /// picked 3D surface or slice hit point, storing the result in `click_eval_history`.
+    pub fn evaluate_result_click_hit(
+        &mut self,
+        hit: picking::PickedSurfaceHit,
+    ) -> Option<ClickEvalRecord> {
+        let results = self.project.results.clone();
+        let (_pg_mode, case, eff_params, _precomputed_slice) =
+            self.resolve_3d_plot_scene(&results)?;
+        let mesh = case.mesh.as_ref();
+        let result = &case.result;
+
+        let revolve_3d_active = self.project.physics.is_axisymmetric_active()
+            && results.axisym_revolve_3d;
+        let disp_ref = result.displacement.as_deref();
+        let deform_active = results.deform_enabled
+            && disp_ref.is_some_and(|d| d.len() == mesh.nodes.len());
+
+        let mut p_mat = DVec3::new(
+            hit.world_pos.x as f64,
+            hit.world_pos.y as f64,
+            hit.world_pos.z as f64,
+        );
+        if revolve_3d_active {
+            let y_mid = 0.5 * (mesh.bbox.min.y + mesh.bbox.max.y);
+            let r = p_mat.x.hypot(p_mat.y).clamp(mesh.bbox.min.x, mesh.bbox.max.x);
+            let z = p_mat.z.clamp(mesh.bbox.min.z, mesh.bbox.max.z);
+            p_mat = DVec3::new(r, y_mid, z);
+        }
+        if deform_active {
+            if let Some(disp) = disp_ref {
+                let eff_scale = resolve_deform_scale(mesh, disp, results.deform_scale);
+                if let Some(u) = map_deformed_point_to_undeformed(mesh, disp, eff_scale, p_mat) {
+                    p_mat = u;
+                }
+            }
+        }
+
+        let primary_label = result.field.clone();
+        let primary_unit = result.unit.clone();
+        let primary_value = mesh.interpolate(&result.values, p_mat).or_else(|| {
+            (results.plot_quantity == PlotQuantity::Primary).then_some(hit.scalar)
+        });
+
+        let (active_label, active_unit, active_value, active_error) = match results.plot_quantity {
+            PlotQuantity::Primary => (
+                primary_label.clone(),
+                primary_unit.clone(),
+                primary_value.or(Some(hit.scalar)),
+                None,
+            ),
+            PlotQuantity::CustomExpression => {
+                let lbl = if results.custom_expr.trim().is_empty() {
+                    "自定义表达式".to_owned()
+                } else {
+                    results.custom_expr.trim().to_owned()
+                };
+                let unit = results.custom_expr_unit.trim().to_owned();
+                match evaluate_point_expression(
+                    &case,
+                    &self.project,
+                    &eff_params,
+                    &results.custom_expr,
+                    p_mat,
+                ) {
+                    Ok(Some(v)) => (lbl, unit, Some(v), None),
+                    Ok(None) => (lbl, unit, Some(hit.scalar), None),
+                    Err(e) => (lbl, unit, None, Some(e)),
+                }
+            }
+            _ => (
+                self.scene_cache.field_symbol.clone(),
+                self.scene_cache.field_unit.clone(),
+                Some(hit.scalar),
+                None,
+            ),
+        };
+
+        let rec = ClickEvalRecord {
+            world_pos: [
+                hit.world_pos.x as f64,
+                hit.world_pos.y as f64,
+                hit.world_pos.z as f64,
+            ],
+            probe_pos: [p_mat.x, p_mat.y, p_mat.z],
+            primary_label,
+            primary_value,
+            primary_unit,
+            active_label,
+            active_value,
+            active_unit,
+            active_error,
+            boundary_id: hit.boundary_id,
+            domain: hit.domain,
+        };
+        self.active_click_eval = Some(rec.clone());
+        self.click_eval_history.insert(0, rec.clone());
+        if self.click_eval_history.len() > 50 {
+            self.click_eval_history.truncate(50);
+        }
+        let val_str = if let Some(err) = &rec.active_error {
+            format!("错误: {err}")
+        } else if let Some(v) = rec.active_value {
+            format!("{} = {} {}", rec.active_label, fmt_smart(v), rec.active_unit)
+        } else {
+            "无值".to_owned()
+        };
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "点击估值 ({:.4}, {:.4}, {:.4}): {val_str}",
+                rec.world_pos[0], rec.world_pos[1], rec.world_pos[2]
+            ),
+        );
+        Some(rec)
+    }
+
+    /// Pin a recorded click-evaluation point as a persistent `ProbeDef` (#84).
+    pub fn pin_click_eval_as_probe(&mut self, idx: usize) -> Option<String> {
+        let rec = self.click_eval_history.get(idx)?.clone();
+        let name = format!("拾取探针 {}", self.project.results.probes.len() + 1);
+        let probe = crate::model::ProbeDef {
+            name: name.clone(),
+            x: format!("{:.6}", rec.probe_pos[0]),
+            y: format!("{:.6}", rec.probe_pos[1]),
+            z: format!("{:.6}", rec.probe_pos[2]),
+        };
+        self.project.results.probes.push(probe.clone());
+        for ds in &mut self.project.results.datasets {
+            if let crate::model::DatasetKind::CutPoint3D { probes, .. } = &mut ds.kind {
+                probes.push(probe.clone());
+            }
+        }
+        self.invalidate_results();
+        self.push_log(
+            LogLevel::Success,
+            format!(
+                "已钉选探针「{name}」于 ({:.4}, {:.4}, {:.4})",
+                rec.probe_pos[0], rec.probe_pos[1], rec.probe_pos[2]
+            ),
+        );
+        Some(name)
+    }
+
     pub fn active_case(&self) -> Option<&Arc<CaseSolution>> {
         let sol = self.solution.as_ref()?;
         if sol.cases.is_empty() {
@@ -1730,6 +1915,7 @@ impl WorkbenchApp {
         let mut mode = DisplayMode::Geometry;
         let mut highlight = 0.0f32;
         let mut used_solution = false;
+        let mut filter_stats: Option<FilterStats> = None;
 
         if sol_active {
             if let Some((pg_mode, case, eff_params, precomputed_slice)) = self.resolve_3d_plot_scene(&results) {
@@ -2024,6 +2210,38 @@ impl WorkbenchApp {
                         }
                     }
                 }
+                if results.filter_enabled && contour {
+                    match filter_tris_by_expression(
+                        &tris,
+                        &case,
+                        &self.project,
+                        &eff_params,
+                        &results.filter_expr,
+                        revolve_3d_active,
+                        disp_pair,
+                    ) {
+                        Ok((kept_tris, stats)) => {
+                            tris = kept_tris;
+                            filter_stats = Some(stats);
+                            if results.filter_rescale_colorbar {
+                                if let Some((lo, hi)) = tris_scalar_minmax(&tris) {
+                                    vmin = lo;
+                                    vmax = hi;
+                                    if (vmax - vmin).abs() < 1e-9 {
+                                        vmin -= 0.5;
+                                        vmax += 0.5;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.plot_eval_error = Some(e);
+                            contour = false;
+                            tris.clear();
+                            filter_stats = None;
+                        }
+                    }
+                }
                 let refresh_revolved_deformed = anim_only && deform_active && revolve_3d_active;
                 if !anim_only || refresh_revolved_deformed {
                     if results.vector_overlay {
@@ -2167,6 +2385,7 @@ impl WorkbenchApp {
             raw_topology_transformed,
             wire_color,
             highlight,
+            filter_stats,
         };
         if anim_only {
             self.result_cache_rev = self.scene_rev;

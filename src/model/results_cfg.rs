@@ -294,6 +294,12 @@ pub struct DerivedValueDef {
     /// Optional display unit label when `expression` is set.
     #[serde(default)]
     pub custom_unit: String,
+    /// Enable conditional filter expression for this derived value.
+    #[serde(default)]
+    pub filter_enabled: bool,
+    /// Conditional filter expression (nonzero = include cell/face/point).
+    #[serde(default)]
+    pub filter_expr: String,
 }
 
 pub(super) fn default_point_expr() -> [String; 3] {
@@ -523,6 +529,15 @@ pub struct ResultsConfig {
     /// Optional unit label for `custom_expr`.
     #[serde(default)]
     pub custom_expr_unit: String,
+    /// Enable conditional visibility filtering on 3D contour / slice plots.
+    #[serde(default)]
+    pub filter_enabled: bool,
+    /// Conditional filter expression for 3D plots (nonzero = visible).
+    #[serde(default)]
+    pub filter_expr: String,
+    /// Rescale colorbar range `(vmin, vmax)` to the filtered triangle subset when filtering is active.
+    #[serde(default = "default_true")]
+    pub filter_rescale_colorbar: bool,
 }
 
 impl Default for ResultsConfig {
@@ -564,6 +579,9 @@ impl Default for ResultsConfig {
             clip_arbitrary: ArbitraryPlaneDef::default(),
             custom_expr: String::new(),
             custom_expr_unit: String::new(),
+            filter_enabled: false,
+            filter_expr: String::new(),
+            filter_rescale_colorbar: true,
         }
     }
 }
@@ -673,6 +691,8 @@ impl ResultsConfig {
                     point: default_point_expr(),
                     expression: None,
                     custom_unit: String::new(),
+                    filter_enabled: false,
+                    filter_expr: String::new(),
                 },
                 DerivedValueDef {
                     id: "dv2".into(),
@@ -683,6 +703,8 @@ impl ResultsConfig {
                     point: default_point_expr(),
                     expression: None,
                     custom_unit: String::new(),
+                    filter_enabled: false,
+                    filter_expr: String::new(),
                 },
                 DerivedValueDef {
                     id: "dv3".into(),
@@ -693,6 +715,8 @@ impl ResultsConfig {
                     point: default_point_expr(),
                     expression: None,
                     custom_unit: String::new(),
+                    filter_enabled: false,
+                    filter_expr: String::new(),
                 },
             ];
         }
@@ -722,6 +746,8 @@ impl ResultsConfig {
                     point: default_point_expr(),
                     expression: None,
                     custom_unit: String::new(),
+                    filter_enabled: false,
+                    filter_expr: String::new(),
                 });
                 return cand;
             }

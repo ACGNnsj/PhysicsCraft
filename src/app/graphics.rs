@@ -11,7 +11,7 @@ use eframe::egui::{
 use glam::Vec3;
 
 use super::picking::{
-    clip_segment_to_plane, clip_triangle_to_plane, entity_ref_from_topology, pick_domain_or_face, pick_edge_screen,
+    clip_segment_to_plane, clip_triangle_to_plane, entity_ref_from_topology, pick_domain_or_face, pick_surface_point, pick_edge_screen,
     pick_vertex_screen, point_clipped, toggle_entity_selection, PickedEntity, EDGE_PICK_RADIUS_PX,
     VERTEX_PICK_RADIUS_PX,
 };
@@ -182,10 +182,12 @@ impl WorkbenchApp {
                 } else {
                     Rect::NOTHING
                 };
+                let show_eval_pill = self.solution_active() && matches!(self.selection, Selection::Results(_));
+                let eval_extra_w = if show_eval_pill { 46.0 } else { 0.0 };
                 let pick_bar_rect = Rect::from_min_size(
                     Pos2::new(rect.left() + 10.0, rect.top() + 48.0),
                     Vec2::new(
-                        if self.picked_entities.is_empty() { 156.0 } else { 324.0 },
+                        eval_extra_w + if self.picked_entities.is_empty() { 156.0 } else { 324.0 },
                         26.0,
                     ),
                 );
@@ -234,8 +236,12 @@ impl WorkbenchApp {
                 if response.clicked_by(egui::PointerButton::Primary) {
                     if let Some(pos) = response.interact_pointer_pos() {
                         if !over_overlay(pos) {
-                            let multi = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
-                            self.pick_at(pos, rect, aspect, multi);
+                            if self.is_result_click_eval_active() {
+                                self.click_evaluate_at(pos, rect, aspect);
+                            } else {
+                                let multi = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
+                                self.pick_at(pos, rect, aspect, multi);
+                            }
                         }
                     }
                 }
@@ -341,7 +347,29 @@ impl WorkbenchApp {
     }
 
     fn update_hover_at(&mut self, pos: Pos2, rect: Rect, aspect: f32) {
+        if self.is_result_click_eval_active() {
+            self.hovered_entity = None;
+            return;
+        }
         self.hovered_entity = self.pick_entity_at(pos, rect, aspect).map(|hit| hit.id);
+    }
+
+    fn click_evaluate_at(&mut self, pos: Pos2, rect: Rect, aspect: f32) {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let ndc_x = 2.0 * (pos.x - rect.left()) / rect.width() - 1.0;
+        let ndc_y = 1.0 - 2.0 * (pos.y - rect.top()) / rect.height();
+        let (origin, dir) = self.camera.ray(ndc_x, ndc_y, aspect);
+        let uniforms = self.frame_uniforms(aspect);
+        let clip = uniforms
+            .clip_enabled
+            .then_some((Vec3::from_array(uniforms.clip_normal), uniforms.clip_d));
+        if let Some(hit) = pick_surface_point(origin, dir, &self.scene_cache.tris, clip) {
+            self.evaluate_result_click_hit(hit);
+        } else {
+            self.active_click_eval = None;
+        }
     }
 
     fn pick_at(&mut self, pos: Pos2, rect: Rect, aspect: f32, multi: bool) {
@@ -582,9 +610,45 @@ impl WorkbenchApp {
             (EntityDim::Vertex, "点", "拾取 0D 拓扑顶点"),
         ];
         let mut x = left;
+        let show_eval_pill = self.solution_active() && matches!(self.selection, Selection::Results(_));
+        if show_eval_pill {
+            let r = Rect::from_min_size(Pos2::new(x, top), Vec2::new(42.0, 24.0));
+            let active = self.result_click_eval_mode;
+            let resp = ui
+                .interact(r, egui::Id::new("vp_pick_result_eval"), Sense::click())
+                .on_hover_text("3D 结果点击估值模式（左键点击表面或切面读取场值）")
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let fill = if active {
+                pal.accent_dim
+            } else if resp.hovered() {
+                pal.hover_bg
+            } else {
+                pal.overlay_bg
+            };
+            let p = ui.painter();
+            p.rect_filled(r, CornerRadius::same(5), fill);
+            p.rect_stroke(
+                r.shrink(0.5),
+                CornerRadius::same(5),
+                Stroke::new(1.0, if active || resp.hovered() { pal.accent } else { pal.overlay_stroke }),
+                StrokeKind::Inside,
+            );
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                "估值",
+                FontId::proportional(11.5),
+                if active { pal.accent } else { pal.text },
+            );
+            if resp.clicked() {
+                self.result_click_eval_mode = true;
+                self.hovered_entity = None;
+            }
+            x += 46.0;
+        }
         for (dim, label, tip) in modes {
             let r = Rect::from_min_size(Pos2::new(x, top), Vec2::new(34.0, 24.0));
-            let active = self.pick_mode == dim;
+            let active = !(show_eval_pill && self.result_click_eval_mode) && self.pick_mode == dim;
             let resp = ui
                 .interact(r, egui::Id::new(("vp_pick_mode", dim.as_u8())), Sense::click())
                 .on_hover_text(tip)
@@ -611,14 +675,19 @@ impl WorkbenchApp {
                 FontId::proportional(11.5),
                 if active { pal.accent } else { pal.text },
             );
-            if resp.clicked() && self.pick_mode != dim {
-                let leaving_face = self.pick_mode == EntityDim::Face;
-                self.pick_mode = dim;
-                self.picked_entities.clear();
-                self.hovered_entity = None;
-                if leaving_face && self.selected_boundary.is_some() {
-                    self.selected_boundary = None;
-                    self.invalidate_results();
+            if resp.clicked() {
+                if show_eval_pill && self.result_click_eval_mode {
+                    self.result_click_eval_mode = false;
+                }
+                if self.pick_mode != dim {
+                    let leaving_face = self.pick_mode == EntityDim::Face;
+                    self.pick_mode = dim;
+                    self.picked_entities.clear();
+                    self.hovered_entity = None;
+                    if leaving_face && self.selected_boundary.is_some() {
+                        self.selected_boundary = None;
+                        self.invalidate_results();
+                    }
                 }
             }
             x += 38.0;
@@ -838,7 +907,11 @@ impl WorkbenchApp {
     fn paint_mode_and_error_pills(&self, painter: &egui::Painter, rect: Rect) {
         let pal = self.pal;
         if self.scene_cache.tris.is_empty() && !self.solving {
-            let empty_msg = if self.mesh.is_some()
+            let empty_msg = if self.solution_active() && self.plot_eval_error.is_some() {
+                "后处理表达式或条件过滤求值失败（请检查左侧结果设置）"
+            } else if self.solution_active() && self.project.results.filter_enabled {
+                "条件过滤命中为空（0 个面片满足当前过滤条件）"
+            } else if self.mesh.is_some()
                 && !self.solution_active()
                 && self.mesh_quality.view_enabled
                 && self.mesh_quality.filter_enabled
@@ -1011,6 +1084,134 @@ impl WorkbenchApp {
                 pal.text,
             );
         }
+        if !quality_mode {
+            if let Some(stats) = self.scene_cache.filter_stats {
+                let pct = stats.ratio() * 100.0;
+                let badge = Rect::from_min_size(
+                    Pos2::new(panel.left(), panel.bottom() + 6.0),
+                    Vec2::new(panel_w, 22.0),
+                );
+                painter.rect_filled(badge, CornerRadius::same(6), pal.overlay_bg);
+                painter.rect_stroke(
+                    badge.shrink(0.5),
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, pal.overlay_stroke),
+                    StrokeKind::Inside,
+                );
+                painter.text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    format!("过滤 {}/{} ({:.0}%)", stats.kept, stats.total, pct),
+                    FontId::proportional(10.0),
+                    if stats.kept == 0 { pal.warning } else { pal.accent },
+                );
+            }
+        }
+    }
+
+    fn paint_click_eval_bubble(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        aspect: f32,
+        uniforms: &FrameUniforms,
+    ) {
+        if !self.solution_active() {
+            return;
+        }
+        let Some(rec) = &self.active_click_eval else {
+            return;
+        };
+        let w = Vec3::new(
+            rec.world_pos[0] as f32,
+            rec.world_pos[1] as f32,
+            rec.world_pos[2] as f32,
+        );
+        let clip = uniforms
+            .clip_enabled
+            .then_some((Vec3::from_array(uniforms.clip_normal), uniforms.clip_d));
+        if point_clipped(w, clip) {
+            return;
+        }
+        let Some(sp) = self.camera.project(w, rect, aspect) else {
+            return;
+        };
+        if !rect.shrink(4.0).contains(sp) {
+            return;
+        }
+        let pal = self.pal;
+        painter.circle_filled(sp, 6.5, Color32::from_black_alpha(150));
+        painter.circle_stroke(sp, 5.5, Stroke::new(2.0, pal.accent));
+        painter.circle_filled(sp, 2.0, Color32::WHITE);
+
+        let coord_line = format!(
+            "({:.4}, {:.4}, {:.4}) m",
+            rec.world_pos[0], rec.world_pos[1], rec.world_pos[2]
+        );
+        let primary_line = if let Some(v) = rec.primary_value {
+            if rec.primary_unit.trim().is_empty() {
+                format!("{} = {}", rec.primary_label, fmt_smart(v))
+            } else {
+                format!("{} = {} {}", rec.primary_label, fmt_smart(v), rec.primary_unit)
+            }
+        } else {
+            format!("{} = —", rec.primary_label)
+        };
+        let show_active_line = rec.active_error.is_some()
+            || rec.active_label != rec.primary_label
+            || rec.active_unit != rec.primary_unit;
+        let mut text = format!("{coord_line}\n{primary_line}");
+        let mut is_err = false;
+        if show_active_line {
+            if let Some(err) = &rec.active_error {
+                text.push_str(&format!("\n表达式错误: {err}"));
+                is_err = true;
+            } else if let Some(v) = rec.active_value {
+                if rec.active_unit.trim().is_empty() {
+                    text.push_str(&format!("\n{} = {}", rec.active_label, fmt_smart(v)));
+                } else {
+                    text.push_str(&format!(
+                        "\n{} = {} {}",
+                        rec.active_label,
+                        fmt_smart(v),
+                        rec.active_unit
+                    ));
+                }
+            }
+        }
+        let g = painter.layout(
+            text,
+            FontId::proportional(11.0),
+            if is_err { pal.error } else { pal.text },
+            260.0,
+        );
+        let pad_x = 8.0;
+        let pad_y = 6.0;
+        let bw = g.size().x + pad_x * 2.0;
+        let bh = g.size().y + pad_y * 2.0;
+        let lx = if sp.x + 12.0 + bw > rect.right() - 8.0 {
+            (sp.x - bw - 12.0).max(rect.left() + 6.0)
+        } else {
+            sp.x + 12.0
+        };
+        let ly = if sp.y - bh - 10.0 < rect.top() + 6.0 {
+            (sp.y + 10.0).min(rect.bottom() - bh - 6.0)
+        } else {
+            sp.y - bh - 10.0
+        };
+        let lrect = Rect::from_min_size(Pos2::new(lx, ly), Vec2::new(bw, bh));
+        painter.rect_filled(lrect, CornerRadius::same(6), pal.overlay_bg);
+        painter.rect_stroke(
+            lrect,
+            CornerRadius::same(6),
+            Stroke::new(1.2, if is_err { pal.error } else { pal.accent }),
+            StrokeKind::Inside,
+        );
+        painter.galley(
+            Pos2::new(lrect.left() + pad_x, lrect.top() + pad_y),
+            g,
+            pal.text,
+        );
     }
 
     fn paint_probe_markers(&self, painter: &egui::Painter, rect: Rect, aspect: f32, uniforms: &FrameUniforms) {
@@ -1154,6 +1355,7 @@ impl WorkbenchApp {
         self.paint_solving_banner(&painter, rect);
         self.paint_colorbar_overlay(&painter, rect);
         self.paint_probe_markers(&painter, rect, aspect, uniforms);
+        self.paint_click_eval_bubble(&painter, rect, aspect, uniforms);
         self.paint_axis_triad(&painter, rect);
 
         self.paint_animation_bar_overlay(ui, &ctx, rect, slider_rect != Rect::NOTHING);

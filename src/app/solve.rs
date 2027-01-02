@@ -758,6 +758,7 @@ impl WorkbenchApp {
                 sol.external = external;
                 let case_count = sol.cases.len();
                 self.solution = Some(sol);
+                self.clear_click_eval_history();
                 let is_sweep = self.active_solve_sweep_param.is_some() || solution.param_value.is_some();
                 let current_non_sweep = !is_sweep && self.scene_rev == self.solve_scene_rev;
                 let sync_pairs = if external || case_count <= 1 {

@@ -2818,3 +2818,257 @@ pub fn build_axisymmetric_revolved_isosurface_tris(
     }
     (out, rev_bbox)
 }
+
+// ---------------------------------------------------------------------------
+// Conditional Visibility Filtering (#83) & Deformed-to-Undeformed Point Mapping
+// ---------------------------------------------------------------------------
+
+/// Summary statistics for 3D triangle conditional visibility filtering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FilterStats {
+    pub kept: usize,
+    pub total: usize,
+}
+
+impl FilterStats {
+    pub fn ratio(self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.kept as f64 / self.total as f64
+        }
+    }
+}
+
+struct DeformedPointMapper {
+    def_nodes: Vec<[f64; 3]>,
+    grid: UniformGrid3D,
+    visited: Vec<u32>,
+    stamp: u32,
+}
+
+impl DeformedPointMapper {
+    fn new(mesh: &MeshData, disp: &[[f64; 3]], scale: f32) -> Self {
+        let s = scale as f64;
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = DVec3::splat(f64::NEG_INFINITY);
+        let def_nodes: Vec<[f64; 3]> = mesh
+            .nodes
+            .iter()
+            .zip(disp.iter())
+            .map(|(p, u)| {
+                let q = DVec3::new(p[0] + s * u[0], p[1] + s * u[1], p[2] + s * u[2]);
+                min = min.min(q);
+                max = max.max(q);
+                [q.x, q.y, q.z]
+            })
+            .collect();
+        let bbox = if min.is_finite() && max.is_finite() {
+            Bounds { min, max }
+        } else {
+            mesh.bbox
+        };
+        let mut grid = UniformGrid3D::new(bbox.min, bbox.max, mesh.tets.len(), 32);
+        for (ti, tet) in mesh.tets.iter().enumerate() {
+            let q0 = DVec3::from_array(def_nodes[tet[0] as usize]);
+            let q1 = DVec3::from_array(def_nodes[tet[1] as usize]);
+            let q2 = DVec3::from_array(def_nodes[tet[2] as usize]);
+            let q3 = DVec3::from_array(def_nodes[tet[3] as usize]);
+            let tmin = q0.min(q1).min(q2).min(q3);
+            let tmax = q0.max(q1).max(q2).max(q3);
+            grid.insert(tmin, tmax, ti);
+        }
+        Self {
+            def_nodes,
+            grid,
+            visited: vec![0u32; mesh.tets.len()],
+            stamp: 0,
+        }
+    }
+
+    fn to_undeformed(&mut self, mesh: &MeshData, p_def: DVec3) -> Option<DVec3> {
+        let mut found = None;
+        let pad = DVec3::splat(1e-7);
+        self.grid.query_unique(
+            p_def - pad,
+            p_def + pad,
+            &mut self.visited,
+            &mut self.stamp,
+            |ti| {
+                let tet = mesh.tets[ti];
+                let q0 = DVec3::from_array(self.def_nodes[tet[0] as usize]);
+                let q1 = DVec3::from_array(self.def_nodes[tet[1] as usize]);
+                let q2 = DVec3::from_array(self.def_nodes[tet[2] as usize]);
+                let q3 = DVec3::from_array(self.def_nodes[tet[3] as usize]);
+                let j = glam::DMat3::from_cols(q1 - q0, q2 - q0, q3 - q0);
+                let det = j.determinant();
+                if det.abs() < 1e-28 || !det.is_finite() {
+                    return true;
+                }
+                let l = j.inverse() * (p_def - q0);
+                let l0 = 1.0 - l.x - l.y - l.z;
+                let tol = -1e-5;
+                if l0 >= tol && l.x >= tol && l.y >= tol && l.z >= tol {
+                    let b = [l0.max(0.0), l.x.max(0.0), l.y.max(0.0), l.z.max(0.0)];
+                    let sum = b.iter().sum::<f64>();
+                    if sum > 0.0 {
+                        let inv = 1.0 / sum;
+                        found = Some(
+                            mesh.node_vec(tet[0]) * (b[0] * inv)
+                                + mesh.node_vec(tet[1]) * (b[1] * inv)
+                                + mesh.node_vec(tet[2]) * (b[2] * inv)
+                                + mesh.node_vec(tet[3]) * (b[3] * inv),
+                        );
+                        return false;
+                    }
+                }
+                true
+            },
+        );
+        found
+    }
+}
+
+/// Map a 3D world point on a deformed mesh back to its undeformed material coordinate.
+pub fn map_deformed_point_to_undeformed(
+    mesh: &MeshData,
+    disp: &[[f64; 3]],
+    scale: f32,
+    p_def: DVec3,
+) -> Option<DVec3> {
+    if disp.len() != mesh.nodes.len() || !scale.is_finite() || scale.abs() <= 1e-18 {
+        return Some(p_def);
+    }
+    let mut mapper = DeformedPointMapper::new(mesh, disp, scale);
+    mapper.to_undeformed(mesh, p_def)
+}
+
+/// Validate a conditional filter expression fail-closed against `case` (syntax,
+/// variable availability, and evaluation on mesh centroids).
+pub fn validate_filter_expression(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    filter_expr: &str,
+) -> Result<(), String> {
+    let trimmed = filter_expr.trim();
+    if trimmed.is_empty() {
+        return Err("已启用条件过滤，但过滤表达式为空".to_owned());
+    }
+    let mut evaluator = PointExpressionEvaluator::new(case, project, params, trimmed)?;
+    let mesh = case.mesh.as_ref();
+    // Evaluate on tet centroids (fall back to mesh nodes if no tets) to catch
+    // unavailable field variables and runtime errors (e.g., division by zero).
+    if !mesh.tets.is_empty() {
+        for tet in &mesh.tets {
+            let c = (mesh.node_vec(tet[0])
+                + mesh.node_vec(tet[1])
+                + mesh.node_vec(tet[2])
+                + mesh.node_vec(tet[3]))
+                * 0.25;
+            let _ = evaluator.eval_at(c)?;
+        }
+    } else if let Some(&p0) = mesh.nodes.first() {
+        let _ = evaluator.eval_at(DVec3::from_array(p0))?;
+    }
+    Ok(())
+}
+
+/// Filter 3D plot triangles by evaluating a conditional expression (`nonzero = visible`)
+/// at each triangle's undeformed centroid. Supports undeformed surface/slice/isosurface,
+/// deformed views (`disp_pair`), and 2D axisymmetric 3D revolved views (`revolved_axisym`).
+/// Fails closed on empty/invalid expressions, unknown variables, or non-finite results.
+pub fn filter_tris_by_expression(
+    tris: &[SurfaceTri],
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    filter_expr: &str,
+    revolved_axisym: bool,
+    disp_pair: Option<(&[[f64; 3]], f32)>,
+) -> Result<(Vec<SurfaceTri>, FilterStats), String> {
+    let trimmed = filter_expr.trim();
+    if trimmed.is_empty() {
+        return Err("已启用条件过滤，但过滤表达式为空".to_owned());
+    }
+    let mut evaluator = PointExpressionEvaluator::new(case, project, params, trimmed)?;
+    let mesh = case.mesh.as_ref();
+    if tris.is_empty() {
+        // Still verify variables/evaluation fail-closed on a representative point.
+        if let Some(tet) = mesh.tets.first() {
+            let c = (mesh.node_vec(tet[0])
+                + mesh.node_vec(tet[1])
+                + mesh.node_vec(tet[2])
+                + mesh.node_vec(tet[3]))
+                * 0.25;
+            let _ = evaluator.eval_at(c)?;
+        }
+        return Ok((Vec::new(), FilterStats { kept: 0, total: 0 }));
+    }
+    let mut deformed_mapper = disp_pair.and_then(|(disp, scale)| {
+        (disp.len() == mesh.nodes.len() && scale.is_finite() && scale.abs() > 1e-18)
+            .then(|| DeformedPointMapper::new(mesh, disp, scale))
+    });
+    let y_mid = 0.5 * (mesh.bbox.min.y + mesh.bbox.max.y);
+    let mut kept = Vec::with_capacity(tris.len());
+    for tri in tris {
+        let p0 = DVec3::new(tri.p[0][0] as f64, tri.p[0][1] as f64, tri.p[0][2] as f64);
+        let p1 = DVec3::new(tri.p[1][0] as f64, tri.p[1][1] as f64, tri.p[1][2] as f64);
+        let p2 = DVec3::new(tri.p[2][0] as f64, tri.p[2][1] as f64, tri.p[2][2] as f64);
+        let mut q = if revolved_axisym {
+            // Average vertex radii directly to avoid chordal sagitta on revolved segments.
+            let r = (p0.x.hypot(p0.y) + p1.x.hypot(p1.y) + p2.x.hypot(p2.y)) / 3.0;
+            let z = (p0.z + p1.z + p2.z) / 3.0;
+            DVec3::new(r, y_mid, z)
+        } else {
+            (p0 + p1 + p2) / 3.0
+        };
+        if let Some(mapper) = deformed_mapper.as_mut() {
+            if let Some(u) = mapper.to_undeformed(mesh, q) {
+                q = u;
+            }
+        }
+        let val_opt = match evaluator.eval_at(q)? {
+            Some(v) => Some(v),
+            None if revolved_axisym => {
+                // Clamp tiny f32/revolution boundary rounding back onto mesh bbox.
+                let qc = DVec3::new(
+                    q.x.clamp(mesh.bbox.min.x, mesh.bbox.max.x),
+                    y_mid,
+                    q.z.clamp(mesh.bbox.min.z, mesh.bbox.max.z),
+                );
+                evaluator.eval_at(qc)?
+            }
+            None => None,
+        };
+        if let Some(v) = val_opt {
+            if v != 0.0 {
+                kept.push(tri.clone());
+            }
+        }
+    }
+    let stats = FilterStats {
+        kept: kept.len(),
+        total: tris.len(),
+    };
+    Ok((kept, stats))
+}
+
+/// Compute finite `(min, max)` scalar range across all vertices of `tris`.
+pub fn tris_scalar_minmax(tris: &[SurfaceTri]) -> Option<(f32, f32)> {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for tri in tris {
+        for &s in &tri.scalar {
+            if s.is_finite() {
+                lo = lo.min(s);
+                hi = hi.max(s);
+            }
+        }
+    }
+    if lo.is_finite() && hi.is_finite() {
+        Some((lo, hi))
+    } else {
+        None
+    }
+}

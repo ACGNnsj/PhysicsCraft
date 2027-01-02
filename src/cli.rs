@@ -1380,15 +1380,17 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         .collect::<Result<Vec<_>, _>>()?;
     for cs in &case_summaries {
         for (def, ev) in project.results.derived_values.iter().zip(cs.derived_values.iter()) {
-            if def
+            let has_expr = def
                 .expression
                 .as_deref()
-                .is_some_and(|e| !e.trim().is_empty())
-                && ev.value.is_none()
-            {
+                .is_some_and(|e| !e.trim().is_empty());
+            if (has_expr || def.filter_enabled) && ev.value.is_none() {
                 let msg = ev.message.as_deref().unwrap_or("求值失败");
+                if def.filter_enabled && msg.starts_with(results::EMPTY_FILTER_HIT_PREFIX) {
+                    continue;
+                }
                 return Err(format!(
-                    "派生值「{}」自定义表达式求值失败 (工况 {}): {msg}",
+                    "派生值「{}」表达式或条件过滤求值失败 (工况 {}): {msg}",
                     def.name, cs.label
                 ));
             }
@@ -1446,6 +1448,15 @@ fn validate_postproc_expressions(
                 crate::model::PlotQuantity::CustomExpression,
             )
             .map_err(|e| format!("自定义表达式求值失败 (工况 {}): {e}", case.case_label))?;
+        }
+        if project.results.filter_enabled {
+            results::validate_filter_expression(
+                case,
+                project,
+                &case_params,
+                &project.results.filter_expr,
+            )
+            .map_err(|e| format!("3D 条件过滤表达式校验失败 (工况 {}): {e}", case.case_label))?;
         }
         if project.results.clip_enabled
             && project.results.clip_mode == crate::model::CutPlaneMode::Arbitrary
@@ -2392,6 +2403,8 @@ mod tests {
             point: ["0".into(), "0".into(), "0".into()],
             expression: Some("T - 273.15".into()),
             custom_unit: "°C".into(),
+            filter_enabled: false,
+            filter_expr: String::new(),
         });
         proj.results.plot_quantity = crate::model::PlotQuantity::CustomExpression;
         proj.results.custom_expr = "T - 273.15".into();
@@ -2434,6 +2447,8 @@ mod tests {
             point: ["0".into(), "0".into(), "0".into()],
             expression: Some("nonexistent_var + 1".into()),
             custom_unit: String::new(),
+            filter_enabled: false,
+            filter_expr: String::new(),
         });
         let bad_expr_path = dir.join("bad_expr.json");
         fs::write(&bad_expr_path, bad_expr_proj.to_json().unwrap()).unwrap();
@@ -2472,6 +2487,111 @@ mod tests {
         fs::write(&bad_probe_path, bad_probe_proj.to_json().unwrap()).unwrap();
         assert!(execute_solve(&SolveArgs {
             project_file: Some(bad_probe_path),
+            quiet: true,
+            ..Default::default()
+        })
+        .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_solve_conditional_filter_derived_and_fail_closed() {
+        let target_base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("target"));
+        let dir = target_base.join("test_tmp").join(format!(
+            "physiccraft_cond_filter_cli_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let entry = find_library_entry("heat-block").unwrap();
+        let mut proj = (entry.build)();
+        proj.results.filter_enabled = true;
+        proj.results.filter_expr = "T > 290".into();
+        proj.results.derived_values.push(crate::model::DerivedValueDef {
+            id: "dv_filt".into(),
+            name: "HotZoneAvg".into(),
+            kind: crate::model::DerivedValueKind::VolumeAverage,
+            domain: None,
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::new(),
+            filter_enabled: true,
+            filter_expr: "x > 0.05".into(),
+        });
+        proj.results.derived_values.push(crate::model::DerivedValueDef {
+            id: "dv_empty".into(),
+            name: "EmptyZone".into(),
+            kind: crate::model::DerivedValueKind::VolumeIntegral,
+            domain: None,
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: Some("T - 273.15".into()),
+            custom_unit: "°C".into(),
+            filter_enabled: true,
+            filter_expr: "T > 99999".into(),
+        });
+        let p_ok = dir.join("ok.json");
+        fs::write(&p_ok, proj.to_json().unwrap()).unwrap();
+        let summary = execute_solve(&SolveArgs {
+            project_file: Some(p_ok),
+            quiet: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let dv_filt = summary.cases[0]
+            .derived_values
+            .iter()
+            .find(|d| d.id == "dv_filt")
+            .unwrap();
+        assert!(dv_filt.value.is_some());
+        let dv_empty = summary.cases[0]
+            .derived_values
+            .iter()
+            .find(|d| d.id == "dv_empty")
+            .unwrap();
+        assert!(dv_empty.value.is_none());
+        assert_eq!(dv_empty.measure, Some(0.0));
+        assert!(dv_empty
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .starts_with(results::EMPTY_FILTER_HIT_PREFIX));
+
+        // Invalid 3D filter_expr must fail closed
+        let mut bad_3d = (entry.build)();
+        bad_3d.results.filter_enabled = true;
+        bad_3d.results.filter_expr = "   ".into();
+        let p_bad3d = dir.join("bad3d.json");
+        fs::write(&p_bad3d, bad_3d.to_json().unwrap()).unwrap();
+        assert!(execute_solve(&SolveArgs {
+            project_file: Some(p_bad3d),
+            quiet: true,
+            ..Default::default()
+        })
+        .is_err());
+
+        // Invalid per-DV filter_expr must fail closed
+        let mut bad_dv = (entry.build)();
+        bad_dv.results.derived_values.push(crate::model::DerivedValueDef {
+            id: "dv_badf".into(),
+            name: "BadFilter".into(),
+            kind: crate::model::DerivedValueKind::VolumeAverage,
+            domain: None,
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::new(),
+            filter_enabled: true,
+            filter_expr: "unknown_var > 1".into(),
+        });
+        let p_baddv = dir.join("baddv.json");
+        fs::write(&p_baddv, bad_dv.to_json().unwrap()).unwrap();
+        assert!(execute_solve(&SolveArgs {
+            project_file: Some(p_baddv),
             quiet: true,
             ..Default::default()
         })
