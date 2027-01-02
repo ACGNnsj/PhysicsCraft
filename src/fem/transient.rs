@@ -325,6 +325,12 @@ pub fn solve_transient_cases(
     mut progress: impl FnMut(usize, usize, usize, f64, f64, f64),
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
     let cfg = parse_transient_config(project, params, mesh)?;
+    if project.study.nonlinear.coupling == crate::model::CouplingStrategy::FullyCoupled {
+        return Err(
+            "瞬态求解目前仅支持分离式耦合 (Segregated)；请将耦合策略切换为分离式，或使用稳态研究执行全耦合求解"
+                .to_owned(),
+        );
+    }
     if cfg.kind.uses_fluid() {
         if project.study.time_stepper != crate::model::TimeStepperKind::Bdf1
             || project.study.adaptive_time_step

@@ -951,6 +951,48 @@ impl MaterialDef {
         (mu0 * exponent.exp()).max(1e-9)
     }
 
+    /// Evaluate temperature-dependent thermal conductivity k(T) and analytical dk/dT.
+    pub fn eval_k_and_dk(k0: f64, alpha_k: f64, temp: f64, t_ref: f64) -> (f64, f64) {
+        let raw = 1.0 + alpha_k * (temp - t_ref);
+        let factor = raw.clamp(0.05, 20.0);
+        let k_raw = k0 * factor;
+        let k = k_raw.max(1e-9);
+        let dk = if raw > 0.05 && raw < 20.0 && k_raw > 1e-9 {
+            k0 * alpha_k
+        } else {
+            0.0
+        };
+        (k, dk)
+    }
+
+    /// Evaluate temperature-dependent electrical conductivity σ(T) and analytical dσ/dT.
+    pub fn eval_sigma_and_dsigma(sigma0: f64, alpha_sigma: f64, temp: f64, t_ref: f64) -> (f64, f64) {
+        let raw = 1.0 + alpha_sigma * (temp - t_ref);
+        let denom = raw.clamp(0.05, 50.0);
+        let sig_raw = sigma0 / denom;
+        let sig = sig_raw.max(1e-18);
+        let dsig = if raw > 0.05 && raw < 50.0 && sig_raw > 1e-18 {
+            -sigma0 * alpha_sigma / (denom * denom)
+        } else {
+            0.0
+        };
+        (sig, dsig)
+    }
+
+    /// Evaluate temperature-dependent dynamic viscosity μ(T) and analytical dμ/dT.
+    pub fn eval_mu_and_dmu(mu0: f64, beta_mu: f64, temp: f64, t_ref: f64) -> (f64, f64) {
+        let raw = -beta_mu * (temp - t_ref);
+        let exponent = raw.clamp(-3.0, 3.0);
+        let mu_raw = mu0 * exponent.exp();
+        let mu = mu_raw.max(1e-9);
+        let dmu = if raw > -3.0 && raw < 3.0 && mu_raw > 1e-9 {
+            -beta_mu * mu_raw
+        } else {
+            0.0
+        };
+        (mu, dmu)
+    }
+
     pub fn with_elasticity(mut self, youngs_modulus: &str, poisson_ratio: &str) -> Self {
         self.youngs_modulus = youngs_modulus.to_owned();
         self.poisson_ratio = poisson_ratio.to_owned();
@@ -1972,6 +2014,157 @@ impl LinearSolverKind {
     }
 }
 
+/// Nonlinear solver strategy for temperature-dependent, flow, coupled, and plastic physics.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum NonlinearSolverKind {
+    /// Fixed-relaxation Picard iteration (default for backward compatibility).
+    #[default]
+    Picard,
+    /// Damped Newton-Raphson with Armijo backtracking line search.
+    DampedNewton,
+}
+
+impl NonlinearSolverKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            NonlinearSolverKind::Picard => "Picard 迭代 (默认)",
+            NonlinearSolverKind::DampedNewton => "阻尼牛顿 (Armijo 回溯)",
+        }
+    }
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            NonlinearSolverKind::Picard => "picard",
+            NonlinearSolverKind::DampedNewton => "newton",
+        }
+    }
+
+    pub fn parse_cli(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "picard" | "fp" | "fixed-point" => Ok(Self::Picard),
+            "newton" | "damped-newton" | "damped_newton" | "dampednewton" => {
+                Ok(Self::DampedNewton)
+            }
+            other => Err(format!(
+                "不支持的非线性求解器 `{other}`（可选: picard, newton）"
+            )),
+        }
+    }
+}
+
+/// Multiphysics coupling strategy for Joule heating (`V + T`) and CHT (`u, v, w, p + T`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CouplingStrategy {
+    /// Sequential segregated iteration between physics fields (default for backward compatibility).
+    #[default]
+    Segregated,
+    /// Monolithic fully-coupled global residual and tangent Jacobian solve.
+    FullyCoupled,
+}
+
+impl CouplingStrategy {
+    pub fn label(self) -> &'static str {
+        match self {
+            CouplingStrategy::Segregated => "分离式 (Segregated)",
+            CouplingStrategy::FullyCoupled => "全耦合 (Monolithic)",
+        }
+    }
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            CouplingStrategy::Segregated => "segregated",
+            CouplingStrategy::FullyCoupled => "coupled",
+        }
+    }
+
+    pub fn parse_cli(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "segregated" | "sep" | "sequential" => Ok(Self::Segregated),
+            "coupled" | "fully-coupled" | "fully_coupled" | "fullycoupled" | "monolithic" => {
+                Ok(Self::FullyCoupled)
+            }
+            other => Err(format!(
+                "不支持的耦合策略 `{other}`（可选: segregated, coupled）"
+            )),
+        }
+    }
+}
+
+fn default_nl_initial_damping() -> f64 {
+    1.0
+}
+fn default_nl_min_damping() -> f64 {
+    1e-4
+}
+fn default_nl_armijo_c() -> f64 {
+    1e-4
+}
+fn default_nl_max_iterations() -> u32 {
+    25
+}
+fn default_nl_rel_tol() -> f64 {
+    1e-6
+}
+
+/// Unified nonlinear solver and multiphysics coupling configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NonlinearSolverConfig {
+    pub kind: NonlinearSolverKind,
+    pub coupling: CouplingStrategy,
+    #[serde(default = "default_nl_initial_damping")]
+    pub initial_damping: f64,
+    #[serde(default = "default_nl_min_damping")]
+    pub min_damping: f64,
+    #[serde(default = "default_nl_armijo_c")]
+    pub armijo_c: f64,
+    #[serde(default = "default_nl_max_iterations")]
+    pub max_iterations: u32,
+    #[serde(default = "default_nl_rel_tol")]
+    pub rel_tol: f64,
+}
+
+impl Default for NonlinearSolverConfig {
+    fn default() -> Self {
+        Self {
+            kind: NonlinearSolverKind::Picard,
+            coupling: CouplingStrategy::Segregated,
+            initial_damping: default_nl_initial_damping(),
+            min_damping: default_nl_min_damping(),
+            armijo_c: default_nl_armijo_c(),
+            max_iterations: default_nl_max_iterations(),
+            rel_tol: default_nl_rel_tol(),
+        }
+    }
+}
+
+impl NonlinearSolverConfig {
+    /// Clamp all numeric parameters into safe, finite ranges.
+    pub fn sanitize(&mut self) {
+        self.initial_damping = if self.initial_damping.is_finite() {
+            self.initial_damping.clamp(1e-4, 1.0)
+        } else {
+            default_nl_initial_damping()
+        };
+        self.min_damping = if self.min_damping.is_finite() {
+            self.min_damping.clamp(1e-8, self.initial_damping)
+        } else {
+            default_nl_min_damping().min(self.initial_damping)
+        };
+        self.armijo_c = if self.armijo_c.is_finite() {
+            self.armijo_c.clamp(1e-6, 0.5)
+        } else {
+            default_nl_armijo_c()
+        };
+        self.max_iterations = self.max_iterations.clamp(1, 500);
+        self.rel_tol = if self.rel_tol.is_finite() {
+            self.rel_tol.clamp(1e-12, 1e-2)
+        } else {
+            default_nl_rel_tol()
+        };
+    }
+}
+
 /// Linear solver strategy for Elmer external backend (`Linear System Solver`).
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ElmerLinearSolver {
@@ -2151,6 +2344,9 @@ pub struct StudyConfig {
     /// Linear solver selection for symmetric positive/indefinite FEM systems.
     #[serde(default)]
     pub linear_solver: LinearSolverKind,
+    /// Unified nonlinear solver and multiphysics coupling configuration.
+    #[serde(default)]
+    pub nonlinear: NonlinearSolverConfig,
     /// Target material volume fraction (0.05..0.99) for SIMP topology optimization.
     #[serde(default = "default_topo_vol_frac")]
     pub topo_vol_frac: String,
@@ -2219,6 +2415,7 @@ impl Default for StudyConfig {
             time_tol: default_time_tol(),
             buckling_modes: default_buckling_modes(),
             linear_solver: LinearSolverKind::IterativeCg,
+            nonlinear: NonlinearSolverConfig::default(),
             topo_vol_frac: default_topo_vol_frac(),
             topo_penalty: default_topo_penalty(),
             topo_filter_radius: String::new(),

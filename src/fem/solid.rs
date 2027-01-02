@@ -1364,7 +1364,22 @@ pub(super) fn solve_thermo_mechanical_steady(
 
     let nl_coeffs = parse_temp_coeffs_for_kind(project, params, project.physics.kind)?;
     let (v_arc, t_res, t_stats) = if project.physics.kind == PhysicsKind::ElectroThermalStress
-        && has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::ElectroThermalStress)
+        && project.study.nonlinear.coupling == crate::model::CouplingStrategy::FullyCoupled
+    {
+        if project.study.nonlinear.kind != crate::model::NonlinearSolverKind::DampedNewton {
+            return Err(
+                "电热应力全耦合求解 (FullyCoupled) 需要使用阻尼牛顿法 (DampedNewton)；请将非线性求解器切换为阻尼牛顿法，或将耦合策略切换为分离式 (Segregated)"
+                    .to_owned(),
+            );
+        }
+        let (tr, ts, _) = super::newton::solve_joule_fully_coupled_newton(
+            project, params, mesh, features, &nl_coeffs, cancel, &mut |_, _, _| {},
+        )?;
+        let v_a = tr.secondary_values.clone();
+        (v_a, tr, ts)
+    } else if project.physics.kind == PhysicsKind::ElectroThermalStress
+        && (has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::ElectroThermalStress)
+            || super::newton::joule_expr_has_temp_dependence(project, features))
     {
         let (tr, ts, _) = solve_joule_nonlinear_picard(
             project, params, mesh, features, &nl_coeffs, cancel, &mut |_, _, _| {},
@@ -1391,7 +1406,15 @@ pub(super) fn solve_thermo_mechanical_steady(
         } else {
             (None, None)
         };
-        let (tr, ts, _) = if has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::HeatTransfer) {
+        let heat_nl = has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::HeatTransfer)
+            || super::newton::heat_expr_has_temp_dependence(project, features);
+        let (tr, ts, _) = if heat_nl
+            && project.study.nonlinear.kind == crate::model::NonlinearSolverKind::DampedNewton
+        {
+            super::newton::solve_heat_nonlinear_newton(
+                project, params, mesh, features, q_joule.as_deref(), &nl_coeffs, cancel, &mut |_, _, _| {},
+            )?
+        } else if heat_nl {
             solve_heat_nonlinear_picard(
                 project, params, mesh, features, q_joule.as_deref(), &nl_coeffs, cancel, &mut |_, _, _| {},
             )?

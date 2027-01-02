@@ -917,6 +917,7 @@ impl Project {
     /// so extreme values (e.g. `1e39` deserialized into `f32::INFINITY` or huge step counts)
     /// cannot poison rendering, bounding boxes, or resource allocation.
     pub fn sanitize_loaded(&mut self) {
+        self.study.nonlinear.sanitize();
         self.mesh.feature_angle_deg = if self.mesh.feature_angle_deg.is_finite() {
             self.mesh.feature_angle_deg.clamp(1.0, 89.0)
         } else {

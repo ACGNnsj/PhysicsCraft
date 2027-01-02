@@ -6,7 +6,7 @@ use crate::expr::{self, Expr};
 use crate::geometry::{resolve_features, ResolvedFeature};
 use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, generate_mesh, triangle_barycentric, MeshData, UniformGrid3D};
 use crate::model::{
-    SolidFormulation,
+    CouplingStrategy, NonlinearSolverKind, SolidFormulation,
     evaluate_project_parameters, expand_sweep_combinations, format_param_tuple_label, CurrentBcKind, ElectroBcKind, HeatBcKind,
     PhysicsKind, Project, SolidBcKind, EPS0,
 };
@@ -23,6 +23,7 @@ pub mod topology;
 pub mod transient;
 mod fluid;
 mod freq;
+mod newton;
 pub(crate) use freq::parse_frequency_sweep;
 pub(crate) mod p2;
 pub mod plasticity;
@@ -745,6 +746,7 @@ fn compute_joule_heating_per_tet(
         let ast = parse_ctx(&mat.sigma, &format!("材料 '{}' 的电导率 σ", mat.name))?;
         sigma_asts.insert(mi, ast);
     }
+    let mut eval_params = if temp_nl.is_some() { Some(params.clone()) } else { None };
     let mut q_joule = vec![0.0f64; mesh.tets.len()];
     for (ti, tet) in mesh.tets.iter().enumerate() {
         let p = [
@@ -775,16 +777,28 @@ fn compute_joule_heating_per_tet(
             .get(&feat.material)
             .ok_or_else(|| format!("域 {} 缺少电导率 σ", domain + 1))?;
         let centroid = (p[0] + p[1] + p[2] + p[3]) * 0.25;
-        let mut sigma = eval_spatial(ast, params, centroid)
+        let te_opt = temp_nl.and_then(|(_, t_vals)| {
+            (t_vals.len() == mesh.nodes.len()).then(|| {
+                0.25 * (t_vals[tet[0] as usize]
+                    + t_vals[tet[1] as usize]
+                    + t_vals[tet[2] as usize]
+                    + t_vals[tet[3] as usize])
+            })
+        });
+        let cur_params: &HashMap<String, f64> = if let (Some(te), Some(ep)) = (te_opt, eval_params.as_mut()) {
+            ep.insert("T".to_owned(), te);
+            ep
+        } else {
+            params
+        };
+        let mut sigma = eval_spatial(ast, cur_params, centroid)
             .map_err(|e| format!("域 {} 电导率 σ 求值失败: {e}", domain + 1))?;
         if !(sigma > 0.0) || !sigma.is_finite() {
             return Err(format!("域 {} 电导率 σ 必须为正数（当前 {sigma:.4e}）", domain + 1));
         }
-        if let Some((coeffs, t_vals)) = temp_nl {
+        if let (Some((coeffs, _)), Some(te)) = (temp_nl, te_opt) {
             if let Some(c) = coeffs.get(&feat.material) {
-                if c.alpha_sigma.abs() > 0.0 && t_vals.len() == mesh.nodes.len() {
-                    let te = 0.25 * (t_vals[tet[0] as usize] + t_vals[tet[1] as usize]
-                        + t_vals[tet[2] as usize] + t_vals[tet[3] as usize]);
+                if c.alpha_sigma.abs() > 0.0 {
                     sigma = crate::model::MaterialDef::eval_sigma(sigma, c.alpha_sigma, te, c.t_ref);
                 }
             }
@@ -939,6 +953,7 @@ fn assemble_volume_terms(
         [QB, QB, QB, QA],
     ];
 
+    let mut eval_params = if temp_nl.is_some() { Some(params.clone()) } else { None };
     let mut dom_diff_sum = vec![0.0f64; features.len().max(1)];
     let mut dom_diff_cnt = vec![0usize; features.len().max(1)];
 
@@ -981,24 +996,34 @@ fn assemble_volume_terms(
             .get(&feat.material)
             .ok_or_else(|| format!("域 {} 缺少材料属性", domain + 1))?;
         let centroid = (p[0] + p[1] + p[2] + p[3]) * 0.25;
-        let mut coeff = eval_spatial(mat_ast, params, centroid)
+        let te_opt = temp_nl.and_then(|(_, t_vals)| {
+            (t_vals.len() == mesh.nodes.len()).then(|| {
+                0.25 * (t_vals[tet[0] as usize]
+                    + t_vals[tet[1] as usize]
+                    + t_vals[tet[2] as usize]
+                    + t_vals[tet[3] as usize])
+            })
+        });
+        let cur_params: &HashMap<String, f64> = if let (Some(te), Some(ep)) = (te_opt, eval_params.as_mut()) {
+            ep.insert("T".to_owned(), te);
+            ep
+        } else {
+            params
+        };
+        let mut coeff = eval_spatial(mat_ast, cur_params, centroid)
             .map_err(|e| format!("域 {} 材料属性求值失败: {e}", domain + 1))?;
-        if let Some((coeffs, t_vals)) = temp_nl {
+        if let (Some((coeffs, _)), Some(te)) = (temp_nl, te_opt) {
             if let Some(c) = coeffs.get(&feat.material) {
-                if t_vals.len() == mesh.nodes.len() {
-                    let te = 0.25 * (t_vals[tet[0] as usize] + t_vals[tet[1] as usize]
-                        + t_vals[tet[2] as usize] + t_vals[tet[3] as usize]);
-                    match kind {
-                        PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer
-                            if c.alpha_k.abs() > 0.0 =>
-                        {
-                            coeff = crate::model::MaterialDef::eval_k(coeff, c.alpha_k, te, c.t_ref);
-                        }
-                        PhysicsKind::ElectricCurrents if c.alpha_sigma.abs() > 0.0 => {
-                            coeff = crate::model::MaterialDef::eval_sigma(coeff, c.alpha_sigma, te, c.t_ref);
-                        }
-                        _ => {}
+                match kind {
+                    PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating | PhysicsKind::ConjugateHeatTransfer
+                        if c.alpha_k.abs() > 0.0 =>
+                    {
+                        coeff = crate::model::MaterialDef::eval_k(coeff, c.alpha_k, te, c.t_ref);
                     }
+                    PhysicsKind::ElectricCurrents if c.alpha_sigma.abs() > 0.0 => {
+                        coeff = crate::model::MaterialDef::eval_sigma(coeff, c.alpha_sigma, te, c.t_ref);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1031,7 +1056,7 @@ fn assemble_volume_terms(
             .ok_or_else(|| format!("域 {} 缺少源项表达式", domain + 1))?;
         for bary in &qpts {
             let x = p[0] * bary[0] + p[1] * bary[1] + p[2] * bary[2] + p[3] * bary[3];
-            let q = eval_spatial(src, params, x)
+            let q = eval_spatial(src, cur_params, x)
                 .map_err(|e| format!("域 {} 的{}求值失败: {e}", domain + 1, kind.source_label()))?;
             if q != 0.0 {
                 let q_scaled = if kind == PhysicsKind::Electrostatics { q / EPS0 } else { q };
@@ -1496,16 +1521,24 @@ fn solve_heat_nonlinear_picard(
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let start = Instant::now();
-    let nl_tol = expr::eval(&project.study.tolerance, params).unwrap_or(1e-6).clamp(1e-8, 1e-3);
+    let nl_cfg = &project.study.nonlinear;
+    let max_nl = nl_cfg.max_iterations.clamp(1, 500) as usize;
+    let default_nl_tol = crate::model::NonlinearSolverConfig::default().rel_tol;
+    let nl_tol = if (nl_cfg.rel_tol - default_nl_tol).abs() > 1e-15 {
+        nl_cfg.rel_tol.clamp(1e-12, 1e-2)
+    } else {
+        expr::eval(&project.study.tolerance, params).unwrap_or(1e-6).clamp(1e-8, 1e-3)
+    };
+    let ws_params = newton::warm_start_params(params, true);
     let (mut t_res, mut last_stats, _) = solve_single_steady(
-        project, params, mesh, features, PhysicsKind::HeatTransfer, extra_tet_source, None, cancel, &mut |_, _, _| {},
+        project, &ws_params, mesh, features, PhysicsKind::HeatTransfer, extra_tet_source, None, cancel, &mut |_, _, _| {},
     )?;
     let mut t_cur = t_res.values.clone();
     let mut total_iters = last_stats.iterations;
     let mut nl_conv = Vec::new();
     let mut converged = false;
 
-    for iter in 1..=25usize {
+    for iter in 1..=max_nl {
         let (next_res, st, _) = solve_single_steady(
             project,
             params,
@@ -1538,7 +1571,14 @@ fn solve_heat_nonlinear_picard(
     t_res = FieldResult::from_values(t_cur, PhysicsKind::HeatTransfer)?;
     last_stats.iterations = total_iters;
     last_stats.converged = last_stats.converged && converged;
+    last_stats.max_iterations = max_nl as u32;
     last_stats.final_rel_residual = nl_conv.last().map(|c| c.rel_residual).unwrap_or(0.0);
+    if !converged && last_stats.solver_diagnostic.is_none() {
+        last_stats.solver_diagnostic = Some(format!(
+            "非线性传热 Picard 在 {max_nl} 次迭代后未收敛（相对残差 {:.3e} > {:.3e}）",
+            last_stats.final_rel_residual, nl_tol
+        ));
+    }
     last_stats.time_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok((t_res, last_stats, nl_conv))
 }
@@ -1553,20 +1593,31 @@ fn solve_joule_nonlinear_picard(
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let start = Instant::now();
-    let nl_tol = expr::eval(&project.study.tolerance, params).unwrap_or(1e-6).clamp(1e-8, 1e-3);
+    let nl_cfg = &project.study.nonlinear;
+    let max_nl = nl_cfg.max_iterations.clamp(1, 500) as usize;
+    let default_nl_tol = crate::model::NonlinearSolverConfig::default().rel_tol;
+    let nl_tol = if (nl_cfg.rel_tol - default_nl_tol).abs() > 1e-15 {
+        nl_cfg.rel_tol.clamp(1e-12, 1e-2)
+    } else {
+        expr::eval(&project.study.tolerance, params).unwrap_or(1e-6).clamp(1e-8, 1e-3)
+    };
+    let ws_params = newton::warm_start_params(params, true);
     let (mut v_res, mut v_stats, _) = solve_single_steady(
-        project, params, mesh, features, PhysicsKind::ElectricCurrents, None, None, cancel, &mut |_, _, _| {},
+        project, &ws_params, mesh, features, PhysicsKind::ElectricCurrents, None, None, cancel, &mut |_, _, _| {},
     )?;
-    let q0 = compute_joule_heating_per_tet(project, params, mesh, features, &v_res.values, None)?;
+    let q0 = compute_joule_heating_per_tet(project, &ws_params, mesh, features, &v_res.values, None)?;
     let (t0_res, mut last_stats, _) = solve_single_steady(
-        project, params, mesh, features, PhysicsKind::HeatTransfer, Some(&q0), None, cancel, &mut |_, _, _| {},
+        project, &ws_params, mesh, features, PhysicsKind::HeatTransfer, Some(&q0), None, cancel, &mut |_, _, _| {},
     )?;
+    let use_newton_thermal = nl_cfg.kind == NonlinearSolverKind::DampedNewton
+        && (has_nonlinear_coeffs(coeffs, PhysicsKind::HeatTransfer)
+            || newton::heat_expr_has_temp_dependence(project, features));
     let mut t_cur = t0_res.values;
     let mut total_iters = v_stats.iterations + last_stats.iterations;
     let mut nl_conv = Vec::new();
     let mut converged = false;
 
-    for iter in 1..=25usize {
+    for iter in 1..=max_nl {
         let (vr, vs, _) = solve_single_steady(
             project,
             params,
@@ -1581,17 +1632,30 @@ fn solve_joule_nonlinear_picard(
         let q = compute_joule_heating_per_tet(
             project, params, mesh, features, &vr.values, Some((coeffs, &t_cur)),
         )?;
-        let (tr, ts, _) = solve_single_steady(
-            project,
-            params,
-            mesh,
-            features,
-            PhysicsKind::HeatTransfer,
-            Some(&q),
-            Some((coeffs, &t_cur)),
-            cancel,
-            &mut |_, _, _| {},
-        )?;
+        let (tr, ts, _) = if use_newton_thermal {
+            newton::solve_heat_nonlinear_newton(
+                project,
+                params,
+                mesh,
+                features,
+                Some(&q),
+                coeffs,
+                cancel,
+                &mut |_, _, _| {},
+            )?
+        } else {
+            solve_single_steady(
+                project,
+                params,
+                mesh,
+                features,
+                PhysicsKind::HeatTransfer,
+                Some(&q),
+                Some((coeffs, &t_cur)),
+                cancel,
+                &mut |_, _, _| {},
+            )?
+        };
         v_res = vr;
         v_stats = vs;
         last_stats = ts;
@@ -1616,7 +1680,14 @@ fn solve_joule_nonlinear_picard(
     t_res.secondary_values = Some(Arc::new(v_res.values));
     last_stats.iterations = total_iters;
     last_stats.converged = last_stats.converged && v_stats.converged && converged;
+    last_stats.max_iterations = max_nl as u32;
     last_stats.final_rel_residual = nl_conv.last().map(|c| c.rel_residual).unwrap_or(0.0);
+    if !converged && last_stats.solver_diagnostic.is_none() {
+        last_stats.solver_diagnostic = Some(format!(
+            "焦耳热分离式 Picard 在 {max_nl} 次迭代后未收敛（相对残差 {:.3e} > {:.3e}）",
+            last_stats.final_rel_residual, nl_tol
+        ));
+    }
     last_stats.time_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok((t_res, last_stats, nl_conv))
 }
@@ -1650,7 +1721,20 @@ pub fn solve_case(
     }
     let nl_coeffs = parse_temp_coeffs_for_kind(project, params, project.physics.kind)?;
     if project.physics.kind == PhysicsKind::JouleHeating {
-        if has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::JouleHeating) {
+        if project.study.nonlinear.coupling == CouplingStrategy::FullyCoupled {
+            if project.study.nonlinear.kind != NonlinearSolverKind::DampedNewton {
+                return Err(
+                    "焦耳热全耦合求解 (FullyCoupled) 需要使用阻尼牛顿法 (DampedNewton)；请将非线性求解器切换为阻尼牛顿法，或将耦合策略切换为分离式 (Segregated)"
+                        .to_owned(),
+                );
+            }
+            return newton::solve_joule_fully_coupled_newton(
+                project, params, mesh, features, &nl_coeffs, cancel, progress,
+            );
+        }
+        if has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::JouleHeating)
+            || newton::joule_expr_has_temp_dependence(project, features)
+        {
             return solve_joule_nonlinear_picard(project, params, mesh, features, &nl_coeffs, cancel, progress);
         }
         let start = Instant::now();
@@ -1683,7 +1767,15 @@ pub fn solve_case(
         t_stats.time_ms = start.elapsed().as_secs_f64() * 1000.0;
         return Ok((t_res, t_stats, t_conv));
     }
-    if project.physics.kind == PhysicsKind::HeatTransfer && has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::HeatTransfer) {
+    if project.physics.kind == PhysicsKind::HeatTransfer
+        && (has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::HeatTransfer)
+            || newton::heat_expr_has_temp_dependence(project, features))
+    {
+        if project.study.nonlinear.kind == NonlinearSolverKind::DampedNewton {
+            return newton::solve_heat_nonlinear_newton(
+                project, params, mesh, features, None, &nl_coeffs, cancel, progress,
+            );
+        }
         return solve_heat_nonlinear_picard(project, params, mesh, features, None, &nl_coeffs, cancel, progress);
     }
     solve_single_steady(
