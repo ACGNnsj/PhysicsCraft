@@ -1745,11 +1745,15 @@ impl WorkbenchApp {
     }
 
     pub(super) fn activate_plot_group(&mut self, pg_id: &str) {
+        let prev_case = self.solution.as_ref().map(|s| s.active_case);
         self.project.results.apply_plot_group(pg_id);
         if let Some(sol) = &mut self.solution {
             if !sol.cases.is_empty() {
                 sol.active_case = self.project.results.active_case.min(sol.cases.len() - 1);
             }
+        }
+        if self.solution.as_ref().map(|s| s.active_case) != prev_case {
+            self.clear_click_eval_history();
         }
         self.invalidate_results();
     }
@@ -2916,6 +2920,7 @@ impl eframe::App for WorkbenchApp {
                 self.history.apply_system_mutation(&mut self.project, |p| {
                     p.results.set_legacy_case(idx);
                 });
+                self.clear_click_eval_history();
                 self.invalidate_results();
             }
         }
@@ -3060,6 +3065,54 @@ fn normalize_scalar_range(mut lo: f32, mut hi: f32) -> (f32, f32) {
     (lo, hi)
 }
 
+fn accumulate_clipped_tri_scalar_minmax(
+    tri: &SurfaceTri,
+    cn: Vec3,
+    cd: f32,
+    lo: &mut f32,
+    hi: &mut f32,
+) {
+    if tri.boundary_id == 0 {
+        for &s in &tri.scalar {
+            if s.is_finite() {
+                *lo = lo.min(s);
+                *hi = hi.max(s);
+            }
+        }
+        return;
+    }
+    let dist = [
+        Vec3::from_array(tri.p[0]).dot(cn) - cd,
+        Vec3::from_array(tri.p[1]).dot(cn) - cd,
+        Vec3::from_array(tri.p[2]).dot(cn) - cd,
+    ];
+    for i in 0..3 {
+        if dist[i] <= 0.0 && tri.scalar[i].is_finite() {
+            *lo = lo.min(tri.scalar[i]);
+            *hi = hi.max(tri.scalar[i]);
+        }
+    }
+    for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
+        if (dist[i] <= 0.0) == (dist[j] <= 0.0) {
+            continue;
+        }
+        let (si, sj) = (tri.scalar[i], tri.scalar[j]);
+        if !si.is_finite() || !sj.is_finite() {
+            continue;
+        }
+        let denom = dist[j] - dist[i];
+        if !denom.is_finite() || denom.abs() <= f32::EPSILON {
+            continue;
+        }
+        let frac = (-dist[i] / denom).clamp(0.0, 1.0);
+        let s_int = si + frac * (sj - si);
+        if s_int.is_finite() {
+            *lo = lo.min(s_int);
+            *hi = hi.max(s_int);
+        }
+    }
+}
+
 fn compute_clip_side_filter_cache(
     all_tris: &[SurfaceTri],
     kept_tris: &[SurfaceTri],
@@ -3080,12 +3133,7 @@ fn compute_clip_side_filter_cache(
         }
         kept += 1;
         if rescale_colorbar {
-            for &s in &t.scalar {
-                if s.is_finite() {
-                    lo = lo.min(s);
-                    hi = hi.max(s);
-                }
-            }
+            accumulate_clipped_tri_scalar_minmax(t, cn, cd, &mut lo, &mut hi);
         }
     }
     let rescaled_range = if rescale_colorbar && lo.is_finite() && hi.is_finite() {
@@ -3164,5 +3212,33 @@ mod clip_filter_side_tests {
         );
         assert_eq!(no_rescale.stats, FilterStats { kept: 2, total: 3 });
         assert_eq!(no_rescale.rescaled_range, None);
+    }
+
+    #[test]
+    fn clip_side_filter_cache_interpolates_crossing_triangle_extrema() {
+        let crossing = SurfaceTri {
+            p: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+            n: [[0.0, 0.0, 1.0]; 3],
+            color: [1.0; 3],
+            scalar: [0.0, 1.0, 1.0],
+            boundary_id: 1,
+            domain: 1,
+        };
+        let all_tris = vec![crossing.clone()];
+        let kept_tris = vec![crossing];
+
+        // Keep x <= 0.25: visible scalar range must be [0.0, 0.25], not [0.0, 1.0].
+        let pos = compute_clip_side_filter_cache(&all_tris, &kept_tris, Vec3::X, 0.25, true);
+        assert_eq!(pos.stats, FilterStats { kept: 1, total: 1 });
+        let (lo, hi) = pos.rescaled_range.expect("expected rescaled range");
+        assert!((lo - 0.0).abs() < 1e-6, "lo={lo}");
+        assert!((hi - 0.25).abs() < 1e-6, "hi={hi}");
+
+        // Flipped -X normal keeps x >= 0.25: visible scalar range must be [0.25, 1.0].
+        let neg = compute_clip_side_filter_cache(&all_tris, &kept_tris, -Vec3::X, -0.25, true);
+        assert_eq!(neg.stats, FilterStats { kept: 1, total: 1 });
+        let (lo, hi) = neg.rescaled_range.expect("expected rescaled range");
+        assert!((lo - 0.25).abs() < 1e-6, "lo={lo}");
+        assert!((hi - 1.0).abs() < 1e-6, "hi={hi}");
     }
 }
