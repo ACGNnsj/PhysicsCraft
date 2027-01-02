@@ -9,7 +9,9 @@ use crate::fem::{self, CaseSolution, SolverMsg};
 use crate::geometry;
 use crate::mesh;
 use crate::model::library::{application_library, AppLibraryEntry};
-use crate::model::{evaluate_project_parameters, Parameter, Project, StudyKind, TimeStepperKind};
+use crate::model::{
+    evaluate_project_parameters, LinearSolverKind, Parameter, Project, StudyKind, TimeStepperKind,
+};
 use crate::results;
 use crate::toolchain::{self, ToolHealth, ToolProbeReport};
 use crate::vtu_export;
@@ -63,6 +65,7 @@ pub struct SolveArgs {
     pub project_file: Option<PathBuf>,
     pub library_id: Option<String>,
     pub backend: SolverBackend,
+    pub linear_solver: Option<LinearSolverKind>,
     pub solver_bin: String,
     pub work_dir: Option<PathBuf>,
     pub params: Vec<(String, String)>,
@@ -89,6 +92,7 @@ impl Default for SolveArgs {
             project_file: None,
             library_id: None,
             backend: SolverBackend::Internal,
+            linear_solver: None,
             solver_bin: String::new(),
             work_dir: None,
             params: Vec::new(),
@@ -166,6 +170,7 @@ GUI 选项:
 无头求解 (solve) 选项:
   --library <id>               直接加载内置案例库模型（与 <project.json> 二选一）
   --backend <name>             求解后端: internal (默认) | elmer | calculix | openfoam
+  --linear-solver <name>       内置线性求解器: cg | gmres | ldlt | lu | auto
   --solver-bin <path>          外部求解器可执行文件或安装目录覆盖路径
   --work-dir <dir>             外部求解器临时工作目录
   --param <NAME=EXPR>          覆盖或新增全局参数（可重复指定）
@@ -302,6 +307,9 @@ fn parse_solve_args(args: &[String]) -> Result<SolveArgs, String> {
         match flag {
             "--library" => out.library_id = Some(take_val("--library")?),
             "--backend" => out.backend = SolverBackend::parse(&take_val("--backend")?)?,
+            "--linear-solver" => {
+                out.linear_solver = Some(LinearSolverKind::parse_cli(&take_val("--linear-solver")?)?);
+            }
             "--solver-bin" => out.solver_bin = take_val("--solver-bin")?,
             "--work-dir" => out.work_dir = Some(PathBuf::from(take_val("--work-dir")?)),
             "--param" => out.params.push(parse_param_assignment(&take_val("--param")?)?),
@@ -644,6 +652,8 @@ pub struct SolveSummaryJson {
     pub physics: String,
     pub study: String,
     pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_solver: Option<String>,
     pub nodes: usize,
     pub tets: usize,
     pub case_count: usize,
@@ -956,6 +966,7 @@ fn finalize_non_converged_abort(
             physics: project.physics.kind.label().to_owned(),
             study: project.study.kind.label().to_owned(),
             backend: args.backend.as_str().to_owned(),
+            linear_solver: Some(project.study.linear_solver.cli_name().to_owned()),
             nodes: fallback_nodes,
             tets: fallback_tets,
             case_count: 0,
@@ -1390,6 +1401,9 @@ fn select_active_case_index(args: &SolveArgs, case_len: usize) -> Result<usize, 
 
 pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     let mut project = load_solve_project(args)?;
+    if let Some(ls) = args.linear_solver {
+        project.study.linear_solver = ls;
+    }
     let params = validate_project_params(&project)?;
     let mut exports = Vec::new();
 
@@ -1478,6 +1492,7 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         physics: project.physics.kind.label().to_owned(),
         study: project.study.kind.label().to_owned(),
         backend: args.backend.as_str().to_owned(),
+        linear_solver: Some(project.study.linear_solver.cli_name().to_owned()),
         nodes: active_case.mesh.nodes.len(),
         tets: active_case.mesh.tets.len(),
         case_count: cases.len(),
@@ -2766,5 +2781,23 @@ mod tests {
         .is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_linear_solver_flag_parses_and_rejects_invalid() {
+        for (raw, expected) in [
+            ("cg", LinearSolverKind::IterativeCg),
+            ("gmres", LinearSolverKind::Gmres),
+            ("ldlt", LinearSolverKind::DirectLdlt),
+            ("lu", LinearSolverKind::DirectLu),
+            ("auto", LinearSolverKind::Auto),
+        ] {
+            let cmd = parse_cli_args(["solve", "--library", "heat_sink", "--linear-solver", raw]).unwrap();
+            match cmd {
+                CliCommand::Solve(args) => assert_eq!(args.linear_solver, Some(expected)),
+                other => panic!("expected Solve command, got {other:?}"),
+            }
+        }
+        assert!(parse_cli_args(["solve", "--library", "heat_sink", "--linear-solver", "unknown"]).is_err());
     }
 }

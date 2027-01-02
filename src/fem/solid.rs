@@ -1047,46 +1047,104 @@ pub(super) fn solve_linear_solid_symmetric(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(Vec<f64>, Vec<ConvergencePoint>, bool), String> {
-    let use_direct = match project.study.linear_solver {
-        crate::model::LinearSolverKind::DirectLdlt => true,
-        crate::model::LinearSolverKind::Auto => matrix.n <= 2500,
-        crate::model::LinearSolverKind::IterativeCg => false,
-    };
-    if use_direct {
-        match direct::solve_direct_ldlt(matrix, rhs, is_dirichlet, dir_value, cancel) {
-            Ok(x) => {
-                let mut ax = vec![0.0; matrix.n];
-                matrix.matvec(&x, &mut ax);
-                let mut r_sq = 0.0;
-                let mut b_sq = 0.0;
-                for i in 0..matrix.n {
-                    if !is_dirichlet[i] {
-                        let ri = rhs[i] - ax[i];
-                        r_sq += ri * ri;
-                        b_sq += rhs[i] * rhs[i];
+    match project.study.linear_solver {
+        crate::model::LinearSolverKind::DirectLu => {
+            let x = direct::solve_direct_lu(matrix, rhs, is_dirichlet, dir_value, cancel)
+                .map_err(|e| e.to_string())?;
+            let (res, rel) = super::compute_masked_residual(matrix, &x, rhs, is_dirichlet);
+            progress(1, res, rel);
+            return Ok((
+                x,
+                vec![ConvergencePoint {
+                    iter: 1,
+                    residual: res,
+                    rel_residual: rel,
+                }],
+                rel.is_finite() && rel <= tol,
+            ));
+        }
+        crate::model::LinearSolverKind::Gmres => {
+            let mut x_rhs = rhs.to_vec();
+            let mut a_dir = matrix.clone();
+            for i in 0..matrix.n {
+                if is_dirichlet[i] {
+                    x_rhs[i] = dir_value[i];
+                    for k in a_dir.row_ptr[i]..a_dir.row_ptr[i + 1] {
+                        let col = a_dir.col_idx[k] as usize;
+                        a_dir.values[k] = if col == i { 1.0 } else { 0.0 };
                     }
                 }
-                let res = r_sq.sqrt();
-                let rel = res / b_sq.sqrt().max(1e-30);
-                progress(1, res, rel);
-                return Ok((
-                    x,
-                    vec![ConvergencePoint {
-                        iter: 1,
-                        residual: res,
-                        rel_residual: rel,
-                    }],
-                    rel <= tol,
-                ));
             }
-            Err(e) => {
-                if project.study.linear_solver == crate::model::LinearSolverKind::DirectLdlt
-                    || e == CANCELLED_MSG
-                {
-                    return Err(e);
+            for i in 0..matrix.n {
+                if is_dirichlet[i] {
+                    continue;
+                }
+                for k in a_dir.row_ptr[i]..a_dir.row_ptr[i + 1] {
+                    let col = a_dir.col_idx[k] as usize;
+                    if is_dirichlet[col] {
+                        x_rhs[i] -= a_dir.values[k] * dir_value[col];
+                        a_dir.values[k] = 0.0;
+                    }
+                }
+            }
+            let (x, iters, rel, ok, _) = super::solver::solve_gmres(
+                &a_dir,
+                &x_rhs,
+                None,
+                tol,
+                max_iter as usize,
+                super::solver::DEFAULT_GMRES_RESTART,
+                cancel,
+            )?;
+            let (res, true_rel) = super::compute_masked_residual(matrix, &x, rhs, is_dirichlet);
+            progress(iters.max(1), res, true_rel.min(rel));
+            return Ok((
+                x,
+                vec![ConvergencePoint {
+                    iter: iters.max(1),
+                    residual: res,
+                    rel_residual: true_rel.min(rel),
+                }],
+                ok && true_rel.is_finite() && true_rel <= tol,
+            ));
+        }
+        crate::model::LinearSolverKind::DirectLdlt => {
+            let x = direct::solve_direct_ldlt(matrix, rhs, is_dirichlet, dir_value, cancel)?;
+            let (res, rel) = super::compute_masked_residual(matrix, &x, rhs, is_dirichlet);
+            progress(1, res, rel);
+            return Ok((
+                x,
+                vec![ConvergencePoint {
+                    iter: 1,
+                    residual: res,
+                    rel_residual: rel,
+                }],
+                rel.is_finite() && rel <= tol,
+            ));
+        }
+        crate::model::LinearSolverKind::Auto if matrix.n <= 2500 => {
+            match direct::solve_direct_ldlt(matrix, rhs, is_dirichlet, dir_value, cancel) {
+                Ok(x) => {
+                    let (res, rel) = super::compute_masked_residual(matrix, &x, rhs, is_dirichlet);
+                    progress(1, res, rel);
+                    return Ok((
+                        x,
+                        vec![ConvergencePoint {
+                            iter: 1,
+                            residual: res,
+                            rel_residual: rel,
+                        }],
+                        rel.is_finite() && rel <= tol,
+                    ));
+                }
+                Err(e) => {
+                    if e == CANCELLED_MSG {
+                        return Err(e);
+                    }
                 }
             }
         }
+        crate::model::LinearSolverKind::Auto | crate::model::LinearSolverKind::IterativeCg => {}
     }
     solve_cg_block3(
         matrix,

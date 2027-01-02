@@ -638,20 +638,26 @@ fn solve_laminar_flow_impl(
         let mut a_mat = Csr::from_triplets(dof, triplets)?;
         apply_dirichlet_nonsym(&mut a_mat, &is_dir, &dir_val, &mut rhs);
         last_nnz = a_mat.values.len();
-        let blocks = extract_block4_precond(&a_mat, n);
-        let (next, iters, lin_rel, lin_ok) = solve_bicgstab(
+        let solved = super::solver::solve_linear_nonsymmetric(
+            project.study.linear_solver,
             &a_mat,
             &rhs,
+            None,
+            None,
             Some(&state),
             lin_tol,
-            max_lin_iter,
+            max_lin_iter as usize,
             cancel,
-            |r, z| apply_block4_precond(&blocks, r, z),
         )?;
+        let next = solved.x;
+        let iters = solved.iterations;
+        let lin_rel = solved.rel_residual;
+        let lin_ok = solved.converged;
         total_iters += iters;
         if !lin_ok && lin_rel > 1e-2 {
             return Err(format!(
-                "层流线性子问题未收敛（Picard {picard}，相对残差 {lin_rel:.3e}）"
+                "层流线性子问题未收敛（Picard {picard}，求解器 {}，相对残差 {lin_rel:.3e}）",
+                solved.solver_used
             ));
         }
 
@@ -998,7 +1004,6 @@ fn solve_cht_energy_step(
 
     let mut a_mat = Csr::from_triplets(n, triplets)?;
     apply_dirichlet_nonsym(&mut a_mat, &is_dir, &dir_val, &mut rhs);
-    let precond = super::solver::RealPrecond::from_csr(&a_mat);
     let tol = expr::eval(&project.study.tolerance, params)
         .unwrap_or(1e-8)
         .clamp(1e-12, 1e-2);
@@ -1012,15 +1017,21 @@ fn solve_cht_energy_step(
         }
         g
     });
-    let (temp, h_iters, h_rel, h_ok) = solve_bicgstab(
+    let solved = super::solver::solve_linear_nonsymmetric(
+        project.study.linear_solver,
         &a_mat,
         &rhs,
+        None,
+        None,
         x_init_owned.as_deref(),
         tol,
-        max_iter,
+        max_iter as usize,
         cancel,
-        |r, z| precond.apply(r, z),
     )?;
+    let temp = solved.x;
+    let h_iters = solved.iterations;
+    let h_rel = solved.rel_residual;
+    let h_ok = solved.converged;
 
     let mut result = FieldResult::from_values(temp.clone(), PhysicsKind::ConjugateHeatTransfer)?;
     result.temperature = Some(Arc::new(temp));

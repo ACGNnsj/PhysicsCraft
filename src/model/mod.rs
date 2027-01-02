@@ -1843,7 +1843,9 @@ impl StudyKind {
 pub enum LinearSolverKind {
     #[default]
     IterativeCg,
+    Gmres,
     DirectLdlt,
+    DirectLu,
     Auto,
 }
 
@@ -1851,8 +1853,33 @@ impl LinearSolverKind {
     pub fn label(self) -> &'static str {
         match self {
             LinearSolverKind::IterativeCg => "迭代法 (Jacobi-CG)",
+            LinearSolverKind::Gmres => "迭代法 (GMRES + ILUT)",
             LinearSolverKind::DirectLdlt => "稀疏直接求解器 (RCM + LDLᵀ)",
+            LinearSolverKind::DirectLu => "非对称稀疏直接求解器 (RCM + LU)",
             LinearSolverKind::Auto => "自动 (DOF ≤ 2500 直接法)",
+        }
+    }
+
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            LinearSolverKind::IterativeCg => "cg",
+            LinearSolverKind::Gmres => "gmres",
+            LinearSolverKind::DirectLdlt => "ldlt",
+            LinearSolverKind::DirectLu => "lu",
+            LinearSolverKind::Auto => "auto",
+        }
+    }
+
+    pub fn parse_cli(s: &str) -> Result<Self, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cg" | "iterative" | "iterativecg" => Ok(Self::IterativeCg),
+            "gmres" | "ilut" | "gmres-ilut" | "gmres_ilut" => Ok(Self::Gmres),
+            "ldlt" | "directldlt" | "skyline" => Ok(Self::DirectLdlt),
+            "lu" | "directlu" | "direct" | "direct-lu" | "direct_lu" => Ok(Self::DirectLu),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!(
+                "不支持的线性求解器 `{other}`（可选: cg, gmres, ldlt, lu, auto）"
+            )),
         }
     }
 }

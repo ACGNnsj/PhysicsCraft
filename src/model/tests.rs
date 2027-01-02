@@ -426,3 +426,31 @@ fn from_json_defaults_missing_elmer_mpi_procs_and_roundtrips_mumps() {
     let high = Project::from_json(&serde_json::to_string(&raw).unwrap()).unwrap();
     assert_eq!(high.study.elmer_mpi_procs, 64);
 }
+
+#[test]
+fn linear_solver_kind_roundtrip_and_backward_compat() {
+    for kind in [
+        LinearSolverKind::IterativeCg,
+        LinearSolverKind::Gmres,
+        LinearSolverKind::DirectLdlt,
+        LinearSolverKind::DirectLu,
+        LinearSolverKind::Auto,
+    ] {
+        let mut p = Project::demo_poiseuille_channel();
+        p.study.linear_solver = kind;
+        let json = p.to_json().unwrap();
+        let back = Project::from_json(&json).unwrap();
+        assert_eq!(back.study.linear_solver, kind);
+        assert_eq!(LinearSolverKind::parse_cli(kind.cli_name()).unwrap(), kind);
+    }
+
+    // Legacy project JSON omitting linear_solver defaults to IterativeCg.
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&Project::demo_poiseuille_channel().to_json().unwrap()).unwrap();
+    raw.get_mut("study")
+        .and_then(|st| st.as_object_mut())
+        .unwrap()
+        .remove("linear_solver");
+    let loaded = Project::from_json(&serde_json::to_string(&raw).unwrap()).unwrap();
+    assert_eq!(loaded.study.linear_solver, LinearSolverKind::IterativeCg);
+}
