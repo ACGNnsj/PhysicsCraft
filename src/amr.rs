@@ -535,7 +535,7 @@ pub fn refine_mesh_adaptive(
         mean_indicator,
     };
 
-    let topology = crate::topology::TopologyTable::extract_with_native_curves(
+    let mut topology = crate::topology::TopologyTable::extract_with_native_curves(
         &out_nodes,
         &out_tets,
         &out_doms,
@@ -545,6 +545,61 @@ pub fn refine_mesh_adaptive(
         mesh.topology.feature_angle_deg,
         &native_curves,
     );
+    if !mesh.topology.extra_native_groups.is_empty() {
+        for (&(dim, old_id), extras) in &mesh.topology.extra_native_groups {
+            match dim {
+                crate::topology::EntityDim::Domain | crate::topology::EntityDim::Face => {
+                    if topology.entity(dim, old_id).is_some() {
+                        topology
+                            .extra_native_groups
+                            .insert((dim, old_id), extras.clone());
+                    }
+                }
+                crate::topology::EntityDim::Edge => {
+                    if let Some(old_tag) = mesh
+                        .topology
+                        .entity(dim, old_id)
+                        .and_then(|e| e.signature.native_tag)
+                    {
+                        for new_e in &topology.edges {
+                            if new_e.signature.native_tag == Some(old_tag) {
+                                let entry = topology
+                                    .extra_native_groups
+                                    .entry((dim, new_e.id))
+                                    .or_default();
+                                for g in extras {
+                                    if !entry.contains(g) {
+                                        entry.push(g.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::topology::EntityDim::Vertex => {
+                    if let Some(old_tag) = mesh
+                        .topology
+                        .entity(dim, old_id)
+                        .and_then(|e| e.signature.native_tag)
+                    {
+                        for new_v in &topology.vertices {
+                            if new_v.signature.native_tag == Some(old_tag) {
+                                let entry = topology
+                                    .extra_native_groups
+                                    .entry((dim, new_v.id))
+                                    .or_default();
+                                for g in extras {
+                                    if !entry.contains(g) {
+                                        entry.push(g.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let refined = MeshData {
         nodes: out_nodes,
         tets: out_tets,
@@ -679,5 +734,76 @@ $EndElements
             cg.segments.len()
         );
     }
+
+    #[test]
+    fn amr_leb_preserves_extra_native_groups_across_refinement() {
+        let msh = "\
+$MeshFormat
+2.2 0 8
+$EndMeshFormat
+$PhysicalNames
+3
+1 101 \"FrontEdge\"
+2 201 \"BottomFace\"
+3 301 \"Block\"
+$EndPhysicalNames
+$Nodes
+5
+1 0 0 0
+2 3 0 0
+3 1.5 1 0
+4 1.5 0.3 1
+5 1.5 -1 0
+$EndNodes
+$Elements
+4
+1 1 2 101 11 1 2
+2 2 2 201 21 1 2 3
+3 4 2 301 31 1 2 3 4
+4 4 2 301 31 1 5 2 4
+$EndElements
+";
+        let mut mesh = crate::mesh_import::parse_gmsh_msh_bytes(
+            msh.as_bytes(),
+            MeshPreset::Coarser,
+            40.0,
+        )
+        .expect("import test msh");
+        let face_id = mesh
+            .topology
+            .entities_of_dim(crate::topology::EntityDim::Face)
+            .iter()
+            .find(|e| e.signature.native_tag == Some(201))
+            .expect("face 201")
+            .id;
+        let edge_id = mesh
+            .topology
+            .entities_of_dim(crate::topology::EntityDim::Edge)
+            .iter()
+            .find(|e| e.signature.native_tag == Some(101))
+            .expect("edge 101")
+            .id;
+        mesh.topology
+            .extra_native_groups
+            .insert((crate::topology::EntityDim::Face, face_id), vec![(202, Some("ExtraWall".into()))]);
+        mesh.topology
+            .extra_native_groups
+            .insert((crate::topology::EntityDim::Edge, edge_id), vec![(102, Some("ExtraCurve".into()))]);
+
+        let indicators = vec![10.0; mesh.tets.len()];
+        let (refined, stats) = refine_mesh_adaptive(&mesh, &indicators, 0.9, 1000).unwrap();
+        assert!(stats.tets_after > stats.tets_before);
+
+        let sels = refined.topology.native_group_selections();
+        assert!(
+            sels.iter().any(|s| s.name == "ExtraWall" && s.resolved_ids.contains(&face_id)),
+            "extra face group must survive AMR"
+        );
+        assert!(
+            sels.iter().any(|s| s.name == "ExtraCurve" && !s.resolved_ids.is_empty()),
+            "extra edge group must survive AMR"
+        );
+    }
+
 }
 

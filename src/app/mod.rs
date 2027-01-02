@@ -338,6 +338,7 @@ pub struct SceneCache {
     pub clip_active: bool,
     pub clip_plane: Option<(ClipAxis, f32, Bounds)>,
     pub display_bbox: Option<Bounds>,
+    pub raw_topology_transformed: bool,
     pub wire_color: [f32; 4],
     pub highlight: f32,
 }
@@ -360,6 +361,7 @@ impl Default for SceneCache {
             clip_active: false,
             clip_plane: None,
             display_bbox: None,
+            raw_topology_transformed: false,
             wire_color: [1.0, 1.0, 1.0, 0.3],
             highlight: 0.0,
         }
@@ -1595,6 +1597,7 @@ impl WorkbenchApp {
         let mut clip_active = false;
         let mut clip_plane: Option<(ClipAxis, f32, Bounds)> = None;
         let mut display_bbox: Option<Bounds> = None;
+        let mut raw_topology_transformed = false;
         let mut mode = DisplayMode::Geometry;
         let mut highlight = 0.0f32;
         let mut used_solution = false;
@@ -1692,6 +1695,7 @@ impl WorkbenchApp {
                 };
                 let revolve_3d_active = self.project.physics.is_axisymmetric_active()
                     && results.axisym_revolve_3d;
+                raw_topology_transformed = deform_active || revolve_3d_active;
                 let disp_pair = if deform_active {
                     disp_ref.map(|d| (d, eff_deform_scale))
                 } else {
@@ -1992,6 +1996,7 @@ impl WorkbenchApp {
             clip_active,
             clip_plane,
             display_bbox,
+            raw_topology_transformed,
             wire_color,
             highlight,
         };
@@ -2131,39 +2136,46 @@ impl WorkbenchApp {
         );
 
         let mut bad = Vec::new();
+        let mut check_bc = |boundary: u32, named_selection_id: Option<&str>| {
+            if let Some(ns_id) = named_selection_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(ns) = self.project.named_selections.iter().find(|n| n.id == ns_id) {
+                    if ns.dim == crate::topology::EntityDim::Face {
+                        for &bid in &ns.resolved_ids {
+                            if bid == 0 || bid > max_bnd {
+                                bad.push(bid);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            if boundary == 0 || boundary > max_bnd {
+                bad.push(boundary);
+            }
+        };
         if check_heat {
             for bc in &self.project.physics.heat.boundaries {
-                if bc.boundary == 0 || bc.boundary > max_bnd {
-                    bad.push(bc.boundary);
-                }
+                check_bc(bc.boundary, bc.named_selection_id.as_deref());
             }
         }
         if check_electro {
             for bc in &self.project.physics.electro.boundaries {
-                if bc.boundary == 0 || bc.boundary > max_bnd {
-                    bad.push(bc.boundary);
-                }
+                check_bc(bc.boundary, bc.named_selection_id.as_deref());
             }
         }
         if check_current {
             for bc in &self.project.physics.current.boundaries {
-                if bc.boundary == 0 || bc.boundary > max_bnd {
-                    bad.push(bc.boundary);
-                }
+                check_bc(bc.boundary, bc.named_selection_id.as_deref());
             }
         }
         if check_solid {
             for bc in &self.project.physics.solid.boundaries {
-                if bc.boundary == 0 || bc.boundary > max_bnd {
-                    bad.push(bc.boundary);
-                }
+                check_bc(bc.boundary, bc.named_selection_id.as_deref());
             }
         }
         if check_fluid {
             for bc in &self.project.physics.fluid.boundaries {
-                if bc.boundary == 0 || bc.boundary > max_bnd {
-                    bad.push(bc.boundary);
-                }
+                check_bc(bc.boundary, bc.named_selection_id.as_deref());
             }
         }
         bad.sort_unstable();

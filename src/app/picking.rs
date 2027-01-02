@@ -121,23 +121,52 @@ pub fn clip_segment_to_plane(
     }
 }
 
+/// Closest point on 3D segment `[a, b]` to a perspective camera ray `(ray_origin, ray_dir)`.
+fn closest_point_on_segment_to_ray(ray_origin: Vec3, ray_dir: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let v = b - a;
+    let a0 = v.length_squared();
+    let c0 = ray_dir.length_squared();
+    if a0 <= 1e-24 || c0 <= 1e-24 {
+        return a;
+    }
+    let w0 = a - ray_origin;
+    let b0 = v.dot(ray_dir);
+    let d0 = v.dot(w0);
+    let e0 = ray_dir.dot(w0);
+    let denom = a0 * c0 - b0 * b0;
+    let t = if denom > 1e-12 * a0 * c0 {
+        ((b0 * e0 - c0 * d0) / denom).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    a + v * t
+}
+
 /// Return `true` if `target` is occluded from `cam_pos` by an opaque triangle in `tris`.
-fn is_point_occluded(
+/// `scene_diag` caps the absolute depth bias so far-away cameras do not pierce thin walls,
+/// while scaling proportionally with `dist` so micro-scale models remain occluded accurately.
+pub(crate) fn is_point_occluded(
     target: Vec3,
     cam_pos: Vec3,
     tris: &[SurfaceTri],
     clip_plane: Option<(Vec3, f32)>,
+    scene_diag: f32,
 ) -> bool {
     if tris.is_empty() || !target.is_finite() || !cam_pos.is_finite() {
         return false;
     }
     let to_pt = target - cam_pos;
     let dist = to_pt.length();
-    if !dist.is_finite() || dist <= 1e-9 {
+    if !dist.is_finite() || dist <= 1e-12 {
         return false;
     }
     let dir = to_pt / dist;
-    let eps = (dist * 2e-3).max(1e-4);
+    let rel_eps = dist * 1e-4;
+    let eps = if scene_diag.is_finite() && scene_diag > 0.0 {
+        rel_eps.min(scene_diag * 1e-3).max(dist * 1e-6)
+    } else {
+        rel_eps.max(dist * 1e-6)
+    };
     for tri in tris {
         let p0 = Vec3::from_array(tri.p[0]);
         let p1 = Vec3::from_array(tri.p[1]);
@@ -196,13 +225,15 @@ pub fn pick_domain_or_face(
 }
 
 /// Screen-space pick of a topological 1D edge from `mesh.topology.edge_segments`,
-/// respecting `clip_plane` and optional depth occlusion against `occlusion = Some((cam_pos, tris))`.
+/// respecting `clip_plane`, optional perspective cursor `ray`, and depth occlusion
+/// against `occlusion = Some((cam_pos, tris))`.
 pub fn pick_edge_screen(
     cursor: [f32; 2],
     mesh: &MeshData,
     project_fn: impl Fn(Vec3) -> Option<[f32; 2]>,
     radius_px: f32,
     clip_plane: Option<(Vec3, f32)>,
+    ray: Option<(Vec3, Vec3)>,
     occlusion: Option<(Vec3, &[SurfaceTri])>,
 ) -> Option<u32> {
     if mesh.nodes.is_empty()
@@ -213,6 +244,7 @@ pub fn pick_edge_screen(
     {
         return None;
     }
+    let scene_diag = mesh.bbox.extents().length() as f32;
     let max_d2 = radius_px.max(1.0).powi(2);
     let mut candidates: Vec<(f32, f32, Vec3, u32)> = Vec::new();
     for seg in &mesh.topology.edge_segments {
@@ -232,23 +264,28 @@ pub fn pick_edge_screen(
         };
         let d2 = point_to_segment_dist_sq(cursor, sa, sb);
         if d2 <= max_d2 {
-            let abx = sb[0] - sa[0];
-            let aby = sb[1] - sa[1];
-            let len_sq = abx * abx + aby * aby;
-            let frac = if len_sq <= 1e-9 {
-                0.5
+            let hit_3d = if let Some((ray_o, ray_d)) = ray {
+                closest_point_on_segment_to_ray(ray_o, ray_d, pa, pb)
             } else {
-                (((cursor[0] - sa[0]) * abx + (cursor[1] - sa[1]) * aby) / len_sq).clamp(0.0, 1.0)
+                let abx = sb[0] - sa[0];
+                let aby = sb[1] - sa[1];
+                let len_sq = abx * abx + aby * aby;
+                let frac = if len_sq <= 1e-9 {
+                    0.5
+                } else {
+                    (((cursor[0] - sa[0]) * abx + (cursor[1] - sa[1]) * aby) / len_sq)
+                        .clamp(0.0, 1.0)
+                };
+                pa + (pb - pa) * frac
             };
-            let hit_3d = pa + (pb - pa) * frac;
-            let cam_dist = occlusion.map(|(eye, _)| (hit_3d - eye).length()).unwrap_or(0.0);
+            let cam_dist = occlusion.map_or(0.0, |(eye, _)| (hit_3d - eye).length());
             candidates.push((d2, cam_dist, hit_3d, seg.edge_id));
         }
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     for (_, _, hit_3d, edge_id) in candidates {
         if let Some((eye, tris)) = occlusion {
-            if is_point_occluded(hit_3d, eye, tris, clip_plane) {
+            if is_point_occluded(hit_3d, eye, tris, clip_plane, scene_diag) {
                 continue;
             }
         }
@@ -275,6 +312,7 @@ pub fn pick_vertex_screen(
     {
         return None;
     }
+    let scene_diag = mesh.bbox.extents().length() as f32;
     let max_d2 = radius_px.max(1.0).powi(2);
     let mut candidates: Vec<(f32, f32, Vec3, u32)> = Vec::new();
     for v in &mesh.topology.vertices {
@@ -295,14 +333,14 @@ pub fn pick_vertex_screen(
         let dy = cursor[1] - sp[1];
         let d2 = dx * dx + dy * dy;
         if d2 <= max_d2 {
-            let cam_dist = occlusion.map(|(eye, _)| (p - eye).length()).unwrap_or(0.0);
+            let cam_dist = occlusion.map_or(0.0, |(eye, _)| (p - eye).length());
             candidates.push((d2, cam_dist, p, v.id));
         }
     }
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
     for (_, _, p, vid) in candidates {
         if let Some((eye, tris)) = occlusion {
-            if is_point_occluded(p, eye, tris, clip_plane) {
+            if is_point_occluded(p, eye, tris, clip_plane, scene_diag) {
                 continue;
             }
         }
@@ -434,7 +472,7 @@ mod tests {
             ((a[0] + b[0]) * 0.5) as f32 * 1000.0,
             ((a[1] + b[1]) * 0.5) as f32 * 1000.0,
         ];
-        let picked_e = pick_edge_screen(mid, &mesh, proj, EDGE_PICK_RADIUS_PX, None, None);
+        let picked_e = pick_edge_screen(mid, &mesh, proj, EDGE_PICK_RADIUS_PX, None, None, None);
         assert!(picked_e.is_some(), "should pick edge at segment midpoint");
     }
 
@@ -483,4 +521,32 @@ mod tests {
         );
         assert_eq!(visible_hit.map(|h| h.id), Some(4));
     }
+
+    #[test]
+    fn test_closest_point_on_segment_to_ray_and_scale_adaptive_occlusion() {
+        // Perspective ray from (0, 0, 10) pointing toward (0.25, 0, 0) intersects segment (0,0,0)-(1,0,0) at x=0.25.
+        let ray_origin = Vec3::new(0.0, 0.0, 10.0);
+        let ray_dir = (Vec3::new(0.25, 0.0, 0.0) - ray_origin).normalize();
+        let pt = closest_point_on_segment_to_ray(
+            ray_origin,
+            ray_dir,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        );
+        assert!((pt.x - 0.25).abs() < 1e-4, "expected x ~= 0.25, got {}", pt.x);
+
+        // Micro-scale occluder at z = 0 blocking a target at z = -2e-5 from camera at z = 1e-3.
+        let wall = make_tri([[-1e-3, -1e-3, 0.0], [1e-3, -1e-3, 0.0], [0.0, 1e-3, 0.0]], 1, 0);
+        assert!(
+            is_point_occluded(
+                Vec3::new(0.0, 0.0, -2e-5),
+                Vec3::new(0.0, 0.0, 1e-3),
+                &[wall],
+                None,
+                1e-3,
+            ),
+            "micro-scale occluder must block target behind it"
+        );
+    }
+
 }

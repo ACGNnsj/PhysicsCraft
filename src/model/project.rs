@@ -504,7 +504,7 @@ impl Project {
                             selection: eb.selection.clone(),
                             named_selection_id: eb.named_selection_id.clone(),
                         });
-                        next_id += 1;
+                        next_id = next_id.saturating_add(1);
                     }
                     ElectroBcKind::SurfaceCharge => {}
                 }
@@ -524,7 +524,7 @@ impl Project {
                     named_selection_id: None,
                 });
                 p.physics.current.boundaries.push(CurrentBc {
-                    id: next_id + 1,
+                    id: next_id.saturating_add(1),
                     boundary: 2,
                     kind: CurrentBcKind::Potential,
                     value: pot_val,
@@ -721,13 +721,16 @@ impl Project {
             .filter_map(|s| s.strip_prefix("ns_")?.parse::<usize>().ok())
             .max()
             .unwrap_or(0);
-        let mut idx = max_num.saturating_add(1).max(self.named_selections.len() + 1);
+        let mut idx = max_num
+            .checked_add(1)
+            .map(|n| n.max(self.named_selections.len().saturating_add(1)))
+            .unwrap_or(1);
         loop {
             let candidate = format!("ns_{idx}");
             if !used.contains(candidate.as_str()) {
                 return candidate;
             }
-            idx = idx.saturating_add(1);
+            idx = idx.checked_add(1).unwrap_or(1);
         }
     }
 
@@ -1500,33 +1503,51 @@ impl Project {
         let base = (removed as u32) * 6;
         let lo = base + 1;
         let hi = base + 6;
-        self.physics.heat.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        let is_bound = |ns_id: &Option<String>| {
+            ns_id.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+        };
+        self.physics
+            .heat
+            .boundaries
+            .retain(|b| is_bound(&b.named_selection_id) || b.boundary < lo || b.boundary > hi);
         for b in &mut self.physics.heat.boundaries {
-            if b.boundary > hi {
+            if !is_bound(&b.named_selection_id) && b.boundary > hi {
                 b.boundary -= 6;
             }
         }
-        self.physics.electro.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        self.physics
+            .electro
+            .boundaries
+            .retain(|b| is_bound(&b.named_selection_id) || b.boundary < lo || b.boundary > hi);
         for b in &mut self.physics.electro.boundaries {
-            if b.boundary > hi {
+            if !is_bound(&b.named_selection_id) && b.boundary > hi {
                 b.boundary -= 6;
             }
         }
-        self.physics.current.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        self.physics
+            .current
+            .boundaries
+            .retain(|b| is_bound(&b.named_selection_id) || b.boundary < lo || b.boundary > hi);
         for b in &mut self.physics.current.boundaries {
-            if b.boundary > hi {
+            if !is_bound(&b.named_selection_id) && b.boundary > hi {
                 b.boundary -= 6;
             }
         }
-        self.physics.solid.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        self.physics
+            .solid
+            .boundaries
+            .retain(|b| is_bound(&b.named_selection_id) || b.boundary < lo || b.boundary > hi);
         for b in &mut self.physics.solid.boundaries {
-            if b.boundary > hi {
+            if !is_bound(&b.named_selection_id) && b.boundary > hi {
                 b.boundary -= 6;
             }
         }
-        self.physics.fluid.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        self.physics
+            .fluid
+            .boundaries
+            .retain(|b| is_bound(&b.named_selection_id) || b.boundary < lo || b.boundary > hi);
         for b in &mut self.physics.fluid.boundaries {
-            if b.boundary > hi {
+            if !is_bound(&b.named_selection_id) && b.boundary > hi {
                 b.boundary -= 6;
             }
         }
@@ -2079,6 +2100,48 @@ $EndElements
             .collect();
         p_full.sync_native_group_selections(&mesh.topology);
         assert_eq!(p_full.named_selections.len(), MAX_NAMED_SELECTIONS);
+    }
+
+    #[test]
+    fn next_named_selection_id_handles_usize_max_without_hanging() {
+        let mut p = Project::demo();
+        p.named_selections.push(NamedSelection {
+            id: format!("ns_{}", usize::MAX),
+            name: "Extreme".into(),
+            dim: crate::topology::EntityDim::Face,
+            rule: SelectionRule::ExplicitEntities { entities: Vec::new() },
+            resolved_ids: Vec::new(),
+            status: crate::topology::RebindStatus::Unresolved,
+            status_message: None,
+        });
+        let next = p.next_named_selection_id();
+        assert_eq!(next, "ns_1", "must wrap to first free slot instead of hanging on usize::MAX");
+    }
+
+    #[test]
+    fn remove_domain_preserves_named_selection_bound_bcs() {
+        let mut p = Project::demo();
+        p.add_domain_defaults(1);
+        p.physics.heat.boundaries.push(HeatBc {
+            id: 999,
+            boundary: 1, // placeholder lies in removed domain 0 range 1..=6
+            kind: HeatBcKind::Temperature,
+            value: "400".into(),
+            h: "10".into(),
+            t_inf: "293.15".into(),
+            selection: None,
+            named_selection_id: Some("ns_domain_b".into()),
+        });
+        p.remove_domain(0);
+        let kept = p
+            .physics
+            .heat
+            .boundaries
+            .iter()
+            .find(|b| b.id == 999)
+            .expect("bound BC must survive removal of unrelated domain");
+        assert_eq!(kept.named_selection_id.as_deref(), Some("ns_domain_b"));
+        assert_eq!(kept.boundary, 1, "bound BC placeholder boundary must not be shifted");
     }
 
     #[test]

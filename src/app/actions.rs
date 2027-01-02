@@ -25,6 +25,7 @@ impl WorkbenchApp {
         self.picked_entities.clear();
         self.hovered_entity = None;
         self.target_ns_idx = 0;
+        self.new_ns_name.clear();
         self.live_convergence.clear();
         self.sweep_plot.clear();
         self.dataset_eval_cache = None;

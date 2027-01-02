@@ -363,10 +363,10 @@ impl TopologyTable {
         for (prefix, entities) in groups {
             for e in entities {
                 for (native_tag, clean_name) in self.entity_native_groups(e) {
-                    let suffix = native_tag
-                        .map(|t| t.to_string())
-                        .unwrap_or_else(|| e.id.to_string());
-                    let ns_id = format!("ns_native_{prefix}_{suffix}");
+                    let ns_id = native_tag.map_or_else(
+                        || format!("ns_native_{prefix}_id_{}", e.id),
+                        |t| format!("ns_native_{prefix}_{t}"),
+                    );
                     if let Some(&idx) = id_to_idx.get(&ns_id) {
                         let existing = &mut out[idx];
                         if !existing.resolved_ids.contains(&e.id) {
@@ -382,15 +382,16 @@ impl TopologyTable {
                         (Some(t), _) => format!("物理点 {t}"),
                         (None, _) => e.name.clone(),
                     };
-                    let group_name = clean_name
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| {
+                    let group_name = clean_name.map_or_else(
+                        || {
                             if native_tag == e.signature.native_tag {
                                 e.name.clone()
                             } else {
                                 fallback_name
                             }
-                        });
+                        },
+                        str::to_owned,
+                    );
                     let rule_name = clean_name.map(str::to_owned).unwrap_or_default();
                     let idx = out.len();
                     id_to_idx.insert(ns_id.clone(), idx);
@@ -496,11 +497,17 @@ impl TopologyTable {
             };
         }
 
-        // 1. Native CAD tag match first.
+        // 1. Native CAD tag match first (skipping candidates with invalid geometry, checking extra_native_groups too).
         if let Some(tag) = eref.signature.native_tag {
             let tag_matches: Vec<&PersistentEntity> = candidates
                 .iter()
-                .filter(|c| c.signature.native_tag == Some(tag))
+                .filter(|c| {
+                    !c.signature.invalid_geometry
+                        && self
+                            .entity_native_groups(c)
+                            .iter()
+                            .any(|(t, _)| *t == Some(tag))
+                })
                 .collect();
             if tag_matches.len() == 1 {
                 return EntityRebindOutcome {
@@ -522,11 +529,17 @@ impl TopologyTable {
             }
         }
 
-        // 2. Native CAD name match second.
+        // 2. Native CAD name match second (skipping candidates with invalid geometry, checking extra_native_groups too).
         if let Some(name) = eref.signature.native_name.as_deref().filter(|s| !s.is_empty()) {
             let name_matches: Vec<&PersistentEntity> = candidates
                 .iter()
-                .filter(|c| c.signature.native_name.as_deref() == Some(name))
+                .filter(|c| {
+                    !c.signature.invalid_geometry
+                        && self
+                            .entity_native_groups(c)
+                            .iter()
+                            .any(|(_, n)| *n == Some(name))
+                })
                 .collect();
             if name_matches.len() == 1 {
                 return EntityRebindOutcome {
@@ -2346,5 +2359,111 @@ mod tests {
         let out = topo.rebind_entity_ref(&bad_ref, 1.0, &RebindConfig::default());
         assert_eq!(out.status, RebindStatus::Unresolved);
         assert!(out.matched_id.is_none());
+    }
+
+    #[test]
+    fn rebind_entity_ref_checks_candidate_invalid_geometry_and_extra_native_groups() {
+        let mut topo = TopologyTable::default();
+        // Candidate 1 has invalid_geometry = true and matching primary tag -> must be skipped.
+        topo.faces.push(PersistentEntity {
+            id: 1,
+            dim: EntityDim::Face,
+            name: "SharedWall".into(),
+            signature: GeometricSignature {
+                dim: EntityDim::Face,
+                measure: 1.0,
+                centroid: [0.0, 0.0, 0.0],
+                direction: Some([0.0, 0.0, 1.0]),
+                bbox_min: [0.0, 0.0, 0.0],
+                bbox_max: [1.0, 1.0, 0.0],
+                native_tag: Some(50),
+                native_name: Some("SharedWall".into()),
+                invalid_geometry: true,
+            },
+            members: vec![0],
+        });
+        // Candidate 2 is valid and carries tag 50 / "SharedWall" in extra_native_groups.
+        topo.faces.push(PersistentEntity {
+            id: 2,
+            dim: EntityDim::Face,
+            name: "PrimaryWall".into(),
+            signature: GeometricSignature {
+                dim: EntityDim::Face,
+                measure: 1.0,
+                centroid: [5.0, 0.0, 0.0],
+                direction: Some([0.0, 0.0, 1.0]),
+                bbox_min: [5.0, 0.0, 0.0],
+                bbox_max: [6.0, 1.0, 0.0],
+                native_tag: Some(10),
+                native_name: Some("PrimaryWall".into()),
+                invalid_geometry: false,
+            },
+            members: vec![1],
+        });
+        topo.extra_native_groups
+            .insert((EntityDim::Face, 2), vec![(50, Some("SharedWall".into()))]);
+
+        let target_ref = EntityRef {
+            entity_id: Some(99),
+            signature: GeometricSignature {
+                dim: EntityDim::Face,
+                measure: 1.0,
+                centroid: [5.0, 0.0, 0.0],
+                direction: Some([0.0, 0.0, 1.0]),
+                bbox_min: [5.0, 0.0, 0.0],
+                bbox_max: [6.0, 1.0, 0.0],
+                native_tag: Some(50),
+                native_name: Some("SharedWall".into()),
+                invalid_geometry: false,
+            },
+        };
+        let out = topo.rebind_entity_ref(&target_ref, 10.0, &RebindConfig::default());
+        assert_eq!(out.status, RebindStatus::Resolved);
+        assert_eq!(out.matched_id, Some(2));
+    }
+
+    #[test]
+    fn native_group_selections_disambiguates_untagged_named_entity_from_tagged_id() {
+        let mut topo = TopologyTable::default();
+        topo.faces.push(PersistentEntity {
+            id: 7,
+            dim: EntityDim::Face,
+            name: "UnnamedTagFace".into(),
+            signature: GeometricSignature {
+                dim: EntityDim::Face,
+                measure: 1.0,
+                centroid: [0.0, 0.0, 0.0],
+                direction: Some([0.0, 0.0, 1.0]),
+                bbox_min: [0.0, 0.0, 0.0],
+                bbox_max: [1.0, 1.0, 0.0],
+                native_tag: None,
+                native_name: Some("UnnamedTagFace".into()),
+                invalid_geometry: false,
+            },
+            members: vec![0],
+        });
+        topo.faces.push(PersistentEntity {
+            id: 8,
+            dim: EntityDim::Face,
+            name: "TaggedFace7".into(),
+            signature: GeometricSignature {
+                dim: EntityDim::Face,
+                measure: 1.0,
+                centroid: [2.0, 0.0, 0.0],
+                direction: Some([0.0, 0.0, 1.0]),
+                bbox_min: [2.0, 0.0, 0.0],
+                bbox_max: [3.0, 1.0, 0.0],
+                native_tag: Some(7),
+                native_name: Some("TaggedFace7".into()),
+                invalid_geometry: false,
+            },
+            members: vec![1],
+        });
+        let sels = topo.native_group_selections();
+        let untagged = sels.iter().find(|s| s.name == "UnnamedTagFace").expect("untagged");
+        let tagged = sels.iter().find(|s| s.name == "TaggedFace7").expect("tagged");
+        assert_ne!(untagged.id, tagged.id, "untagged id must not collide with numeric tag id");
+        assert_eq!(untagged.id, "ns_native_surf_id_7");
+        assert_eq!(tagged.id, "ns_native_surf_7");
     }
 }

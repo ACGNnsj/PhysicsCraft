@@ -68,14 +68,18 @@ fn build_native_curve_groups(
 }
 
 /// Parse Gmsh `$PhysicalNames` ASCII lines (`dim tag "name"`) into `(dim, tag) -> name`.
+const MAX_PHYS_TAGS_PER_ENTITY: usize = 256;
+
 fn parse_physical_names_lines<'a>(lines: impl Iterator<Item = &'a str>) -> HashMap<(u8, i64), String> {
     let mut out = HashMap::new();
-    let mut iter = lines.map(str::trim).filter(|l| !l.is_empty());
-    let Some(count_line) = iter.next() else {
-        return out;
+    let mut iter = lines.map(str::trim).filter(|l| !l.is_empty()).peekable();
+    let max_entries = match iter.peek().and_then(|l| l.parse::<usize>().ok()) {
+        Some(declared) => {
+            iter.next();
+            declared.min(65_536)
+        }
+        None => 65_536,
     };
-    let declared_count = count_line.parse::<usize>().unwrap_or(0);
-    let max_entries = declared_count.min(65_536);
     for line in iter.take(max_entries) {
         let rest = line.trim_start();
         let Some(i1) = rest.find(|c: char| c.is_ascii_whitespace()) else {
@@ -976,18 +980,24 @@ fn read_binary_entity_block(
         let etag = cur.read_i32()?;
         cur.skip(6 * 8)?;
         let n_phys = cur.read_size_t()?;
+        if n_phys > MAX_PHYS_TAGS_PER_ENTITY {
+            return Err(format!(
+                "Gmsh v4 二进制 $Entities {dim_label}物理标签数量 ({n_phys}) 超出上限 ({MAX_PHYS_TAGS_PER_ENTITY})"
+            ));
+        }
         let phys_bytes = n_phys
             .checked_mul(4)
             .ok_or_else(|| format!("Gmsh v4 二进制 $Entities {dim_label}物理标签数量溢出"))?;
         if phys_bytes > cur.remaining() {
             return Err(format!("Gmsh v4 二进制 $Entities {dim_label}物理标签被截断"));
         }
-        let mut ptags: Vec<usize> = Vec::new();
+        let mut ptags: Vec<usize> = Vec::with_capacity(n_phys);
+        let mut seen: HashSet<usize> = HashSet::with_capacity(n_phys);
         for _ in 0..n_phys {
             let ptag = cur.read_i32()?;
             if ptag > 0 {
                 let pt = ptag as usize;
-                if !ptags.contains(&pt) {
+                if seen.insert(pt) {
                     ptags.push(pt);
                 }
             }
@@ -1109,7 +1119,9 @@ fn parse_msh4_binary_elements(
     let _max_tag = cur.read_size_t()?;
 
     let mut tets = Vec::new();
-    let mut tet_raw_keys: Vec<(u8, Vec<usize>)> = Vec::new();
+    let mut unique_keys: Vec<(u8, Vec<usize>)> = Vec::new();
+    let mut key_intern: HashMap<(u8, Vec<usize>), usize> = HashMap::new();
+    let mut tet_key_indices: Vec<usize> = Vec::new();
     let mut surf_tags: HashMap<[u32; 3], u32> = HashMap::new();
     let mut phys = ParsedPhysicalData::default();
 
@@ -1136,9 +1148,18 @@ fn parse_msh4_binary_elements(
         }
         let mut node_buf = vec![0usize; n_nodes];
         let etag = entity_tag as usize;
-        let group_key: (u8, Vec<usize>) = match entities.volumes.get(&etag) {
-            Some(ptags) if !ptags.is_empty() => (0u8, ptags.clone()),
-            _ => (1u8, vec![etag]),
+        let group_key_idx: usize = if elem_type == 4 || elem_type == 11 {
+            let group_key: (u8, Vec<usize>) = match entities.volumes.get(&etag) {
+                Some(ptags) if !ptags.is_empty() => (0u8, ptags.clone()),
+                _ => (1u8, vec![etag]),
+            };
+            *key_intern.entry(group_key.clone()).or_insert_with(|| {
+                let idx = unique_keys.len();
+                unique_keys.push(group_key);
+                idx
+            })
+        } else {
+            usize::MAX
         };
         let (surf_tag, surf_is_phys, surf_extras): (usize, bool, Vec<i64>) =
             match entities.surfaces.get(&etag) {
@@ -1161,7 +1182,7 @@ fn parse_msh4_binary_elements(
                 }
                 if let Some(tet) = map_nodes_4(&node_buf[..4], id_to_idx) {
                     tets.push(tet);
-                    tet_raw_keys.push(group_key.clone());
+                    tet_key_indices.push(group_key_idx);
                 }
             } else if elem_type == 2 || elem_type == 9 {
                 if elem_type == 9 && node_buf.iter().any(|id| !id_to_idx.contains_key(id)) {
@@ -1204,43 +1225,61 @@ fn parse_msh4_binary_elements(
         }
     }
     cur.expect_end_tag(b"$EndElements")?;
-    let mut dom_remap: HashMap<(u8, Vec<usize>), u32> = HashMap::new();
-    if !entities.volumes.is_empty() {
-        let mut distinct_phys: Vec<(u8, Vec<usize>)> = tet_raw_keys
+    let tet_doms = finalize_msh4_tet_domains(&unique_keys, &tet_key_indices, !entities.volumes.is_empty(), &mut phys);
+    Ok((tets, tet_doms, surf_tags, phys))
+}
+
+
+fn finalize_msh4_tet_domains(
+    unique_keys: &[(u8, Vec<usize>)],
+    tet_key_indices: &[usize],
+    has_phys_volumes: bool,
+    phys: &mut ParsedPhysicalData,
+) -> Vec<u32> {
+    let mut key_to_dom: Vec<Option<u32>> = vec![None; unique_keys.len()];
+    let mut next_dom = 0u32;
+    if has_phys_volumes {
+        let mut phys_indices: Vec<usize> = unique_keys
             .iter()
-            .filter(|(ns, _)| *ns == 0)
-            .cloned()
+            .enumerate()
+            .filter_map(|(i, (ns, _))| (*ns == 0).then_some(i))
             .collect();
-        distinct_phys.sort();
-        distinct_phys.dedup();
-        for k in distinct_phys {
-            let next_id = dom_remap.len() as u32;
-            if k.0 == 0 {
-                if let Some(&primary) = k.1.first() {
-                    if let Ok(tag_i64) = i64::try_from(primary) {
-                        phys.dom_native_tags.insert(next_id, tag_i64);
-                    }
-                }
-                if k.1.len() > 1 {
-                    let extras: Vec<i64> = k.1[1..]
-                        .iter()
-                        .filter_map(|&t| i64::try_from(t).ok())
-                        .collect();
-                    if !extras.is_empty() {
-                        phys.dom_extra_tags.insert(next_id, extras);
-                    }
+        phys_indices.sort_by(|&a, &b| unique_keys[a].cmp(&unique_keys[b]));
+        for ki in phys_indices {
+            let k = &unique_keys[ki];
+            let dom_id = next_dom;
+            next_dom += 1;
+            if let Some(&primary) = k.1.first() {
+                if let Ok(tag_i64) = i64::try_from(primary) {
+                    phys.dom_native_tags.insert(dom_id, tag_i64);
                 }
             }
-            dom_remap.insert(k, next_id);
+            if k.1.len() > 1 {
+                let extras: Vec<i64> = k.1[1..]
+                    .iter()
+                    .filter_map(|&t| i64::try_from(t).ok())
+                    .collect();
+                if !extras.is_empty() {
+                    phys.dom_extra_tags.insert(dom_id, extras);
+                }
+            }
+            key_to_dom[ki] = Some(dom_id);
         }
     }
-    let mut tet_doms = Vec::with_capacity(tet_raw_keys.len());
-    for k in tet_raw_keys {
-        let next_id = dom_remap.len() as u32;
-        let dom = *dom_remap.entry(k).or_insert(next_id);
+    let mut tet_doms = Vec::with_capacity(tet_key_indices.len());
+    for &ki in tet_key_indices {
+        let dom = match key_to_dom[ki] {
+            Some(d) => d,
+            None => {
+                let d = next_dom;
+                next_dom += 1;
+                key_to_dom[ki] = Some(d);
+                d
+            }
+        };
         tet_doms.push(dom);
     }
-    Ok((tets, tet_doms, surf_tags, phys))
+    tet_doms
 }
 
 fn find_section<'a>(text: &'a str, start_tag: &str, end_tag: &str) -> Option<Vec<&'a str>> {
@@ -1499,11 +1538,13 @@ fn parse_ascii_entity_block(lines: &[&str], out_map: &mut HashMap<usize, Vec<usi
             continue;
         };
         if etag > 0 && num_phys > 0 {
-            let end = 8usize.saturating_add(num_phys).min(toks.len());
-            let mut ptags: Vec<usize> = Vec::new();
+            let capped = num_phys.min(MAX_PHYS_TAGS_PER_ENTITY);
+            let end = 8usize.saturating_add(capped).min(toks.len());
+            let mut ptags: Vec<usize> = Vec::with_capacity(end.saturating_sub(8));
+            let mut seen: HashSet<usize> = HashSet::with_capacity(end.saturating_sub(8));
             for tok in &toks[8..end] {
                 if let Ok(phys_tag) = tok.parse::<usize>() {
-                    if phys_tag > 0 && !ptags.contains(&phys_tag) {
+                    if phys_tag > 0 && seen.insert(phys_tag) {
                         ptags.push(phys_tag);
                     }
                 }
@@ -1562,7 +1603,9 @@ fn parse_msh4_elements(
     let num_blocks = header[0];
     let entities = parse_msh4_entity_physical_tags(text);
     let mut tets = Vec::new();
-    let mut tet_raw_keys = Vec::new();
+    let mut unique_keys: Vec<(u8, Vec<usize>)> = Vec::new();
+    let mut key_intern: HashMap<(u8, Vec<usize>), usize> = HashMap::new();
+    let mut tet_key_indices: Vec<usize> = Vec::new();
     let mut surf_tags: HashMap<[u32; 3], u32> = HashMap::new();
     let mut phys = ParsedPhysicalData::default();
     let mut cursor = 1usize;
@@ -1597,9 +1640,18 @@ fn parse_msh4_elements(
         if cursor.saturating_add(count) > lines.len() {
             return Err("Gmsh v4 单元块数据被截断".to_owned());
         }
-        let group_key: (u8, Vec<usize>) = match entities.volumes.get(&entity_tag) {
-            Some(ptags) if !ptags.is_empty() => (0u8, ptags.clone()),
-            _ => (1u8, vec![entity_tag]),
+        let group_key_idx: usize = if elem_type == 4 || elem_type == 11 {
+            let group_key: (u8, Vec<usize>) = match entities.volumes.get(&entity_tag) {
+                Some(ptags) if !ptags.is_empty() => (0u8, ptags.clone()),
+                _ => (1u8, vec![entity_tag]),
+            };
+            *key_intern.entry(group_key.clone()).or_insert_with(|| {
+                let idx = unique_keys.len();
+                unique_keys.push(group_key);
+                idx
+            })
+        } else {
+            usize::MAX
         };
         let (surf_tag, surf_is_phys, surf_extras): (usize, bool, Vec<i64>) =
             match entities.surfaces.get(&entity_tag) {
@@ -1620,7 +1672,7 @@ fn parse_msh4_elements(
             if elem_type == 4 && nums.len() >= 5 {
                 if let Some(tet) = map_nodes_4(&nums[1..5], id_to_idx) {
                     tets.push(tet);
-                    tet_raw_keys.push(group_key.clone());
+                    tet_key_indices.push(group_key_idx);
                 }
             } else if elem_type == 11 {
                 if nums.len() < 11 {
@@ -1631,7 +1683,7 @@ fn parse_msh4_elements(
                 }
                 if let Some(tet) = map_nodes_4(&nums[1..5], id_to_idx) {
                     tets.push(tet);
-                    tet_raw_keys.push(group_key.clone());
+                    tet_key_indices.push(group_key_idx);
                 }
             } else if elem_type == 2 && nums.len() >= 4 {
                 if let (Some(tri), Ok(st_u32)) = (map_nodes_3(&nums[1..4], id_to_idx), u32::try_from(surf_tag)) {
@@ -1706,44 +1758,7 @@ fn parse_msh4_elements(
             }
         }
     }
-    let mut dom_remap: HashMap<(u8, Vec<usize>), u32> = HashMap::new();
-    if !entities.volumes.is_empty() {
-        // Sort physical-group domains first (preserving Physical Volume(1..N) ordering),
-        // while keeping untagged elementary entities in a separate namespace so tags never collide.
-        let mut distinct_phys: Vec<(u8, Vec<usize>)> = tet_raw_keys
-            .iter()
-            .filter(|(ns, _)| *ns == 0)
-            .cloned()
-            .collect();
-        distinct_phys.sort();
-        distinct_phys.dedup();
-        for k in distinct_phys {
-            let next_id = dom_remap.len() as u32;
-            if k.0 == 0 {
-                if let Some(&primary) = k.1.first() {
-                    if let Ok(tag_i64) = i64::try_from(primary) {
-                        phys.dom_native_tags.insert(next_id, tag_i64);
-                    }
-                }
-                if k.1.len() > 1 {
-                    let extras: Vec<i64> = k.1[1..]
-                        .iter()
-                        .filter_map(|&t| i64::try_from(t).ok())
-                        .collect();
-                    if !extras.is_empty() {
-                        phys.dom_extra_tags.insert(next_id, extras);
-                    }
-                }
-            }
-            dom_remap.insert(k, next_id);
-        }
-    }
-    let mut tet_doms = Vec::with_capacity(tet_raw_keys.len());
-    for k in tet_raw_keys {
-        let next_id = dom_remap.len() as u32;
-        let dom = *dom_remap.entry(k).or_insert(next_id);
-        tet_doms.push(dom);
-    }
+    let tet_doms = finalize_msh4_tet_domains(&unique_keys, &tet_key_indices, !entities.volumes.is_empty(), &mut phys);
     Ok((tets, tet_doms, surf_tags, phys))
 }
 
@@ -3520,4 +3535,14 @@ $EndElements
         assert_eq!(names.get(&(2, 10)).map(String::as_str), Some("GoodA"));
         assert_eq!(names.get(&(2, 12)).map(String::as_str), Some("GoodB"));
     }
+
+    #[test]
+    fn parse_physical_names_bytes_survives_invalid_utf8_count_line() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"$PhysicalNames\n\xff\xfe\n2 10 \"FirstGroup\"\n2 11 \"SecondGroup\"\n$EndPhysicalNames\n");
+        let names = parse_physical_names_bytes(&bytes);
+        assert_eq!(names.get(&(2, 10)).map(String::as_str), Some("FirstGroup"));
+        assert_eq!(names.get(&(2, 11)).map(String::as_str), Some("SecondGroup"));
+    }
+
 }

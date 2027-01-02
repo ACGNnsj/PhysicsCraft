@@ -55,18 +55,21 @@ impl WorkbenchApp {
         }
     }
 
-    fn bc_applies_to_boundary(
+    pub(crate) fn bc_applies_to_boundary(
         boundary: u32,
         named_selection_id: Option<&str>,
         named_selections: &[crate::model::NamedSelection],
         bid: u32,
     ) -> bool {
         if let Some(ns_id) = named_selection_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(ns) = named_selections.iter().find(|n| n.id == ns_id) {
-                if ns.dim == crate::topology::EntityDim::Face && !ns.resolved_ids.is_empty() {
-                    return ns.resolved_ids.contains(&bid);
-                }
-            }
+            return named_selections
+                .iter()
+                .find(|n| n.id == ns_id)
+                .is_some_and(|ns| {
+                    ns.dim == crate::topology::EntityDim::Face
+                        && !ns.resolved_ids.is_empty()
+                        && ns.resolved_ids.contains(&bid)
+                });
         }
         boundary == bid
     }
@@ -1324,4 +1327,56 @@ impl WorkbenchApp {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorkbenchApp;
+    use crate::model::{NamedSelection, SelectionRule};
+    use crate::topology::{EntityDim, RebindStatus};
+
+    #[test]
+    fn bc_applies_to_boundary_fails_closed_when_selection_deleted_unresolved_or_wrong_dim() {
+        let unresolved = NamedSelection {
+            id: "ns_1".into(),
+            name: "EmptyFaces".into(),
+            dim: EntityDim::Face,
+            rule: SelectionRule::ExplicitEntities { entities: vec![] },
+            resolved_ids: vec![],
+            status: RebindStatus::Unresolved,
+            status_message: None,
+        };
+        let wrong_dim = NamedSelection {
+            id: "ns_2".into(),
+            name: "DomainSel".into(),
+            dim: EntityDim::Domain,
+            rule: SelectionRule::ExplicitEntities { entities: vec![] },
+            resolved_ids: vec![3],
+            status: RebindStatus::Resolved,
+            status_message: None,
+        };
+        let valid = NamedSelection {
+            id: "ns_3".into(),
+            name: "InletFaces".into(),
+            dim: EntityDim::Face,
+            rule: SelectionRule::ExplicitEntities { entities: vec![] },
+            resolved_ids: vec![5],
+            status: RebindStatus::Resolved,
+            status_message: None,
+        };
+
+        let sels = vec![unresolved, wrong_dim, valid];
+
+        // Deleted selection must NOT fall back to stored boundary == 3.
+        assert!(!WorkbenchApp::bc_applies_to_boundary(3, Some("ns_deleted"), &sels, 3));
+        // Unresolved Face selection must NOT fall back to stored boundary == 3.
+        assert!(!WorkbenchApp::bc_applies_to_boundary(3, Some("ns_1"), &sels, 3));
+        // Wrong-dimension selection must NOT fall back to stored boundary == 3.
+        assert!(!WorkbenchApp::bc_applies_to_boundary(3, Some("ns_2"), &sels, 3));
+        // Valid Face selection matches resolved_ids (5), not stored placeholder (3).
+        assert!(WorkbenchApp::bc_applies_to_boundary(3, Some("ns_3"), &sels, 5));
+        assert!(!WorkbenchApp::bc_applies_to_boundary(3, Some("ns_3"), &sels, 3));
+        // Direct boundary BC (no named_selection_id) still matches stored boundary.
+        assert!(WorkbenchApp::bc_applies_to_boundary(3, None, &sels, 3));
+    }
 }

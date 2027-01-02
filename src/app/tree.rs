@@ -967,6 +967,10 @@ impl WorkbenchApp {
                 entries.push((p.name.clone(), Icon::Layout, pal.cat_blue, Selection::IdentityPairs, RibbonTab::Definitions, Some("pairs"), None));
             }
         }
+        entries.push(("命名选择集".into(), Icon::Boundary, pal.accent, Selection::NamedSelections, RibbonTab::Definitions, Some("named_selections"), Some(format!("{}", self.project.named_selections.len()))));
+        for (i, ns) in self.project.named_selections.iter().enumerate() {
+            entries.push((ns.name.clone(), Icon::Boundary, pal.accent, Selection::NamedSelection(i), RibbonTab::Definitions, Some("named_selections"), Some(ns.id.clone())));
+        }
         for (i, ds) in self.project.results.datasets.iter().enumerate() {
             entries.push((ds.name.clone(), Icon::Library, pal.cat_purple, Selection::Results(ResultView::Dataset(i)), RibbonTab::Results, Some("results_datasets"), Some(ds.id.clone())));
         }

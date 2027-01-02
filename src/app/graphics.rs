@@ -290,8 +290,14 @@ impl WorkbenchApp {
                 pick_domain_or_face(origin, dir, &self.scene_cache.tris, clip, self.pick_mode)
             }
             EntityDim::Edge => {
+                if self.scene_cache.raw_topology_transformed {
+                    return None;
+                }
                 let mesh = self.mesh.as_ref()?;
                 let cursor = [pos.x, pos.y];
+                let ndc_x = 2.0 * (pos.x - rect.left()) / rect.width() - 1.0;
+                let ndc_y = 1.0 - 2.0 * (pos.y - rect.top()) / rect.height();
+                let ray = self.camera.ray(ndc_x, ndc_y, aspect);
                 let uniforms = self.frame_uniforms(aspect);
                 let clip = uniforms
                     .clip_enabled
@@ -303,11 +309,15 @@ impl WorkbenchApp {
                     |w| self.camera.project(w, rect, aspect).map(|p| [p.x, p.y]),
                     EDGE_PICK_RADIUS_PX,
                     clip,
+                    Some(ray),
                     Some((eye, &self.scene_cache.tris)),
                 )?;
                 Some(PickedEntity { id, boundary_id: 0, domain: 0 })
             }
             EntityDim::Vertex => {
+                if self.scene_cache.raw_topology_transformed {
+                    return None;
+                }
                 let mesh = self.mesh.as_ref()?;
                 let cursor = [pos.x, pos.y];
                 let uniforms = self.frame_uniforms(aspect);
@@ -341,9 +351,18 @@ impl WorkbenchApp {
             (EntityDim::Face, Some(PickedEntity { boundary_id: bid, domain: dom, .. })) if bid > 0 => {
                 if deselected {
                     self.selected_boundary = self.picked_entities.last().copied();
-                    if self.selected_boundary.is_none() {
-                        self.selected_domain = None;
-                    }
+                    self.selected_domain = self.selected_boundary.and_then(|rem_bid| {
+                        self.mesh
+                            .as_ref()
+                            .and_then(|m| m.boundaries.iter().find(|b| b.id == rem_bid).map(|b| b.domain))
+                            .or_else(|| {
+                                self.scene_cache
+                                    .tris
+                                    .iter()
+                                    .find(|t| t.boundary_id == rem_bid)
+                                    .map(|t| t.domain as usize)
+                            })
+                    });
                     self.push_log(
                         LogLevel::Info,
                         format!("取消拾取面: 边界 {bid}（剩余选中 {} 个）", self.picked_entities.len()),
@@ -665,6 +684,9 @@ impl WorkbenchApp {
         let draw_set = |ids: &[u32], color: Color32, width: f32, radius: f32| {
             match self.pick_mode {
                 EntityDim::Edge => {
+                    if self.scene_cache.raw_topology_transformed {
+                        return;
+                    }
                     for seg in &mesh.topology.edge_segments {
                         if !ids.contains(&seg.edge_id) {
                             continue;
@@ -689,6 +711,9 @@ impl WorkbenchApp {
                     }
                 }
                 EntityDim::Vertex => {
+                    if self.scene_cache.raw_topology_transformed {
+                        return;
+                    }
                     for v in &mesh.topology.vertices {
                         if !ids.contains(&v.id) {
                             continue;
