@@ -6,12 +6,13 @@
 use super::widgets::{badge, card, colormap_preview, expr_edit, pill_button, section_title};
 use super::*;
 use crate::model::{
-    ClipAxis, ColormapKind, CutLineDef, DatasetDef, DatasetKind, DerivedValueKind, DisplayMode,
-    PlotGroupDef, PlotGroupKind, PlotQuantity, ProbeDef,
+    ArbitraryPlaneDef, ClipAxis, ColormapKind, CutLineDef, CutPlaneMode, DatasetDef, DatasetKind,
+    DerivedValueKind, DisplayMode, PlotGroupDef, PlotGroupKind, PlotQuantity, ProbeDef,
 };
 use crate::results::{
     evaluate_dataset, evaluate_derived_values_sweep, export_cutline_csv,
-    export_derived_values_csv, export_resolved_dataset_csv, fmt_smart, ResolvedDataset,
+    export_derived_values_csv, export_resolved_dataset_csv, fmt_smart, slice_plane_coord, ResolvedClipPlane,
+    ResolvedDataset,
 };
 use crate::theme::Palette;
 
@@ -130,6 +131,8 @@ impl WorkbenchApp {
                         source: "dset1".into(),
                         axis: ClipAxis::Z,
                         offset: 0.0,
+                        mode: CutPlaneMode::Orthogonal,
+                        arbitrary: ArbitraryPlaneDef::default(),
                     },
                 ));
             }
@@ -193,6 +196,7 @@ impl WorkbenchApp {
         let case_count = self.solution.as_ref().map(|s| s.cases.len()).unwrap_or(1).max(1);
 
         let can_delete = self.project.results.datasets.len() > 1;
+        let ds_snapshot = self.project.results.datasets.clone();
         let mut changed = false;
         let mut delete_clicked = false;
         card(ui, pal, |ui| {
@@ -217,21 +221,92 @@ impl WorkbenchApp {
                             .changed();
                     });
                 }
-                DatasetKind::CutPlane { source, axis, offset } => {
+                DatasetKind::CutPlane { source, axis, offset, mode, arbitrary } => {
                     changed |= dataset_source_combo(ui, pal, ("ds_src", idx), source, &ds_choices);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("剖切轴").size(12.0).color(pal.text_muted));
-                        for a in [ClipAxis::X, ClipAxis::Y, ClipAxis::Z] {
-                            if pill_button(ui, pal, a.label(), *axis == a, true).clicked() {
-                                *axis = a;
+                        ui.label(RichText::new("切面模式").size(12.0).color(pal.text_muted));
+                        for (m, lbl) in [
+                            (CutPlaneMode::Orthogonal, "正交轴"),
+                            (CutPlaneMode::Arbitrary, "任意法向"),
+                        ] {
+                            if pill_button(ui, pal, lbl, *mode == m, true).clicked() {
+                                *mode = m;
                                 changed = true;
                             }
                         }
                     });
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("偏移").size(12.0).color(pal.text_muted));
-                        changed |= ui.add(egui::Slider::new(offset, -1.0..=1.0)).changed();
-                    });
+                    match *mode {
+                        CutPlaneMode::Orthogonal => {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("剖切轴").size(12.0).color(pal.text_muted));
+                                for a in [ClipAxis::X, ClipAxis::Y, ClipAxis::Z] {
+                                    if pill_button(ui, pal, a.label(), *axis == a, true).clicked() {
+                                        *axis = a;
+                                        changed = true;
+                                    }
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("偏移").size(12.0).color(pal.text_muted));
+                                changed |= ui.add(egui::Slider::new(offset, -1.0..=1.0)).changed();
+                            });
+                        }
+                        CutPlaneMode::Arbitrary => {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("基准点").size(12.0).color(pal.text_muted));
+                                for (k, v) in ["x", "y", "z"].iter().zip(arbitrary.point.iter_mut()) {
+                                    changed |= expr_edit(ui, pal, ("ds_cpl_p", idx, *k), v, 56.0).changed();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("法向量").size(12.0).color(pal.text_muted));
+                                for (k, v) in ["nx", "ny", "nz"].iter().zip(arbitrary.normal.iter_mut()) {
+                                    changed |= expr_edit(ui, pal, ("ds_cpl_n", idx, *k), v, 56.0).changed();
+                                }
+                            });
+                            let bound_res = {
+                                let case_idx = crate::results::resolve_dataset_case_index(&ds_snapshot, source);
+                                let mut p = self.params.clone();
+                                let mut oob_err = None;
+                                if let (Some(sol), Some(ci)) = (&self.solution, case_idx) {
+                                    if let Some(target) = sol.cases.get(ci) {
+                                        if let (Some(sw), Some(pval)) = (
+                                            sol.sweep_parameter.as_deref(),
+                                            target.param_value,
+                                        ) {
+                                            if !sw.is_empty() {
+                                                p.insert(sw.to_owned(), pval);
+                                            }
+                                        }
+                                    } else {
+                                        oob_err = Some(format!(
+                                            "绑定的工况 #{ci} 不存在（当前共 {} 个工况）",
+                                            sol.cases.len()
+                                        ));
+                                    }
+                                }
+                                match oob_err {
+                                    Some(e) => Err(e),
+                                    None => ResolvedClipPlane::from_arbitrary(arbitrary, &p),
+                                }
+                            };
+                            match bound_res {
+                                Ok(pl) => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "单位法向: ({:.3}, {:.3}, {:.3})",
+                                            pl.normal.x, pl.normal.y, pl.normal.z
+                                        ))
+                                        .size(11.0)
+                                        .color(pal.text_muted),
+                                    );
+                                }
+                                Err(err) => {
+                                    ui.label(RichText::new(err).size(11.5).color(pal.error));
+                                }
+                            }
+                        }
+                    }
                 }
                 DatasetKind::CutLine3D { source, cut_line } => {
                     changed |= dataset_source_combo(ui, pal, ("ds_src", idx), source, &ds_choices);
@@ -326,12 +401,21 @@ impl WorkbenchApp {
                         fmt_smart(result.max),
                         result.unit
                     ),
-                    ResolvedDataset::Slice { tris, axis, offset, .. } => format!(
-                        "截平面已就绪：{} 轴（{:+.0}%），{} 个剖面三角形",
-                        axis.label(),
-                        offset * 100.0,
-                        tris.len()
-                    ),
+                    ResolvedDataset::Slice { tris, mode, axis, offset, plane, .. } => match mode {
+                        CutPlaneMode::Orthogonal => format!(
+                            "截平面已就绪：{} 轴（{:+.0}%），{} 个剖面三角形",
+                            axis.label(),
+                            offset * 100.0,
+                            tris.len()
+                        ),
+                        CutPlaneMode::Arbitrary => format!(
+                            "任意斜切面已就绪：法向 ({:.2}, {:.2}, {:.2})，{} 个剖面三角形",
+                            plane.normal.x,
+                            plane.normal.y,
+                            plane.normal.z,
+                            tris.len()
+                        ),
+                    },
                     ResolvedDataset::CutLine { cut, .. } => {
                         if let Some(msg) = &cut.message {
                             format!("截线求值异常：{msg}")
@@ -525,7 +609,16 @@ impl WorkbenchApp {
             let pg_id = self.project.results.plot_groups[idx].id.clone();
             self.activate_plot_group(&pg_id);
         }
-        if let Some(err) = self.plot_eval_error.clone() {
+        let pg_is_sample = matches!(
+            self.project.results.plot_groups.get(idx).map(|p| &p.kind),
+            Some(PlotGroupKind::LineGraph1D | PlotGroupKind::PointEval)
+        );
+        let active_err = if pg_is_sample {
+            self.sample_eval_error.as_deref().or(self.plot_eval_error.as_deref()).map(str::to_owned)
+        } else {
+            self.plot_eval_error.as_deref().or(self.sample_eval_error.as_deref()).map(str::to_owned)
+        };
+        if let Some(err) = active_err {
             ui.add_space(4.0);
             hint_card(ui, pal, &format!("绘图组求值失败：{err}"));
         }
@@ -643,6 +736,42 @@ impl WorkbenchApp {
                         }
                     });
             });
+            if self.project.results.plot_quantity == PlotQuantity::CustomExpression {
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("表达式").size(12.0).color(pal.text_muted));
+                    let resp = expr_edit(
+                        ui,
+                        pal,
+                        "custom_plot_expr",
+                        &mut self.project.results.custom_expr,
+                        185.0,
+                    );
+                    if resp.changed() {
+                        qty_changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("单位").size(12.0).color(pal.text_muted));
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.project.results.custom_expr_unit)
+                            .id_salt("custom_plot_unit")
+                            .desired_width(90.0)
+                            .hint_text("可选，如 °C"),
+                    );
+                    if resp.changed() {
+                        qty_changed = true;
+                    }
+                });
+                ui.label(
+                    RichText::new("支持变量：x, y, z, r, phi, T, V, p, u, ux..uz, vx..vz, vm, ep, rho, grad_mag, flux_mag, t, freq，及比较/逻辑运算 (<, <=, >, >=, ==, !=, &&, ||, !, if)")
+                        .size(10.5)
+                        .color(pal.text_faint),
+                );
+                if let Some(err) = self.plot_eval_error.as_deref().or(self.sample_eval_error.as_deref()) {
+                    ui.label(RichText::new(err).size(11.5).color(pal.error));
+                }
+            }
             let mut vec_changed = false;
             if has_disp || physics.is_structural() {
                 ui.add_space(3.0);
@@ -834,37 +963,100 @@ impl WorkbenchApp {
                 self.invalidate_results();
             }
         }
-        let axis = self.project.results.clip_axis;
-        let mut new_axis: Option<ClipAxis> = None;
+        let clip_mode = self.project.results.clip_mode;
+        let mut new_mode_clip: Option<CutPlaneMode> = None;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("剖切轴").size(12.5).color(pal.text_muted));
-            for a in [ClipAxis::X, ClipAxis::Y, ClipAxis::Z] {
-                if pill_button(ui, pal, a.label(), axis == a, true).clicked() {
-                    new_axis = Some(a);
+            ui.label(RichText::new("切面模式").size(12.5).color(pal.text_muted));
+            for (m, lbl) in [
+                (CutPlaneMode::Orthogonal, "正交轴"),
+                (CutPlaneMode::Arbitrary, "任意法向"),
+            ] {
+                if pill_button(ui, pal, lbl, clip_mode == m, true).clicked() {
+                    new_mode_clip = Some(m);
                 }
             }
         });
-        if let Some(a) = new_axis {
-            self.project.results.set_active_clip_axis(a);
+        if let Some(m) = new_mode_clip {
+            self.project.results.set_active_clip_mode(m);
             self.invalidate_results();
         }
-        let mut offset = self.project.results.clip_offset;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("剖切位置").size(12.5).color(pal.text_muted));
-            let resp = ui.add(egui::Slider::new(&mut offset, -1.0..=1.0).show_value(false));
-            if resp.changed() {
-                self.project.results.set_active_clip_offset(offset);
-                self.invalidate_results();
+        match self.project.results.clip_mode {
+            CutPlaneMode::Orthogonal => {
+                let axis = self.project.results.clip_axis;
+                let mut new_axis: Option<ClipAxis> = None;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("剖切轴").size(12.5).color(pal.text_muted));
+                    for a in [ClipAxis::X, ClipAxis::Y, ClipAxis::Z] {
+                        if pill_button(ui, pal, a.label(), axis == a, true).clicked() {
+                            new_axis = Some(a);
+                        }
+                    }
+                });
+                if let Some(a) = new_axis {
+                    self.project.results.set_active_clip_axis(a);
+                    self.invalidate_results();
+                }
+                let mut offset = self.project.results.clip_offset;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("剖切位置").size(12.5).color(pal.text_muted));
+                    let resp = ui.add(egui::Slider::new(&mut offset, -1.0..=1.0).show_value(false));
+                    if resp.changed() {
+                        self.project.results.set_active_clip_offset(offset);
+                        self.invalidate_results();
+                    }
+                });
+                let bbox = self.display_bbox();
+                let coord_text = if bbox.is_empty() {
+                    "—".to_owned()
+                } else {
+                    let coord = slice_plane_coord(bbox, self.project.results.clip_axis, self.project.results.clip_offset);
+                    format!("{} = {} m（相对包围盒 {:+.0}%）", self.project.results.clip_axis.label(), fmt_smart(coord), self.project.results.clip_offset * 100.0)
+                };
+                ui.label(RichText::new(coord_text).size(11.5).color(pal.text_muted));
             }
-        });
-        let bbox = self.display_bbox();
-        let coord_text = if bbox.is_empty() {
-            "—".to_owned()
-        } else {
-            let coord = slice_plane_coord(bbox, self.project.results.clip_axis, self.project.results.clip_offset);
-            format!("{} = {} m（相对包围盒 {:+.0}%）", self.project.results.clip_axis.label(), fmt_smart(coord), self.project.results.clip_offset * 100.0)
-        };
-        ui.label(RichText::new(coord_text).size(11.5).color(pal.text_muted));
+            CutPlaneMode::Arbitrary => {
+                let mut arb = self.project.results.clip_arbitrary.clone();
+                let mut arb_changed = false;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("基准点").size(12.0).color(pal.text_muted));
+                    for (k, v) in ["x", "y", "z"].iter().zip(arb.point.iter_mut()) {
+                        arb_changed |= expr_edit(ui, pal, ("clip_arb_p", *k), v, 56.0).changed();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("法向量").size(12.0).color(pal.text_muted));
+                    for (k, v) in ["nx", "ny", "nz"].iter().zip(arb.normal.iter_mut()) {
+                        arb_changed |= expr_edit(ui, pal, ("clip_arb_n", *k), v, 56.0).changed();
+                    }
+                });
+                if arb_changed {
+                    self.project.results.set_active_clip_arbitrary(arb.clone());
+                    self.invalidate_results();
+                }
+                let eff_params = self
+                    .active_case()
+                    .map(|c| self.effective_case_params(c))
+                    .unwrap_or_else(|| self.params.clone());
+                match ResolvedClipPlane::from_arbitrary(&arb, &eff_params) {
+                    Ok(pl) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "单位法向 n = ({:.3}, {:.3}, {:.3}), d = {} m",
+                                pl.normal.x,
+                                pl.normal.y,
+                                pl.normal.z,
+                                fmt_smart(pl.d)
+                            ))
+                            .size(11.5)
+                            .color(pal.text_muted),
+                        );
+                    }
+                    Err(err) => {
+                        ui.label(RichText::new(err).size(11.5).color(pal.error));
+                    }
+                }
+            }
+        }
         let mut show_slice = self.project.results.clip_show_slice;
         if ui.checkbox(&mut show_slice, "显示剖切面云图").changed() {
             self.project.results.clip_show_slice = show_slice;
@@ -880,10 +1072,15 @@ impl WorkbenchApp {
         ui.add_space(4.0);
         section_title(ui, pal, "点探针");
         let evals = self.probes.clone();
-        let (unit, field_name) = self
-            .active_case()
-            .map(|c| (c.result.unit.clone(), c.result.field_name.clone()))
-            .unwrap_or_else(|| (self.project.physics.kind.unit().to_owned(), self.project.physics.kind.field_name().to_owned()));
+        let (unit, field_name) = if self.project.results.plot_quantity != PlotQuantity::Primary
+            && !self.probes_label.is_empty()
+        {
+            (self.probes_unit.clone(), self.probes_label.clone())
+        } else {
+            self.active_case()
+                .map(|c| (c.result.unit.clone(), c.result.field_name.clone()))
+                .unwrap_or_else(|| (self.project.physics.kind.unit().to_owned(), self.project.physics.kind.field_name().to_owned()))
+        };
         let mut changed = false;
         let mut remove_idx: Option<usize> = None;
         let mut add_clicked = false;
@@ -980,7 +1177,11 @@ impl WorkbenchApp {
             self.refresh_result_cache();
         }
         let cut = self.cut_line.clone();
-        let unit = self.active_case().map(|c| c.result.unit.clone()).unwrap_or_else(|| self.project.physics.kind.unit().to_owned());
+        let unit = if self.project.results.plot_quantity != PlotQuantity::Primary {
+            self.cut_line_unit.clone()
+        } else {
+            self.active_case().map(|c| c.result.unit.clone()).unwrap_or_else(|| self.project.physics.kind.unit().to_owned())
+        };
         card(ui, pal, |ui| {
             if let Some(msg) = &cut.message {
                 ui.label(RichText::new(msg).size(12.0).color(pal.text_muted));
@@ -1071,6 +1272,13 @@ impl WorkbenchApp {
             def.domain.hash(&mut h);
             def.boundary.hash(&mut h);
             def.point.hash(&mut h);
+            def.expression.hash(&mut h);
+            def.custom_unit.hash(&mut h);
+        }
+        for func in &self.project.functions {
+            func.name.hash(&mut h);
+            func.args.hash(&mut h);
+            func.expression.hash(&mut h);
         }
         let mut sorted_params: Vec<(&str, u64)> = self
             .params
@@ -1181,7 +1389,11 @@ impl WorkbenchApp {
                         .width(150.0)
                         .show_ui(ui, |ui| {
                             for k in DerivedValueKind::ALL {
-                                ui.selectable_value(&mut def.kind, k, k.label());
+                                if ui.selectable_value(&mut def.kind, k, k.label()).changed()
+                                    && def.kind == DerivedValueKind::SurfaceFluxIntegral
+                                {
+                                    def.expression = None;
+                                }
                             }
                         });
                 });
@@ -1233,6 +1445,54 @@ impl WorkbenchApp {
                             ui.add(egui::TextEdit::singleline(&mut def.point[k]).desired_width(56.0));
                         }
                     });
+                }
+                if def.kind == DerivedValueKind::SurfaceFluxIntegral {
+                    if def.expression.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("通量积分不支持自定义表达式")
+                                    .size(11.0)
+                                    .color(pal.warning),
+                            );
+                            if ui.small_button("清除表达式").clicked() {
+                                def.expression = None;
+                            }
+                        });
+                    }
+                } else {
+                    let mut expr_buf = def.expression.clone().unwrap_or_default();
+                    let mut expr_edited = false;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("表达式").size(11.5).color(pal.text_muted));
+                        expr_edited |= ui
+                            .add(
+                                egui::TextEdit::singleline(&mut expr_buf)
+                                    .id_salt(("dv_expr", i))
+                                    .desired_width(145.0)
+                                    .char_limit(crate::expr::MAX_EXPR_CHARS)
+                                    .hint_text("留空=主物理量"),
+                            )
+                            .changed();
+                    });
+                    if expr_edited {
+                        let trimmed = expr_buf.trim();
+                        def.expression = if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(expr_buf)
+                        };
+                    }
+                    if def.expression.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("单位").size(11.5).color(pal.text_muted));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut def.custom_unit)
+                                    .id_salt(("dv_unit", i))
+                                    .desired_width(80.0)
+                                    .hint_text("可选"),
+                            );
+                        });
+                    }
                 }
                 if let Some(ev) = active_eval {
                     ui.add_space(2.0);
@@ -1288,7 +1548,11 @@ impl WorkbenchApp {
     }
 
     pub(super) fn action_export_cutline_csv(&mut self) {
-        let unit = self.active_case().map(|c| c.result.unit.clone()).unwrap_or_else(|| self.project.physics.kind.unit().to_owned());
+        let unit = if self.project.results.plot_quantity != PlotQuantity::Primary {
+            self.cut_line_unit.clone()
+        } else {
+            self.active_case().map(|c| c.result.unit.clone()).unwrap_or_else(|| self.project.physics.kind.unit().to_owned())
+        };
         if self.cut_line.points.is_empty() {
             self.push_log(LogLevel::Error, "导出剖线 CSV 失败：当前没有可用的剖线数据，请先完成求解并检查剖线位置");
             return;

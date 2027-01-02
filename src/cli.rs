@@ -687,6 +687,7 @@ pub struct ProbeSummaryJson {
     pub name: String,
     pub point: Option<[f64; 3]>,
     pub value: Option<f64>,
+    pub unit: String,
     pub message: Option<String>,
 }
 
@@ -1370,13 +1371,31 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     }
     let selection_warnings = collect_selection_warnings(&project);
 
-    run_exports(args, &project, &params, &cases, active_case, &mut exports)?;
+    validate_postproc_expressions(&project, &params, &cases)?;
 
     let case_summaries: Vec<CaseSummaryJson> = cases
         .iter()
         .enumerate()
         .map(|(index, case)| summarize_case(index, &project, &params, case))
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
+    for cs in &case_summaries {
+        for (def, ev) in project.results.derived_values.iter().zip(cs.derived_values.iter()) {
+            if def
+                .expression
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty())
+                && ev.value.is_none()
+            {
+                let msg = ev.message.as_deref().unwrap_or("求值失败");
+                return Err(format!(
+                    "派生值「{}」自定义表达式求值失败 (工况 {}): {msg}",
+                    def.name, cs.label
+                ));
+            }
+        }
+    }
+
+    run_exports(args, &project, &params, &cases, active_case, &mut exports)?;
     let all_converged = case_summaries.iter().all(|c| c.converged);
 
     let mesh_quality = crate::mesh_quality::evaluate_mesh(&active_case.mesh).to_summary_json();
@@ -1407,6 +1426,62 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     }
 
     Ok(summary)
+}
+
+
+// Uses results::resolve_dataset_case_index.
+
+fn validate_postproc_expressions(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    cases: &[Arc<CaseSolution>],
+) -> Result<(), String> {
+    for case in cases {
+        let case_params = build_case_params(project, params, case);
+        if project.results.plot_quantity == crate::model::PlotQuantity::CustomExpression {
+            results::compute_plot_nodal_values(
+                case,
+                project,
+                &case_params,
+                crate::model::PlotQuantity::CustomExpression,
+            )
+            .map_err(|e| format!("自定义表达式求值失败 (工况 {}): {e}", case.case_label))?;
+        }
+        if project.results.clip_enabled
+            && project.results.clip_mode == crate::model::CutPlaneMode::Arbitrary
+        {
+            results::ResolvedClipPlane::from_arbitrary(&project.results.clip_arbitrary, &case_params)
+                .map_err(|e| format!("斜切面参数校验失败 (工况 {}): {e}", case.case_label))?;
+        }
+    }
+    for ds in &project.results.datasets {
+        if let crate::model::DatasetKind::CutPlane {
+            source,
+            mode: crate::model::CutPlaneMode::Arbitrary,
+            arbitrary,
+            ..
+        } = &ds.kind
+        {
+            if let Some(ci) = results::resolve_dataset_case_index(&project.results.datasets, source) {
+                let target = cases.get(ci).ok_or_else(|| {
+                    format!(
+                        "截平面数据集「{}」({}) 绑定的工况 #{ci} 不存在",
+                        ds.name, ds.id
+                    )
+                })?;
+                let bound_params = build_case_params(project, params, target);
+                results::ResolvedClipPlane::from_arbitrary(arbitrary, &bound_params)
+                    .map_err(|e| format!("截平面数据集「{}」({}): {e}", ds.name, ds.id))?;
+            } else {
+                for case in cases {
+                    let case_params = build_case_params(project, params, case);
+                    results::ResolvedClipPlane::from_arbitrary(arbitrary, &case_params)
+                        .map_err(|e| format!("截平面数据集「{}」({}): {e}", ds.name, ds.id))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_exports(
@@ -1482,22 +1557,60 @@ fn summarize_case(
     project: &Project,
     params: &HashMap<String, f64>,
     case: &CaseSolution,
-) -> CaseSummaryJson {
+) -> Result<CaseSummaryJson, String> {
     let case_params = build_case_params(project, params, case);
-    let probes = results::evaluate_probes(
-        &project.results.probes,
-        &case_params,
-        Some(&case.mesh),
-        Some(&case.result.values),
-    )
-    .into_iter()
-    .map(|p| ProbeSummaryJson {
-        name: p.name,
-        point: p.point.map(|pt| [pt.x, pt.y, pt.z]),
-        value: p.value.and_then(finite_opt),
-        message: p.message,
-    })
-    .collect();
+    let (probes_raw, probe_unit) =
+        if project.results.plot_quantity == crate::model::PlotQuantity::CustomExpression {
+            let v = results::evaluate_probes_expression(
+                &project.results.probes,
+                case,
+                project,
+                &case_params,
+                project.results.custom_expr.trim(),
+            )
+            .map_err(|e| format!("探针自定义表达式求值失败 (工况 {}): {e}", case.case_label))?;
+            (v, project.results.custom_expr_unit.trim().to_owned())
+        } else if project.results.plot_quantity != crate::model::PlotQuantity::Primary {
+            let (vals, _lbl, unit) = results::compute_plot_nodal_values(
+                case,
+                project,
+                &case_params,
+                project.results.plot_quantity,
+            )
+            .map_err(|e| format!("探针派生场求值失败 (工况 {}): {e}", case.case_label))?;
+            if vals.len() != case.mesh.nodes.len() {
+                return Err(format!("派生场节点数与网格不匹配 (工况 {})", case.case_label));
+            }
+            (
+                results::evaluate_probes(
+                    &project.results.probes,
+                    &case_params,
+                    Some(&case.mesh),
+                    Some(&vals),
+                ),
+                unit,
+            )
+        } else {
+            (
+                results::evaluate_probes(
+                    &project.results.probes,
+                    &case_params,
+                    Some(&case.mesh),
+                    Some(&case.result.values),
+                ),
+                case.result.unit.clone(),
+            )
+        };
+    let probes = probes_raw
+        .into_iter()
+        .map(|p| ProbeSummaryJson {
+            name: p.name,
+            point: p.point.map(|pt| [pt.x, pt.y, pt.z]),
+            value: p.value.and_then(finite_opt),
+            unit: probe_unit.clone(),
+            message: p.message,
+        })
+        .collect();
 
     let derived_values = results::evaluate_derived_values(
         &project.results.derived_values,
@@ -1517,7 +1630,7 @@ fn summarize_case(
     })
     .collect();
 
-    CaseSummaryJson {
+    Ok(CaseSummaryJson {
         index,
         label: case.case_label.clone(),
         param_value: case.param_value.and_then(finite_opt),
@@ -1537,7 +1650,7 @@ fn summarize_case(
         buckling_factor: case.result.buckling_factor.and_then(finite_opt),
         probes,
         derived_values,
-    }
+    })
 }
 
 fn print_solve_summary(summary: &SolveSummaryJson) {
@@ -1573,7 +1686,11 @@ fn print_solve_summary(summary: &SolveSummaryJson) {
         );
         for p in &c.probes {
             if let Some(v) = p.value {
-                println!("  探针 [{}]: {} {}", p.name, results::fmt_smart(v), c.unit);
+                if p.unit.is_empty() {
+                    println!("  探针 [{}]: {}", p.name, results::fmt_smart(v));
+                } else {
+                    println!("  探针 [{}]: {} {}", p.name, results::fmt_smart(v), p.unit);
+                }
             }
         }
         for d in &c.derived_values {
@@ -2250,5 +2367,116 @@ mod tests {
             base_val.tets
         );
         assert_eq!(ref_val.mesh_quality.inverted_count, 0);
+    }
+
+    #[test]
+    fn cli_solve_custom_expression_derived_value_and_fail_closed() {
+        let target_base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("target"));
+        let dir = target_base.join("test_tmp").join(format!(
+            "physiccraft_phase2_1_cli_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let entry = find_library_entry("heat-block").unwrap();
+        let mut proj = (entry.build)();
+        proj.results.derived_values.push(crate::model::DerivedValueDef {
+            id: "dv_c".into(),
+            name: "AvgCelsius".into(),
+            kind: crate::model::DerivedValueKind::VolumeAverage,
+            domain: None,
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: Some("T - 273.15".into()),
+            custom_unit: "°C".into(),
+        });
+        proj.results.plot_quantity = crate::model::PlotQuantity::CustomExpression;
+        proj.results.custom_expr = "T - 273.15".into();
+        proj.results.custom_expr_unit = "°C".into();
+        let ok_path = dir.join("ok.json");
+        let csv_path = dir.join("derived.csv");
+        fs::write(&ok_path, proj.to_json().unwrap()).unwrap();
+
+        let summary = execute_solve(&SolveArgs {
+            project_file: Some(ok_path),
+            export_derived_csv: Some(csv_path.clone()),
+            quiet: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let dv = summary.cases[0]
+            .derived_values
+            .iter()
+            .find(|d| d.id == "dv_c")
+            .unwrap();
+        assert!(dv.value.is_some());
+        assert_eq!(dv.unit, "°C");
+        // AvgCelsius should be roughly avg(T) - 273.15
+        let avg_k = summary.cases[0].avg.unwrap();
+        assert!((dv.value.unwrap() - (avg_k - 273.15)).abs() < 5.0);
+        let csv = fs::read_to_string(&csv_path).unwrap();
+        assert!(csv.contains("AvgCelsius"));
+        for p in &summary.cases[0].probes {
+            assert_eq!(p.unit, "°C");
+        }
+
+        // Invalid custom expression must fail closed
+        let mut bad_expr_proj = (entry.build)();
+        bad_expr_proj.results.derived_values.push(crate::model::DerivedValueDef {
+            id: "dv_bad".into(),
+            name: "BadExpr".into(),
+            kind: crate::model::DerivedValueKind::VolumeAverage,
+            domain: None,
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: Some("nonexistent_var + 1".into()),
+            custom_unit: String::new(),
+        });
+        let bad_expr_path = dir.join("bad_expr.json");
+        fs::write(&bad_expr_path, bad_expr_proj.to_json().unwrap()).unwrap();
+        assert!(execute_solve(&SolveArgs {
+            project_file: Some(bad_expr_path),
+            quiet: true,
+            ..Default::default()
+        })
+        .is_err());
+
+        // Zero-normal arbitrary cut-plane must fail closed
+        let mut bad_plane_proj = (entry.build)();
+        bad_plane_proj.results.clip_enabled = true;
+        bad_plane_proj.results.clip_mode = crate::model::CutPlaneMode::Arbitrary;
+        bad_plane_proj.results.clip_arbitrary.normal = ["0".into(), "0".into(), "0".into()];
+        let bad_plane_path = dir.join("bad_plane.json");
+        fs::write(&bad_plane_path, bad_plane_proj.to_json().unwrap()).unwrap();
+        assert!(execute_solve(&SolveArgs {
+            project_file: Some(bad_plane_path),
+            quiet: true,
+            ..Default::default()
+        })
+        .is_err());
+
+        // Probe-only singularity (finite at nodes, div-by-zero at probe) must fail closed
+        let mut bad_probe_proj = (entry.build)();
+        bad_probe_proj.results.plot_quantity = crate::model::PlotQuantity::CustomExpression;
+        bad_probe_proj.results.custom_expr = "1 / (x - 0.0371)".into();
+        bad_probe_proj.results.probes = vec![crate::model::ProbeDef {
+            name: "SingularityProbe".into(),
+            x: "0.0371".into(),
+            y: "0.02".into(),
+            z: "0.02".into(),
+        }];
+        let bad_probe_path = dir.join("bad_probe.json");
+        fs::write(&bad_probe_path, bad_probe_proj.to_json().unwrap()).unwrap();
+        assert!(execute_solve(&SolveArgs {
+            project_file: Some(bad_probe_path),
+            quiet: true,
+            ..Default::default()
+        })
+        .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

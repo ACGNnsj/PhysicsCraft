@@ -140,7 +140,7 @@ pub(super) fn compute_gradient_or_flux_nodal(
             grad_u.length()
         };
         if !mag.is_finite() {
-            continue;
+            return Err(format!("梯度或通量模在单元 #{ti} 上产生非有限值"));
         }
         for ni in tet {
             let idx = ni as usize;
@@ -251,7 +251,539 @@ pub fn compute_plot_nodal_values(
             }
             Err("当前工况无压力场（仅层流或共轭传热求解包含）".to_owned())
         }
+        PlotQuantity::CustomExpression => {
+            let expr_src = project.results.custom_expr.trim();
+            let vals = evaluate_nodal_expression(case, project, params, expr_src)?;
+            let unit = project.results.custom_expr_unit.trim().to_owned();
+            Ok((vals, expr_src.to_owned(), unit))
+        }
     }
+}
+
+fn is_case_axisymmetric(project: &Project, physics: PhysicsKind) -> bool {
+    if physics.is_structural() {
+        project.physics.solid.formulation == crate::model::SolidFormulation::Axisymmetric2D
+    } else if matches!(physics, PhysicsKind::HeatTransfer | PhysicsKind::JouleHeating) {
+        project.physics.heat.axisymmetric
+    } else {
+        false
+    }
+}
+
+fn install_project_user_functions(project: &Project) {
+    let defs: Vec<(String, Vec<String>, String)> = project
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f.args.clone(), f.expression.clone()))
+        .collect();
+    expr::set_user_functions(&defs);
+}
+
+struct PostFieldRefs<'a> {
+    case: &'a CaseSolution,
+    project: &'a Project,
+    params: &'a HashMap<String, f64>,
+    physics: PhysicsKind,
+    axisymmetric: bool,
+    primary: &'a [f64],
+    temperature: Option<&'a [f64]>,
+    potential: Option<&'a [f64]>,
+    pressure: Option<&'a [f64]>,
+    displacement: Option<&'a [[f64; 3]]>,
+    velocity: Option<&'a [[f64; 3]]>,
+    von_mises: Option<&'a [f64]>,
+    plastic_strain: Option<&'a [f64]>,
+    topology_density: Option<&'a [f64]>,
+    grad_mag: Option<Result<Vec<f64>, String>>,
+    flux_mag: Option<Result<Vec<f64>, String>>,
+    last_err: Option<String>,
+    study_time: Option<f64>,
+    study_freq: Option<f64>,
+}
+
+struct FieldSample {
+    pos: [f64; 3],
+    axisymmetric: bool,
+    physics: PhysicsKind,
+    phi: f64,
+    temp: Option<f64>,
+    pot: Option<f64>,
+    pres: Option<f64>,
+    disp: Option<[f64; 3]>,
+    vel: Option<[f64; 3]>,
+    vm: Option<f64>,
+    ep: Option<f64>,
+    rho: Option<f64>,
+    study_time: Option<f64>,
+    study_freq: Option<f64>,
+}
+
+fn vec3_mag(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn lookup_vector_var(sample: &FieldSample, name: &str) -> Option<f64> {
+    match name {
+        "ux" => sample.disp.map(|d| d[0]),
+        "uy" => sample.disp.map(|d| d[1]),
+        "uz" => sample.disp.map(|d| d[2]),
+        "vx" => sample.vel.map(|v| v[0]),
+        "vy" => sample.vel.map(|v| v[1]),
+        "vz" => sample.vel.map(|v| v[2]),
+        "u" => {
+            if let Some(v) = sample.vel {
+                Some(vec3_mag(v))
+            } else if let Some(d) = sample.disp {
+                Some(vec3_mag(d))
+            } else if sample.physics == PhysicsKind::LaminarFlow || sample.physics.is_structural() {
+                Some(sample.phi)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn lookup_sample_var(
+    sample: &FieldSample,
+    name: &str,
+    params: &HashMap<String, f64>,
+) -> Option<f64> {
+    match name {
+        "x" => Some(sample.pos[0]),
+        "y" => Some(sample.pos[1]),
+        "z" => Some(sample.pos[2]),
+        "r" => Some(if sample.axisymmetric {
+            sample.pos[0]
+        } else {
+            sample.pos[0].hypot(sample.pos[1])
+        }),
+        "phi" => Some(sample.phi),
+        "T" => sample.temp,
+        "V" => sample.pot,
+        "p" => sample.pres,
+        "vm" => sample.vm,
+        "ep" => sample.ep,
+        "rho" => sample.rho,
+        "t" => sample.study_time.or_else(|| params.get("t").copied()),
+        "freq" => sample.study_freq.or_else(|| params.get("freq").copied()),
+        "ux" | "uy" | "uz" | "vx" | "vy" | "vz" | "u" => lookup_vector_var(sample, name),
+        _ => params.get(name).copied().or_else(|| expr::builtin_constant(name)),
+    }
+}
+
+fn case_study_time_freq(case: &CaseSolution) -> (Option<f64>, Option<f64>) {
+    let freq = case
+        .result
+        .frequency_hz
+        .or(case.result.eigenfrequency_hz)
+        .or_else(|| {
+            (case.case_label.starts_with("f =") || case.case_label.contains("Hz"))
+                .then_some(case.param_value)
+                .flatten()
+        });
+    let is_transient_label = (case.case_label.contains("t =")
+        && (case.case_label.ends_with(" s") || case.case_label.contains(" s ")))
+        || case.case_label.contains("瞬态");
+    let time = if is_transient_label {
+        Some(case.param_value.unwrap_or(0.0))
+    } else {
+        None
+    };
+    (time, freq)
+}
+
+impl<'a> PostFieldRefs<'a> {
+    fn build(
+        case: &'a CaseSolution,
+        project: &'a Project,
+        params: &'a HashMap<String, f64>,
+    ) -> Result<Self, String> {
+        let n = case.mesh.nodes.len();
+        if case.result.values.len() != n {
+            return Err("结果数组长度与网格节点数不匹配".to_owned());
+        }
+        let physics = case.physics;
+        let axisymmetric = is_case_axisymmetric(project, physics);
+        let temperature: Option<&[f64]> = case
+            .result
+            .temperature
+            .as_deref()
+            .map(Vec::as_slice)
+            .filter(|v| v.len() == n)
+            .or_else(|| {
+                matches!(
+                    physics,
+                    PhysicsKind::HeatTransfer
+                        | PhysicsKind::JouleHeating
+                        | PhysicsKind::ConjugateHeatTransfer
+                )
+                .then_some(case.result.values.as_slice())
+            });
+        let potential: Option<&[f64]> = case
+            .result
+            .secondary_values
+            .as_deref()
+            .map(Vec::as_slice)
+            .filter(|v| v.len() == n)
+            .or_else(|| {
+                matches!(
+                    physics,
+                    PhysicsKind::Electrostatics | PhysicsKind::ElectricCurrents
+                )
+                .then_some(case.result.values.as_slice())
+            });
+        let pressure = case.result.pressure.as_deref().map(Vec::as_slice).filter(|v| v.len() == n);
+        let displacement = case.result.displacement.as_deref().map(Vec::as_slice).filter(|v| v.len() == n);
+        let velocity = case.result.velocity.as_deref().map(Vec::as_slice).filter(|v| v.len() == n);
+        let von_mises = case.result.von_mises.as_deref().map(Vec::as_slice).filter(|v| v.len() == n);
+        let plastic_strain = case.result.plastic_strain.as_deref().map(Vec::as_slice).filter(|v| v.len() == n);
+        let topology_density = case.result.topology_density.as_deref().map(Vec::as_slice).filter(|v| v.len() == n);
+        let (study_time, study_freq) = case_study_time_freq(case);
+        Ok(Self {
+            case,
+            project,
+            params,
+            physics,
+            axisymmetric,
+            primary: &case.result.values,
+            temperature,
+            potential,
+            pressure,
+            displacement,
+            velocity,
+            von_mises,
+            plastic_strain,
+            topology_density,
+            grad_mag: None,
+            flux_mag: None,
+            last_err: None,
+            study_time,
+            study_freq,
+        })
+    }
+
+    fn ensure_derived(&mut self, needs_flux: bool) -> Option<&[f64]> {
+        let slot = if needs_flux { &mut self.flux_mag } else { &mut self.grad_mag };
+        if slot.is_none() {
+            let computed = compute_gradient_or_flux_nodal(
+                self.case,
+                self.project,
+                self.params,
+                needs_flux,
+            )
+            .map(|(v, ..)| v);
+            *slot = Some(computed);
+        }
+        match slot.as_ref() {
+            Some(Ok(v)) => Some(v.as_slice()),
+            Some(Err(e)) => {
+                if self.last_err.is_none() {
+                    self.last_err = Some(e.clone());
+                }
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn sample_node(&self, pos: [f64; 3], idx: usize) -> FieldSample {
+        FieldSample {
+            pos,
+            axisymmetric: self.axisymmetric,
+            physics: self.physics,
+            phi: self.primary[idx],
+            temp: self.temperature.map(|v| v[idx]),
+            pot: self.potential.map(|v| v[idx]),
+            pres: self.pressure.map(|v| v[idx]),
+            disp: self.displacement.map(|d| d[idx]),
+            vel: self.velocity.map(|v| v[idx]),
+            vm: self.von_mises.map(|v| v[idx]),
+            ep: self.plastic_strain.map(|v| v[idx]),
+            rho: self.topology_density.map(|v| v[idx]),
+            study_time: self.study_time,
+            study_freq: self.study_freq,
+        }
+    }
+
+    fn lookup_at_node(&mut self, name: &str, sample: &FieldSample, idx: usize) -> Option<f64> {
+        match name {
+            "grad_mag" => self.ensure_derived(false).map(|v| v[idx]),
+            "flux_mag" => self.ensure_derived(true).map(|v| v[idx]),
+            _ => lookup_sample_var(sample, name, self.params),
+        }
+    }
+}
+
+fn parse_custom_expr(project: &Project, expr_str: &str) -> Result<expr::Expr, String> {
+    let trimmed = expr_str.trim();
+    if trimmed.is_empty() {
+        return Err("自定义表达式不能为空".to_owned());
+    }
+    if trimmed.chars().count() > expr::MAX_EXPR_CHARS {
+        return Err(format!(
+            "自定义表达式长度超过 {} 字符上限",
+            expr::MAX_EXPR_CHARS
+        ));
+    }
+    install_project_user_functions(project);
+    expr::parse(trimmed).map_err(|e| format!("自定义表达式语法错误: {e}"))
+}
+
+/// Evaluate a custom post-processing expression across all (or masked) mesh nodes.
+/// Fails closed on empty expression, syntax errors, unavailable field variables,
+/// division by zero, or non-finite values.
+pub fn evaluate_nodal_expression_subset(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    expr_str: &str,
+    node_mask: Option<&[bool]>,
+) -> Result<Vec<f64>, String> {
+    let ast = parse_custom_expr(project, expr_str)?;
+    let mut refs = PostFieldRefs::build(case, project, params)?;
+    let nodes = &case.mesh.nodes;
+    let mut out = vec![0.0f64; nodes.len()];
+    for (i, &pos) in nodes.iter().enumerate() {
+        if node_mask.is_some_and(|m| !m.get(i).copied().unwrap_or(false)) {
+            continue;
+        }
+        let sample = refs.sample_node(pos, i);
+        refs.last_err = None;
+        let eval_res = expr::eval_ast(&ast, &mut |name| refs.lookup_at_node(name, &sample, i));
+        if let Some(err) = refs.last_err.take() {
+            return Err(err);
+        }
+        let v = eval_res.map_err(|e| format!("表达式求值失败（节点 #{i}）: {e}"))?;
+        if !v.is_finite() {
+            return Err(format!("表达式在节点 #{i} 产生非有限值"));
+        }
+        out[i] = v;
+    }
+    Ok(out)
+}
+
+/// Evaluate a custom post-processing expression across all mesh nodes.
+pub fn evaluate_nodal_expression(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    expr_str: &str,
+) -> Result<Vec<f64>, String> {
+    evaluate_nodal_expression_subset(case, project, params, expr_str, None)
+}
+
+fn interp_vec3_at(mesh: &MeshData, opt: Option<&[[f64; 3]]>, point: DVec3) -> Option<[f64; 3]> {
+    mesh.interpolate_vec3(opt?, point).map(|v| v.to_array())
+}
+
+/// Reusable point evaluator for custom post-processing expressions: parses once,
+/// interpolates referenced nodal fields at each query point, and evaluates lazily.
+pub struct PointExpressionEvaluator<'a> {
+    ast: expr::Expr,
+    used: HashSet<String>,
+    refs: PostFieldRefs<'a>,
+}
+
+impl<'a> PointExpressionEvaluator<'a> {
+    pub fn new(
+        case: &'a CaseSolution,
+        project: &'a Project,
+        params: &'a HashMap<String, f64>,
+        expr_str: &str,
+    ) -> Result<Self, String> {
+        let ast = parse_custom_expr(project, expr_str)?;
+        let mut used = HashSet::new();
+        expr::collect_vars(&ast, &mut used);
+        let refs = PostFieldRefs::build(case, project, params)?;
+        Ok(Self { ast, used, refs })
+    }
+
+    pub fn eval_at(&mut self, point: DVec3) -> Result<Option<f64>, String> {
+        let mesh = self.refs.case.mesh.as_ref();
+        let Some(phi) = mesh.interpolate(self.refs.primary, point) else {
+            return Ok(None);
+        };
+        let interp_if = |key: &str, opt: Option<&[f64]>| -> Option<f64> {
+            self.used.contains(key).then(|| opt.and_then(|s| mesh.interpolate(s, point))).flatten()
+        };
+        let need_disp = self.used.contains("ux")
+            || self.used.contains("uy")
+            || self.used.contains("uz")
+            || self.used.contains("u");
+        let need_vel = self.used.contains("vx")
+            || self.used.contains("vy")
+            || self.used.contains("vz")
+            || self.used.contains("u");
+        let sample = FieldSample {
+            pos: [point.x, point.y, point.z],
+            axisymmetric: self.refs.axisymmetric,
+            physics: self.refs.physics,
+            phi,
+            temp: interp_if("T", self.refs.temperature),
+            pot: interp_if("V", self.refs.potential),
+            pres: interp_if("p", self.refs.pressure),
+            disp: if need_disp { interp_vec3_at(mesh, self.refs.displacement, point) } else { None },
+            vel: if need_vel { interp_vec3_at(mesh, self.refs.velocity, point) } else { None },
+            vm: interp_if("vm", self.refs.von_mises),
+            ep: interp_if("ep", self.refs.plastic_strain),
+            rho: interp_if("rho", self.refs.topology_density),
+            study_time: self.refs.study_time,
+            study_freq: self.refs.study_freq,
+        };
+        self.refs.last_err = None;
+        let eval_res = expr::eval_ast(&self.ast, &mut |name| match name {
+            "grad_mag" => self.refs.ensure_derived(false).and_then(|s| mesh.interpolate(s, point)),
+            "flux_mag" => self.refs.ensure_derived(true).and_then(|s| mesh.interpolate(s, point)),
+            _ => lookup_sample_var(&sample, name, self.refs.params),
+        });
+        if let Some(err) = self.refs.last_err.take() {
+            return Err(err);
+        }
+        let val = eval_res.map_err(|e| format!("表达式求值失败: {e}"))?;
+        if !val.is_finite() {
+            return Err("表达式产生非有限值".to_owned());
+        }
+        Ok(Some(val))
+    }
+}
+
+/// Evaluate a custom post-processing expression at a specific 3D world point by
+/// interpolating referenced nodal fields at `point`. Returns `Ok(None)` when `point`
+/// lies outside the mesh domain, and `Err(...)` on syntax/domain/variable errors.
+pub fn evaluate_point_expression(
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    expr_str: &str,
+    point: DVec3,
+) -> Result<Option<f64>, String> {
+    let mut evaluator = PointExpressionEvaluator::new(case, project, params, expr_str)?;
+    evaluator.eval_at(point)
+}
+
+/// Build error-annotated probe evaluations when field evaluation fails.
+pub fn make_error_probes(probes: &[ProbeDef], err: &str) -> Vec<ProbeEval> {
+    probes
+        .iter()
+        .enumerate()
+        .map(|(i, pr)| ProbeEval {
+            name: if pr.name.trim().is_empty() {
+                format!("探针 {}", i + 1)
+            } else {
+                pr.name.trim().to_owned()
+            },
+            point: None,
+            value: None,
+            message: Some(err.to_owned()),
+        })
+        .collect()
+}
+
+/// Evaluate point probes using a custom expression (interpolating underlying fields first
+/// before evaluating the expression, matching `DerivedValueKind::PointProbe` for nonlinear formulas).
+pub fn evaluate_probes_expression(
+    probes: &[ProbeDef],
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    expr_str: &str,
+) -> Result<Vec<ProbeEval>, String> {
+    let mut evaluator = PointExpressionEvaluator::new(case, project, params, expr_str)?;
+    let mut out = Vec::with_capacity(probes.len());
+    for (i, probe) in probes.iter().enumerate() {
+        let name = if probe.name.trim().is_empty() {
+            format!("探针 {}", i + 1)
+        } else {
+            probe.name.trim().to_owned()
+        };
+        let coords = [&probe.x, &probe.y, &probe.z];
+        let mut xyz = [0.0f64; 3];
+        let mut err: Option<String> = None;
+        for k in 0..3 {
+            match expr::eval(coords[k], params) {
+                Ok(v) => xyz[k] = v,
+                Err(e) => {
+                    err = Some(format!("坐标 {}: {e}", ["x", "y", "z"][k]));
+                    break;
+                }
+            }
+        }
+        if let Some(e) = err {
+            out.push(ProbeEval { name, point: None, value: None, message: Some(e) });
+            continue;
+        }
+        let point = DVec3::new(xyz[0], xyz[1], xyz[2]);
+        match evaluator.eval_at(point) {
+            Ok(Some(v)) => out.push(ProbeEval { name, point: Some(point), value: Some(v), message: None }),
+            Ok(None) => out.push(ProbeEval {
+                name,
+                point: Some(point),
+                value: None,
+                message: Some("该点位于几何域之外".to_owned()),
+            }),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// Evaluate a 1D cut line using a custom expression by interpolating underlying nodal fields
+/// at each sample point and evaluating the expression there.
+pub fn compute_cut_line_expression(
+    def: &CutLineDef,
+    case: &CaseSolution,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    expr_str: &str,
+) -> Result<CutLineResult, String> {
+    let mut evaluator = PointExpressionEvaluator::new(case, project, params, expr_str)?;
+    let mut out = CutLineResult::default();
+    let mut s = DVec3::ZERO;
+    let mut e = DVec3::ZERO;
+    for k in 0..3 {
+        match expr::eval(&def.start[k], params) {
+            Ok(v) => {
+                if k == 0 { s.x = v } else if k == 1 { s.y = v } else { s.z = v }
+            }
+            Err(err) => {
+                out.message = Some(format!("起点 {}: {err}", ["x", "y", "z"][k]));
+                return Ok(out);
+            }
+        }
+        match expr::eval(&def.end[k], params) {
+            Ok(v) => {
+                if k == 0 { e.x = v } else if k == 1 { e.y = v } else { e.z = v }
+            }
+            Err(err) => {
+                out.message = Some(format!("终点 {}: {err}", ["x", "y", "z"][k]));
+                return Ok(out);
+            }
+        }
+    }
+    out.start = Some(s);
+    out.end = Some(e);
+    out.length = (e - s).length();
+    let samples = def.samples.clamp(2, 1000) as usize;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for i in 0..samples {
+        let t = i as f64 / (samples - 1) as f64;
+        let p = s + (e - s) * t;
+        if let Some(v) = evaluator.eval_at(p)? {
+            out.points.push([t * out.length, v]);
+            min = min.min(v);
+            max = max.max(v);
+        }
+    }
+    if out.points.is_empty() {
+        out.message = Some("剖线与几何域无交集，请调整起止点坐标".to_owned());
+    } else {
+        out.min = Some(min);
+        out.max = Some(max);
+    }
+    Ok(out)
 }
 
 pub(super) fn append_arrow_segments(
@@ -504,6 +1036,66 @@ pub fn deformed_bbox(mesh: &MeshData, disp: &[[f64; 3]], scale: f32) -> crate::g
     crate::geometry::Bounds { min: bmin, max: bmax }
 }
 
+pub(super) fn build_tet_mesh_slice_tris_plane(
+    mesh: &MeshData,
+    values: &[f64],
+    plane: super::ResolvedClipPlane,
+    disp_scale: Option<(&[[f64; 3]], f64)>,
+) -> Vec<SurfaceTri> {
+    if values.len() != mesh.nodes.len() || mesh.tets.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut tracker: CoplanarFaceTracker<[u32; 3]> = CoplanarFaceTracker::default();
+    let node_pos = |ni: u32| -> DVec3 {
+        if let Some((disp, s)) = disp_scale {
+            displaced_node_pos(mesh, disp, ni, s)
+        } else {
+            DVec3::from_array(mesh.nodes[ni as usize])
+        }
+    };
+    for (ti, &tet) in mesh.tets.iter().enumerate() {
+        let pts = [node_pos(tet[0]), node_pos(tet[1]), node_pos(tet[2]), node_pos(tet[3])];
+        let vals = [
+            values[tet[0] as usize],
+            values[tet[1] as usize],
+            values[tet[2] as usize],
+            values[tet[3] as usize],
+        ];
+        if !vals.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0);
+        slice_tet_by_plane_tracked(
+            pts,
+            vals,
+            plane,
+            dom,
+            &mut out,
+            Some((&mut tracker, |a, b, c| {
+                let mut k = [tet[a], tet[b], tet[c]];
+                k.sort_unstable();
+                k
+            })),
+        );
+    }
+    tracker.flush(&mut out);
+    out
+}
+
+pub fn build_deformed_slice_tris_plane(
+    mesh: &MeshData,
+    values: &[f64],
+    plane: super::ResolvedClipPlane,
+    disp: &[[f64; 3]],
+    scale: f32,
+) -> Vec<SurfaceTri> {
+    if values.len() != mesh.nodes.len() || disp.len() != mesh.nodes.len() {
+        return super::build_slice_tris_plane(mesh, values, plane);
+    }
+    build_tet_mesh_slice_tris_plane(mesh, values, plane, Some((disp, scale as f64)))
+}
+
 pub fn build_deformed_slice_tris(
     mesh: &MeshData,
     values: &[f64],
@@ -516,70 +1108,8 @@ pub fn build_deformed_slice_tris(
         return build_slice_tris(mesh, values, axis, offset);
     }
     let bbox = deformed_bbox(mesh, disp, scale);
-    let plane = slice_plane_coord(bbox, axis, offset);
-    let ai = axis.index();
-    let s = scale as f64;
-    let mut nrm = [0.0f32; 3];
-    nrm[ai] = 1.0;
-    let mut out = Vec::new();
-    for tet in &mesh.tets {
-        let pts = [
-            displaced_node_pos(mesh, disp, tet[0], s),
-            displaced_node_pos(mesh, disp, tet[1], s),
-            displaced_node_pos(mesh, disp, tet[2], s),
-            displaced_node_pos(mesh, disp, tet[3], s),
-        ];
-        let coords = [pts[0][ai], pts[1][ai], pts[2][ai], pts[3][ai]];
-        let cmin = coords[0].min(coords[1]).min(coords[2]).min(coords[3]);
-        let cmax = coords[0].max(coords[1]).max(coords[2]).max(coords[3]);
-        if !(plane > cmin && plane <= cmax) {
-            continue;
-        }
-        let vals = [
-            values[tet[0] as usize],
-            values[tet[1] as usize],
-            values[tet[2] as usize],
-            values[tet[3] as usize],
-        ];
-        let (mut above, mut below, mut na, mut nb) = ([0usize; 4], [0usize; 4], 0, 0);
-        for i in 0..4 {
-            if coords[i] >= plane {
-                above[na] = i;
-                na += 1;
-            } else {
-                below[nb] = i;
-                nb += 1;
-            }
-        }
-        let interp = |a: usize, b: usize| -> ([f32; 3], f32) {
-            let denom = coords[b] - coords[a];
-            let t = if denom.abs() > 1e-18 { ((plane - coords[a]) / denom).clamp(0.0, 1.0) } else { 0.5 };
-            let p = pts[a] + (pts[b] - pts[a]) * t;
-            let v = vals[a] + (vals[b] - vals[a]) * t;
-            ([p.x as f32, p.y as f32, p.z as f32], v as f32)
-        };
-        let push = |out: &mut Vec<SurfaceTri>, a: ([f32; 3], f32), b: ([f32; 3], f32), c: ([f32; 3], f32)| {
-            out.push(SurfaceTri {
-                p: [a.0, b.0, c.0],
-                n: [nrm; 3],
-                boundary_id: 0,
-                domain: 0,
-                color: [0.78, 0.80, 0.84],
-                scalar: [a.1, b.1, c.1],
-            });
-        };
-        if na == 1 {
-            push(&mut out, interp(above[0], below[0]), interp(above[0], below[1]), interp(above[0], below[2]));
-        } else if nb == 1 {
-            push(&mut out, interp(below[0], above[0]), interp(below[0], above[1]), interp(below[0], above[2]));
-        } else if na == 2 {
-            let (q00, q01) = (interp(above[0], below[0]), interp(above[0], below[1]));
-            let (q11, q10) = (interp(above[1], below[1]), interp(above[1], below[0]));
-            push(&mut out, q00, q01, q11);
-            push(&mut out, q00, q11, q10);
-        }
-    }
-    out
+    let plane = super::ResolvedClipPlane::from_axis_offset(bbox, axis, offset);
+    build_deformed_slice_tris_plane(mesh, values, plane, disp, scale)
 }
 
 pub fn compute_auto_iso_levels(values: &[f64], count: usize) -> Vec<f64> {
@@ -1357,14 +1887,157 @@ fn slice_tet_by_axis_plane(
     domain: u32,
     out: &mut Vec<SurfaceTri>,
 ) {
-    let mut d = [0.0f64; 4];
-    let mut above = [0usize; 4];
-    let mut below = [0usize; 4];
-    let mut na = 0usize;
-    let mut nb = 0usize;
-    for i in 0..4 {
-        d[i] = pts[i][ai] - plane_c;
-        if d[i] >= 0.0 {
+    let n = DVec3::new(normal[0] as f64, normal[1] as f64, normal[2] as f64);
+    let mut pt = DVec3::ZERO;
+    pt[ai] = plane_c;
+    let plane = super::ResolvedClipPlane {
+        normal: n,
+        d: pt.dot(n),
+        point: pt,
+    };
+    slice_tet_by_plane(pts, vals, plane, domain, out);
+}
+
+/// Canonicalize the signed-distance test direction so flipping `plane.normal`
+/// produces the exact same half-open coplanar face selection (normal-flip invariant)
+/// without double-counting shared internal faces.
+fn canonical_plane_sign(n: DVec3) -> f64 {
+    if n.x.abs() > 1e-12 {
+        if n.x >= 0.0 { 1.0 } else { -1.0 }
+    } else if n.y.abs() > 1e-12 {
+        if n.y >= 0.0 { 1.0 } else { -1.0 }
+    } else if n.z >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+#[derive(Default)]
+struct CoplanarFaceTracker<K> {
+    emitted: HashSet<K>,
+    pending: Vec<(K, SurfaceTri)>,
+}
+
+impl<K: Eq + std::hash::Hash> CoplanarFaceTracker<K> {
+    fn flush(mut self, out: &mut Vec<SurfaceTri>) {
+        for (key, tri) in self.pending {
+            if self.emitted.insert(key) {
+                out.push(tri);
+            }
+        }
+    }
+}
+
+fn make_oriented_slice_tri(
+    a: (DVec3, f32),
+    b: (DVec3, f32),
+    c: (DVec3, f32),
+    n_vec: DVec3,
+    domain: u32,
+    edge_scale: f64,
+) -> Option<SurfaceTri> {
+    let cross = (b.0 - a.0).cross(c.0 - a.0);
+    let min_cross_sq = (1e-12 * edge_scale * edge_scale).powi(2);
+    if !cross.is_finite() || cross.length_squared() <= min_cross_sq {
+        return None;
+    }
+    let normal = [n_vec.x as f32, n_vec.y as f32, n_vec.z as f32];
+    let (p0, p1, p2, s0, s1, s2) = if cross.dot(n_vec) >= 0.0 {
+        (a.0, b.0, c.0, a.1, b.1, c.1)
+    } else {
+        (a.0, c.0, b.0, a.1, c.1, b.1)
+    };
+    Some(SurfaceTri {
+        p: [
+            [p0.x as f32, p0.y as f32, p0.z as f32],
+            [p1.x as f32, p1.y as f32, p1.z as f32],
+            [p2.x as f32, p2.y as f32, p2.z as f32],
+        ],
+        n: [normal; 3],
+        boundary_id: 0,
+        domain,
+        color: [0.75, 0.78, 0.82],
+        scalar: [s0, s1, s2],
+    })
+}
+
+fn slice_tet_by_plane_tracked<K, F>(
+    pts: [DVec3; 4],
+    vals: [f64; 4],
+    plane: super::ResolvedClipPlane,
+    domain: u32,
+    out: &mut Vec<SurfaceTri>,
+    mut tracker: Option<(&mut CoplanarFaceTracker<K>, F)>,
+) where
+    K: Eq + std::hash::Hash,
+    F: FnMut(usize, usize, usize) -> K,
+{
+    let sign = canonical_plane_sign(plane.normal);
+    let cn = plane.normal * sign;
+    let cd = plane.d * sign;
+    let d = [
+        pts[0].dot(cn) - cd,
+        pts[1].dot(cn) - cd,
+        pts[2].dot(cn) - cd,
+        pts[3].dot(cn) - cd,
+    ];
+    if !d.iter().all(|v| v.is_finite()) || !vals.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    let edge_scale = pts[0]
+        .distance(pts[1])
+        .max(pts[0].distance(pts[2]))
+        .max(pts[0].distance(pts[3]))
+        .max(pts[1].distance(pts[2]))
+        .max(1e-30);
+    let coplanar_eps = 1e-12 * edge_scale;
+
+    let mut on_plane = [0usize; 4];
+    let mut n_on = 0usize;
+    let mut off_idx = 0usize;
+    for (i, &di) in d.iter().enumerate() {
+        if di.abs() <= coplanar_eps {
+            on_plane[n_on] = i;
+            n_on += 1;
+        } else {
+            off_idx = i;
+        }
+    }
+    if n_on == 3 {
+        let (c0, c1, c2) = (on_plane[0], on_plane[1], on_plane[2]);
+        let Some(tri) = make_oriented_slice_tri(
+            (pts[c0], vals[c0] as f32),
+            (pts[c1], vals[c1] as f32),
+            (pts[c2], vals[c2] as f32),
+            plane.normal,
+            domain,
+            edge_scale,
+        ) else {
+            return;
+        };
+        if let Some((ref mut tr, ref mut key_fn)) = tracker {
+            if d[off_idx] < 0.0 {
+                if tr.emitted.insert(key_fn(c0, c1, c2)) {
+                    out.push(tri);
+                }
+            } else {
+                tr.pending.push((key_fn(c0, c1, c2), tri));
+            }
+        } else {
+            out.push(tri);
+        }
+        return;
+    }
+
+    let dmin = d[0].min(d[1]).min(d[2]).min(d[3]);
+    let dmax = d[0].max(d[1]).max(d[2]).max(d[3]);
+    if !(dmin < -coplanar_eps && dmax > coplanar_eps) {
+        return;
+    }
+    let (mut above, mut below, mut na, mut nb) = ([0usize; 4], [0usize; 4], 0, 0);
+    for (i, &di) in d.iter().enumerate() {
+        if di >= 0.0 {
             above[na] = i;
             na += 1;
         } else {
@@ -1382,50 +2055,22 @@ fn slice_tet_by_axis_plane(
         } else {
             0.5
         };
-        let mut p = pts[i] + (pts[j] - pts[i]) * t;
-        p[ai] = plane_c;
+        let p = pts[i] + (pts[j] - pts[i]) * t;
         let s = (vals[i] + (vals[j] - vals[i]) * t) as f32;
         (p, s)
     };
-    let n_vec = DVec3::new(normal[0] as f64, normal[1] as f64, normal[2] as f64);
     let mut push_tri = |a: (DVec3, f32), b: (DVec3, f32), c: (DVec3, f32)| {
-        let cross = (b.0 - a.0).cross(c.0 - a.0);
-        if cross.length_squared() <= 1e-28 {
-            return;
+        if let Some(tri) = make_oriented_slice_tri(a, b, c, plane.normal, domain, edge_scale) {
+            out.push(tri);
         }
-        let (p0, p1, p2, s0, s1, s2) = if cross.dot(n_vec) >= 0.0 {
-            (a.0, b.0, c.0, a.1, b.1, c.1)
-        } else {
-            (a.0, c.0, b.0, a.1, c.1, b.1)
-        };
-        out.push(SurfaceTri {
-            p: [
-                [p0.x as f32, p0.y as f32, p0.z as f32],
-                [p1.x as f32, p1.y as f32, p1.z as f32],
-                [p2.x as f32, p2.y as f32, p2.z as f32],
-            ],
-            n: [normal; 3],
-            boundary_id: 0,
-            domain,
-            color: [0.75, 0.78, 0.82],
-            scalar: [s0, s1, s2],
-        });
     };
 
     if na == 1 {
         let a = above[0];
-        push_tri(
-            lerp_pt(a, below[0]),
-            lerp_pt(a, below[1]),
-            lerp_pt(a, below[2]),
-        );
+        push_tri(lerp_pt(a, below[0]), lerp_pt(a, below[1]), lerp_pt(a, below[2]));
     } else if nb == 1 {
         let b = below[0];
-        push_tri(
-            lerp_pt(b, above[0]),
-            lerp_pt(b, above[1]),
-            lerp_pt(b, above[2]),
-        );
+        push_tri(lerp_pt(b, above[0]), lerp_pt(b, above[1]), lerp_pt(b, above[2]));
     } else {
         let q00 = lerp_pt(above[0], below[0]);
         let q01 = lerp_pt(above[0], below[1]);
@@ -1434,6 +2079,148 @@ fn slice_tet_by_axis_plane(
         push_tri(q00, q01, q11);
         push_tri(q00, q11, q10);
     }
+}
+
+/// Intersect a single tetrahedron with an arbitrary [`ResolvedClipPlane`] (`p · normal = d`)
+/// and emit 1 or 2 oriented contour triangles into `out`.
+pub(super) fn slice_tet_by_plane(
+    pts: [DVec3; 4],
+    vals: [f64; 4],
+    plane: super::ResolvedClipPlane,
+    domain: u32,
+    out: &mut Vec<SurfaceTri>,
+) {
+    slice_tet_by_plane_tracked::<(), _>(pts, vals, plane, domain, out, None::<(&mut CoplanarFaceTracker<()>, fn(usize, usize, usize) -> ())>);
+}
+
+/// Build filled arbitrary-plane contour triangles across the 3D revolved volume of a 2D
+/// axisymmetric `(r, z)` mesh using a conforming 3-tetrahedron prism decomposition.
+pub fn build_axisymmetric_revolved_slice_tris_plane(
+    mesh: &MeshData,
+    scalars: &[f64],
+    displacement: Option<(&[[f64; 3]], f32)>,
+    angle_deg: f32,
+    segments: usize,
+    plane: super::ResolvedClipPlane,
+) -> Vec<SurfaceTri> {
+    if scalars.len() != mesh.nodes.len() || mesh.boundary_faces.is_empty() {
+        return Vec::new();
+    }
+    let angle_clamped = if angle_deg.is_finite() {
+        angle_deg.clamp(15.0, 360.0) as f64
+    } else {
+        270.0
+    };
+    let segs = segments.clamp(8, 128);
+    let closed_full = angle_clamped >= 359.5;
+    let angle_rad = if closed_full {
+        std::f64::consts::TAU
+    } else {
+        angle_clamped.to_radians()
+    };
+    let disp_valid = displacement.and_then(|(d, s)| {
+        if d.len() == mesh.nodes.len() && s.is_finite() {
+            Some((d, s as f64))
+        } else {
+            None
+        }
+    });
+    let node_rz = |idx: u32| -> (f64, f64) { axisym_node_rz(mesh, disp_valid, idx) };
+    let sec_tris = collect_axisymmetric_section_tris(mesh, &[], &node_rz);
+    if sec_tris.is_empty() {
+        return Vec::new();
+    }
+
+    let mut trig = Vec::with_capacity(segs + 1);
+    for k in 0..=segs {
+        if closed_full && k == segs {
+            trig.push((1.0, 0.0));
+        } else {
+            let theta = angle_rad * (k as f64) / (segs as f64);
+            trig.push((theta.cos(), theta.sin()));
+        }
+    }
+
+    let mut max_coord = mesh.bbox.extents().max_element().max(1e-30);
+    for &(a, b, c, ..) in &sec_tris {
+        for idx in [a, b, c] {
+            let (r, z) = node_rz(idx);
+            if r.is_finite() && z.is_finite() {
+                max_coord = max_coord.max(r.abs()).max(z.abs());
+            }
+        }
+    }
+    let prism_eps = 1e-12 * max_coord;
+    let inv_q = 1e7 / max_coord;
+    let qpt = |p: DVec3| -> [i64; 3] {
+        [
+            (p.x * inv_q).round().clamp(-1e15, 1e15) as i64,
+            (p.y * inv_q).round().clamp(-1e15, 1e15) as i64,
+            (p.z * inv_q).round().clamp(-1e15, 1e15) as i64,
+        ]
+    };
+    let mut out = Vec::new();
+    let mut tracker: CoplanarFaceTracker<[[i64; 3]; 3]> = CoplanarFaceTracker::default();
+    for &(a, b, c, domain, _, _) in &sec_tris {
+        let mut ids = [a, b, c];
+        ids.sort_unstable();
+        let (r0, z0) = node_rz(ids[0]);
+        let (r1, z1) = node_rz(ids[1]);
+        let (r2, z2) = node_rz(ids[2]);
+        let s0 = scalars[ids[0] as usize];
+        let s1 = scalars[ids[1] as usize];
+        let s2 = scalars[ids[2] as usize];
+        if !s0.is_finite() || !s1.is_finite() || !s2.is_finite() {
+            continue;
+        }
+        for k in 0..segs {
+            let (c0, sn0) = trig[k];
+            let (c1, sn1) = trig[k + 1];
+            let p0 = DVec3::new(r0 * c0, r0 * sn0, z0);
+            let p1 = DVec3::new(r1 * c0, r1 * sn0, z1);
+            let p2 = DVec3::new(r2 * c0, r2 * sn0, z2);
+            let q0 = DVec3::new(r0 * c1, r0 * sn1, z0);
+            let q1 = DVec3::new(r1 * c1, r1 * sn1, z1);
+            let q2 = DVec3::new(r2 * c1, r2 * sn1, z2);
+
+            let sd = [
+                p0.dot(plane.normal) - plane.d,
+                p1.dot(plane.normal) - plane.d,
+                p2.dot(plane.normal) - plane.d,
+                q0.dot(plane.normal) - plane.d,
+                q1.dot(plane.normal) - plane.d,
+                q2.dot(plane.normal) - plane.d,
+            ];
+            if !sd.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let smin = sd.iter().copied().fold(f64::INFINITY, f64::min);
+            let smax = sd.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if smax < -prism_eps || smin > prism_eps {
+                continue;
+            }
+            for (tpts, tvals) in [
+                ([p0, p1, p2, q2], [s0, s1, s2, s2]),
+                ([p0, p1, q2, q1], [s0, s1, s2, s1]),
+                ([p0, q1, q2, q0], [s0, s1, s2, s0]),
+            ] {
+                slice_tet_by_plane_tracked(
+                    tpts,
+                    tvals,
+                    plane,
+                    domain,
+                    &mut out,
+                    Some((&mut tracker, |ia, ib, ic| {
+                        let mut key = [qpt(tpts[ia]), qpt(tpts[ib]), qpt(tpts[ic])];
+                        key.sort_unstable();
+                        key
+                    })),
+                );
+            }
+        }
+    }
+    tracker.flush(&mut out);
+    out
 }
 
 /// Build filled clip-plane contour triangles across the 3D revolved volume of a 2D

@@ -174,7 +174,9 @@ impl WorkbenchApp {
                     Rect::from_min_size(Pos2::new(preset_x + 38.0, preset_y), Vec2::new(34.0, 24.0)),
                     Rect::from_min_size(Pos2::new(preset_x + 76.0, preset_y), Vec2::new(34.0, 24.0)),
                 ];
-                let clip_active = self.scene_cache.clip_active && !self.active_bbox().is_empty();
+                let clip_active = self.scene_cache.clip_active
+                    && self.scene_cache.clip_plane.is_some()
+                    && !self.active_bbox().is_empty();
                 let slider_rect = if clip_active {
                     Rect::from_min_size(Pos2::new(rect.center().x - 170.0, rect.bottom() - 46.0), Vec2::new(340.0, 34.0))
                 } else {
@@ -954,17 +956,11 @@ impl WorkbenchApp {
             (self.scene_cache.field_symbol.as_str(), self.scene_cache.field_unit.as_str())
         } else {
             let Some(case) = self.active_case() else { return };
-            let unit = if self.scene_cache.field_unit.is_empty() {
-                case.result.unit.as_str()
+            if self.scene_cache.field_symbol.is_empty() {
+                (case.result.field.as_str(), case.result.unit.as_str())
             } else {
-                self.scene_cache.field_unit.as_str()
-            };
-            let symbol = if self.scene_cache.field_symbol.is_empty() {
-                case.result.field.as_str()
-            } else {
-                self.scene_cache.field_symbol.as_str()
-            };
-            (symbol, unit)
+                (self.scene_cache.field_symbol.as_str(), self.scene_cache.field_unit.as_str())
+            }
         };
         let pal = self.pal;
         let (vmin, vmax, cm) = (self.scene_cache.vmin, self.scene_cache.vmax, self.project.results.colormap);
@@ -982,7 +978,12 @@ impl WorkbenchApp {
         let tile = Rect::from_center_size(Pos2::new(panel.left() + 20.0, panel.top() + 20.0), Vec2::splat(22.0));
         paint_icon_tile(painter, tile, &pal, Icon::Colorbar, pal.accent, true);
         painter.text(Pos2::new(tile.right() + 6.0, panel.top() + 15.0), Align2::LEFT_CENTER, symbol, FontId::proportional(13.5), pal.text);
-        painter.text(Pos2::new(tile.right() + 6.0, panel.top() + 29.0), Align2::LEFT_CENTER, format!("色标 · [{unit}]"), FontId::proportional(10.0), pal.text_faint);
+        let bar_subtitle = if unit.trim().is_empty() {
+            "色标".to_owned()
+        } else {
+            format!("色标 · [{unit}]")
+        };
+        painter.text(Pos2::new(tile.right() + 6.0, panel.top() + 29.0), Align2::LEFT_CENTER, bar_subtitle, FontId::proportional(10.0), pal.text_faint);
 
         let bar = Rect::from_min_size(Pos2::new(panel.left() + 14.0, panel.top() + 40.0), Vec2::new(16.0, bar_h));
         let inner = bar.shrink(1.0);
@@ -1017,7 +1018,11 @@ impl WorkbenchApp {
             return;
         }
         let pal = self.pal;
-        let field_unit = self.active_case().map(|c| c.result.unit.as_str()).unwrap_or("");
+        let field_unit = if self.project.results.plot_quantity != crate::model::PlotQuantity::Primary {
+            self.probes_unit.as_str()
+        } else {
+            self.active_case().map_or("", |c| c.result.unit.as_str())
+        };
         for ev in &self.probes {
             let (Some(p), Some(v)) = (ev.point, ev.value) else { continue };
             let w = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
@@ -1031,7 +1036,11 @@ impl WorkbenchApp {
             painter.circle_filled(sp, 6.0, Color32::from_black_alpha(140));
             painter.circle_stroke(sp, 5.0, Stroke::new(2.0, pal.highlight));
             painter.circle_filled(sp, 1.8, Color32::WHITE);
-            let text = format!("{}: {} {}", ev.name, fmt_smart(v), field_unit);
+            let text = if field_unit.is_empty() {
+                format!("{}: {}", ev.name, fmt_smart(v))
+            } else {
+                format!("{}: {} {}", ev.name, fmt_smart(v), field_unit)
+            };
             let g = painter.layout_no_wrap(text, FontId::proportional(11.0), pal.text);
             let lx = if sp.x + 10.0 + g.size().x + 12.0 > rect.right() - 8.0 { sp.x - g.size().x - 14.0 } else { sp.x + 10.0 };
             let ly = if sp.y - 24.0 < rect.top() + 6.0 { sp.y + 8.0 } else { sp.y - 24.0 };
@@ -1072,7 +1081,7 @@ impl WorkbenchApp {
         let track_left = slider_rect.left() + 82.0;
         let track_right = slider_rect.right() - 54.0;
         let track_y = slider_rect.center().y;
-        if resp.dragged() || resp.clicked() {
+        if self.scene_cache.clip_plane_ortho.is_some() && (resp.dragged() || resp.clicked()) {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let t = ((pos.x - track_left) / (track_right - track_left)).clamp(0.0, 1.0);
                 let offset = t * 2.0 - 1.0;
@@ -1087,23 +1096,39 @@ impl WorkbenchApp {
         painter.rect_filled(slider_rect, CornerRadius::same(8), pal.overlay_bg);
         painter.rect_stroke(slider_rect.shrink(0.5), CornerRadius::same(8), Stroke::new(1.0, if hovered { pal.accent } else { pal.overlay_stroke }), StrokeKind::Inside);
         draw_icon(painter, Pos2::new(slider_rect.left() + 17.0, track_y), 14.0, Icon::Slice, pal.accent);
-        let (disp_axis, disp_offset, disp_bbox) = self
-            .scene_cache
-            .clip_plane
-            .unwrap_or_else(|| (self.project.results.clip_axis, self.project.results.clip_offset, self.active_bbox()));
-        painter.text(Pos2::new(slider_rect.left() + 28.0, track_y), Align2::LEFT_CENTER, format!("{} 剖切", disp_axis.label()), FontId::proportional(12.0), pal.text);
-        painter.line_segment([Pos2::new(track_left, track_y), Pos2::new(track_right, track_y)], Stroke::new(3.0, pal.stroke_strong));
-        let hx = track_left + (disp_offset + 1.0) * 0.5 * (track_right - track_left);
-        painter.line_segment([Pos2::new(track_left, track_y), Pos2::new(hx, track_y)], Stroke::new(3.0, pal.accent));
-        painter.circle_filled(Pos2::new(hx, track_y), 7.5, pal.accent_text);
-        painter.circle_stroke(Pos2::new(hx, track_y), 7.5, Stroke::new(2.5, pal.accent));
-        let coord_text = if !disp_bbox.is_empty() {
-            fmt_smart(slice_plane_coord(disp_bbox, disp_axis, disp_offset) * 1000.0) + "mm"
-        } else {
-            format!("{:+.0}%", disp_offset * 100.0)
-        };
-        painter.text(Pos2::new(slider_rect.right() - 10.0, track_y), Align2::RIGHT_CENTER, coord_text, FontId::proportional(11.0), pal.text_muted);
-        resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
+        if let Some((disp_axis, disp_offset)) = self.scene_cache.clip_plane_ortho {
+            let disp_bbox = self
+                .scene_cache
+                .clip_plane
+                .map(|(_, b)| b)
+                .unwrap_or_else(|| self.active_bbox());
+            painter.text(Pos2::new(slider_rect.left() + 28.0, track_y), Align2::LEFT_CENTER, format!("{} 剖切", disp_axis.label()), FontId::proportional(12.0), pal.text);
+            painter.line_segment([Pos2::new(track_left, track_y), Pos2::new(track_right, track_y)], Stroke::new(3.0, pal.stroke_strong));
+            let hx = track_left + (disp_offset + 1.0) * 0.5 * (track_right - track_left);
+            painter.line_segment([Pos2::new(track_left, track_y), Pos2::new(hx, track_y)], Stroke::new(3.0, pal.accent));
+            painter.circle_filled(Pos2::new(hx, track_y), 7.5, pal.accent_text);
+            painter.circle_stroke(Pos2::new(hx, track_y), 7.5, Stroke::new(2.5, pal.accent));
+            let coord_text = if !disp_bbox.is_empty() {
+                fmt_smart(slice_plane_coord(disp_bbox, disp_axis, disp_offset) * 1000.0) + "mm"
+            } else {
+                format!("{:+.0}%", disp_offset * 100.0)
+            };
+            painter.text(Pos2::new(slider_rect.right() - 10.0, track_y), Align2::RIGHT_CENTER, coord_text, FontId::proportional(11.0), pal.text_muted);
+            resp.on_hover_cursor(CursorIcon::ResizeHorizontal);
+        } else if let Some((plane, _)) = self.scene_cache.clip_plane {
+            let n = plane.normal;
+            let info = format!(
+                "斜切面 n=({:.2}, {:.2}, {:.2})",
+                n.x, n.y, n.z
+            );
+            painter.text(
+                Pos2::new(slider_rect.left() + 28.0, track_y),
+                Align2::LEFT_CENTER,
+                info,
+                FontId::proportional(12.0),
+                pal.text,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

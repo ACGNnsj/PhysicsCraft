@@ -101,11 +101,53 @@ impl Default for CutLineDef {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum CutPlaneMode {
+    #[default]
+    Orthogonal,
+    Arbitrary,
+}
+
+impl CutPlaneMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            CutPlaneMode::Orthogonal => "正交轴",
+            CutPlaneMode::Arbitrary => "任意法向",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ArbitraryPlaneDef {
+    /// Plane anchor point `(px, py, pz)` (parameter expressions allowed).
+    pub point: [String; 3],
+    /// Plane normal vector `(nx, ny, nz)` (normalized automatically; zero vector rejected).
+    pub normal: [String; 3],
+}
+
+impl Default for ArbitraryPlaneDef {
+    fn default() -> Self {
+        Self {
+            point: ["0".into(), "0".into(), "0".into()],
+            normal: ["1".into(), "0".into(), "0".into()],
+        }
+    }
+}
+
 /// Decoupled post-processing dataset definition (COMSOL 结果 › 数据集).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum DatasetKind {
     Solution { case_index: usize },
-    CutPlane { source: String, axis: ClipAxis, offset: f32 },
+    CutPlane {
+        source: String,
+        axis: ClipAxis,
+        offset: f32,
+        #[serde(default)]
+        mode: CutPlaneMode,
+        #[serde(default)]
+        arbitrary: ArbitraryPlaneDef,
+    },
     CutLine3D { source: String, cut_line: CutLineDef },
     CutPoint3D { source: String, probes: Vec<ProbeDef> },
 }
@@ -246,6 +288,12 @@ pub struct DerivedValueDef {
     /// World-space coordinates `(x, y, z)` for [`DerivedValueKind::PointProbe`].
     #[serde(default = "default_point_expr")]
     pub point: [String; 3],
+    /// Optional custom post-processing expression (when `Some` and non-empty, overrides primary field).
+    #[serde(default)]
+    pub expression: Option<String>,
+    /// Optional display unit label when `expression` is set.
+    #[serde(default)]
+    pub custom_unit: String,
 }
 
 pub(super) fn default_point_expr() -> [String; 3] {
@@ -268,6 +316,7 @@ pub enum PlotQuantity {
     DisplacementZ,
     VelocityMag,
     Pressure,
+    CustomExpression,
 }
 
 impl PlotQuantity {
@@ -294,6 +343,7 @@ impl PlotQuantity {
             (PlotQuantity::DisplacementX, _) => "X 向位移 u_x [m]",
             (PlotQuantity::DisplacementY, _) => "Y 向位移 u_y [m]",
             (PlotQuantity::DisplacementZ, _) => "Z 向位移 u_z [m]",
+            (PlotQuantity::CustomExpression, _) => "自定义表达式",
             _ => "物理场",
         }
     }
@@ -305,6 +355,7 @@ impl PlotQuantity {
                 PlotQuantity::ElectricPotential,
                 PlotQuantity::GradientMagnitude,
                 PlotQuantity::FluxMagnitude,
+                PlotQuantity::CustomExpression,
             ],
             PhysicsKind::SolidMechanics => &[
                 PlotQuantity::Primary,
@@ -314,6 +365,7 @@ impl PlotQuantity {
                 PlotQuantity::DisplacementX,
                 PlotQuantity::DisplacementY,
                 PlotQuantity::DisplacementZ,
+                PlotQuantity::CustomExpression,
             ],
             PhysicsKind::ThermalStress => &[
                 PlotQuantity::Primary,
@@ -324,6 +376,7 @@ impl PlotQuantity {
                 PlotQuantity::DisplacementX,
                 PlotQuantity::DisplacementY,
                 PlotQuantity::DisplacementZ,
+                PlotQuantity::CustomExpression,
             ],
             PhysicsKind::ElectroThermalStress => &[
                 PlotQuantity::Primary,
@@ -335,10 +388,12 @@ impl PlotQuantity {
                 PlotQuantity::DisplacementX,
                 PlotQuantity::DisplacementY,
                 PlotQuantity::DisplacementZ,
+                PlotQuantity::CustomExpression,
             ],
             PhysicsKind::LaminarFlow => &[
                 PlotQuantity::Primary,
                 PlotQuantity::Pressure,
+                PlotQuantity::CustomExpression,
             ],
             PhysicsKind::ConjugateHeatTransfer => &[
                 PlotQuantity::Primary,
@@ -346,11 +401,13 @@ impl PlotQuantity {
                 PlotQuantity::Pressure,
                 PlotQuantity::GradientMagnitude,
                 PlotQuantity::FluxMagnitude,
+                PlotQuantity::CustomExpression,
             ],
             _ => &[
                 PlotQuantity::Primary,
                 PlotQuantity::GradientMagnitude,
                 PlotQuantity::FluxMagnitude,
+                PlotQuantity::CustomExpression,
             ],
         }
     }
@@ -454,6 +511,18 @@ pub struct ResultsConfig {
     /// Circumferential segments for 2D Axisymmetric 3D revolution view (8..=128).
     #[serde(default = "default_axisym_revolve_segments")]
     pub axisym_revolve_segments: usize,
+    /// Cut-plane definition mode (orthogonal axis+offset or arbitrary point+normal).
+    #[serde(default)]
+    pub clip_mode: CutPlaneMode,
+    /// Arbitrary cut-plane anchor point and normal vector (used when `clip_mode == Arbitrary`).
+    #[serde(default)]
+    pub clip_arbitrary: ArbitraryPlaneDef,
+    /// Custom post-processing expression (used when `plot_quantity == PlotQuantity::CustomExpression`).
+    #[serde(default)]
+    pub custom_expr: String,
+    /// Optional unit label for `custom_expr`.
+    #[serde(default)]
+    pub custom_expr_unit: String,
 }
 
 impl Default for ResultsConfig {
@@ -491,6 +560,10 @@ impl Default for ResultsConfig {
             axisym_revolve_3d: false,
             axisym_revolve_angle_deg: default_axisym_revolve_angle(),
             axisym_revolve_segments: default_axisym_revolve_segments(),
+            clip_mode: CutPlaneMode::Orthogonal,
+            clip_arbitrary: ArbitraryPlaneDef::default(),
+            custom_expr: String::new(),
+            custom_expr_unit: String::new(),
         }
     }
 }
@@ -513,6 +586,8 @@ impl ResultsConfig {
                         source: "dset1".into(),
                         axis: self.clip_axis,
                         offset: self.clip_offset,
+                        mode: self.clip_mode,
+                        arbitrary: self.clip_arbitrary.clone(),
                     },
                 },
                 DatasetDef {
@@ -596,6 +671,8 @@ impl ResultsConfig {
                     domain: None,
                     boundary: None,
                     point: default_point_expr(),
+                    expression: None,
+                    custom_unit: String::new(),
                 },
                 DerivedValueDef {
                     id: "dv2".into(),
@@ -604,6 +681,8 @@ impl ResultsConfig {
                     domain: None,
                     boundary: None,
                     point: default_point_expr(),
+                    expression: None,
+                    custom_unit: String::new(),
                 },
                 DerivedValueDef {
                     id: "dv3".into(),
@@ -612,6 +691,8 @@ impl ResultsConfig {
                     domain: None,
                     boundary: None,
                     point: default_point_expr(),
+                    expression: None,
+                    custom_unit: String::new(),
                 },
             ];
         }
@@ -639,6 +720,8 @@ impl ResultsConfig {
                     domain: None,
                     boundary: None,
                     point: default_point_expr(),
+                    expression: None,
+                    custom_unit: String::new(),
                 });
                 return cand;
             }
@@ -728,6 +811,26 @@ impl ResultsConfig {
         }
     }
 
+    /// Update cut-plane mode on the legacy field and active slice group's bound cut plane.
+    pub fn set_active_clip_mode(&mut self, mode: CutPlaneMode) {
+        self.clip_mode = mode;
+        if let Some(ds) = self.active_cut_plane_dataset_mut() {
+            if let DatasetKind::CutPlane { mode: m, .. } = &mut ds.kind {
+                *m = mode;
+            }
+        }
+    }
+
+    /// Update arbitrary plane definition on the legacy field and active slice group's bound cut plane.
+    pub fn set_active_clip_arbitrary(&mut self, arbitrary: ArbitraryPlaneDef) {
+        self.clip_arbitrary = arbitrary.clone();
+        if let Some(ds) = self.active_cut_plane_dataset_mut() {
+            if let DatasetKind::CutPlane { arbitrary: a, .. } = &mut ds.kind {
+                *a = arbitrary;
+            }
+        }
+    }
+
     fn active_3d_plot_group_mut(&mut self) -> Option<&mut PlotGroupDef> {
         let target_id = self.active_plot_group.clone();
         if let Some(id) = target_id {
@@ -783,9 +886,15 @@ impl ResultsConfig {
                 self.colorbar = colorbar;
                 self.clip_enabled = true;
                 self.clip_show_slice = true;
-                if let Some(DatasetDef { kind: DatasetKind::CutPlane { axis, offset, .. }, .. }) = ds {
+                if let Some(DatasetDef {
+                    kind: DatasetKind::CutPlane { axis, offset, mode, arbitrary, .. },
+                    ..
+                }) = ds
+                {
                     self.clip_axis = axis;
                     self.clip_offset = offset;
+                    self.clip_mode = mode;
+                    self.clip_arbitrary = arbitrary;
                 }
             }
             PlotGroupKind::LineGraph1D => {
