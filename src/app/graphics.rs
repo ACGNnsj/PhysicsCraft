@@ -956,17 +956,11 @@ impl WorkbenchApp {
             (self.scene_cache.field_symbol.as_str(), self.scene_cache.field_unit.as_str())
         } else {
             let Some(case) = self.active_case() else { return };
-            let unit = if self.scene_cache.field_unit.is_empty() {
-                case.result.unit.as_str()
+            if self.scene_cache.field_symbol.is_empty() {
+                (case.result.field.as_str(), case.result.unit.as_str())
             } else {
-                self.scene_cache.field_unit.as_str()
-            };
-            let symbol = if self.scene_cache.field_symbol.is_empty() {
-                case.result.field.as_str()
-            } else {
-                self.scene_cache.field_symbol.as_str()
-            };
-            (symbol, unit)
+                (self.scene_cache.field_symbol.as_str(), self.scene_cache.field_unit.as_str())
+            }
         };
         let pal = self.pal;
         let (vmin, vmax, cm) = (self.scene_cache.vmin, self.scene_cache.vmax, self.project.results.colormap);
@@ -984,7 +978,12 @@ impl WorkbenchApp {
         let tile = Rect::from_center_size(Pos2::new(panel.left() + 20.0, panel.top() + 20.0), Vec2::splat(22.0));
         paint_icon_tile(painter, tile, &pal, Icon::Colorbar, pal.accent, true);
         painter.text(Pos2::new(tile.right() + 6.0, panel.top() + 15.0), Align2::LEFT_CENTER, symbol, FontId::proportional(13.5), pal.text);
-        painter.text(Pos2::new(tile.right() + 6.0, panel.top() + 29.0), Align2::LEFT_CENTER, format!("色标 · [{unit}]"), FontId::proportional(10.0), pal.text_faint);
+        let bar_subtitle = if unit.trim().is_empty() {
+            "色标".to_owned()
+        } else {
+            format!("色标 · [{unit}]")
+        };
+        painter.text(Pos2::new(tile.right() + 6.0, panel.top() + 29.0), Align2::LEFT_CENTER, bar_subtitle, FontId::proportional(10.0), pal.text_faint);
 
         let bar = Rect::from_min_size(Pos2::new(panel.left() + 14.0, panel.top() + 40.0), Vec2::new(16.0, bar_h));
         let inner = bar.shrink(1.0);

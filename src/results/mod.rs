@@ -230,30 +230,7 @@ pub fn build_slice_tris_plane(
     values: &[f64],
     plane: ResolvedClipPlane,
 ) -> Vec<SurfaceTri> {
-    if values.len() != mesh.nodes.len() || mesh.tets.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for (ti, tet) in mesh.tets.iter().enumerate() {
-        let pts = [
-            DVec3::from_array(mesh.nodes[tet[0] as usize]),
-            DVec3::from_array(mesh.nodes[tet[1] as usize]),
-            DVec3::from_array(mesh.nodes[tet[2] as usize]),
-            DVec3::from_array(mesh.nodes[tet[3] as usize]),
-        ];
-        let vals = [
-            values[tet[0] as usize],
-            values[tet[1] as usize],
-            values[tet[2] as usize],
-            values[tet[3] as usize],
-        ];
-        if !vals.iter().all(|v| v.is_finite()) {
-            continue;
-        }
-        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0);
-        fields::slice_tet_by_plane(pts, vals, plane, dom, &mut out);
-    }
-    out
+    fields::build_tet_mesh_slice_tris_plane(mesh, values, plane, None)
 }
 
 /// Build a planar slice contour mesh through the FEM domain.
@@ -493,7 +470,12 @@ pub fn export_field_csv(path: &Path, mesh: &MeshData, result: &FieldResult) -> R
     writeln!(file, "# Multiphysics Workbench 节点场结果").map_err(io_err)?;
     writeln!(file, "# field: {} {} [{}]", result.field_name, result.field, result.unit).map_err(io_err)?;
     writeln!(file, "# nodes: {}", mesh.nodes.len()).map_err(io_err)?;
-    writeln!(file, "x,y,z,{}_{}", result.field, result.unit).map_err(io_err)?;
+    let val_col = if result.unit.trim().is_empty() {
+        csv_escape(&result.field)
+    } else {
+        csv_escape(&format!("{}_{}", result.field, result.unit.trim()))
+    };
+    writeln!(file, "x,y,z,{val_col}").map_err(io_err)?;
     for (p, v) in mesh.nodes.iter().zip(result.values.iter()) {
         writeln!(file, "{:.9e},{:.9e},{:.9e},{:.9e}", p[0], p[1], p[2], v).map_err(io_err)?;
     }
@@ -801,10 +783,23 @@ fn evaluate_dataset_inner<'a>(
     out
 }
 
+/// Follow a dataset's upstream source chain to find its bound `Solution { case_index }`.
+pub fn resolve_dataset_case_index(datasets: &[DatasetDef], start_id: &str) -> Option<usize> {
+    let mut cur = start_id;
+    for _ in 0..datasets.len().min(16) {
+        let ds = datasets.iter().find(|d| d.id == cur)?;
+        match &ds.kind {
+            DatasetKind::Solution { case_index } => return Some(*case_index),
+            DatasetKind::CutPlane { source, .. } => cur = source.as_str(),
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn resolve_nodal_override_for_case(
     case: &CaseSolution,
     mesh: &MeshData,
-    result: &FieldResult,
     source: &DatasetSource<'_>,
     eff_params: &HashMap<String, f64>,
 ) -> Result<Option<(Vec<f64>, String, String)>, EvalError> {
@@ -821,17 +816,30 @@ fn resolve_nodal_override_for_case(
                     return Ok(Some((vals, lbl, unit)));
                 }
                 Ok(_) => {
-                    return Err(EvalError::Other("自定义表达式节点数与网格不匹配".to_owned()));
+                    return Err(EvalError::Other("派生场节点数与网格不匹配".to_owned()));
                 }
-                Err(e) if qty == PlotQuantity::CustomExpression => {
+                Err(e) => {
                     return Err(EvalError::Other(e));
                 }
-                Err(_) => {}
             }
         }
     }
-    let _ = result;
     Ok(None)
+}
+
+fn resolve_sampling_field_for_case(
+    case: &CaseSolution,
+    mesh: &MeshData,
+    result: &FieldResult,
+    source: &DatasetSource<'_>,
+    eff_params: &HashMap<String, f64>,
+) -> Result<(Option<Vec<f64>>, String, String), EvalError> {
+    if let Some((vals, cl, cu)) = resolve_nodal_override_for_case(case, mesh, source, eff_params)? {
+        let lbl = format_field_label(&cl, &cu);
+        Ok((Some(vals), cu, lbl))
+    } else {
+        Ok((None, result.unit.clone(), result.label_with_unit()))
+    }
 }
 
 fn format_field_label(label: &str, unit: &str) -> String {
@@ -898,18 +906,29 @@ fn evaluate_dataset_body<'a>(
                 }
             };
             let eff_params = case_params.as_ref().unwrap_or(params);
-            let active_vals_owned =
-                if let Some((vals, lbl, unit)) =
-                    resolve_nodal_override_for_case(&case, &mesh, &result, source, eff_params)?
-                {
-                    result.field_name.clone_from(&lbl);
-                    result.field = lbl;
-                    result.unit = unit;
-                    Some(vals)
-                } else {
-                    None
-                };
-            let active_vals = active_vals_owned.as_deref().unwrap_or(&result.values);
+            if let Some((vals, lbl, unit)) =
+                resolve_nodal_override_for_case(&case, &mesh, source, eff_params)?
+            {
+                let (mut mn, mut mx, mut sum, mut cnt) = (f64::INFINITY, f64::NEG_INFINITY, 0.0, 0usize);
+                for &v in &vals {
+                    if v.is_finite() {
+                        mn = mn.min(v);
+                        mx = mx.max(v);
+                        sum += v;
+                        cnt += 1;
+                    }
+                }
+                result.field_name.clone_from(&lbl);
+                result.field = lbl;
+                result.unit = unit;
+                result.values = vals;
+                if cnt > 0 {
+                    result.min = mn;
+                    result.max = mx;
+                    result.avg = sum / (cnt as f64);
+                }
+            }
+            let active_vals = &result.values;
             let (plane, tris) = if let Some((angle_deg, segments)) = source.axisym_revolve {
                 let (_, rev_bbox) = build_axisymmetric_revolved_tris(
                     &mesh,
@@ -978,37 +997,21 @@ fn evaluate_dataset_body<'a>(
                     case_params,
                 }) => {
                     let eff_params = case_params.as_ref().unwrap_or(params);
-                    let (cut, unit, field_label) = if source.custom_field.is_none() {
-                        if let Some((project, PlotQuantity::CustomExpression)) = source.plot_quantity_ctx {
-                            let expr_src = project.results.custom_expr.trim();
-                            let cu = project.results.custom_expr_unit.trim().to_owned();
-                            let lbl = format_field_label(expr_src, &cu);
-                            let cut = compute_cut_line_expression(cut_line, &case, project, eff_params, expr_src)
-                                .map_err(EvalError::Other)?;
-                            (cut, cu, lbl)
-                        } else if let Some((vals, cl, cu)) =
-                            resolve_nodal_override_for_case(&case, &mesh, &result, source, eff_params)?
-                        {
-                            let lbl = format_field_label(&cl, &cu);
-                            (compute_cut_line(cut_line, eff_params, Some(&mesh), Some(&vals)), cu, lbl)
-                        } else {
-                            (
-                                compute_cut_line(cut_line, eff_params, Some(&mesh), Some(&result.values)),
-                                result.unit.clone(),
-                                result.label_with_unit(),
-                            )
-                        }
-                    } else if let Some((vals, cl, cu)) =
-                        resolve_nodal_override_for_case(&case, &mesh, &result, source, eff_params)?
+                    let (cut, unit, field_label) = if source.custom_field.is_none()
+                        && matches!(source.plot_quantity_ctx, Some((_, PlotQuantity::CustomExpression)))
                     {
-                        let lbl = format_field_label(&cl, &cu);
-                        (compute_cut_line(cut_line, eff_params, Some(&mesh), Some(&vals)), cu, lbl)
+                        let (project, _) = source.plot_quantity_ctx.unwrap();
+                        let expr_src = project.results.custom_expr.trim();
+                        let cu = project.results.custom_expr_unit.trim().to_owned();
+                        let lbl = format_field_label(expr_src, &cu);
+                        let cut = compute_cut_line_expression(cut_line, &case, project, eff_params, expr_src)
+                            .map_err(EvalError::Other)?;
+                        (cut, cu, lbl)
                     } else {
-                        (
-                            compute_cut_line(cut_line, eff_params, Some(&mesh), Some(&result.values)),
-                            result.unit.clone(),
-                            result.label_with_unit(),
-                        )
+                        let (vals_opt, cu, lbl) =
+                            resolve_sampling_field_for_case(&case, &mesh, &result, source, eff_params)?;
+                        let vals = vals_opt.as_deref().unwrap_or(&result.values);
+                        (compute_cut_line(cut_line, eff_params, Some(&mesh), Some(vals)), cu, lbl)
                     };
                     Ok(EvalOutput {
                         resolved: ResolvedDataset::CutLine {
@@ -1043,37 +1046,21 @@ fn evaluate_dataset_body<'a>(
                     case_params,
                 }) => {
                     let eff_params = case_params.as_ref().unwrap_or(params);
-                    let (evals, unit, field_label) = if source.custom_field.is_none() {
-                        if let Some((project, PlotQuantity::CustomExpression)) = source.plot_quantity_ctx {
-                            let expr_src = project.results.custom_expr.trim();
-                            let cu = project.results.custom_expr_unit.trim().to_owned();
-                            let lbl = format_field_label(expr_src, &cu);
-                            let evals = evaluate_probes_expression(probes, &case, project, eff_params, expr_src)
-                                .map_err(EvalError::Other)?;
-                            (evals, cu, lbl)
-                        } else if let Some((vals, cl, cu)) =
-                            resolve_nodal_override_for_case(&case, &mesh, &result, source, eff_params)?
-                        {
-                            let lbl = format_field_label(&cl, &cu);
-                            (evaluate_probes(probes, eff_params, Some(&mesh), Some(&vals)), cu, lbl)
-                        } else {
-                            (
-                                evaluate_probes(probes, eff_params, Some(&mesh), Some(&result.values)),
-                                result.unit.clone(),
-                                result.label_with_unit(),
-                            )
-                        }
-                    } else if let Some((vals, cl, cu)) =
-                        resolve_nodal_override_for_case(&case, &mesh, &result, source, eff_params)?
+                    let (evals, unit, field_label) = if source.custom_field.is_none()
+                        && matches!(source.plot_quantity_ctx, Some((_, PlotQuantity::CustomExpression)))
                     {
-                        let lbl = format_field_label(&cl, &cu);
-                        (evaluate_probes(probes, eff_params, Some(&mesh), Some(&vals)), cu, lbl)
+                        let (project, _) = source.plot_quantity_ctx.unwrap();
+                        let expr_src = project.results.custom_expr.trim();
+                        let cu = project.results.custom_expr_unit.trim().to_owned();
+                        let lbl = format_field_label(expr_src, &cu);
+                        let evals = evaluate_probes_expression(probes, &case, project, eff_params, expr_src)
+                            .map_err(EvalError::Other)?;
+                        (evals, cu, lbl)
                     } else {
-                        (
-                            evaluate_probes(probes, eff_params, Some(&mesh), Some(&result.values)),
-                            result.unit.clone(),
-                            result.label_with_unit(),
-                        )
+                        let (vals_opt, cu, lbl) =
+                            resolve_sampling_field_for_case(&case, &mesh, &result, source, eff_params)?;
+                        let vals = vals_opt.as_deref().unwrap_or(&result.values);
+                        (evaluate_probes(probes, eff_params, Some(&mesh), Some(vals)), cu, lbl)
                     };
                     Ok(EvalOutput {
                         resolved: ResolvedDataset::Probes {
@@ -1236,7 +1223,7 @@ pub use fields::{
     build_vector_arrows, compute_auto_deform_scale, compute_auto_iso_levels,
     compute_cut_line_expression, compute_nodal_vector_field, compute_plot_nodal_values,
     deformed_bbox, evaluate_nodal_expression, evaluate_point_expression,
-    evaluate_probes_expression, resolve_deform_scale,
+    evaluate_probes_expression, make_error_probes, resolve_deform_scale,
 };
 #[allow(unused_imports)]
 use derived::*;

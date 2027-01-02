@@ -530,6 +530,7 @@ pub struct WorkbenchApp {
     pub dataset_eval_cache: Option<(u64, String, Result<Arc<ResolvedDataset>, String>)>,
     pub derived_eval_cache: Option<(u64, u64, Vec<DerivedSweepRow>)>,
     pub plot_eval_error: Option<String>,
+    pub sample_eval_error: Option<String>,
     pub active_solve_sweep_param: Option<String>,
     pub active_solve_is_transient: bool,
     pub deform_anim_playing: bool,
@@ -717,17 +718,18 @@ impl WorkbenchApp {
             scene_rev: 1,
             result_cache_rev: 0,
             scene_cache: SceneCache::default(),
-            probes: Vec::new(),
-            probes_label: String::new(),
-            probes_unit: String::new(),
+            probes: Vec::default(),
+            probes_label: String::default(),
+            probes_unit: String::default(),
             cut_line: CutLineResult::default(),
-            cut_line_label: String::new(),
-            cut_line_unit: String::new(),
+            cut_line_label: String::default(),
+            cut_line_unit: String::default(),
             active_cut_line_def: None,
-            sweep_plot: Vec::new(),
+            sweep_plot: Vec::default(),
             dataset_eval_cache: None,
             derived_eval_cache: None,
             plot_eval_error: None,
+            sample_eval_error: None,
             active_solve_sweep_param: None,
             active_solve_is_transient: false,
             deform_anim_playing: false,
@@ -1174,6 +1176,7 @@ impl WorkbenchApp {
         self.dataset_eval_cache = None;
         self.derived_eval_cache = None;
         self.plot_eval_error = None;
+        self.sample_eval_error = None;
 
         if visual_only {
             // Display-only change (colormap, wireframe, clip, probe, cut line,
@@ -1465,120 +1468,65 @@ impl WorkbenchApp {
         let mut cut_label = default_label;
         let mut cut_unit = default_unit;
 
-        let (mut probes, mut cut) = if has_solution {
-            if let Some(case) = active_case_arc.as_ref() {
-                if qty == PlotQuantity::CustomExpression {
-                    let expr_src = self.project.results.custom_expr.trim().to_owned();
-                    let cu = self.project.results.custom_expr_unit.trim().to_owned();
-                    probes_label.clone_from(&expr_src);
-                    probes_unit.clone_from(&cu);
-                    cut_label.clone_from(&expr_src);
-                    cut_unit.clone_from(&cu);
-                    let p_res = evaluate_probes_expression(
-                        &probes_def,
-                        case,
-                        &self.project,
-                        &legacy_params,
-                        &expr_src,
-                    );
-                    let c_res = compute_cut_line_expression(
-                        &cut_def,
-                        case,
-                        &self.project,
-                        &legacy_params,
-                        &expr_src,
-                    );
-                    match (p_res, c_res) {
-                        (Ok(p), Ok(c)) => {
-                            self.plot_eval_error = None;
-                            (p, c)
-                        }
-                        (Err(e), _) | (_, Err(e)) => {
-                            self.plot_eval_error = Some(e.clone());
-                            let err_probes = probes_def
-                                .iter()
-                                .enumerate()
-                                .map(|(i, pr)| ProbeEval {
-                                    name: if pr.name.trim().is_empty() {
-                                        format!("探针 {}", i + 1)
-                                    } else {
-                                        pr.name.trim().to_owned()
-                                    },
-                                    point: None,
-                                    value: None,
-                                    message: Some(e.clone()),
-                                })
-                                .collect();
-                            let err_cut = CutLineResult {
-                                message: Some(e),
-                                ..CutLineResult::default()
-                            };
-                            (err_probes, err_cut)
-                        }
+        self.sample_eval_error = None;
+        let (mut probes, mut cut) = match (has_solution, active_case_arc.as_ref()) {
+            (true, Some(case)) if qty == PlotQuantity::CustomExpression => {
+                let expr_src = self.project.results.custom_expr.trim().to_owned();
+                let cu = self.project.results.custom_expr_unit.trim().to_owned();
+                probes_label.clone_from(&expr_src);
+                probes_unit.clone_from(&cu);
+                cut_label.clone_from(&expr_src);
+                cut_unit.clone_from(&cu);
+                let p_res = evaluate_probes_expression(&probes_def, case, &self.project, &legacy_params, &expr_src);
+                let c_res = compute_cut_line_expression(&cut_def, case, &self.project, &legacy_params, &expr_src);
+                match (p_res, c_res) {
+                    (Ok(p), Ok(c)) => (p, c),
+                    (Err(e), _) | (_, Err(e)) => {
+                        self.sample_eval_error = Some(e.clone());
+                        (
+                            crate::results::make_error_probes(&probes_def, &e),
+                            CutLineResult { message: Some(e), ..CutLineResult::default() },
+                        )
                     }
-                } else if qty != PlotQuantity::Primary {
-                    match compute_plot_nodal_values(case, &self.project, &legacy_params, qty) {
-                        Ok((vals, lbl, u)) if vals.len() == case.mesh.nodes.len() => {
-                            probes_label.clone_from(&lbl);
-                            probes_unit.clone_from(&u);
-                            cut_label = lbl;
-                            cut_unit = u;
-                            let p = evaluate_probes(
-                                &probes_def,
-                                &legacy_params,
-                                Some(case.mesh.as_ref()),
-                                Some(&vals),
-                            );
-                            let c = compute_cut_line(
-                                &cut_def,
-                                &legacy_params,
-                                Some(case.mesh.as_ref()),
-                                Some(&vals),
-                            );
-                            (p, c)
-                        }
-                        _ => (
-                            evaluate_probes(
-                                &probes_def,
-                                &legacy_params,
-                                Some(case.mesh.as_ref()),
-                                Some(&case.result.values),
-                            ),
-                            compute_cut_line(
-                                &cut_def,
-                                &legacy_params,
-                                Some(case.mesh.as_ref()),
-                                Some(&case.result.values),
-                            ),
-                        ),
-                    }
-                } else {
-                    (
-                        evaluate_probes(
-                            &probes_def,
-                            &legacy_params,
-                            Some(case.mesh.as_ref()),
-                            Some(&case.result.values),
-                        ),
-                        compute_cut_line(
-                            &cut_def,
-                            &legacy_params,
-                            Some(case.mesh.as_ref()),
-                            Some(&case.result.values),
-                        ),
-                    )
                 }
-            } else {
-                (
-                    evaluate_probes(&probes_def, &legacy_params, self.mesh.as_deref(), None),
-                    compute_cut_line(&cut_def, &legacy_params, self.mesh.as_deref(), None),
-                )
             }
-        } else {
-            (
+            (true, Some(case)) if qty != PlotQuantity::Primary => {
+                match compute_plot_nodal_values(case, &self.project, &legacy_params, qty) {
+                    Ok((vals, lbl, u)) if vals.len() == case.mesh.nodes.len() => {
+                        probes_label.clone_from(&lbl);
+                        probes_unit.clone_from(&u);
+                        cut_label = lbl;
+                        cut_unit = u;
+                        (
+                            evaluate_probes(&probes_def, &legacy_params, Some(case.mesh.as_ref()), Some(&vals)),
+                            compute_cut_line(&cut_def, &legacy_params, Some(case.mesh.as_ref()), Some(&vals)),
+                        )
+                    }
+                    Ok(_) => {
+                        let e = "派生场节点数与网格不匹配".to_owned();
+                        self.sample_eval_error = Some(e.clone());
+                        (
+                            crate::results::make_error_probes(&probes_def, &e),
+                            CutLineResult { message: Some(e), ..CutLineResult::default() },
+                        )
+                    }
+                    Err(e) => {
+                        self.sample_eval_error = Some(e.clone());
+                        (
+                            crate::results::make_error_probes(&probes_def, &e),
+                            CutLineResult { message: Some(e), ..CutLineResult::default() },
+                        )
+                    }
+                }
+            }
+            (true, Some(case)) => (
+                evaluate_probes(&probes_def, &legacy_params, Some(case.mesh.as_ref()), Some(&case.result.values)),
+                compute_cut_line(&cut_def, &legacy_params, Some(case.mesh.as_ref()), Some(&case.result.values)),
+            ),
+            _ => (
                 evaluate_probes(&probes_def, &legacy_params, self.mesh.as_deref(), None),
                 compute_cut_line(&cut_def, &legacy_params, self.mesh.as_deref(), None),
-            )
+            ),
         };
 
         let mut active_cut_def = self.project.results.cut_line.clone();
@@ -1602,7 +1550,7 @@ impl WorkbenchApp {
                     };
                     match res {
                         Ok(out) => {
-                            self.plot_eval_error = None;
+                            self.sample_eval_error = None;
                             match out.dataset {
                                 ResolvedDataset::CutLine { cut: ds_cut, unit, field_label } => {
                                     cut = ds_cut;
@@ -1642,7 +1590,7 @@ impl WorkbenchApp {
                             }
                         }
                         Err(e) => {
-                            self.plot_eval_error = Some(e.clone());
+                            self.sample_eval_error = Some(e.clone());
                             if matches!(pg_kind, Some(PlotGroupKind::LineGraph1D)) {
                                 cut = CutLineResult { message: Some(e), ..CutLineResult::default() };
                             } else {

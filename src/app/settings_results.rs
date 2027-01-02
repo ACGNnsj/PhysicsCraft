@@ -264,34 +264,33 @@ impl WorkbenchApp {
                                     changed |= expr_edit(ui, pal, ("ds_cpl_n", idx, *k), v, 56.0).changed();
                                 }
                             });
-                            let bound_params = {
-                                let mut cur = source.as_str();
-                                let mut case_idx = None;
-                                for _ in 0..8 {
-                                    let Some(d) = ds_snapshot.iter().find(|d| d.id == cur) else { break };
-                                    match &d.kind {
-                                        DatasetKind::Solution { case_index } => {
-                                            case_idx = Some(*case_index);
-                                            break;
-                                        }
-                                        DatasetKind::CutPlane { source: s, .. } => cur = s.as_str(),
-                                        _ => break,
-                                    }
-                                }
+                            let bound_res = {
+                                let case_idx = crate::results::resolve_dataset_case_index(&ds_snapshot, source);
                                 let mut p = self.params.clone();
+                                let mut oob_err = None;
                                 if let (Some(sol), Some(ci)) = (&self.solution, case_idx) {
-                                    if let (Some(sw), Some(pval)) = (
-                                        sol.sweep_parameter.as_deref(),
-                                        sol.cases.get(ci).and_then(|c| c.param_value),
-                                    ) {
-                                        if !sw.is_empty() {
-                                            p.insert(sw.to_owned(), pval);
+                                    if let Some(target) = sol.cases.get(ci) {
+                                        if let (Some(sw), Some(pval)) = (
+                                            sol.sweep_parameter.as_deref(),
+                                            target.param_value,
+                                        ) {
+                                            if !sw.is_empty() {
+                                                p.insert(sw.to_owned(), pval);
+                                            }
                                         }
+                                    } else {
+                                        oob_err = Some(format!(
+                                            "绑定的工况 #{ci} 不存在（当前共 {} 个工况）",
+                                            sol.cases.len()
+                                        ));
                                     }
                                 }
-                                p
+                                match oob_err {
+                                    Some(e) => Err(e),
+                                    None => ResolvedClipPlane::from_arbitrary(arbitrary, &p),
+                                }
                             };
-                            match ResolvedClipPlane::from_arbitrary(arbitrary, &bound_params) {
+                            match bound_res {
                                 Ok(pl) => {
                                     ui.label(
                                         RichText::new(format!(
@@ -610,7 +609,16 @@ impl WorkbenchApp {
             let pg_id = self.project.results.plot_groups[idx].id.clone();
             self.activate_plot_group(&pg_id);
         }
-        if let Some(err) = self.plot_eval_error.clone() {
+        let pg_is_sample = matches!(
+            self.project.results.plot_groups.get(idx).map(|p| &p.kind),
+            Some(PlotGroupKind::LineGraph1D | PlotGroupKind::PointEval)
+        );
+        let active_err = if pg_is_sample {
+            self.sample_eval_error.clone()
+        } else {
+            self.plot_eval_error.clone()
+        };
+        if let Some(err) = active_err {
             ui.add_space(4.0);
             hint_card(ui, pal, &format!("绘图组求值失败：{err}"));
         }
@@ -760,7 +768,7 @@ impl WorkbenchApp {
                         .size(10.5)
                         .color(pal.text_faint),
                 );
-                if let Some(err) = self.plot_eval_error.as_deref() {
+                if let Some(err) = self.plot_eval_error.as_deref().or(self.sample_eval_error.as_deref()) {
                     ui.label(RichText::new(err).size(11.5).color(pal.error));
                 }
             }

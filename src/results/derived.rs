@@ -361,8 +361,10 @@ pub(super) fn exposed_triangle_contribution(
     polys: &[Vec<DVec3>],
     _tol: f64,
     axi_scale: Option<f64>,
-) -> Option<(f64, f64, f64, f64)> {
-    let sub_tris = exposed_subtriangles(tri, area, polys)?;
+) -> Result<Option<(f64, f64, f64, f64)>, String> {
+    let Some(sub_tris) = exposed_subtriangles(tri, area, polys) else {
+        return Ok(None);
+    };
     let r_tri = [tri[0].x.max(0.0), tri[1].x.max(0.0), tri[2].x.max(0.0)];
     let eval_lin = |b: [f64; 3], v: [f64; 3]| b[0] * v[0] + b[1] * v[1] + b[2] * v[2];
     let mut exposed_area = 0.0f64;
@@ -373,6 +375,9 @@ pub(super) fn exposed_triangle_contribution(
         let u0 = eval_lin(b0, u);
         let u1 = eval_lin(b1, u);
         let u2 = eval_lin(b2, u);
+        if !u0.is_finite() || !u1.is_finite() || !u2.is_finite() {
+            return Err("选定边界内存在非有限场值".to_owned());
+        }
         smin = smin.min(u0).min(u1).min(u2);
         smax = smax.max(u0).max(u1).max(u2);
         if let Some(scale) = axi_scale {
@@ -387,10 +392,13 @@ pub(super) fn exposed_triangle_contribution(
             exposed_int += ((u0 + u1 + u2) / 3.0) * da;
         }
     }
-    if exposed_area <= 1e-26 || !smin.is_finite() || !smax.is_finite() {
-        return None;
+    if exposed_area <= 1e-26 {
+        return Ok(None);
     }
-    Some((exposed_area, exposed_int, smin, smax))
+    if !smin.is_finite() || !smax.is_finite() {
+        return Err("选定边界内存在非有限场值".to_owned());
+    }
+    Ok(Some((exposed_area, exposed_int, smin, smax)))
 }
 
 pub(super) type DerivedEvalTuple = (Option<f64>, Option<f64>, Option<String>);
@@ -489,6 +497,9 @@ pub(super) fn eval_derived_volume(
             values[tet[2] as usize],
             values[tet[3] as usize],
         ];
+        if !u.iter().all(|v| v.is_finite()) {
+            return (None, None, Some("选定域内存在非有限场值".to_owned()));
+        }
         if let Some(scale) = inv_ty {
             let r = [p0.x.max(0.0), p1.x.max(0.0), p2.x.max(0.0), p3.x.max(0.0)];
             let r_sum = r[0] + r[1] + r[2] + r[3];
@@ -578,10 +589,17 @@ pub(super) fn eval_derived_surface(
         } else {
             &[]
         };
-        let Some((exp_area, exp_int, fmin, fmax)) =
-            exposed_triangle_contribution([p0, p1, p2], u, area, polys, mesh.contact_tol, inv_ty)
-        else {
-            continue;
+        let (exp_area, exp_int, fmin, fmax) = match exposed_triangle_contribution(
+            [p0, p1, p2],
+            u,
+            area,
+            polys,
+            mesh.contact_tol,
+            inv_ty,
+        ) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
+            Err(e) => return (None, None, Some(e)),
         };
         area_sum += exp_area;
         int_sum += exp_int;
@@ -857,10 +875,12 @@ pub(super) fn eval_derived_surface_flux(
         };
         // Path 1: Nonlinear constitutive converged stress tensor (Cartesian P1 J2 elastoplasticity)
         if let Some(elem_sig) = elem_stress_voigt {
-            let Some((eff_area, _, _, _)) =
-                exposed_triangle_contribution([p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol, inv_ty)
-            else {
-                continue;
+            let eff_area = match exposed_triangle_contribution(
+                [p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol, inv_ty,
+            ) {
+                Ok(Some((a, ..))) => a,
+                Ok(None) => continue,
+                Err(e) => return (None, None, Some(e)),
             };
             let density = crate::fem::p2::voigt_normal_traction(elem_sig[ti], outward);
             flux_sum += density * eff_area;
@@ -906,10 +926,12 @@ pub(super) fn eval_derived_surface_flux(
                     ) else {
                         continue;
                     };
-                    let Some((eff_area, eff_int, _, _)) = exposed_triangle_contribution(
+                    let (eff_area, eff_int) = match exposed_triangle_contribution(
                         [p0, p1, p2], tn_corners, raw_area, polys, mesh.contact_tol, None,
-                    ) else {
-                        continue;
+                    ) {
+                        Ok(Some((a, i, ..))) => (a, i),
+                        Ok(None) => continue,
+                        Err(e) => return (None, None, Some(e)),
                     };
                     flux_sum += eff_int;
                     area_sum += eff_area;
@@ -918,10 +940,12 @@ pub(super) fn eval_derived_surface_flux(
                 }
             }
         }
-        let Some((eff_area, _, _, _)) =
-            exposed_triangle_contribution([p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol, inv_ty)
-        else {
-            continue;
+        let eff_area = match exposed_triangle_contribution(
+            [p0, p1, p2], [0.0; 3], raw_area, polys, mesh.contact_tol, inv_ty,
+        ) {
+            Ok(Some((a, ..))) => a,
+            Ok(None) => continue,
+            Err(e) => return (None, None, Some(e)),
         };
         let density = if let Some(mat_exprs) = solid_mats.as_deref() {
             let disp = case.result.displacement.as_deref().unwrap();
@@ -1281,7 +1305,12 @@ pub fn write_derived_values_csv(
     let mut header = vec!["case".to_owned(), "param_value".to_owned()];
     if let Some(first) = rows.first() {
         for ev in &first.evals {
-            header.push(csv_escape(&format!("{} [{}]", ev.name, ev.unit)));
+            let col_title = if ev.unit.trim().is_empty() {
+                ev.name.clone()
+            } else {
+                format!("{} [{}]", ev.name, ev.unit.trim())
+            };
+            header.push(csv_escape(&col_title));
         }
     }
     writeln!(writer, "{}", header.join(",")).map_err(io_err)?;

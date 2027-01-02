@@ -169,6 +169,81 @@ pub fn to_latex(ast: &Expr) -> String {
     out
 }
 
+fn write_latex_bin(op: BinOp, a: &Expr, b: &Expr, out: &mut String, next: usize) {
+    match op {
+        BinOp::Add => {
+            write_wrapped(a, child_lower_prec(a, 5), out, next);
+            out.push_str(" + ");
+            let rhs_p = child_lower_prec(b, 5) || matches!(b, Expr::Neg(_));
+            write_wrapped(b, rhs_p, out, next);
+        }
+        BinOp::Sub => {
+            write_wrapped(a, child_lower_prec(a, 5), out, next);
+            out.push_str(" - ");
+            let rhs_p = child_le_prec(b, 5) || matches!(b, Expr::Neg(_));
+            write_wrapped(b, rhs_p, out, next);
+        }
+        BinOp::Mul => {
+            let lhs_p = child_lower_prec(a, 6);
+            let rhs_p = child_lower_prec(b, 6)
+                || matches!(b, Expr::Bin(BinOp::Rem, _, _) | Expr::Neg(_));
+            write_wrapped(a, lhs_p, out, next);
+            out.push_str(r" \cdot ");
+            write_wrapped(b, rhs_p, out, next);
+        }
+        BinOp::Div => {
+            out.push_str(r"\frac{");
+            write_latex(a, out, next);
+            out.push_str("}{");
+            write_latex(b, out, next);
+            out.push('}');
+        }
+        BinOp::Rem => {
+            let lhs_p = child_lower_prec(a, 6);
+            let rhs_p = child_lower_prec(b, 6)
+                || matches!(b, Expr::Bin(BinOp::Mul | BinOp::Rem, _, _) | Expr::Neg(_));
+            write_wrapped(a, lhs_p, out, next);
+            out.push_str(r"\,\mathrm{mod}\,");
+            write_wrapped(b, rhs_p, out, next);
+        }
+        BinOp::Pow => {
+            let base_parens = matches!(a, Expr::Bin(_, _, _) | Expr::Neg(_) | Expr::Not(_));
+            out.push('{');
+            write_wrapped(a, base_parens, out, next);
+            out.push_str("}^{");
+            write_latex(b, out, next);
+            out.push('}');
+        }
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne => {
+            let p = binop_prec(op);
+            let sym = match op {
+                BinOp::Lt => " < ",
+                BinOp::Le => r" \le ",
+                BinOp::Gt => " > ",
+                BinOp::Ge => r" \ge ",
+                BinOp::Eq => " = ",
+                BinOp::Ne => r" \ne ",
+                _ => unreachable!(),
+            };
+            write_wrapped(a, child_le_prec(a, p), out, next);
+            out.push_str(sym);
+            write_wrapped(b, child_le_prec(b, p), out, next);
+        }
+        BinOp::And => {
+            let lp = matches!(a, Expr::Bin(BinOp::Or, _, _));
+            let rp = matches!(b, Expr::Bin(BinOp::Or, _, _));
+            write_wrapped(a, lp, out, next);
+            out.push_str(r" \land ");
+            write_wrapped(b, rp, out, next);
+        }
+        BinOp::Or => {
+            write_latex(a, out, next);
+            out.push_str(r" \lor ");
+            write_latex(b, out, next);
+        }
+    }
+}
+
 fn write_latex(ast: &Expr, out: &mut String, depth: usize) {
     if depth >= MAX_AST_DEPTH {
         out.push_str(r"\dots");
@@ -198,82 +273,7 @@ fn write_latex(ast: &Expr, out: &mut String, depth: usize) {
             let need_parens = matches!(inner.as_ref(), Expr::Bin(_, _, _));
             write_wrapped(inner, need_parens, out, next);
         }
-        Expr::Bin(op, a, b) => match op {
-            BinOp::Add => {
-                write_wrapped(a, child_lower_prec(a, 5), out, next);
-                out.push_str(" + ");
-                let rhs_p = child_lower_prec(b, 5) || matches!(b.as_ref(), Expr::Neg(_));
-                write_wrapped(b, rhs_p, out, next);
-            }
-            BinOp::Sub => {
-                write_wrapped(a, child_lower_prec(a, 5), out, next);
-                out.push_str(" - ");
-                let rhs_p = child_le_prec(b, 5) || matches!(b.as_ref(), Expr::Neg(_));
-                write_wrapped(b, rhs_p, out, next);
-            }
-            BinOp::Mul => {
-                let lhs_p = child_lower_prec(a, 6);
-                let rhs_p = child_lower_prec(b, 6)
-                    || matches!(b.as_ref(), Expr::Bin(BinOp::Rem, _, _) | Expr::Neg(_));
-                write_wrapped(a, lhs_p, out, next);
-                out.push_str(r" \cdot ");
-                write_wrapped(b, rhs_p, out, next);
-            }
-            BinOp::Div => {
-                out.push_str(r"\frac{");
-                write_latex(a, out, next);
-                out.push_str("}{");
-                write_latex(b, out, next);
-                out.push('}');
-            }
-            BinOp::Rem => {
-                let lhs_p = child_lower_prec(a, 6);
-                let rhs_p = child_lower_prec(b, 6)
-                    || matches!(
-                        b.as_ref(),
-                        Expr::Bin(BinOp::Mul | BinOp::Rem, _, _) | Expr::Neg(_)
-                    );
-                write_wrapped(a, lhs_p, out, next);
-                out.push_str(r"\,\mathrm{mod}\,");
-                write_wrapped(b, rhs_p, out, next);
-            }
-            BinOp::Pow => {
-                let base_parens =
-                    matches!(a.as_ref(), Expr::Bin(_, _, _) | Expr::Neg(_) | Expr::Not(_));
-                out.push('{');
-                write_wrapped(a, base_parens, out, next);
-                out.push_str("}^{");
-                write_latex(b, out, next);
-                out.push('}');
-            }
-            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne => {
-                let p = binop_prec(*op);
-                let sym = match op {
-                    BinOp::Lt => " < ",
-                    BinOp::Le => r" \le ",
-                    BinOp::Gt => " > ",
-                    BinOp::Ge => r" \ge ",
-                    BinOp::Eq => " = ",
-                    BinOp::Ne => r" \ne ",
-                    _ => unreachable!(),
-                };
-                write_wrapped(a, child_le_prec(a, p), out, next);
-                out.push_str(sym);
-                write_wrapped(b, child_le_prec(b, p), out, next);
-            }
-            BinOp::And => {
-                let lp = matches!(a.as_ref(), Expr::Bin(BinOp::Or, _, _));
-                let rp = matches!(b.as_ref(), Expr::Bin(BinOp::Or, _, _));
-                write_wrapped(a, lp, out, next);
-                out.push_str(r" \land ");
-                write_wrapped(b, rp, out, next);
-            }
-            BinOp::Or => {
-                write_latex(a, out, next);
-                out.push_str(r" \lor ");
-                write_latex(b, out, next);
-            }
-        },
+        Expr::Bin(op, a, b) => write_latex_bin(*op, a, b, out, next),
         Expr::Call(name, args) => {
             if has_user_function(name, args.len()) {
                 out.push_str(&format_ident_latex(name));
@@ -523,6 +523,35 @@ pub fn eval_ast(ast: &Expr, lookup: &mut dyn FnMut(&str) -> Option<f64>) -> Resu
     eval_ast_inner(ast, lookup, 0)
 }
 
+fn eval_bin_op(op: BinOp, a: f64, b: f64) -> Result<f64, String> {
+    let out = match op {
+        BinOp::Add => a + b,
+        BinOp::Sub => a - b,
+        BinOp::Mul => a * b,
+        BinOp::Div => {
+            if b.abs() < 1e-300 {
+                return Err("除数为零".to_owned());
+            }
+            a / b
+        }
+        BinOp::Rem => {
+            if b.abs() < 1e-300 {
+                return Err("取余的除数为零".to_owned());
+            }
+            a % b
+        }
+        BinOp::Pow => a.powf(b),
+        BinOp::Lt => return Ok(if a < b { 1.0 } else { 0.0 }),
+        BinOp::Le => return Ok(if a <= b { 1.0 } else { 0.0 }),
+        BinOp::Gt => return Ok(if a > b { 1.0 } else { 0.0 }),
+        BinOp::Ge => return Ok(if a >= b { 1.0 } else { 0.0 }),
+        BinOp::Eq => return Ok(if a == b { 1.0 } else { 0.0 }),
+        BinOp::Ne => return Ok(if a != b { 1.0 } else { 0.0 }),
+        BinOp::And | BinOp::Or => unreachable!(),
+    };
+    finite(out)
+}
+
 fn eval_ast_inner(
     ast: &Expr,
     lookup: &mut dyn FnMut(&str) -> Option<f64>,
@@ -559,50 +588,9 @@ fn eval_ast_inner(
             Ok(if bv != 0.0 { 1.0 } else { 0.0 })
         }
         Expr::Bin(op, a, b) => {
-            let a = finite(eval_ast_inner(a, lookup, next)?)?;
-            let b = finite(eval_ast_inner(b, lookup, next)?)?;
-            match op {
-                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne => {
-                    let cond = match op {
-                        BinOp::Lt => a < b,
-                        BinOp::Le => a <= b,
-                        BinOp::Gt => a > b,
-                        BinOp::Ge => a >= b,
-                        BinOp::Eq => a == b,
-                        BinOp::Ne => a != b,
-                        _ => unreachable!(),
-                    };
-                    return Ok(if cond { 1.0 } else { 0.0 });
-                }
-                _ => {}
-            }
-            let out = match op {
-                BinOp::Add => a + b,
-                BinOp::Sub => a - b,
-                BinOp::Mul => a * b,
-                BinOp::Div => {
-                    if b.abs() < 1e-300 {
-                        return Err("除数为零".to_owned());
-                    }
-                    a / b
-                }
-                BinOp::Rem => {
-                    if b.abs() < 1e-300 {
-                        return Err("取余的除数为零".to_owned());
-                    }
-                    a % b
-                }
-                BinOp::Pow => a.powf(b),
-                BinOp::Lt
-                | BinOp::Le
-                | BinOp::Gt
-                | BinOp::Ge
-                | BinOp::Eq
-                | BinOp::Ne
-                | BinOp::And
-                | BinOp::Or => unreachable!(),
-            };
-            finite(out)
+            let av = finite(eval_ast_inner(a, lookup, next)?)?;
+            let bv = finite(eval_ast_inner(b, lookup, next)?)?;
+            eval_bin_op(*op, av, bv)
         }
         Expr::Call(name, args) => {
             if name.eq_ignore_ascii_case("if") && !has_user_function(name, args.len()) {
@@ -761,10 +749,13 @@ pub fn is_valid_identifier(name: &str) -> bool {
     if !chars.all(|c| c.is_alphanumeric() || c == '_') {
         return false;
     }
+    if name == "e" {
+        return false;
+    }
     let lower = name.to_ascii_lowercase();
     !matches!(
         lower.as_str(),
-        "pi" | "e" | "tau" | "x" | "y" | "z"
+        "pi" | "tau" | "x" | "y" | "z"
             | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
             | "sinh" | "cosh" | "tanh" | "exp" | "exp2" | "sqrt"
             | "ln" | "log" | "log10" | "log2" | "abs" | "floor"
@@ -1012,7 +1003,7 @@ impl Parser {
         let res = match self.peek() {
             Tok::Minus => {
                 self.bump();
-                Ok(Expr::Neg(Box::new(self.parse_unary()?)))
+                self.parse_unary().map(|e| Expr::Neg(Box::new(e)))
             }
             Tok::Plus => {
                 self.bump();
@@ -1020,7 +1011,7 @@ impl Parser {
             }
             Tok::Bang => {
                 self.bump();
-                Ok(Expr::Not(Box::new(self.parse_unary()?)))
+                self.parse_unary().map(|e| Expr::Not(Box::new(e)))
             }
             _ => self.parse_power(),
         };
@@ -1244,6 +1235,8 @@ mod tests {
         assert_eq!(eval("E", &vars).unwrap(), 210e9);
         assert!(!is_valid_identifier("if"));
         assert!(!is_valid_identifier("clamp"));
+        assert!(!is_valid_identifier("e"));
+        assert!(is_valid_identifier("E"));
 
         // Deep nesting is rejected cleanly without stack overflow.
         let deep_parens = format!("{}1{}", "(".repeat(200), ")".repeat(200));

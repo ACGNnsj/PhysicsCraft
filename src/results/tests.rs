@@ -510,7 +510,9 @@ fn derived_values_form_assembly_excludes_internal_contact_faces() {
         DVec3::new(0.0, 0.5, 0.0),
     ];
     let (exp_a, _exp_i, exp_min, exp_max) =
-        exposed_triangle_contribution(tri, [10.0, 0.0, 0.0], 0.5, &[contact], 1e-9, None).unwrap();
+        exposed_triangle_contribution(tri, [10.0, 0.0, 0.0], 0.5, &[contact], 1e-9, None)
+            .unwrap()
+            .unwrap();
     assert!((exp_a - 0.375).abs() < 1e-9, "exp_a={exp_a}");
     assert!((exp_min - 0.0).abs() < 1e-9, "exp_min={exp_min}");
     assert!((exp_max - 5.0).abs() < 1e-9, "exp_max={exp_max}");
@@ -781,6 +783,7 @@ fn exposed_triangle_axisymmetric_partial_contact_integrates_exact_radial_moments
     ];
     let (r_area, r_int, mn, mx) =
         exposed_triangle_contribution(tri, [1.0, 3.0, 1.0], 1.0, &[covered], 1e-9, Some(1.0))
+            .unwrap()
             .expect("exposed portion must be non-empty");
     assert!((r_area - 13.0 / 12.0).abs() < 1e-10, "r_area={r_area}, exact={}", 13.0 / 12.0);
     assert!((r_int - 13.0 / 8.0).abs() < 1e-10, "r_int={r_int}, exact={}", 13.0 / 8.0);
@@ -2208,7 +2211,7 @@ fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
     // 1. CutPlane + custom_field + CSV export preserves custom label & empty unit, fails closed on mismatch
     project.results.plot_quantity = PlotQuantity::CustomExpression;
     project.results.custom_expr = "T^2".into();
-    project.results.custom_expr_unit = String::new();
+    project.results.custom_expr_unit = String::default();
     let datasets = vec![
         DatasetDef {
             id: "dset1".into(),
@@ -2239,11 +2242,42 @@ fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
         plot_quantity_ctx: Some((&project, PlotQuantity::CustomExpression)),
     };
     let resolved = evaluate_dataset("cpl1", &datasets, &src, &params).unwrap();
+    // Verify ResolvedDataset::Slice synced result.values with T^2 (Major #4)
+    if let ResolvedDataset::Slice { ref result, .. } = resolved {
+        for (i, &v) in result.values.iter().enumerate() {
+            let expected_v = case.result.values[i].powi(2);
+            assert!((v - expected_v).abs() < 1e-6);
+        }
+    } else {
+        panic!("expected ResolvedDataset::Slice");
+    }
     let csv_path = std::env::temp_dir().join("physiccraft_cutplane_custom_test.csv");
     export_resolved_dataset_csv(&csv_path, &resolved).unwrap();
     let csv_text = std::fs::read_to_string(&csv_path).unwrap();
     let _ = std::fs::remove_file(&csv_path);
     assert_eq!(csv_text.lines().next().unwrap(), "x,y,z,T^2");
+    // Verify numeric value on x=0.5 plane is (10 + 20*0.5)^2 = 400.0
+    let first_data = csv_text.lines().nth(1).unwrap();
+    let cols: Vec<f64> = first_data.split(',').map(|s| s.parse::<f64>().unwrap()).collect();
+    assert!((cols[3] - 400.0).abs() < 1e-3, "unexpected slice CSV value: {first_data}");
+
+    // Also verify non-empty custom unit header in CutPlane CSV
+    project.results.custom_expr_unit = "K^2".into();
+    let src_u = DatasetSource {
+        cases: std::slice::from_ref(&case),
+        fallback_mesh: Some(&mesh),
+        sweep_parameter: None,
+        axisym_revolve: None,
+        custom_field: None,
+        plot_quantity_ctx: Some((&project, PlotQuantity::CustomExpression)),
+    };
+    let resolved_u = evaluate_dataset("cpl1", &datasets, &src_u, &params).unwrap();
+    let csv_path_u = std::env::temp_dir().join("physiccraft_cutplane_custom_unit_test.csv");
+    export_resolved_dataset_csv(&csv_path_u, &resolved_u).unwrap();
+    let csv_text_u = std::fs::read_to_string(&csv_path_u).unwrap();
+    let _ = std::fs::remove_file(&csv_path_u);
+    assert_eq!(csv_text_u.lines().next().unwrap(), "x,y,z,T^2_K^2");
+    project.results.custom_expr_unit = String::default();
 
     // Node-count mismatch on custom_field fails closed instead of falling back to primary field.
     let bad_vals = vec![1.0; 2];
@@ -2280,28 +2314,108 @@ fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
         boundary: None,
         point: ["0.37".into(), "0.5".into(), "0.5".into()],
         expression: Some("T^2".into()),
-        custom_unit: String::new(),
+        custom_unit: String::default(),
     };
     let dv_evals = evaluate_derived_values(std::slice::from_ref(&dv), &project, &params, &case);
     let expected = (10.0 + 20.0 * 0.37_f64).powi(2);
     assert!((p_evals[0].value.unwrap() - expected).abs() < 1e-6);
     assert!((p_evals[0].value.unwrap() - dv_evals[0].value.unwrap()).abs() < 1e-12);
 
-    // 3. Normal-flip invariance on coplanar plane slicing
-    let pl_pos = ResolvedClipPlane {
-        normal: DVec3::X,
-        d: 0.5,
-        point: DVec3::new(0.5, 0.5, 0.5),
+    // 2b. Nonlinear T^2 consistency for compute_cut_line_expression
+    let cut_def = CutLineDef {
+        start: ["0".into(), "0.5".into(), "0.5".into()],
+        end: ["1".into(), "0.5".into(), "0.5".into()],
+        samples: 3,
     };
-    let pl_neg = ResolvedClipPlane {
-        normal: -DVec3::X,
-        d: -0.5,
-        point: DVec3::new(0.5, 0.5, 0.5),
+    let cut_res = compute_cut_line_expression(&cut_def, &case, &project, &params, "T^2").unwrap();
+    assert_eq!(cut_res.points.len(), 3);
+    assert!((cut_res.points[1][1] - 400.0).abs() < 1e-4);
+
+    // 3. Normal-flip invariance on interior (x=0.5) AND both exterior coplanar boundaries (x=0.0, x=1.0)
+    let tri_area = |tris: &[SurfaceTri]| -> f64 {
+        tris.iter()
+            .map(|t| {
+                let a = DVec3::new(t.p[0][0] as f64, t.p[0][1] as f64, t.p[0][2] as f64);
+                let b = DVec3::new(t.p[1][0] as f64, t.p[1][1] as f64, t.p[1][2] as f64);
+                let c = DVec3::new(t.p[2][0] as f64, t.p[2][1] as f64, t.p[2][2] as f64);
+                0.5 * (b - a).cross(c - a).length()
+            })
+            .sum()
     };
-    let t_pos = build_slice_tris_plane(&mesh, &case.result.values, pl_pos);
-    let t_neg = build_slice_tris_plane(&mesh, &case.result.values, pl_neg);
-    assert_eq!(t_pos.len(), t_neg.len());
-    assert!(!t_pos.is_empty());
+    for x_plane in [0.0, 0.5, 1.0] {
+        let pl_pos = ResolvedClipPlane {
+            normal: DVec3::X,
+            d: x_plane,
+            point: DVec3::new(x_plane, 0.5, 0.5),
+        };
+        let pl_neg = ResolvedClipPlane {
+            normal: -DVec3::X,
+            d: -x_plane,
+            point: DVec3::new(x_plane, 0.5, 0.5),
+        };
+        let t_pos = build_slice_tris_plane(&mesh, &case.result.values, pl_pos);
+        let t_neg = build_slice_tris_plane(&mesh, &case.result.values, pl_neg);
+        assert_eq!(t_pos.len(), t_neg.len(), "normal-flip mismatch at x={x_plane}");
+        assert!(!t_pos.is_empty(), "empty coplanar slice at x={x_plane}");
+        let area_pos = tri_area(&t_pos);
+        let area_neg = tri_area(&t_neg);
+        assert!((area_pos - 1.0).abs() < 1e-4, "expected area 1.0 at x={x_plane}, got {area_pos}");
+        assert!((area_neg - 1.0).abs() < 1e-4, "expected area 1.0 at x={x_plane}, got {area_neg}");
+    }
+
+    // 3b. ResolvedClipPlane::from_arbitrary edge cases (tiny/overflow normal, non-finite d, oversized expr)
+    let tiny_n = ArbitraryPlaneDef {
+        point: ["0".into(), "0".into(), "0".into()],
+        normal: ["1e-20".into(), "0".into(), "0".into()],
+    };
+    assert!(ResolvedClipPlane::from_arbitrary(&tiny_n, &params).is_err());
+    let overflow_n = ArbitraryPlaneDef {
+        point: ["0".into(), "0".into(), "0".into()],
+        normal: ["1e200".into(), "1e200".into(), "0".into()],
+    };
+    assert!(ResolvedClipPlane::from_arbitrary(&overflow_n, &params).is_err());
+    let nonfinite_d = ArbitraryPlaneDef {
+        point: ["1.5e308".into(), "1.5e308".into(), "0".into()],
+        normal: ["1".into(), "1".into(), "0".into()],
+    };
+    assert!(ResolvedClipPlane::from_arbitrary(&nonfinite_d, &params).is_err());
+    let mut nan_params = params.clone();
+    nan_params.insert("nan_p".into(), f64::NAN);
+    let nan_plane = ArbitraryPlaneDef {
+        point: ["nan_p".into(), "0".into(), "0".into()],
+        normal: ["1".into(), "0".into(), "0".into()],
+    };
+    assert!(ResolvedClipPlane::from_arbitrary(&nan_plane, &nan_params).is_err());
+    let too_long = ArbitraryPlaneDef {
+        point: ["1+".repeat(70) + "0", "0".into(), "0".into()],
+        normal: ["1".into(), "0".into(), "0".into()],
+    };
+    assert!(ResolvedClipPlane::from_arbitrary(&too_long, &params).is_err());
+
+    // 3c. VolumeMax/VolumeMin/SurfaceMax/SurfaceMin fail closed on partial NaN
+    let mut nan_case = (*case).clone();
+    nan_case.result.values[0] = f64::NAN;
+    let nan_case = Arc::new(nan_case);
+    for kind in [
+        DerivedValueKind::VolumeMax,
+        DerivedValueKind::VolumeMin,
+        DerivedValueKind::SurfaceMax,
+        DerivedValueKind::SurfaceMin,
+    ] {
+        let dv_nan = DerivedValueDef {
+            id: "dv_nan".into(),
+            name: "NanCheck".into(),
+            kind,
+            domain: None,
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::default(),
+        };
+        let evs = evaluate_derived_values(std::slice::from_ref(&dv_nan), &project, &params, &nan_case);
+        assert!(evs[0].value.is_none(), "{kind:?} should fail closed on partial NaN");
+        assert!(evs[0].message.is_some());
+    }
 
     // 4. Scoped surface derived value does not fail on out-of-boundary division by zero (x == 0)
     let target_bid = mesh

@@ -1428,21 +1428,7 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
 }
 
 
-fn resolve_dataset_case_index(
-    datasets: &[crate::model::DatasetDef],
-    start_id: &str,
-) -> Option<usize> {
-    let mut cur = start_id;
-    for _ in 0..datasets.len().min(16) {
-        let ds = datasets.iter().find(|d| d.id == cur)?;
-        match &ds.kind {
-            crate::model::DatasetKind::Solution { case_index } => return Some(*case_index),
-            crate::model::DatasetKind::CutPlane { source, .. } => cur = source.as_str(),
-            _ => return None,
-        }
-    }
-    None
-}
+// Uses results::resolve_dataset_case_index.
 
 fn validate_postproc_expressions(
     project: &Project,
@@ -1475,7 +1461,7 @@ fn validate_postproc_expressions(
             ..
         } = &ds.kind
         {
-            if let Some(ci) = resolve_dataset_case_index(&project.results.datasets, source) {
+            if let Some(ci) = results::resolve_dataset_case_index(&project.results.datasets, source) {
                 let target = cases.get(ci).ok_or_else(|| {
                     format!(
                         "截平面数据集「{}」({}) 绑定的工况 #{ci} 不存在",
@@ -1581,52 +1567,23 @@ fn summarize_case(
             project.results.custom_expr.trim(),
         ) {
             Ok(v) => v,
-            Err(e) => project
-                .results
-                .probes
-                .iter()
-                .enumerate()
-                .map(|(i, pr)| results::ProbeEval {
-                    name: if pr.name.trim().is_empty() {
-                        format!("探针 {}", i + 1)
-                    } else {
-                        pr.name.trim().to_owned()
-                    },
-                    point: None,
-                    value: None,
-                    message: Some(e.clone()),
-                })
-                .collect(),
+            Err(e) => results::make_error_probes(&project.results.probes, &e),
         }
     } else if project.results.plot_quantity != crate::model::PlotQuantity::Primary {
-        if let Ok((vals, ..)) = results::compute_plot_nodal_values(
+        match results::compute_plot_nodal_values(
             case,
             project,
             &case_params,
             project.results.plot_quantity,
         ) {
-            if vals.len() == case.mesh.nodes.len() {
-                results::evaluate_probes(
-                    &project.results.probes,
-                    &case_params,
-                    Some(&case.mesh),
-                    Some(&vals),
-                )
-            } else {
-                results::evaluate_probes(
-                    &project.results.probes,
-                    &case_params,
-                    Some(&case.mesh),
-                    Some(&case.result.values),
-                )
-            }
-        } else {
-            results::evaluate_probes(
+            Ok((vals, ..)) if vals.len() == case.mesh.nodes.len() => results::evaluate_probes(
                 &project.results.probes,
                 &case_params,
                 Some(&case.mesh),
-                Some(&case.result.values),
-            )
+                Some(&vals),
+            ),
+            Ok(_) => results::make_error_probes(&project.results.probes, "派生场节点数与网格不匹配"),
+            Err(e) => results::make_error_probes(&project.results.probes, &e),
         }
     } else {
         results::evaluate_probes(

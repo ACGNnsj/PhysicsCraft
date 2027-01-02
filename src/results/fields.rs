@@ -294,9 +294,9 @@ struct PostFieldRefs<'a> {
     von_mises: Option<&'a [f64]>,
     plastic_strain: Option<&'a [f64]>,
     topology_density: Option<&'a [f64]>,
-    grad_mag: Option<Vec<f64>>,
-    flux_mag: Option<Vec<f64>>,
-    lazy_err: Option<String>,
+    grad_mag: Option<Result<Vec<f64>, String>>,
+    flux_mag: Option<Result<Vec<f64>, String>>,
+    last_err: Option<String>,
     study_time: Option<f64>,
     study_freq: Option<f64>,
 }
@@ -383,7 +383,10 @@ fn case_study_time_freq(case: &CaseSolution) -> (Option<f64>, Option<f64>) {
                 .then_some(case.param_value)
                 .flatten()
         });
-    let time = if case.case_label.starts_with("t =") || case.case_label.contains("瞬态") {
+    let is_transient_label = (case.case_label.starts_with("t =")
+        && case.case_label.ends_with(" s"))
+        || case.case_label.contains("瞬态");
+    let time = if is_transient_label {
         Some(case.param_value.unwrap_or(0.0))
     } else {
         None
@@ -455,7 +458,7 @@ impl<'a> PostFieldRefs<'a> {
             topology_density,
             grad_mag: None,
             flux_mag: None,
-            lazy_err: None,
+            last_err: None,
             study_time,
             study_freq,
         })
@@ -464,17 +467,25 @@ impl<'a> PostFieldRefs<'a> {
     fn ensure_derived(&mut self, needs_flux: bool) -> Option<&[f64]> {
         let slot = if needs_flux { &mut self.flux_mag } else { &mut self.grad_mag };
         if slot.is_none() {
-            match compute_gradient_or_flux_nodal(self.case, self.project, self.params, needs_flux) {
-                Ok((v, ..)) => *slot = Some(v),
-                Err(e) => {
-                    if self.lazy_err.is_none() {
-                        self.lazy_err = Some(e);
-                    }
-                    return None;
-                }
-            }
+            let computed = compute_gradient_or_flux_nodal(
+                self.case,
+                self.project,
+                self.params,
+                needs_flux,
+            )
+            .map(|(v, ..)| v);
+            *slot = Some(computed);
         }
-        slot.as_deref()
+        match slot.as_ref() {
+            Some(Ok(v)) => Some(v.as_slice()),
+            Some(Err(e)) => {
+                if self.last_err.is_none() {
+                    self.last_err = Some(e.clone());
+                }
+                None
+            }
+            None => None,
+        }
     }
 
     fn sample_node(&self, pos: [f64; 3], idx: usize) -> FieldSample {
@@ -539,8 +550,9 @@ pub fn evaluate_nodal_expression_subset(
             continue;
         }
         let sample = refs.sample_node(pos, i);
+        refs.last_err = None;
         let eval_res = expr::eval_ast(&ast, &mut |name| refs.lookup_at_node(name, &sample, i));
-        if let Some(err) = refs.lazy_err.take() {
+        if let Some(err) = refs.last_err.take() {
             return Err(err);
         }
         let v = eval_res.map_err(|e| format!("表达式求值失败（节点 #{i}）: {e}"))?;
@@ -628,12 +640,13 @@ impl<'a> PointExpressionEvaluator<'a> {
             study_time: self.refs.study_time,
             study_freq: self.refs.study_freq,
         };
+        self.refs.last_err = None;
         let eval_res = expr::eval_ast(&self.ast, &mut |name| match name {
             "grad_mag" => self.refs.ensure_derived(false).and_then(|s| mesh.interpolate(s, point)),
             "flux_mag" => self.refs.ensure_derived(true).and_then(|s| mesh.interpolate(s, point)),
             _ => lookup_sample_var(&sample, name, self.refs.params),
         });
-        if let Some(err) = self.refs.lazy_err.take() {
+        if let Some(err) = self.refs.last_err.take() {
             return Err(err);
         }
         let val = eval_res.map_err(|e| format!("表达式求值失败: {e}"))?;
@@ -656,6 +669,24 @@ pub fn evaluate_point_expression(
 ) -> Result<Option<f64>, String> {
     let mut evaluator = PointExpressionEvaluator::new(case, project, params, expr_str)?;
     evaluator.eval_at(point)
+}
+
+/// Build error-annotated probe evaluations when field evaluation fails.
+pub fn make_error_probes(probes: &[ProbeDef], err: &str) -> Vec<ProbeEval> {
+    probes
+        .iter()
+        .enumerate()
+        .map(|(i, pr)| ProbeEval {
+            name: if pr.name.trim().is_empty() {
+                format!("探针 {}", i + 1)
+            } else {
+                pr.name.trim().to_owned()
+            },
+            point: None,
+            value: None,
+            message: Some(err.to_owned()),
+        })
+        .collect()
 }
 
 /// Evaluate point probes using a custom expression (interpolating underlying fields first
@@ -1013,25 +1044,26 @@ pub fn deformed_bbox(mesh: &MeshData, disp: &[[f64; 3]], scale: f32) -> crate::g
     crate::geometry::Bounds { min: bmin, max: bmax }
 }
 
-pub fn build_deformed_slice_tris_plane(
+pub(super) fn build_tet_mesh_slice_tris_plane(
     mesh: &MeshData,
     values: &[f64],
     plane: super::ResolvedClipPlane,
-    disp: &[[f64; 3]],
-    scale: f32,
+    disp_scale: Option<(&[[f64; 3]], f64)>,
 ) -> Vec<SurfaceTri> {
-    if values.len() != mesh.nodes.len() || disp.len() != mesh.nodes.len() {
-        return super::build_slice_tris_plane(mesh, values, plane);
+    if values.len() != mesh.nodes.len() || mesh.tets.is_empty() {
+        return Vec::new();
     }
-    let s = scale as f64;
     let mut out = Vec::new();
-    for (ti, tet) in mesh.tets.iter().enumerate() {
-        let pts = [
-            displaced_node_pos(mesh, disp, tet[0], s),
-            displaced_node_pos(mesh, disp, tet[1], s),
-            displaced_node_pos(mesh, disp, tet[2], s),
-            displaced_node_pos(mesh, disp, tet[3], s),
-        ];
+    let mut tracker: CoplanarFaceTracker<[u32; 3]> = CoplanarFaceTracker::default();
+    let node_pos = |ni: u32| -> DVec3 {
+        if let Some((disp, s)) = disp_scale {
+            displaced_node_pos(mesh, disp, ni, s)
+        } else {
+            DVec3::from_array(mesh.nodes[ni as usize])
+        }
+    };
+    for (ti, &tet) in mesh.tets.iter().enumerate() {
+        let pts = [node_pos(tet[0]), node_pos(tet[1]), node_pos(tet[2]), node_pos(tet[3])];
         let vals = [
             values[tet[0] as usize],
             values[tet[1] as usize],
@@ -1042,9 +1074,34 @@ pub fn build_deformed_slice_tris_plane(
             continue;
         }
         let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0);
-        slice_tet_by_plane(pts, vals, plane, dom, &mut out);
+        slice_tet_by_plane_tracked(
+            pts,
+            vals,
+            plane,
+            dom,
+            &mut out,
+            Some((&mut tracker, |a, b, c| {
+                let mut k = [tet[a], tet[b], tet[c]];
+                k.sort_unstable();
+                k
+            })),
+        );
     }
+    tracker.flush(&mut out);
     out
+}
+
+pub fn build_deformed_slice_tris_plane(
+    mesh: &MeshData,
+    values: &[f64],
+    plane: super::ResolvedClipPlane,
+    disp: &[[f64; 3]],
+    scale: f32,
+) -> Vec<SurfaceTri> {
+    if values.len() != mesh.nodes.len() || disp.len() != mesh.nodes.len() {
+        return super::build_slice_tris_plane(mesh, values, plane);
+    }
+    build_tet_mesh_slice_tris_plane(mesh, values, plane, Some((disp, scale as f64)))
 }
 
 pub fn build_deformed_slice_tris(
@@ -1864,15 +1921,72 @@ fn canonical_plane_sign(n: DVec3) -> f64 {
     }
 }
 
-/// Intersect a single tetrahedron with an arbitrary [`ResolvedClipPlane`] (`p · normal = d`)
-/// and emit 1 or 2 oriented contour triangles into `out`.
-pub(super) fn slice_tet_by_plane(
+struct CoplanarFaceTracker<K> {
+    emitted: HashSet<K>,
+    pending: Vec<(K, SurfaceTri)>,
+}
+
+impl<K: Eq + std::hash::Hash> Default for CoplanarFaceTracker<K> {
+    fn default() -> Self {
+        Self {
+            emitted: HashSet::default(),
+            pending: Vec::default(),
+        }
+    }
+}
+
+impl<K: Eq + std::hash::Hash> CoplanarFaceTracker<K> {
+    fn flush(mut self, out: &mut Vec<SurfaceTri>) {
+        for (key, tri) in self.pending {
+            if self.emitted.insert(key) {
+                out.push(tri);
+            }
+        }
+    }
+}
+
+fn make_oriented_slice_tri(
+    a: (DVec3, f32),
+    b: (DVec3, f32),
+    c: (DVec3, f32),
+    n_vec: DVec3,
+    domain: u32,
+) -> Option<SurfaceTri> {
+    let cross = (b.0 - a.0).cross(c.0 - a.0);
+    if cross.length_squared() <= 1e-28 {
+        return None;
+    }
+    let normal = [n_vec.x as f32, n_vec.y as f32, n_vec.z as f32];
+    let (p0, p1, p2, s0, s1, s2) = if cross.dot(n_vec) >= 0.0 {
+        (a.0, b.0, c.0, a.1, b.1, c.1)
+    } else {
+        (a.0, c.0, b.0, a.1, c.1, b.1)
+    };
+    Some(SurfaceTri {
+        p: [
+            [p0.x as f32, p0.y as f32, p0.z as f32],
+            [p1.x as f32, p1.y as f32, p1.z as f32],
+            [p2.x as f32, p2.y as f32, p2.z as f32],
+        ],
+        n: [normal; 3],
+        boundary_id: 0,
+        domain,
+        color: [0.75, 0.78, 0.82],
+        scalar: [s0, s1, s2],
+    })
+}
+
+fn slice_tet_by_plane_tracked<K, F>(
     pts: [DVec3; 4],
     vals: [f64; 4],
     plane: super::ResolvedClipPlane,
     domain: u32,
     out: &mut Vec<SurfaceTri>,
-) {
+    mut tracker: Option<(&mut CoplanarFaceTracker<K>, F)>,
+) where
+    K: Eq + std::hash::Hash,
+    F: FnMut(usize, usize, usize) -> K,
+{
     let sign = canonical_plane_sign(plane.normal);
     let cn = plane.normal * sign;
     let cd = plane.d * sign;
@@ -1882,14 +1996,57 @@ pub(super) fn slice_tet_by_plane(
         pts[2].dot(cn) - cd,
         pts[3].dot(cn) - cd,
     ];
+    let edge_scale = pts[0]
+        .distance(pts[1])
+        .max(pts[0].distance(pts[2]))
+        .max(pts[0].distance(pts[3]))
+        .max(1e-12);
+    let coplanar_eps = 1e-12 * edge_scale;
+
+    let mut on_plane = [0usize; 4];
+    let mut n_on = 0usize;
+    let mut off_idx = 0usize;
+    for (i, &di) in d.iter().enumerate() {
+        if di.abs() <= coplanar_eps {
+            on_plane[n_on] = i;
+            n_on += 1;
+        } else {
+            off_idx = i;
+        }
+    }
+    if n_on == 3 {
+        let (c0, c1, c2) = (on_plane[0], on_plane[1], on_plane[2]);
+        let Some(tri) = make_oriented_slice_tri(
+            (pts[c0], vals[c0] as f32),
+            (pts[c1], vals[c1] as f32),
+            (pts[c2], vals[c2] as f32),
+            plane.normal,
+            domain,
+        ) else {
+            return;
+        };
+        if d[off_idx] < 0.0 {
+            if let Some((ref mut tr, ref mut key_fn)) = tracker {
+                if tr.emitted.insert(key_fn(c0, c1, c2)) {
+                    out.push(tri);
+                }
+            } else {
+                out.push(tri);
+            }
+        } else if let Some((ref mut tr, ref mut key_fn)) = tracker {
+            tr.pending.push((key_fn(c0, c1, c2), tri));
+        }
+        return;
+    }
+
     let dmin = d[0].min(d[1]).min(d[2]).min(d[3]);
     let dmax = d[0].max(d[1]).max(d[2]).max(d[3]);
-    if !(dmin < 0.0 && dmax >= 0.0) {
+    if !(dmin < -coplanar_eps && dmax > coplanar_eps) {
         return;
     }
     let (mut above, mut below, mut na, mut nb) = ([0usize; 4], [0usize; 4], 0, 0);
-    for i in 0..4 {
-        if d[i] >= 0.0 {
+    for (i, &di) in d.iter().enumerate() {
+        if di >= 0.0 {
             above[na] = i;
             na += 1;
         } else {
@@ -1911,30 +2068,10 @@ pub(super) fn slice_tet_by_plane(
         let s = (vals[i] + (vals[j] - vals[i]) * t) as f32;
         (p, s)
     };
-    let n_vec = plane.normal;
-    let normal = [n_vec.x as f32, n_vec.y as f32, n_vec.z as f32];
     let mut push_tri = |a: (DVec3, f32), b: (DVec3, f32), c: (DVec3, f32)| {
-        let cross = (b.0 - a.0).cross(c.0 - a.0);
-        if cross.length_squared() <= 1e-28 {
-            return;
+        if let Some(tri) = make_oriented_slice_tri(a, b, c, plane.normal, domain) {
+            out.push(tri);
         }
-        let (p0, p1, p2, s0, s1, s2) = if cross.dot(n_vec) >= 0.0 {
-            (a.0, b.0, c.0, a.1, b.1, c.1)
-        } else {
-            (a.0, c.0, b.0, a.1, c.1, b.1)
-        };
-        out.push(SurfaceTri {
-            p: [
-                [p0.x as f32, p0.y as f32, p0.z as f32],
-                [p1.x as f32, p1.y as f32, p1.z as f32],
-                [p2.x as f32, p2.y as f32, p2.z as f32],
-            ],
-            n: [normal; 3],
-            boundary_id: 0,
-            domain,
-            color: [0.75, 0.78, 0.82],
-            scalar: [s0, s1, s2],
-        });
     };
 
     if na == 1 {
@@ -1951,6 +2088,18 @@ pub(super) fn slice_tet_by_plane(
         push_tri(q00, q01, q11);
         push_tri(q00, q11, q10);
     }
+}
+
+/// Intersect a single tetrahedron with an arbitrary [`ResolvedClipPlane`] (`p · normal = d`)
+/// and emit 1 or 2 oriented contour triangles into `out`.
+pub(super) fn slice_tet_by_plane(
+    pts: [DVec3; 4],
+    vals: [f64; 4],
+    plane: super::ResolvedClipPlane,
+    domain: u32,
+    out: &mut Vec<SurfaceTri>,
+) {
+    slice_tet_by_plane_tracked::<(), _>(pts, vals, plane, domain, out, None::<(&mut CoplanarFaceTracker<()>, fn(usize, usize, usize) -> ())>);
 }
 
 /// Build filled arbitrary-plane contour triangles across the 3D revolved volume of a 2D
@@ -2001,7 +2150,12 @@ pub fn build_axisymmetric_revolved_slice_tris_plane(
         }
     }
 
+    let inv_q = 1e7 / mesh.bbox.extents().max_element().max(1e-12);
+    let qpt = |p: DVec3| -> [i64; 3] {
+        [(p.x * inv_q).round() as i64, (p.y * inv_q).round() as i64, (p.z * inv_q).round() as i64]
+    };
     let mut out = Vec::new();
+    let mut tracker: CoplanarFaceTracker<[[i64; 3]; 3]> = CoplanarFaceTracker::default();
     for &(a, b, c, domain, _, _) in &sec_tris {
         let mut ids = [a, b, c];
         ids.sort_unstable();
@@ -2034,14 +2188,30 @@ pub fn build_axisymmetric_revolved_slice_tris_plane(
             ];
             let smin = sd.iter().copied().fold(f64::INFINITY, f64::min);
             let smax = sd.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            if smax < 0.0 || smin > 0.0 {
+            if smax < -1e-12 || smin > 1e-12 {
                 continue;
             }
-            slice_tet_by_plane([p0, p1, p2, q2], [s0, s1, s2, s2], plane, domain, &mut out);
-            slice_tet_by_plane([p0, p1, q2, q1], [s0, s1, s2, s1], plane, domain, &mut out);
-            slice_tet_by_plane([p0, q1, q2, q0], [s0, s1, s2, s0], plane, domain, &mut out);
+            for (tpts, tvals) in [
+                ([p0, p1, p2, q2], [s0, s1, s2, s2]),
+                ([p0, p1, q2, q1], [s0, s1, s2, s1]),
+                ([p0, q1, q2, q0], [s0, s1, s2, s0]),
+            ] {
+                slice_tet_by_plane_tracked(
+                    tpts,
+                    tvals,
+                    plane,
+                    domain,
+                    &mut out,
+                    Some((&mut tracker, |ia, ib, ic| {
+                        let mut key = [qpt(tpts[ia]), qpt(tpts[ib]), qpt(tpts[ic])];
+                        key.sort_unstable();
+                        key
+                    })),
+                );
+            }
         }
     }
+    tracker.flush(&mut out);
     out
 }
 
