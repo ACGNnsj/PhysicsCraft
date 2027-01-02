@@ -12,7 +12,9 @@ fn shell_quote_path(s: &str) -> String {
 use super::widgets::{card, section_title};
 use super::WorkbenchApp;
 use crate::geometry::measure_two_points;
-use crate::model::{GeometryKind, LinearSolverKind, MirrorAxis, PhysicsKind};
+use crate::model::{
+    CouplingStrategy, GeometryKind, LinearSolverKind, MirrorAxis, NonlinearSolverKind, PhysicsKind,
+};
 use crate::results::fmt_smart;
 use crate::theme::Palette;
 use eframe::egui::{self, Pos2, RichText, Vec2};
@@ -234,6 +236,79 @@ impl WorkbenchApp {
                     }
                 });
         });
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
+            ui.painter().text(
+                Pos2::new(r.left(), r.center().y),
+                egui::Align2::LEFT_CENTER,
+                "非线性求解器",
+                egui::FontId::proportional(12.5),
+                pal.text_muted,
+            );
+            egui::ComboBox::from_id_salt("nonlinear_solver_kind_combo")
+                .selected_text(self.project.study.nonlinear.kind.label())
+                .width(232.0)
+                .show_ui(ui, |ui| {
+                    for kind in [
+                        NonlinearSolverKind::Picard,
+                        NonlinearSolverKind::DampedNewton,
+                    ] {
+                        ui.selectable_value(&mut self.project.study.nonlinear.kind, kind, kind.label());
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
+            ui.painter().text(
+                Pos2::new(r.left(), r.center().y),
+                egui::Align2::LEFT_CENTER,
+                "多物理场耦合",
+                egui::FontId::proportional(12.5),
+                pal.text_muted,
+            );
+            egui::ComboBox::from_id_salt("coupling_strategy_combo")
+                .selected_text(self.project.study.nonlinear.coupling.label())
+                .width(232.0)
+                .show_ui(ui, |ui| {
+                    for c in [
+                        CouplingStrategy::Segregated,
+                        CouplingStrategy::FullyCoupled,
+                    ] {
+                        ui.selectable_value(&mut self.project.study.nonlinear.coupling, c, c.label());
+                    }
+                });
+        });
+        if self.project.study.nonlinear.kind == NonlinearSolverKind::DampedNewton
+            || self.project.study.nonlinear.coupling == CouplingStrategy::FullyCoupled
+        {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("初始阻尼").size(11.5).color(pal.text_muted));
+                ui.add(
+                    egui::DragValue::new(&mut self.project.study.nonlinear.initial_damping)
+                        .range(1e-4..=1.0)
+                        .speed(0.02),
+                );
+                ui.label(RichText::new("最小阻尼").size(11.5).color(pal.text_muted));
+                ui.add(
+                    egui::DragValue::new(&mut self.project.study.nonlinear.min_damping)
+                        .range(1e-8..=1.0)
+                        .speed(1e-4),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("最大迭代").size(11.5).color(pal.text_muted));
+                ui.add(
+                    egui::DragValue::new(&mut self.project.study.nonlinear.max_iterations)
+                        .range(1..=500),
+                );
+                ui.label(RichText::new("相对容差").size(11.5).color(pal.text_muted));
+                ui.add(
+                    egui::DragValue::new(&mut self.project.study.nonlinear.rel_tol)
+                        .range(1e-12..=1e-2)
+                        .speed(1e-6),
+                );
+            });
+        }
         ui.checkbox(
             &mut self.project.study.elmer_abort_not_converged,
             "Elmer 线性不收敛即中止 (Abort Not Converged)",

@@ -849,7 +849,17 @@ pub fn solve_solid_elastoplastic_with_history(
 
     let dirichlet_dofs = is_dirichlet.iter().filter(|b| **b).count();
     let dir_zero = vec![0.0f64; dof];
-    let nl_tol = tol.clamp(1e-7, 1e-4);
+    let nl_cfg = &project.study.nonlinear;
+    let use_damped_newton = nl_cfg.kind == crate::model::NonlinearSolverKind::DampedNewton;
+    let nl_tol = if use_damped_newton {
+        nl_cfg.rel_tol.clamp(1e-12, 1e-2)
+    } else {
+        tol.clamp(1e-7, 1e-4)
+    };
+    let max_nr_iters = nl_cfg.max_iterations.clamp(1, 500) as usize;
+    let init_ls_alpha = nl_cfg.initial_damping.clamp(1e-4, 1.0);
+    let min_ls_alpha = nl_cfg.min_damping.clamp(1e-8, init_ls_alpha);
+    let armijo_c = nl_cfg.armijo_c.clamp(1e-6, 0.5);
     let inner_tol = (nl_tol * 0.1).clamp(1e-10, 1e-6);
 
     let (mut u, mut committed_states, prev_eps_th_opt, is_continuation) =
@@ -859,6 +869,7 @@ pub fn solve_solid_elastoplastic_with_history(
     let mut convergence = Vec::new();
     let mut total_newton_iters = 0usize;
     let mut last_nnz = 0usize;
+    let mut solver_diag: Option<String> = None;
 
     let mut alpha = 0.0f64;
     let mut d_alpha = if is_continuation { 0.25f64 } else { 0.125f64 };
@@ -884,7 +895,7 @@ pub fn solve_solid_elastoplastic_with_history(
         let mut trial_vm = vec![0.0f64; tet_cache.len()];
         let mut trial_sig = vec![[0.0f64; 6]; tet_cache.len()];
 
-        for _nr_iter in 0..20 {
+        for _nr_iter in 0..max_nr_iters {
             if cancel.load(Ordering::Relaxed) {
                 return Err(CANCELLED_MSG.to_owned());
             }
@@ -1003,9 +1014,99 @@ pub fn solve_solid_elastoplastic_with_history(
                 cancel,
                 &mut |_, _, _| {},
             )?;
-            for i in 0..dof {
-                if !is_dirichlet[i] {
-                    u[i] += du[i];
+            if use_damped_newton {
+                let mut ls_alpha = init_ls_alpha;
+                let mut accepted = false;
+                let mut u_trial = u.clone();
+                let mut f_int_tr = vec![0.0f64; dof];
+                let mut k_bc_tr = vec![0.0f64; dof];
+                while ls_alpha >= min_ls_alpha {
+                    for i in 0..dof {
+                        if !is_dirichlet[i] {
+                            u_trial[i] = u[i] + ls_alpha * du[i];
+                        }
+                    }
+                    f_int_tr.fill(0.0);
+                    for (ei, tc) in tet_cache.iter().enumerate() {
+                        let mut u_loc = [0.0f64; 12];
+                        for a in 0..4 {
+                            let b_idx = 3 * tc.tet[a] as usize;
+                            u_loc[3 * a] = u_trial[b_idx];
+                            u_loc[3 * a + 1] = u_trial[b_idx + 1];
+                            u_loc[3 * a + 2] = u_trial[b_idx + 2];
+                        }
+                        for gp_idx in tc.gp_start..(tc.gp_start + tc.gp_len) {
+                            let gp = &gp_list[gp_idx];
+                            let mut strain = [0.0f64; 6];
+                            for r in 0..6 {
+                                let mut s = 0.0;
+                                for c in 0..12 {
+                                    s += gp.b[r][c] * u_loc[c];
+                                }
+                                strain[r] = s;
+                            }
+                            let eps_th_step = if let Some(prev_th) = prev_eps_th_opt {
+                                prev_th[ei] + next_alpha * (tc.eps_th - prev_th[ei])
+                            } else {
+                                next_alpha * tc.eps_th
+                            };
+                            let ret = j2_return_for_formulation(
+                                formulation,
+                                &strain,
+                                eps_th_step,
+                                committed_states[gp_idx],
+                                tc.e,
+                                tc.nu,
+                                &tc.d_el,
+                                tc.plast,
+                            );
+                            for a in 0..4 {
+                                let b_idx = 3 * tc.tet[a] as usize;
+                                for d in 0..3 {
+                                    let col = 3 * a + d;
+                                    let mut fe_a = 0.0;
+                                    for r in 0..6 {
+                                        fe_a += gp.b[r][col] * ret.stress[r];
+                                    }
+                                    f_int_tr[b_idx + d] += gp.weight * fe_a;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref kbc) = k_bc {
+                        kbc.matvec(&u_trial, &mut k_bc_tr);
+                    } else {
+                        k_bc_tr.fill(0.0);
+                    }
+                    let mut rn2 = 0.0f64;
+                    for i in 0..dof {
+                        if !is_dirichlet[i] {
+                            let r = ext_factor * f_ext_full[i] - (f_int_tr[i] + k_bc_tr[i]);
+                            rn2 += r * r;
+                        }
+                    }
+                    let rn_tr = rn2.sqrt();
+                    if rn_tr.is_finite()
+                        && (rn_tr <= (1.0 - armijo_c * ls_alpha) * res_norm
+                            || rn_tr / ref_norm <= nl_tol)
+                    {
+                        u = u_trial;
+                        accepted = true;
+                        break;
+                    }
+                    ls_alpha *= 0.5;
+                }
+                if !accepted {
+                    solver_diag = Some(format!(
+                        "弹塑性阻尼牛顿在载荷步 α = {next_alpha:.3} 处 Armijo 回溯阻尼跌破下限 (min_damping={min_ls_alpha:.2e})"
+                    ));
+                    break;
+                }
+            } else {
+                for i in 0..dof {
+                    if !is_dirichlet[i] {
+                        u[i] += du[i];
+                    }
                 }
             }
         }
@@ -1059,6 +1160,7 @@ pub fn solve_solid_elastoplastic_with_history(
         converged: true,
         max_iterations: max_iter,
         external: false,
+        solver_diagnostic: solver_diag,
         ..Default::default()
     };
     Ok((result, stats, convergence))

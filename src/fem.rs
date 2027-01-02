@@ -6,7 +6,7 @@ use crate::expr::{self, Expr};
 use crate::geometry::{resolve_features, ResolvedFeature};
 use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, generate_mesh, triangle_barycentric, MeshData, UniformGrid3D};
 use crate::model::{
-    SolidFormulation,
+    CouplingStrategy, NonlinearSolverKind, SolidFormulation,
     evaluate_project_parameters, expand_sweep_combinations, format_param_tuple_label, CurrentBcKind, ElectroBcKind, HeatBcKind,
     PhysicsKind, Project, SolidBcKind, EPS0,
 };
@@ -23,6 +23,7 @@ pub mod topology;
 pub mod transient;
 mod fluid;
 mod freq;
+mod newton;
 pub(crate) use freq::parse_frequency_sweep;
 pub(crate) mod p2;
 pub mod plasticity;
@@ -1496,7 +1497,12 @@ fn solve_heat_nonlinear_picard(
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let start = Instant::now();
-    let nl_tol = expr::eval(&project.study.tolerance, params).unwrap_or(1e-6).clamp(1e-8, 1e-3);
+    let nl_cfg = &project.study.nonlinear;
+    let max_nl = nl_cfg.max_iterations.clamp(1, 500) as usize;
+    let nl_tol = expr::eval(&project.study.tolerance, params)
+        .unwrap_or(nl_cfg.rel_tol)
+        .min(nl_cfg.rel_tol)
+        .clamp(1e-12, 1e-2);
     let (mut t_res, mut last_stats, _) = solve_single_steady(
         project, params, mesh, features, PhysicsKind::HeatTransfer, extra_tet_source, None, cancel, &mut |_, _, _| {},
     )?;
@@ -1505,7 +1511,7 @@ fn solve_heat_nonlinear_picard(
     let mut nl_conv = Vec::new();
     let mut converged = false;
 
-    for iter in 1..=25usize {
+    for iter in 1..=max_nl {
         let (next_res, st, _) = solve_single_steady(
             project,
             params,
@@ -1538,7 +1544,14 @@ fn solve_heat_nonlinear_picard(
     t_res = FieldResult::from_values(t_cur, PhysicsKind::HeatTransfer)?;
     last_stats.iterations = total_iters;
     last_stats.converged = last_stats.converged && converged;
+    last_stats.max_iterations = max_nl as u32;
     last_stats.final_rel_residual = nl_conv.last().map(|c| c.rel_residual).unwrap_or(0.0);
+    if !converged && last_stats.solver_diagnostic.is_none() {
+        last_stats.solver_diagnostic = Some(format!(
+            "非线性传热 Picard 在 {max_nl} 次迭代后未收敛（相对残差 {:.3e} > {:.3e}）",
+            last_stats.final_rel_residual, nl_tol
+        ));
+    }
     last_stats.time_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok((t_res, last_stats, nl_conv))
 }
@@ -1553,7 +1566,12 @@ fn solve_joule_nonlinear_picard(
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let start = Instant::now();
-    let nl_tol = expr::eval(&project.study.tolerance, params).unwrap_or(1e-6).clamp(1e-8, 1e-3);
+    let nl_cfg = &project.study.nonlinear;
+    let max_nl = nl_cfg.max_iterations.clamp(1, 500) as usize;
+    let nl_tol = expr::eval(&project.study.tolerance, params)
+        .unwrap_or(nl_cfg.rel_tol)
+        .min(nl_cfg.rel_tol)
+        .clamp(1e-12, 1e-2);
     let (mut v_res, mut v_stats, _) = solve_single_steady(
         project, params, mesh, features, PhysicsKind::ElectricCurrents, None, None, cancel, &mut |_, _, _| {},
     )?;
@@ -1566,7 +1584,7 @@ fn solve_joule_nonlinear_picard(
     let mut nl_conv = Vec::new();
     let mut converged = false;
 
-    for iter in 1..=25usize {
+    for iter in 1..=max_nl {
         let (vr, vs, _) = solve_single_steady(
             project,
             params,
@@ -1616,7 +1634,14 @@ fn solve_joule_nonlinear_picard(
     t_res.secondary_values = Some(Arc::new(v_res.values));
     last_stats.iterations = total_iters;
     last_stats.converged = last_stats.converged && v_stats.converged && converged;
+    last_stats.max_iterations = max_nl as u32;
     last_stats.final_rel_residual = nl_conv.last().map(|c| c.rel_residual).unwrap_or(0.0);
+    if !converged && last_stats.solver_diagnostic.is_none() {
+        last_stats.solver_diagnostic = Some(format!(
+            "焦耳热分离式 Picard 在 {max_nl} 次迭代后未收敛（相对残差 {:.3e} > {:.3e}）",
+            last_stats.final_rel_residual, nl_tol
+        ));
+    }
     last_stats.time_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok((t_res, last_stats, nl_conv))
 }
@@ -1650,7 +1675,17 @@ pub fn solve_case(
     }
     let nl_coeffs = parse_temp_coeffs_for_kind(project, params, project.physics.kind)?;
     if project.physics.kind == PhysicsKind::JouleHeating {
+        if project.study.nonlinear.coupling == CouplingStrategy::FullyCoupled {
+            return newton::solve_joule_fully_coupled_newton(
+                project, params, mesh, features, &nl_coeffs, cancel, progress,
+            );
+        }
         if has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::JouleHeating) {
+            if project.study.nonlinear.kind == NonlinearSolverKind::DampedNewton {
+                return newton::solve_joule_fully_coupled_newton(
+                    project, params, mesh, features, &nl_coeffs, cancel, progress,
+                );
+            }
             return solve_joule_nonlinear_picard(project, params, mesh, features, &nl_coeffs, cancel, progress);
         }
         let start = Instant::now();
@@ -1683,7 +1718,15 @@ pub fn solve_case(
         t_stats.time_ms = start.elapsed().as_secs_f64() * 1000.0;
         return Ok((t_res, t_stats, t_conv));
     }
-    if project.physics.kind == PhysicsKind::HeatTransfer && has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::HeatTransfer) {
+    if project.physics.kind == PhysicsKind::HeatTransfer
+        && (has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::HeatTransfer)
+            || newton::heat_expr_has_temp_dependence(project, features))
+    {
+        if project.study.nonlinear.kind == NonlinearSolverKind::DampedNewton {
+            return newton::solve_heat_nonlinear_newton(
+                project, params, mesh, features, None, &nl_coeffs, cancel, progress,
+            );
+        }
         return solve_heat_nonlinear_picard(project, params, mesh, features, None, &nl_coeffs, cancel, progress);
     }
     solve_single_steady(

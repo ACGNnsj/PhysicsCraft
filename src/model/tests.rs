@@ -489,3 +489,70 @@ fn format_param_tuple_label_distinguishes_closely_spaced_large_values() {
     assert!(a.contains("100000"), "unexpected label {a}");
     assert!(b.contains("100010"), "unexpected label {b}");
 }
+
+#[test]
+fn nonlinear_solver_config_roundtrip_legacy_compat_and_sanitize() {
+    // CLI name round-trip
+    for kind in [NonlinearSolverKind::Picard, NonlinearSolverKind::DampedNewton] {
+        assert_eq!(NonlinearSolverKind::parse_cli(kind.cli_name()).unwrap(), kind);
+    }
+    assert!(NonlinearSolverKind::parse_cli("invalid").is_err());
+
+    for c in [CouplingStrategy::Segregated, CouplingStrategy::FullyCoupled] {
+        assert_eq!(CouplingStrategy::parse_cli(c.cli_name()).unwrap(), c);
+    }
+    assert!(CouplingStrategy::parse_cli("invalid").is_err());
+
+    // Legacy JSON without `nonlinear` defaults to Picard + Segregated
+    let mut p = Project::blank();
+    p.study.nonlinear.kind = NonlinearSolverKind::DampedNewton;
+    p.study.nonlinear.coupling = CouplingStrategy::FullyCoupled;
+    p.study.nonlinear.initial_damping = 0.8;
+    p.study.nonlinear.min_damping = 1e-5;
+    p.study.nonlinear.max_iterations = 40;
+    p.study.nonlinear.rel_tol = 1e-8;
+    let json = p.to_json().unwrap();
+    let loaded = Project::from_json(&json).unwrap();
+    assert_eq!(loaded.study.nonlinear, p.study.nonlinear);
+
+    let mut raw: serde_json::Value = serde_json::from_str(&json).unwrap();
+    raw.get_mut("study").unwrap().as_object_mut().unwrap().remove("nonlinear");
+    let legacy = Project::from_json(&serde_json::to_string(&raw).unwrap()).unwrap();
+    assert_eq!(legacy.study.nonlinear.kind, NonlinearSolverKind::Picard);
+    assert_eq!(legacy.study.nonlinear.coupling, CouplingStrategy::Segregated);
+    assert_eq!(legacy.study.nonlinear.max_iterations, 25);
+
+    // Out-of-range sanitization
+    let mut dirty = NonlinearSolverConfig {
+        kind: NonlinearSolverKind::DampedNewton,
+        coupling: CouplingStrategy::FullyCoupled,
+        initial_damping: 5.0,
+        min_damping: 10.0,
+        armijo_c: -0.2,
+        max_iterations: 0,
+        rel_tol: -1.0,
+    };
+    dirty.sanitize();
+    assert_eq!(dirty.initial_damping, 1.0);
+    assert_eq!(dirty.min_damping, 1.0);
+    assert_eq!(dirty.armijo_c, 1e-6);
+    assert_eq!(dirty.max_iterations, 1);
+    assert_eq!(dirty.rel_tol, 1e-12);
+
+    // Non-finite sanitization
+    let mut nan_cfg = NonlinearSolverConfig {
+        kind: NonlinearSolverKind::Picard,
+        coupling: CouplingStrategy::Segregated,
+        initial_damping: f64::NAN,
+        min_damping: f64::INFINITY,
+        armijo_c: f64::NAN,
+        max_iterations: 9999,
+        rel_tol: f64::NAN,
+    };
+    nan_cfg.sanitize();
+    assert_eq!(nan_cfg.initial_damping, 1.0);
+    assert_eq!(nan_cfg.min_damping, 1e-4);
+    assert_eq!(nan_cfg.armijo_c, 1e-4);
+    assert_eq!(nan_cfg.max_iterations, 500);
+    assert_eq!(nan_cfg.rel_tol, 1e-6);
+}

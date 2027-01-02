@@ -10,7 +10,8 @@ use crate::geometry;
 use crate::mesh;
 use crate::model::library::{application_library, AppLibraryEntry};
 use crate::model::{
-    evaluate_project_parameters, LinearSolverKind, Parameter, Project, StudyKind, TimeStepperKind,
+    evaluate_project_parameters, CouplingStrategy, LinearSolverKind, NonlinearSolverKind, Parameter,
+    Project, StudyKind, TimeStepperKind,
 };
 use crate::results;
 use crate::toolchain::{self, ToolHealth, ToolProbeReport};
@@ -66,6 +67,8 @@ pub struct SolveArgs {
     pub library_id: Option<String>,
     pub backend: SolverBackend,
     pub linear_solver: Option<LinearSolverKind>,
+    pub nonlinear_solver: Option<NonlinearSolverKind>,
+    pub coupling: Option<CouplingStrategy>,
     pub solver_bin: String,
     pub work_dir: Option<PathBuf>,
     pub params: Vec<(String, String)>,
@@ -93,6 +96,8 @@ impl Default for SolveArgs {
             library_id: None,
             backend: SolverBackend::Internal,
             linear_solver: None,
+            nonlinear_solver: None,
+            coupling: None,
             solver_bin: Default::default(),
             work_dir: None,
             params: Default::default(),
@@ -309,6 +314,13 @@ fn parse_solve_args(args: &[String]) -> Result<SolveArgs, String> {
             "--backend" => out.backend = SolverBackend::parse(&take_val("--backend")?)?,
             "--linear-solver" => {
                 out.linear_solver = Some(LinearSolverKind::parse_cli(&take_val("--linear-solver")?)?);
+            }
+            "--nonlinear-solver" => {
+                out.nonlinear_solver =
+                    Some(NonlinearSolverKind::parse_cli(&take_val("--nonlinear-solver")?)?);
+            }
+            "--coupling" => {
+                out.coupling = Some(CouplingStrategy::parse_cli(&take_val("--coupling")?)?);
             }
             "--solver-bin" => out.solver_bin = take_val("--solver-bin")?,
             "--work-dir" => out.work_dir = Some(PathBuf::from(take_val("--work-dir")?)),
@@ -654,6 +666,10 @@ pub struct SolveSummaryJson {
     pub backend: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear_solver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonlinear_solver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coupling: Option<String>,
     pub nodes: usize,
     pub tets: usize,
     pub case_count: usize,
@@ -972,6 +988,10 @@ fn finalize_non_converged_abort(
             backend: args.backend.as_str().to_owned(),
             linear_solver: (args.backend == SolverBackend::Internal)
                 .then(|| project.study.linear_solver.cli_name().to_owned()),
+            nonlinear_solver: (args.backend == SolverBackend::Internal)
+                .then(|| project.study.nonlinear.kind.cli_name().to_owned()),
+            coupling: (args.backend == SolverBackend::Internal)
+                .then(|| project.study.nonlinear.coupling.cli_name().to_owned()),
             nodes: fallback_nodes,
             tets: fallback_tets,
             case_count: 0,
@@ -1408,6 +1428,12 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     if let Some(ls) = args.linear_solver {
         project.study.linear_solver = ls;
     }
+    if let Some(nl) = args.nonlinear_solver {
+        project.study.nonlinear.kind = nl;
+    }
+    if let Some(c) = args.coupling {
+        project.study.nonlinear.coupling = c;
+    }
     let params = validate_project_params(&project)?;
     let mut exports = Vec::new();
 
@@ -1498,6 +1524,10 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         backend: args.backend.as_str().to_owned(),
         linear_solver: (args.backend == SolverBackend::Internal)
             .then(|| project.study.linear_solver.cli_name().to_owned()),
+        nonlinear_solver: (args.backend == SolverBackend::Internal)
+            .then(|| project.study.nonlinear.kind.cli_name().to_owned()),
+        coupling: (args.backend == SolverBackend::Internal)
+            .then(|| project.study.nonlinear.coupling.cli_name().to_owned()),
         nodes: active_case.mesh.nodes.len(),
         tets: active_case.mesh.tets.len(),
         case_count: cases.len(),
@@ -2806,5 +2836,32 @@ mod tests {
             }
         }
         assert!(parse_cli_args(["solve", "--library", "heat_sink", "--linear-solver", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn cli_nonlinear_solver_and_coupling_flags_parse_and_reject_invalid() {
+        for (raw, expected) in [
+            ("picard", NonlinearSolverKind::Picard),
+            ("newton", NonlinearSolverKind::DampedNewton),
+        ] {
+            let cmd =
+                parse_cli_args(["solve", "--library", "heat_sink", "--nonlinear-solver", raw]).unwrap();
+            match cmd {
+                CliCommand::Solve(args) => assert_eq!(args.nonlinear_solver, Some(expected)),
+                other => panic!("expected Solve command, got {other:?}"),
+            }
+        }
+        for (raw, expected) in [
+            ("segregated", CouplingStrategy::Segregated),
+            ("coupled", CouplingStrategy::FullyCoupled),
+        ] {
+            let cmd = parse_cli_args(["solve", "--library", "heat_sink", "--coupling", raw]).unwrap();
+            match cmd {
+                CliCommand::Solve(args) => assert_eq!(args.coupling, Some(expected)),
+                other => panic!("expected Solve command, got {other:?}"),
+            }
+        }
+        assert!(parse_cli_args(["solve", "--library", "heat_sink", "--nonlinear-solver", "bogus"]).is_err());
+        assert!(parse_cli_args(["solve", "--library", "heat_sink", "--coupling", "bogus"]).is_err());
     }
 }
