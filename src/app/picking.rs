@@ -607,7 +607,7 @@ mod tests {
         assert!(!point_clipped(Vec3::new(-5e-6, 0.0, 0.0), clip));
         assert!(!point_clipped(Vec3::new(0.0, 0.0, 0.0), clip));
 
-        // Triangle (-2, -1, 0), (1, -1, 0), (0, 2, 0) straddling x <= 0 clips to a quad with all x <= 0.
+        // Triangle (-2, -1, 0), (1, -1, 0), (0, 2, 0) straddling x <= 0 clips to a 3-vertex triangle with all x <= 0.
         let poly = clip_triangle_to_plane(
             Vec3::new(-2.0, -1.0, 0.0),
             Vec3::new(1.0, -1.0, 0.0),

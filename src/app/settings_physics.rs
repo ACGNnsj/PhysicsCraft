@@ -678,8 +678,13 @@ impl WorkbenchApp {
             .and_then(|id| selections.iter().find(|s| s.id == id));
         let selected_text = match (current_id.as_deref(), active_sel) {
             (None, _) | (Some(""), _) => "显式边界编号（兼容）".to_owned(),
+            (Some(_), Some(ns)) if ns.dim != crate::topology::EntityDim::Face => {
+                format!("{} ({} · 维度不符 ⚠)", ns.name, ns.dim.label())
+            }
             (Some(_), Some(ns)) => {
-                let warn = if ns.status != crate::topology::RebindStatus::Resolved {
+                let warn = if ns.status != crate::topology::RebindStatus::Resolved
+                    || ns.resolved_ids.is_empty()
+                {
                     " ⚠"
                 } else {
                     ""
@@ -718,7 +723,19 @@ impl WorkbenchApp {
         });
         if let Some(id) = current_id.as_deref().filter(|s| !s.is_empty()) {
             match active_sel {
-                Some(ns) if ns.status == crate::topology::RebindStatus::Resolved => {}
+                Some(ns) if ns.dim != crate::topology::EntityDim::Face => {
+                    ui.colored_label(
+                        pal.error,
+                        format!(
+                            "⚠ 选择集「{}」维度为「{}」（边界面条件仅支持「面」维度），求解将被阻止",
+                            ns.name,
+                            ns.dim.label()
+                        ),
+                    );
+                }
+                Some(ns)
+                    if ns.status == crate::topology::RebindStatus::Resolved
+                        && !ns.resolved_ids.is_empty() => {}
                 Some(ns) => {
                     let diag = ns.status_message.as_deref().unwrap_or("无详细诊断");
                     ui.colored_label(

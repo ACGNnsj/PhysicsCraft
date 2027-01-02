@@ -1174,7 +1174,7 @@ impl WorkbenchApp {
         self.gmsh_bnds_need_review = self
             .mesh
             .as_ref()
-            .is_some_and(|m| !self.out_of_range_boundary_ids(m.boundaries.len() as u32).is_empty());
+            .is_some_and(|m| self.has_invalid_boundary_conditions(m.boundaries.len() as u32));
         self.invalidate_results();
         // Keep baseline aligned if recompute_model normalized domain conditions.
         self.history.absorb_restored(&self.project);
@@ -2106,7 +2106,7 @@ impl WorkbenchApp {
         )
     }
 
-    pub(super) fn out_of_range_boundary_ids(&self, max_bnd: u32) -> Vec<u32> {
+    pub(super) fn invalid_boundary_diagnostics(&self, max_bnd: u32) -> (Vec<u32>, Vec<String>) {
         use crate::model::PhysicsKind;
         let kind = self.project.physics.kind;
         let check_heat = matches!(
@@ -2135,7 +2135,8 @@ impl WorkbenchApp {
             PhysicsKind::LaminarFlow | PhysicsKind::ConjugateHeatTransfer
         );
 
-        let mut bad = Vec::new();
+        let mut bad_ids = Vec::new();
+        let mut bad_selections = Vec::new();
         let mut check_bc = |boundary: u32, named_selection_id: Option<&str>| {
             if let Some(ns_id) = named_selection_id.map(str::trim).filter(|s| !s.is_empty()) {
                 match self.project.named_selections.iter().find(|n| n.id == ns_id) {
@@ -2145,16 +2146,24 @@ impl WorkbenchApp {
                     {
                         for &bid in &ns.resolved_ids {
                             if bid == 0 || bid > max_bnd {
-                                bad.push(bid);
+                                bad_ids.push(bid);
                             }
                         }
                     }
-                    _ => bad.push(boundary),
+                    Some(ns) if ns.dim != crate::topology::EntityDim::Face => {
+                        bad_selections.push(format!("{}（维度为{}）", ns.name, ns.dim.label()));
+                    }
+                    Some(ns) => {
+                        bad_selections.push(format!("{}（未解析）", ns.name));
+                    }
+                    None => {
+                        bad_selections.push(format!("{ns_id}（已删除/缺失）"));
+                    }
                 }
                 return;
             }
             if boundary == 0 || boundary > max_bnd {
-                bad.push(boundary);
+                bad_ids.push(boundary);
             }
         };
         if check_heat {
@@ -2182,9 +2191,33 @@ impl WorkbenchApp {
                 check_bc(bc.boundary, bc.named_selection_id.as_deref());
             }
         }
-        bad.sort_unstable();
-        bad.dedup();
-        bad
+        bad_ids.sort_unstable();
+        bad_ids.dedup();
+        bad_selections.sort();
+        bad_selections.dedup();
+        (bad_ids, bad_selections)
+    }
+
+    pub(super) fn has_invalid_boundary_conditions(&self, max_bnd: u32) -> bool {
+        let (bad_ids, bad_sels) = self.invalid_boundary_diagnostics(max_bnd);
+        !bad_ids.is_empty() || !bad_sels.is_empty()
+    }
+
+    pub(super) fn format_invalid_boundary_reason(&self, max_bnd: u32) -> Option<String> {
+        let (bad_ids, bad_sels) = self.invalid_boundary_diagnostics(max_bnd);
+        let mut parts = Vec::new();
+        if !bad_ids.is_empty() {
+            let ids = bad_ids.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+            parts.push(format!("超出当前边界面组范围 (1..={max_bnd}) 的越界编号 [{ids}]"));
+        }
+        if !bad_sels.is_empty() {
+            parts.push(format!("失效的命名选择集 [{}]", bad_sels.join("、")));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("，以及"))
+        }
     }
 
     fn check_gmsh_boundaries_before_solve(&mut self) -> bool {
@@ -2192,17 +2225,13 @@ impl WorkbenchApp {
             return true;
         }
         let max_bnd = self.mesh.as_ref().map(|m| m.boundaries.len() as u32).unwrap_or(0);
-        let bad = self.out_of_range_boundary_ids(max_bnd);
-        if bad.is_empty() {
+        let Some(reason) = self.format_invalid_boundary_reason(max_bnd) else {
             self.gmsh_bnds_need_review = false;
             return true;
-        }
-        let ids = bad.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+        };
         self.push_log(
             LogLevel::Error,
-            format!(
-                "无法求解：切换为 Gmsh 网格后，物理场边界条件包含超出当前边界面组范围 (1..={max_bnd}) 的失效编号 [{ids}]，请先修正或删除这些边界条件。"
-            ),
+            format!("无法求解：物理场边界条件包含{reason}，请先修正或删除这些边界条件。"),
         );
         false
     }

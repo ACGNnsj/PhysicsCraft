@@ -1034,16 +1034,12 @@ impl WorkbenchApp {
                 });
                 if self.gmsh_bnds_need_review {
                     let max_bnd = self.mesh.as_ref().map(|m| m.boundaries.len() as u32).unwrap_or(0);
-                    let bad = self.out_of_range_boundary_ids(max_bnd);
-                    if !bad.is_empty() {
-                        let ids = bad.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+                    if let Some(reason) = self.format_invalid_boundary_reason(max_bnd) {
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(format!(
-                                "边界条件编号 [{ids}] 超出当前 Gmsh 边界面组范围 (1..={max_bnd})，请先修正后再求解。"
-                            ))
-                            .size(11.5)
-                            .color(pal.error),
+                            RichText::new(format!("物理场边界条件存在{reason}，请先修正后再求解。"))
+                                .size(11.5)
+                                .color(pal.error),
                         );
                     }
                 }
