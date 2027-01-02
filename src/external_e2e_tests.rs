@@ -2324,4 +2324,63 @@ fn e2e_gmsh_local_size_field_and_curvature_refinement() {
         "Gmsh curvature-refined cylinder min SJ {:.3} too low",
         rep_curv.scaled_jacobian.min
     );
+
+    // 3. CadFile + target_size: None + local size rule (exercises dynamic BoundingBox Volume{pc_vols[]} in real Gmsh)
+    let step_geo = tmp.0.join("make_cad_lsr.geo");
+    let step_file = tmp.0.join("cad_lsr.step");
+    std::fs::write(
+        &step_geo,
+        format!(
+            "SetFactory(\"OpenCASCADE\");\nGeometry.OCCTargetUnit = \"MM\";\nBox(1) = {{0, 0, 0, 100, 50, 20}};\nSave \"{}\";\n",
+            step_file.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let st = std::process::Command::new(&gmsh_bin)
+        .args(["-0", step_geo.to_str().unwrap()])
+        .output()
+        .expect("run gmsh to create STEP fixture for local size test");
+    assert!(st.status.success() && step_file.exists());
+
+    let mut p_cad = Project::blank();
+    p_cad.mesh.preset = MeshPreset::Coarser;
+    p_cad.named_selections.push(crate::model::NamedSelection {
+        id: "ns_cad_left".into(),
+        name: "CadLeft".into(),
+        dim: crate::topology::EntityDim::Face,
+        rule: crate::model::SelectionRule::BoundingBox {
+            min: ["-0.005".into(), "-0.005".into(), "-0.005".into()],
+            max: ["0.005".into(), "0.055".into(), "0.025".into()],
+        },
+        resolved_ids: Vec::new(),
+        status: crate::topology::RebindStatus::Unresolved,
+        status_message: None,
+    });
+    p_cad.mesh.local_size_rules = vec![crate::model::LocalSizeRule {
+        id: "lsr_cad_e2e".into(),
+        name: "CadLeftFine".into(),
+        enabled: true,
+        target: crate::model::LocalSizeTarget::NamedSelection {
+            selection_id: "ns_cad_left".into(),
+        },
+        h_min: 0.004,
+        dist_max: 0.025,
+    }];
+    let cad_opts = GmshOptions {
+        gmsh_bin_override: gmsh_bin,
+        source: GmshSource::CadFile(step_file),
+        target_size: None,
+        ..GmshOptions::default()
+    };
+    let (m_cad, _, _) = run_gmsh_mesher(
+        &p_cad,
+        &std::collections::HashMap::new(),
+        &tmp.0.join("cad_lsr_out"),
+        &cad_opts,
+    )
+    .expect("real gmsh CadFile + target_size=None + local size rule must succeed");
+    assert!(!m_cad.tets.is_empty());
+    let rep_cad = crate::mesh_quality::evaluate_mesh(&m_cad);
+    assert_eq!(rep_cad.inverted_count, 0);
+    assert!(rep_cad.scaled_jacobian.min > 0.15);
 }

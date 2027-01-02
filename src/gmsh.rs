@@ -628,15 +628,49 @@ fn entity_to_gmsh_selector(
 ) -> GmshBboxSelector {
     if !is_cad && dim == EntityDim::Face {
         if let Some(feats) = resolved_feats {
-            let idx = entity_id.saturating_sub(1) as usize;
-            let dom = idx / 6;
-            if let Some(feat) = feats.get(dom) {
-                if matches!(
-                    feat.shape,
-                    crate::geometry::Shape::Cylinder { .. } | crate::geometry::Shape::Sphere { .. }
-                ) {
-                    if let Some(sel) = analytical_face_selector(feats, entity_id, tol) {
-                        return sel;
+            if entity_id > 0 {
+                let idx = (entity_id - 1) as usize;
+                let dom = idx / 6;
+                if let Some(feat) = feats.get(dom) {
+                    if matches!(
+                        feat.shape,
+                        crate::geometry::Shape::Cylinder { .. } | crate::geometry::Shape::Sphere { .. }
+                    ) {
+                        if let Some(sel) = analytical_face_selector(feats, entity_id, tol) {
+                            return sel;
+                        }
+                    }
+                }
+            } else {
+                // ExplicitEntities with `entity_id == None`: upgrade built-in Cylinder lateral /
+                // Sphere sub-faces geometrically by centroid proximity to the primitive surface.
+                let c = sig.centroid;
+                for (di, feat) in feats.iter().enumerate() {
+                    let b = feat.bbox;
+                    let inside_bbox = c[0] >= b.min.x - tol
+                        && c[0] <= b.max.x + tol
+                        && c[1] >= b.min.y - tol
+                        && c[1] <= b.max.y + tol
+                        && c[2] >= b.min.z - tol
+                        && c[2] <= b.max.z + tol;
+                    if !inside_bbox {
+                        continue;
+                    }
+                    match &feat.shape {
+                        crate::geometry::Shape::Sphere { .. } => {
+                            if let Some(sel) = analytical_face_selector(feats, (di * 6 + 1) as u32, tol) {
+                                return sel;
+                            }
+                        }
+                        crate::geometry::Shape::Cylinder { .. } => {
+                            let near_bot = (c[2] - b.min.z).abs() <= tol;
+                            let near_top = (c[2] - b.max.z).abs() <= tol;
+                            let bin = if near_bot { 4 } else if near_top { 5 } else { 0 };
+                            if let Some(sel) = analytical_face_selector(feats, (di * 6 + bin + 1) as u32, tol) {
+                                return sel;
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -646,16 +680,6 @@ fn entity_to_gmsh_selector(
         include: vec![expand_bbox(sig.bbox_min, sig.bbox_max, tol)],
         exclude: Vec::new(),
     }
-}
-
-fn merge_selectors(selectors: Vec<GmshBboxSelector>) -> GmshBboxSelector {
-    let mut include = Vec::new();
-    let mut exclude = Vec::new();
-    for s in selectors {
-        include.extend(s.include);
-        exclude.extend(s.exclude);
-    }
-    GmshBboxSelector { include, exclude }
 }
 
 fn compute_gmsh_char_length_min(base_h: f64, mesh: &crate::model::MeshSettings) -> f64 {
@@ -698,7 +722,7 @@ fn resolve_gmsh_rule_selector(
     resolved_feats: Option<&[crate::geometry::ResolvedFeature]>,
     scale_hint: f64,
     is_cad: bool,
-) -> Result<(EntityDim, GmshBboxSelector), String> {
+) -> Result<(EntityDim, Vec<GmshBboxSelector>), String> {
     let tol = (scale_hint * 1e-4).max(1e-6);
     match &rule.target {
         LocalSizeTarget::NamedSelection { selection_id } => {
@@ -763,12 +787,12 @@ fn resolve_gmsh_rule_selector(
                                 ns.dim.label()
                             ));
                         }
-                        merge_selectors(matched)
+                        matched
                     } else {
-                        GmshBboxSelector {
+                        vec![GmshBboxSelector {
                             include: vec![expand_bbox(bmin, bmax, tol)],
                             exclude: Vec::new(),
-                        }
+                        }]
                     }
                 }
                 SelectionRule::NativeGroup { tag, name } => {
@@ -783,9 +807,13 @@ fn resolve_gmsh_rule_selector(
                         .iter()
                         .filter(|e| {
                             !e.signature.invalid_geometry
-                                && (tag.is_some_and(|t| e.signature.native_tag == Some(t))
-                                    || (!name.is_empty()
-                                        && e.signature.native_name.as_deref() == Some(name.as_str())))
+                                && match *tag {
+                                    Some(t) => e.signature.native_tag == Some(t),
+                                    None => {
+                                        !name.is_empty()
+                                            && e.signature.native_name.as_deref() == Some(name.as_str())
+                                    }
+                                }
                         })
                         .map(|e| {
                             entity_to_gmsh_selector(
@@ -804,7 +832,7 @@ fn resolve_gmsh_rule_selector(
                             ns.name
                         ));
                     }
-                    merge_selectors(matched)
+                    matched
                 }
                 SelectionRule::ExplicitEntities { entities } => {
                     let valid: Vec<_> = entities
@@ -830,7 +858,7 @@ fn resolve_gmsh_rule_selector(
                             )
                         })
                         .collect();
-                    merge_selectors(sels)
+                    sels
                 }
             };
             Ok((ns.dim, selector))
@@ -841,14 +869,14 @@ fn resolve_gmsh_rule_selector(
                     if !ent.signature.invalid_geometry {
                         return Ok((
                             *dim,
-                            entity_to_gmsh_selector(
+                            vec![entity_to_gmsh_selector(
                                 *dim,
                                 *entity_id,
                                 &ent.signature,
                                 resolved_feats,
                                 tol,
                                 is_cad,
-                            ),
+                            )],
                         ));
                     }
                 }
@@ -856,7 +884,7 @@ fn resolve_gmsh_rule_selector(
             if !is_cad && *dim == EntityDim::Face {
                 if let Some(feats) = resolved_feats {
                     if let Some(sel) = analytical_face_selector(feats, *entity_id, tol) {
-                        return Ok((*dim, sel));
+                        return Ok((*dim, vec![sel]));
                     }
                 }
             }
@@ -904,7 +932,7 @@ fn emit_local_size_fields(
 
     for (idx, rule) in enabled_rules.iter().enumerate() {
         let rnum = idx + 1;
-        let (dim, selector) = resolve_gmsh_rule_selector(
+        let (dim, selectors) = resolve_gmsh_rule_selector(
             rule,
             project,
             params,
@@ -931,19 +959,34 @@ fn emit_local_size_fields(
         *next_field_id += 1;
 
         let _ = writeln!(buf, "lsr_ents_{rnum}[] = {{}};");
-        for (bmin, bmax) in selector.include {
-            let _ = writeln!(
-                buf,
-                "lsr_ents_{rnum}[] += {occ_kind} In BoundingBox {{{:.8e}, {:.8e}, {:.8e}, {:.8e}, {:.8e}, {:.8e}}};",
-                bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2]
-            );
-        }
-        for (bmin, bmax) in selector.exclude {
-            let _ = writeln!(
-                buf,
-                "lsr_ents_{rnum}[] -= {occ_kind} In BoundingBox {{{:.8e}, {:.8e}, {:.8e}, {:.8e}, {:.8e}, {:.8e}}};",
-                bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2]
-            );
+        for (sidx, sel) in selectors.into_iter().enumerate() {
+            if sel.exclude.is_empty() {
+                for (bmin, bmax) in sel.include {
+                    let _ = writeln!(
+                        buf,
+                        "lsr_ents_{rnum}[] += {occ_kind} In BoundingBox {{{:.8e}, {:.8e}, {:.8e}, {:.8e}, {:.8e}, {:.8e}}};",
+                        bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2]
+                    );
+                }
+            } else {
+                let part = format!("lsr_part_{rnum}_{sidx}");
+                let _ = writeln!(buf, "{part}[] = {{}};");
+                for (bmin, bmax) in sel.include {
+                    let _ = writeln!(
+                        buf,
+                        "{part}[] += {occ_kind} In BoundingBox {{{:.8e}, {:.8e}, {:.8e}, {:.8e}, {:.8e}, {:.8e}}};",
+                        bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2]
+                    );
+                }
+                for (bmin, bmax) in sel.exclude {
+                    let _ = writeln!(
+                        buf,
+                        "{part}[] -= {occ_kind} In BoundingBox {{{:.8e}, {:.8e}, {:.8e}, {:.8e}, {:.8e}, {:.8e}}};",
+                        bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2]
+                    );
+                }
+                let _ = writeln!(buf, "lsr_ents_{rnum}[] += {{{part}[]}};");
+            }
         }
         let _ = writeln!(buf, "lsr_smax_{rnum} = {size_max_expr};");
         let _ = writeln!(
@@ -966,7 +1009,7 @@ fn emit_local_size_fields(
         let _ = writeln!(buf, "  lsr_fields[] += {{{thresh_id}}};");
         let _ = writeln!(
             buf,
-            "Else\n  Error(\"PhysicsCraft: local size rule {rnum} matched 0 Gmsh entities\");\nEndIf"
+            "Else\n  Error(\"PhysicsCraft: local size rule {rnum} matched 0 Gmsh entities\");\n  Abort;\nEndIf"
         );
     }
 
@@ -1050,7 +1093,22 @@ pub fn build_gmsh_geo(
                     // Derive far-field size dynamically from the loaded CAD bounding box and keep
                     // MeshSizeFactor = 1.0 so absolute h_min / curvature min_size are not rescaled.
                     buf.push_str(
-                        "pc_bb[] = BoundingBox;\n\
+                        "pc_vols[] = Volume{:};\n\
+                         If (#pc_vols[] > 0)\n\
+                           pc_bb[] = BoundingBox Volume{pc_vols[]};\n\
+                         Else\n\
+                           pc_surfs[] = Surface{:};\n\
+                           If (#pc_surfs[] > 0)\n\
+                             pc_bb[] = BoundingBox Surface{pc_surfs[]};\n\
+                           Else\n\
+                             pc_curves[] = Curve{:};\n\
+                             If (#pc_curves[] > 0)\n\
+                               pc_bb[] = BoundingBox Curve{pc_curves[]};\n\
+                             Else\n\
+                               pc_bb[] = {0, 0, 0, 1, 1, 1};\n\
+                             EndIf\n\
+                           EndIf\n\
+                         EndIf\n\
                          pc_ext = Fabs(pc_bb[3] - pc_bb[0]);\n\
                          If (Fabs(pc_bb[4] - pc_bb[1]) > pc_ext)\n  pc_ext = Fabs(pc_bb[4] - pc_bb[1]);\nEndIf\n\
                          If (Fabs(pc_bb[5] - pc_bb[2]) > pc_ext)\n  pc_ext = Fabs(pc_bb[5] - pc_bb[2]);\nEndIf\n\
@@ -1060,7 +1118,9 @@ pub fn build_gmsh_geo(
                     buf.push_str("Mesh.MeshSizeFactor = 1.0;\n");
                     buf.push_str("Mesh.CharacteristicLengthMax = pc_base_h;\n");
                     if let Some(f) = active_floor {
-                        let _ = writeln!(buf, "Mesh.CharacteristicLengthMin = {:.8e};", f);
+                        let _ = writeln!(buf, "pc_min_h = {:.8e};", f);
+                        buf.push_str("If (pc_min_h > pc_base_h)\n  pc_min_h = pc_base_h;\nEndIf\n");
+                        buf.push_str("Mesh.CharacteristicLengthMin = pc_min_h;\n");
                     }
                     "pc_base_h".to_owned()
                 } else {
@@ -1263,7 +1323,7 @@ pub fn build_gmsh_geo(
 
             if has_local_rules {
                 if resolved_feats_cache.is_none() {
-                    resolved_feats_cache = crate::geometry::resolve_features(project, params).ok();
+                    resolved_feats_cache = Some(crate::geometry::resolve_features(project, params)?);
                 }
                 let size_max_expr = format!("{effective_max_h:.8e}");
                 emit_local_size_fields(
@@ -2232,12 +2292,12 @@ mod tests {
             dist_max: 0.02,
         }];
         let cad_opts = GmshOptions {
-            source: GmshSource::CadFile(PathBuf::from("/tmp/part.step")),
+            source: GmshSource::CadFile(PathBuf::from("part.step")),
             target_size: None,
             ..GmshOptions::default()
         };
         let geo_cad = build_gmsh_geo(&p_cad, &params, &cad_opts).unwrap();
-        assert!(geo_cad.contains("pc_bb[] = BoundingBox;"), "geo:
+        assert!(geo_cad.contains("pc_bb[] = BoundingBox Volume{pc_vols[]};"), "geo:
 {geo_cad}");
         assert!(geo_cad.contains("Mesh.MeshSizeFactor = 1.0;"), "geo:
 {geo_cad}");

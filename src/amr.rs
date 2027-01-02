@@ -233,6 +233,13 @@ fn curve_meta_and_segs_into_groups(
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BisectOutcome {
+    Split,
+    HitCap,
+    GuardOrNoOp,
+}
+
 struct LebState {
     nodes: Vec<[f64; 3]>,
     tets: Vec<Option<[u32; 4]>>,
@@ -335,16 +342,16 @@ impl LebState {
         let _ = self.bisect_tet_conforming_budgeted(seed_tet, usize::MAX);
     }
 
-    /// Budgeted conforming Rivara LEB: returns `false` without half-splitting an edge star if
+    /// Budgeted conforming Rivara LEB: stops cleanly without half-splitting an edge star if
     /// committing the next terminal edge-star split would exceed `max_tets`.
-    fn bisect_tet_conforming_budgeted(&mut self, seed_tet: usize, max_tets: usize) -> bool {
+    fn bisect_tet_conforming_budgeted(&mut self, seed_tet: usize, max_tets: usize) -> BisectOutcome {
         let mut stack = vec![seed_tet];
         let mut guard = 0usize;
         let mut did_split = false;
         while let Some(ti) = stack.pop() {
             guard += 1;
             if guard > 200_000 {
-                break;
+                return if did_split { BisectOutcome::Split } else { BisectOutcome::GuardOrNoOp };
             }
             let Some(tet) = self.tets[ti] else { continue };
             let rank = tet_longest_edge(&self.nodes, tet, self.inv_scale2);
@@ -372,8 +379,11 @@ impl LebState {
                 stack.push(nb);
                 continue;
             }
-            if star_len == 0 || self.active_tets.saturating_add(star_len) > max_tets {
-                return did_split;
+            if star_len == 0 {
+                return if did_split { BisectOutcome::Split } else { BisectOutcome::GuardOrNoOp };
+            }
+            if self.active_tets.saturating_add(star_len) > max_tets {
+                return BisectOutcome::HitCap;
             }
 
             // `e` is a terminal longest edge across its entire edge star: bisect it now.
@@ -415,7 +425,7 @@ impl LebState {
             }
             did_split = true;
         }
-        did_split
+        if did_split { BisectOutcome::Split } else { BisectOutcome::GuardOrNoOp }
     }
 }
 
@@ -1194,6 +1204,14 @@ fn eval_tet_target_size(
     for p in pts {
         h_req = h_req.min(eval_target_size(p, h_base, rules, curv));
     }
+    for (i, j) in [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)] {
+        let mid = (pts[i] + pts[j]) * 0.5;
+        h_req = h_req.min(eval_target_size(mid, h_base, rules, curv));
+    }
+    for (i, j, k) in [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)] {
+        let fc = (pts[i] + pts[j] + pts[k]) / 3.0;
+        h_req = h_req.min(eval_target_size(fc, h_base, rules, curv));
+    }
     h_req
 }
 
@@ -1205,9 +1223,10 @@ fn project_curved_boundary_nodes_safely(
     mesh: &MeshData,
     features: &[crate::geometry::ResolvedFeature],
     ext: f64,
-) {
+) -> HashSet<u32> {
+    let mut moved_nodes = HashSet::new();
     if features.is_empty() {
-        return;
+        return moved_nodes;
     }
     let len_eps = (1e-10 * ext).max(1e-18);
     let vol_eps = (1e-18 * ext * ext * ext).max(1e-36);
@@ -1216,8 +1235,9 @@ fn project_curved_boundary_nodes_safely(
         bnd_dom_bin.insert(bi.id, (bi.domain, bi.bin));
     }
 
-    // Collect candidate (node_idx -> (domain, target_position)) for curved boundary faces, and
-    // track any non-curved faces incident to each node so FormUnion planar seams are never warped.
+    // Track every curved domain incident to each node (even when already on-surface) so
+    // cross-domain curved seams are unconditionally blocked from projection.
+    let mut node_curved_dom: HashMap<u32, usize> = HashMap::new();
     let mut candidates: HashMap<u32, (usize, [f64; 3])> = HashMap::new();
     let mut blocked_nodes: HashSet<u32> = HashSet::new();
     let mut non_curved_faces: Vec<(usize, usize, [u32; 3])> = Vec::new();
@@ -1234,10 +1254,14 @@ fn project_curved_boundary_nodes_safely(
             continue;
         }
         for &ni in &bf.tri {
-            if let Some(&(prev_dom, _)) = candidates.get(&ni) {
+            if let Some(&prev_dom) = node_curved_dom.get(&ni) {
                 if prev_dom != dom {
                     blocked_nodes.insert(ni);
                 }
+            } else {
+                node_curved_dom.insert(ni, dom);
+            }
+            if blocked_nodes.contains(&ni) || candidates.contains_key(&ni) {
                 continue;
             }
             let p = DVec3::from_array(state.nodes[ni as usize]);
@@ -1271,7 +1295,7 @@ fn project_curved_boundary_nodes_safely(
         }
     }
     if candidates.is_empty() {
-        return;
+        return moved_nodes;
     }
 
     // Only allow a curved node to touch a non-curved face when that non-curved face is a horizontal
@@ -1282,7 +1306,7 @@ fn project_curved_boundary_nodes_safely(
             .get(nc_dom)
             .is_some_and(|f| matches!(f.shape, crate::geometry::Shape::Cylinder { .. }) && nc_bin >= 4);
         for ni in tri {
-            if let Some(&(c_dom, _)) = candidates.get(&ni) {
+            if let Some(&c_dom) = node_curved_dom.get(&ni) {
                 if !(is_cyl_cap && nc_dom == c_dom) {
                     blocked_nodes.insert(ni);
                 }
@@ -1330,10 +1354,13 @@ fn project_curved_boundary_nodes_safely(
                 break;
             }
         }
-        if !ok {
+        if ok {
+            moved_nodes.insert(ni);
+        } else {
             state.nodes[ni as usize] = old_pos;
         }
     }
+    moved_nodes
 }
 
 /// Refine a tetrahedral mesh using conforming 3D Rivara Longest-Edge Bisection (LEB)
@@ -1419,18 +1446,29 @@ pub fn refine_mesh_by_size_field(
                 break;
             }
             if state.tets[ti].is_some() {
-                if state.bisect_tet_conforming_budgeted(ti, max_tets) {
-                    any_split = true;
-                } else {
-                    hit_tet_cap = true;
-                    break;
+                match state.bisect_tet_conforming_budgeted(ti, max_tets) {
+                    BisectOutcome::Split => any_split = true,
+                    BisectOutcome::HitCap => {
+                        hit_tet_cap = true;
+                        break;
+                    }
+                    BisectOutcome::GuardOrNoOp => {}
                 }
             }
         }
         if !any_split {
             break;
         }
-        project_curved_boundary_nodes_safely(&mut state, mesh, features, ext);
+        let moved_nodes = project_curved_boundary_nodes_safely(&mut state, mesh, features, ext);
+        if !moved_nodes.is_empty() {
+            for (ti, opt) in state.tets.iter().enumerate() {
+                if let Some(t) = opt {
+                    if ti < tet_h_cache.len() && t.iter().any(|ni| moved_nodes.contains(ni)) {
+                        tet_h_cache[ti] = None;
+                    }
+                }
+            }
+        }
         passes_executed += 1;
     }
 

@@ -931,11 +931,17 @@ impl Project {
         for (_, factor) in &mut self.mesh.domain_size_factors {
             *factor = if factor.is_finite() { factor.clamp(0.25, 2.0) } else { 1.0 };
         }
+        for ns in &mut self.named_selections {
+            let trimmed = ns.id.trim();
+            if trimmed.len() != ns.id.len() {
+                ns.id = trimmed.to_owned();
+            }
+        }
         self.mesh.local_size_rules.truncate(MAX_LOCAL_SIZE_RULES);
         let ns_dims: HashMap<String, crate::topology::EntityDim> = self
             .named_selections
             .iter()
-            .map(|ns| (ns.id.trim().to_owned(), ns.dim))
+            .map(|ns| (ns.id.clone(), ns.dim))
             .collect();
         let mut reserved_lsr_ids: std::collections::HashSet<String> = self
             .mesh
