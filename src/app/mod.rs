@@ -1214,7 +1214,11 @@ impl WorkbenchApp {
             // plot group, etc.): preserve the computed solution and mesh.
             if let Some(sol) = &mut self.solution {
                 if !sol.cases.is_empty() {
-                    sol.active_case = self.project.results.active_case.min(sol.cases.len() - 1);
+                    let next_case = self.project.results.active_case.min(sol.cases.len() - 1);
+                    if sol.active_case != next_case {
+                        sol.active_case = next_case;
+                        self.clear_click_eval_history();
+                    }
                 }
             }
             self.invalidate_results();
@@ -1384,9 +1388,17 @@ impl WorkbenchApp {
         );
         let y_mid = 0.5 * (mesh.bbox.min.y + mesh.bbox.max.y);
         if revolve_3d_active {
-            // Map to raw displaced (r, y_mid, z) BEFORE inverse deformation so outward
-            // radial/axial displacements are not truncated by the undeformed bbox.
-            let r = p_mat.x.hypot(p_mat.y);
+            // Interpolate vertex radii via hit barycentric weights to avoid chordal sagitta
+            // on revolved wall facets, BEFORE inverse deformation so outward displacement
+            // is not truncated by the undeformed bbox.
+            let r = if let Some(tri) = self.scene_cache.tris.get(hit.tri_index) {
+                let r0 = (tri.p[0][0] as f64).hypot(tri.p[0][1] as f64);
+                let r1 = (tri.p[1][0] as f64).hypot(tri.p[1][1] as f64);
+                let r2 = (tri.p[2][0] as f64).hypot(tri.p[2][1] as f64);
+                hit.bary[0] as f64 * r0 + hit.bary[1] as f64 * r1 + hit.bary[2] as f64 * r2
+            } else {
+                p_mat.x.hypot(p_mat.y)
+            };
             p_mat = DVec3::new(r, y_mid, p_mat.z);
         }
         if deform_active {
@@ -1512,8 +1524,10 @@ impl WorkbenchApp {
         };
         self.project.results.probes.push(probe.clone());
         for ds in &mut self.project.results.datasets {
-            if let crate::model::DatasetKind::CutPoint3D { probes, .. } = &mut ds.kind {
-                probes.push(probe.clone());
+            if ds.id == "cpt1" {
+                if let crate::model::DatasetKind::CutPoint3D { probes, .. } = &mut ds.kind {
+                    probes.push(probe.clone());
+                }
             }
         }
         self.invalidate_results();
@@ -2260,18 +2274,6 @@ impl WorkbenchApp {
                     }
                 }
                 if results.filter_enabled && contour {
-                    if clip_active {
-                        if let Some((pl, _)) = clip_plane {
-                            let cn = Vec3::new(pl.normal.x as f32, pl.normal.y as f32, pl.normal.z as f32);
-                            let cd = pl.d as f32;
-                            tris.retain(|t| {
-                                t.boundary_id == 0
-                                    || Vec3::from_array(t.p[0]).dot(cn) <= cd
-                                    || Vec3::from_array(t.p[1]).dot(cn) <= cd
-                                    || Vec3::from_array(t.p[2]).dot(cn) <= cd
-                            });
-                        }
-                    }
                     match filter_tris_by_expression(
                         &tris,
                         &case,

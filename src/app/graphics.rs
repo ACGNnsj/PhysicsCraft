@@ -1434,7 +1434,7 @@ impl WorkbenchApp {
                     s.active_case = prev;
                 }
                 self.project.results.set_legacy_case(prev);
-                self.active_click_eval = None;
+                self.clear_click_eval_history();
                 self.invalidate_results();
             }
             if child.small_button("⏭").on_hover_text("下一帧").clicked() {
@@ -1444,7 +1444,7 @@ impl WorkbenchApp {
                     s.active_case = next;
                 }
                 self.project.results.set_legacy_case(next);
-                self.active_click_eval = None;
+                self.clear_click_eval_history();
                 self.invalidate_results();
             }
             let mut idx_val = active_idx;
@@ -1458,7 +1458,7 @@ impl WorkbenchApp {
                     s.active_case = idx_val;
                 }
                 self.project.results.set_legacy_case(idx_val);
-                self.active_click_eval = None;
+                self.clear_click_eval_history();
                 self.invalidate_results();
             }
             child.label(
@@ -1484,6 +1484,7 @@ impl WorkbenchApp {
             let play_txt = if self.deform_anim_playing { "⏸" } else { "▶" };
             if child.small_button(play_txt).on_hover_text("播放 / 暂停变形相位动画").clicked() {
                 self.project.results.deform_enabled = true;
+                self.active_click_eval = None;
                 self.deform_anim_playing = !self.deform_anim_playing;
                 if self.deform_anim_playing {
                     self.deform_anim_active = true;
@@ -1495,6 +1496,7 @@ impl WorkbenchApp {
             child.style_mut().spacing.slider_width = (bar_w - 230.0).clamp(60.0, 200.0);
             if child.add(egui::Slider::new(&mut deg, 0.0..=360.0).fixed_decimals(0).suffix("°")).changed() {
                 self.project.results.deform_enabled = true;
+                self.active_click_eval = None;
                 self.deform_anim_playing = false;
                 self.deform_anim_active = true;
                 self.deform_anim_case_ptr = self.active_case().map_or(0, |c| std::sync::Arc::as_ptr(c) as usize);

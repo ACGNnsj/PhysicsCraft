@@ -74,7 +74,7 @@ impl WorkbenchApp {
                 sol.active_case = i;
             }
             self.project.results.set_legacy_case(i);
-            self.active_click_eval = None;
+            self.clear_click_eval_history();
             self.invalidate_results();
         }
 

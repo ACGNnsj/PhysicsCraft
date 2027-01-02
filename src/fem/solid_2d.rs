@@ -1556,7 +1556,7 @@ mod tests {
             &[DerivedValueDef {
                 id: "v".into(), name: "V".into(), kind: DerivedValueKind::VolumeIntegral, domain: Some(0), boundary: None, point: ["0".into(), "0".into(), "0".into()],
                 expression: None,
-                custom_unit: String::new(),
+                custom_unit: String::default(),
                 filter_enabled: false,
                 filter_expr: String::default(),
             }],

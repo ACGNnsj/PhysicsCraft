@@ -787,7 +787,7 @@ fn thermal_stress_free_expansion_and_constrained_bar_match_analytical() {
         boundary: Some(bx1),
         point: ["0".into(), "0".into(), "0".into()],
         expression: None,
-        custom_unit: String::new(),
+        custom_unit: String::default(),
         filter_enabled: false,
         filter_expr: String::default(),
     };

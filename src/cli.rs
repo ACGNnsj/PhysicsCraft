@@ -2452,7 +2452,7 @@ mod tests {
             boundary: None,
             point: ["0".into(), "0".into(), "0".into()],
             expression: Some("nonexistent_var + 1".into()),
-            custom_unit: String::new(),
+            custom_unit: String::default(),
             filter_enabled: false,
             filter_expr: String::default(),
         });
