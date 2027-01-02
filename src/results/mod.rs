@@ -1206,7 +1206,7 @@ mod fields;
 #[allow(unused_imports)]
 pub use derived::{
     evaluate_derived_values, evaluate_derived_values_sweep, export_derived_values_csv,
-    write_derived_values_csv, DerivedSweepRow, DerivedValueEval,
+    write_derived_values_csv, DerivedSweepRow, DerivedValueEval, EMPTY_FILTER_HIT_PREFIX,
 };
 #[allow(unused_imports)]
 pub use fields::{
@@ -1218,7 +1218,9 @@ pub use fields::{
     build_vector_arrows, compute_auto_deform_scale, compute_auto_iso_levels,
     compute_cut_line_expression, compute_nodal_vector_field, compute_plot_nodal_values,
     deformed_bbox, evaluate_nodal_expression, evaluate_point_expression,
-    evaluate_probes_expression, make_error_probes, resolve_deform_scale,
+    evaluate_probes_expression, filter_tris_by_expression, make_error_probes,
+    map_deformed_point_to_undeformed, resolve_deform_scale, tris_scalar_minmax,
+    validate_filter_expression, FilterStats,
 };
 #[allow(unused_imports)]
 use derived::*;

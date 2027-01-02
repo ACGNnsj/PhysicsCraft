@@ -41,14 +41,16 @@ use crate::results::{
     build_deformed_surface_tris, build_deformed_wire_segments, build_isosurface_tris,
     build_slice_tris_plane, build_streamline_segments, build_vector_arrows,
     compute_auto_iso_levels, compute_cut_line, compute_cut_line_expression,
-    compute_plot_nodal_values, deformed_bbox, evaluate_probes_expression,
+    compute_plot_nodal_values, deformed_bbox, evaluate_point_expression, evaluate_probes_expression,
+    filter_tris_by_expression, fmt_smart, map_deformed_point_to_undeformed, tris_scalar_minmax,
+    FilterStats,
     evaluate_plot_group, evaluate_probes, resolve_deform_scale, CutLineResult, DatasetSource,
     DerivedSweepRow, ProbeEval, ResolvedClipPlane, ResolvedDataset,
 };
 use crate::theme::{apply_theme, Palette, ThemeMode};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Vec2};
 use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
-use glam::{Mat4, Vec3};
+use glam::{DVec3, Mat4, Vec3};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -342,6 +344,34 @@ pub struct SceneCache {
     pub raw_topology_transformed: bool,
     pub wire_color: [f32; 4],
     pub highlight: f32,
+    pub filter_stats: Option<FilterStats>,
+    /// Precomputed camera-side `(stats, rescaled_range)` for `[+normal, -normal]` when
+    /// both `clip_active` and `filter_enabled` are active, keeping both halves in `tris`.
+    pub filter_clip_sides: Option<[ClipSideFilterCache; 2]>,
+}
+
+/// Per-camera-side filter hit statistics and optional rescaled scalar range under clipping.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipSideFilterCache {
+    pub stats: FilterStats,
+    pub rescaled_range: Option<(f32, f32)>,
+}
+
+/// Single 3D viewport click-to-evaluate record (#84).
+#[derive(Clone, Debug)]
+pub struct ClickEvalRecord {
+    pub world_pos: [f64; 3],
+    /// Material (undeformed) coordinate for pinning as a persistent `ProbeDef`.
+    pub probe_pos: [f64; 3],
+    pub primary_label: String,
+    pub primary_value: Option<f64>,
+    pub primary_unit: String,
+    pub active_label: String,
+    pub active_value: Option<f64>,
+    pub active_unit: String,
+    pub active_error: Option<String>,
+    pub boundary_id: u32,
+    pub domain: u32,
 }
 
 impl Default for SceneCache {
@@ -366,6 +396,8 @@ impl Default for SceneCache {
             raw_topology_transformed: false,
             wire_color: [1.0, 1.0, 1.0, 0.3],
             highlight: 0.0,
+            filter_stats: None,
+            filter_clip_sides: None,
         }
     }
 }
@@ -530,7 +562,11 @@ pub struct WorkbenchApp {
     pub dataset_eval_cache: Option<(u64, String, Result<Arc<ResolvedDataset>, String>)>,
     pub derived_eval_cache: Option<(u64, u64, Vec<DerivedSweepRow>)>,
     pub plot_eval_error: Option<String>,
+    pub filter_eval_error: Option<String>,
     pub sample_eval_error: Option<String>,
+    pub result_click_eval_mode: bool,
+    pub active_click_eval: Option<ClickEvalRecord>,
+    pub click_eval_history: Vec<ClickEvalRecord>,
     pub active_solve_sweep_param: Option<String>,
     pub active_solve_is_transient: bool,
     pub deform_anim_playing: bool,
@@ -729,7 +765,11 @@ impl WorkbenchApp {
             dataset_eval_cache: None,
             derived_eval_cache: None,
             plot_eval_error: None,
+            filter_eval_error: None,
             sample_eval_error: None,
+            result_click_eval_mode: true,
+            active_click_eval: None,
+            click_eval_history: Vec::new(),
             active_solve_sweep_param: None,
             active_solve_is_transient: false,
             deform_anim_playing: false,
@@ -1176,14 +1216,20 @@ impl WorkbenchApp {
         self.dataset_eval_cache = None;
         self.derived_eval_cache = None;
         self.plot_eval_error = None;
+        self.filter_eval_error = None;
         self.sample_eval_error = None;
+        self.active_click_eval = None;
 
         if visual_only {
             // Display-only change (colormap, wireframe, clip, probe, cut line,
             // plot group, etc.): preserve the computed solution and mesh.
             if let Some(sol) = &mut self.solution {
                 if !sol.cases.is_empty() {
-                    sol.active_case = self.project.results.active_case.min(sol.cases.len() - 1);
+                    let next_case = self.project.results.active_case.min(sol.cases.len() - 1);
+                    if sol.active_case != next_case {
+                        sol.active_case = next_case;
+                        self.clear_click_eval_history();
+                    }
                 }
             }
             self.invalidate_results();
@@ -1201,6 +1247,7 @@ impl WorkbenchApp {
         }
 
         self.solution = None;
+        self.clear_click_eval_history();
         self.picked_entities.clear();
         self.hovered_entity = None;
         self.live_convergence.clear();
@@ -1238,6 +1285,271 @@ impl WorkbenchApp {
 
     pub fn solution_active(&self) -> bool {
         self.solution.is_some() && self.project.results.mode != DisplayMode::Geometry
+    }
+
+    /// True when primary viewport clicks should evaluate 3D result values instead of
+    /// picking topology entities (#84). Strictly isolated to Results views.
+    pub fn is_result_click_eval_active(&self) -> bool {
+        self.solution_active()
+            && self.result_click_eval_mode
+            && self.scene_cache.contour
+            && matches!(self.selection, Selection::Results(_))
+    }
+
+    pub fn clear_click_eval_history(&mut self) {
+        self.active_click_eval = None;
+        self.click_eval_history.clear();
+    }
+
+    /// Resolve the active displacement field (accounting for deformation animation phase
+    /// and harmonic complex displacement `Re·cos(φ) - Im·sin(φ)`) and effective scale.
+    /// Shared by both `rebuild_scene_cpu` and `evaluate_result_click_hit`.
+    fn resolve_active_displacement(
+        &self,
+        case: &Arc<CaseSolution>,
+        results: &crate::model::ResultsConfig,
+    ) -> (bool, Option<Vec<[f64; 3]>>, f32) {
+        let mesh = case.mesh.as_ref();
+        let result = &case.result;
+        let cur_case_ptr = Arc::as_ptr(case) as usize;
+        let anim_for_case = self.deform_anim_case_ptr == cur_case_ptr
+            && (self.deform_anim_playing || self.deform_anim_active);
+        let harmonic_disp_owned: Option<Vec<[f64; 3]>> = if anim_for_case {
+            match (result.displacement.as_deref(), result.displacement_imag.as_deref()) {
+                (Some(re), Some(im)) if re.len() == mesh.nodes.len() && im.len() == mesh.nodes.len() => {
+                    let c = (self.deform_anim_phase as f64).cos();
+                    let s = (self.deform_anim_phase as f64).sin();
+                    Some(
+                        re.iter()
+                            .zip(im.iter())
+                            .map(|(r, q)| [r[0] * c - q[0] * s, r[1] * c - q[1] * s, r[2] * c - q[2] * s])
+                            .collect(),
+                    )
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let disp_ref: Option<&[[f64; 3]]> = harmonic_disp_owned
+            .as_deref()
+            .or_else(|| result.displacement.as_deref().map(|v| v.as_slice()));
+        let deform_active =
+            results.deform_enabled && disp_ref.is_some_and(|d| d.len() == mesh.nodes.len());
+        let eff_deform_scale = if deform_active {
+            let complex_amp_owned: Option<Vec<[f64; 3]>> = match (
+                result.displacement.as_deref(),
+                result.displacement_imag.as_deref(),
+            ) {
+                (Some(re), Some(im)) if re.len() == im.len() => Some(
+                    re.iter()
+                        .zip(im.iter())
+                        .map(|(r, q)| [r[0].hypot(q[0]), r[1].hypot(q[1]), r[2].hypot(q[2])])
+                        .collect(),
+                ),
+                _ => None,
+            };
+            let scale_ref: &[[f64; 3]] = complex_amp_owned
+                .as_deref()
+                .or_else(|| result.displacement.as_deref().map(|v| v.as_slice()))
+                .unwrap_or_else(|| disp_ref.unwrap());
+            let base = resolve_deform_scale(mesh, scale_ref, results.deform_scale);
+            if anim_for_case && harmonic_disp_owned.is_none() {
+                let factor = if result.eigenfrequency_hz.is_some()
+                    || result.buckling_factor.is_some()
+                {
+                    self.deform_anim_phase.cos()
+                } else {
+                    0.5 * (1.0 - self.deform_anim_phase.cos())
+                };
+                base * factor
+            } else {
+                base
+            }
+        } else {
+            0.0
+        };
+        (deform_active, harmonic_disp_owned, eff_deform_scale)
+    }
+
+    /// Evaluate the primary field and active plot quantity / custom expression at a
+    /// picked 3D surface or slice hit point, storing the result in `click_eval_history`.
+    pub fn evaluate_result_click_hit(
+        &mut self,
+        hit: picking::PickedSurfaceHit,
+    ) -> Option<ClickEvalRecord> {
+        let results = self.project.results.clone();
+        let (_pg_mode, case, eff_params, _precomputed_slice) =
+            self.resolve_3d_plot_scene(&results)?;
+        let mesh = case.mesh.as_ref();
+        let result = &case.result;
+
+        let revolve_3d_active = self.project.physics.is_axisymmetric_active()
+            && results.axisym_revolve_3d;
+        let (deform_active, harmonic_disp_owned, eff_scale) =
+            self.resolve_active_displacement(&case, &results);
+        let disp_ref: Option<&[[f64; 3]]> = harmonic_disp_owned
+            .as_deref()
+            .or_else(|| result.displacement.as_deref().map(|v| v.as_slice()));
+
+        let mut p_mat = DVec3::new(
+            hit.world_pos.x as f64,
+            hit.world_pos.y as f64,
+            hit.world_pos.z as f64,
+        );
+        let y_mid = 0.5 * (mesh.bbox.min.y + mesh.bbox.max.y);
+        if revolve_3d_active {
+            // Interpolate vertex radii via hit barycentric weights to avoid chordal sagitta
+            // on revolved wall facets, BEFORE inverse deformation so outward displacement
+            // is not truncated by the undeformed bbox.
+            let r = if let Some(tri) = self.scene_cache.tris.get(hit.tri_index) {
+                let r0 = (tri.p[0][0] as f64).hypot(tri.p[0][1] as f64);
+                let r1 = (tri.p[1][0] as f64).hypot(tri.p[1][1] as f64);
+                let r2 = (tri.p[2][0] as f64).hypot(tri.p[2][1] as f64);
+                hit.bary[0] as f64 * r0 + hit.bary[1] as f64 * r1 + hit.bary[2] as f64 * r2
+            } else {
+                p_mat.x.hypot(p_mat.y)
+            };
+            p_mat = DVec3::new(r, y_mid, p_mat.z);
+        }
+        if deform_active {
+            if let Some(disp) = disp_ref {
+                if let Some(u) = map_deformed_point_to_undeformed(mesh, disp, eff_scale, p_mat) {
+                    p_mat = u;
+                }
+            }
+        }
+        // Project slightly-outside f32/curved/revolved hits onto the nearest containing tet
+        // within a scale-aware tolerance so both field evaluation and pinned probes succeed.
+        let diag = (mesh.bbox.max - mesh.bbox.min).length();
+        let snap_tol = if diag.is_finite() && diag > 0.0 {
+            diag * 1e-4
+        } else {
+            1e-7
+        };
+        if let Some((_, _, proj)) = mesh.locate_nearest_within(p_mat, snap_tol) {
+            p_mat = proj;
+        } else if revolve_3d_active {
+            let qc = DVec3::new(
+                p_mat.x.clamp(mesh.bbox.min.x, mesh.bbox.max.x),
+                y_mid,
+                p_mat.z.clamp(mesh.bbox.min.z, mesh.bbox.max.z),
+            );
+            if let Some((_, _, proj)) = mesh.locate_nearest_within(qc, snap_tol) {
+                p_mat = proj;
+            }
+        }
+
+        let primary_label = result.field.clone();
+        let primary_unit = result.unit.clone();
+        let primary_value = mesh.interpolate(&result.values, p_mat).or_else(|| {
+            (results.plot_quantity == PlotQuantity::Primary).then_some(hit.scalar)
+        });
+
+        let (active_label, active_unit, active_value, active_error) = match results.plot_quantity {
+            PlotQuantity::Primary => (
+                primary_label.clone(),
+                primary_unit.clone(),
+                primary_value.or(Some(hit.scalar)),
+                None,
+            ),
+            PlotQuantity::CustomExpression => {
+                let lbl = if results.custom_expr.trim().is_empty() {
+                    "自定义表达式".to_owned()
+                } else {
+                    results.custom_expr.trim().to_owned()
+                };
+                let unit = results.custom_expr_unit.trim().to_owned();
+                match evaluate_point_expression(
+                    &case,
+                    &self.project,
+                    &eff_params,
+                    &results.custom_expr,
+                    p_mat,
+                ) {
+                    Ok(Some(v)) => (lbl, unit, Some(v), None),
+                    Ok(None) => (lbl, unit, Some(hit.scalar), None),
+                    Err(e) => (lbl, unit, None, Some(e)),
+                }
+            }
+            _ => (
+                self.scene_cache.field_symbol.clone(),
+                self.scene_cache.field_unit.clone(),
+                Some(hit.scalar),
+                None,
+            ),
+        };
+
+        let rec = ClickEvalRecord {
+            world_pos: [
+                hit.world_pos.x as f64,
+                hit.world_pos.y as f64,
+                hit.world_pos.z as f64,
+            ],
+            probe_pos: [p_mat.x, p_mat.y, p_mat.z],
+            primary_label,
+            primary_value,
+            primary_unit,
+            active_label,
+            active_value,
+            active_unit,
+            active_error,
+            boundary_id: hit.boundary_id,
+            domain: hit.domain,
+        };
+        self.active_click_eval = Some(rec.clone());
+        self.click_eval_history.insert(0, rec.clone());
+        if self.click_eval_history.len() > 50 {
+            self.click_eval_history.truncate(50);
+        }
+        let val_str = if let Some(err) = &rec.active_error {
+            format!("错误: {err}")
+        } else if let Some(v) = rec.active_value {
+            if rec.active_unit.trim().is_empty() {
+                format!("{} = {}", rec.active_label, fmt_smart(v))
+            } else {
+                format!("{} = {} {}", rec.active_label, fmt_smart(v), rec.active_unit)
+            }
+        } else {
+            "无值".to_owned()
+        };
+        self.push_log(
+            LogLevel::Info,
+            format!(
+                "点击估值 ({:.4}, {:.4}, {:.4}): {val_str}",
+                rec.world_pos[0], rec.world_pos[1], rec.world_pos[2]
+            ),
+        );
+        Some(rec)
+    }
+
+    /// Pin a recorded click-evaluation point as a persistent `ProbeDef` (#84).
+    pub fn pin_click_eval_as_probe(&mut self, idx: usize) -> Option<String> {
+        let rec = self.click_eval_history.get(idx)?.clone();
+        let name = format!("拾取探针 {}", self.project.results.probes.len() + 1);
+        let probe = crate::model::ProbeDef {
+            name: name.clone(),
+            x: rec.probe_pos[0].to_string(),
+            y: rec.probe_pos[1].to_string(),
+            z: rec.probe_pos[2].to_string(),
+        };
+        self.project.results.probes.push(probe.clone());
+        for ds in &mut self.project.results.datasets {
+            if ds.id == "cpt1" {
+                if let crate::model::DatasetKind::CutPoint3D { probes, .. } = &mut ds.kind {
+                    probes.push(probe.clone());
+                }
+            }
+        }
+        self.invalidate_results();
+        self.push_log(
+            LogLevel::Success,
+            format!(
+                "已钉选探针「{name}」于 ({:.4}, {:.4}, {:.4})",
+                rec.probe_pos[0], rec.probe_pos[1], rec.probe_pos[2]
+            ),
+        );
+        Some(name)
     }
 
     pub fn active_case(&self) -> Option<&Arc<CaseSolution>> {
@@ -1433,11 +1745,17 @@ impl WorkbenchApp {
     }
 
     pub(super) fn activate_plot_group(&mut self, pg_id: &str) {
+        let prev_case = self.solution.as_ref().map(|s| s.active_case);
         self.project.results.apply_plot_group(pg_id);
         if let Some(sol) = &mut self.solution {
             if !sol.cases.is_empty() {
                 sol.active_case = self.project.results.active_case.min(sol.cases.len() - 1);
             }
+        }
+        if self.solution.as_ref().map(|s| s.active_case) != prev_case {
+            self.clear_click_eval_history();
+        } else {
+            self.active_click_eval = None;
         }
         self.invalidate_results();
     }
@@ -1730,6 +2048,8 @@ impl WorkbenchApp {
         let mut mode = DisplayMode::Geometry;
         let mut highlight = 0.0f32;
         let mut used_solution = false;
+        let mut filter_stats: Option<FilterStats> = None;
+        let mut filter_clip_sides: Option<[ClipSideFilterCache; 2]> = None;
 
         if sol_active {
             if let Some((pg_mode, case, eff_params, precomputed_slice)) = self.resolve_3d_plot_scene(&results) {
@@ -1772,64 +2092,11 @@ impl WorkbenchApp {
                     vmin -= 0.5;
                     vmax += 0.5;
                 }
-                let cur_case_ptr = Arc::as_ptr(&case) as usize;
-                let anim_for_case = self.deform_anim_case_ptr == cur_case_ptr
-                    && (self.deform_anim_playing || self.deform_anim_active);
-                let harmonic_disp_owned: Option<Vec<[f64; 3]>> = if anim_for_case {
-                    match (result.displacement.as_deref(), result.displacement_imag.as_deref()) {
-                        (Some(re), Some(im)) if re.len() == mesh.nodes.len() && im.len() == mesh.nodes.len() => {
-                            let c = (self.deform_anim_phase as f64).cos();
-                            let s = (self.deform_anim_phase as f64).sin();
-                            Some(
-                                re.iter()
-                                    .zip(im.iter())
-                                    .map(|(r, q)| [r[0] * c - q[0] * s, r[1] * c - q[1] * s, r[2] * c - q[2] * s])
-                                    .collect(),
-                            )
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+                let (deform_active, harmonic_disp_owned, eff_deform_scale) =
+                    self.resolve_active_displacement(&case, &results);
                 let disp_ref: Option<&[[f64; 3]]> = harmonic_disp_owned
                     .as_deref()
                     .or_else(|| result.displacement.as_deref().map(|v| v.as_slice()));
-                let deform_active = results.deform_enabled
-                    && disp_ref.is_some_and(|d| d.len() == mesh.nodes.len());
-                let eff_deform_scale = if deform_active {
-                    let complex_amp_owned: Option<Vec<[f64; 3]>> = match (
-                        result.displacement.as_deref(),
-                        result.displacement_imag.as_deref(),
-                    ) {
-                        (Some(re), Some(im)) if re.len() == im.len() => Some(
-                            re.iter()
-                                .zip(im.iter())
-                                .map(|(r, q)| [r[0].hypot(q[0]), r[1].hypot(q[1]), r[2].hypot(q[2])])
-                                .collect(),
-                        ),
-                        _ => None,
-                    };
-                    let scale_ref: &[[f64; 3]] = complex_amp_owned
-                        .as_deref()
-                        .or_else(|| result.displacement.as_deref().map(|v| v.as_slice()))
-                        .unwrap_or_else(|| disp_ref.unwrap());
-                    let base = resolve_deform_scale(mesh, scale_ref, results.deform_scale);
-                    if anim_for_case && harmonic_disp_owned.is_none() {
-                        let factor = if result.eigenfrequency_hz.is_some()
-                            || result.buckling_factor.is_some()
-                        {
-                            self.deform_anim_phase.cos()
-                        } else {
-                            0.5 * (1.0 - self.deform_anim_phase.cos())
-                        };
-                        base * factor
-                    } else {
-                        base
-                    }
-                } else {
-                    0.0
-                };
                 let revolve_3d_active = self.project.physics.is_axisymmetric_active()
                     && results.axisym_revolve_3d;
                 raw_topology_transformed = deform_active || revolve_3d_active;
@@ -2024,6 +2291,59 @@ impl WorkbenchApp {
                         }
                     }
                 }
+                if results.filter_enabled && contour {
+                    match filter_tris_by_expression(
+                        &tris,
+                        &case,
+                        &self.project,
+                        &eff_params,
+                        &results.filter_expr,
+                        revolve_3d_active,
+                        disp_pair,
+                    ) {
+                        Ok((kept_tris, stats)) => {
+                            self.filter_eval_error = None;
+                            if clip_active {
+                                if let Some((pl, bbox)) = clip_plane {
+                                    if !bbox.is_empty() {
+                                        let pos = compute_clip_side_filter_cache(
+                                            &tris,
+                                            &kept_tris,
+                                            pl.normal.as_vec3(),
+                                            pl.d as f32,
+                                            results.filter_rescale_colorbar,
+                                        );
+                                        let neg = compute_clip_side_filter_cache(
+                                            &tris,
+                                            &kept_tris,
+                                            (-pl.normal).as_vec3(),
+                                            (-pl.d) as f32,
+                                            results.filter_rescale_colorbar,
+                                        );
+                                        filter_clip_sides = Some([pos, neg]);
+                                    }
+                                }
+                            }
+                            tris = kept_tris;
+                            filter_stats = Some(stats);
+                            if filter_clip_sides.is_none() && results.filter_rescale_colorbar {
+                                if let Some((lo, hi)) = tris_scalar_minmax(&tris) {
+                                    let (nlo, nhi) = normalize_scalar_range(lo, hi);
+                                    vmin = nlo;
+                                    vmax = nhi;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            self.filter_eval_error = Some(e);
+                            contour = false;
+                            tris.clear();
+                            filter_stats = None;
+                        }
+                    }
+                } else {
+                    self.filter_eval_error = None;
+                }
                 let refresh_revolved_deformed = anim_only && deform_active && revolve_3d_active;
                 if !anim_only || refresh_revolved_deformed {
                     if results.vector_overlay {
@@ -2088,6 +2408,10 @@ impl WorkbenchApp {
             }
         } else {
             self.plot_eval_error = None;
+            self.filter_eval_error = None;
+            if self.solution.is_none() {
+                self.clear_click_eval_history();
+            }
         }
         if !used_solution {
             if let Some(mesh) = self.mesh.clone() {
@@ -2167,6 +2491,8 @@ impl WorkbenchApp {
             raw_topology_transformed,
             wire_color,
             highlight,
+            filter_stats,
+            filter_clip_sides,
         };
         if anim_only {
             self.result_cache_rev = self.scene_rev;
@@ -2188,6 +2514,46 @@ impl WorkbenchApp {
         Some(plane.oriented_for_camera(self.camera.eye(), bbox.center()))
     }
 
+    fn active_clip_side_index(&self) -> Option<usize> {
+        if !self.scene_cache.clip_active {
+            return None;
+        }
+        let (plane, bbox) = self.scene_cache.clip_plane?;
+        if bbox.is_empty() {
+            return None;
+        }
+        let eye = self.camera.eye();
+        let eye_d = glam::DVec3::new(eye.x as f64, eye.y as f64, eye.z as f64);
+        Some(usize::from((eye_d - bbox.center()).dot(plane.normal) < 0.0))
+    }
+
+    /// Filter hit statistics for the currently visible half-space when clipping is active,
+    /// falling back to the full-scene filter statistics otherwise.
+    pub fn effective_filter_stats(&self) -> Option<FilterStats> {
+        if let (Some(sides), Some(idx)) = (
+            self.scene_cache.filter_clip_sides,
+            self.active_clip_side_index(),
+        ) {
+            Some(sides[idx].stats)
+        } else {
+            self.scene_cache.filter_stats
+        }
+    }
+
+    /// Effective scalar colorbar `(vmin, vmax)` for the currently visible half-space when
+    /// clipping + filter colorbar rescaling are both active.
+    pub fn effective_scalar_range(&self) -> (f32, f32) {
+        if let (Some(sides), Some(idx)) = (
+            self.scene_cache.filter_clip_sides,
+            self.active_clip_side_index(),
+        ) {
+            if let Some((lo, hi)) = sides[idx].rescaled_range {
+                return (lo, hi);
+            }
+        }
+        (self.scene_cache.vmin, self.scene_cache.vmax)
+    }
+
     /// Build the wgpu frame uniforms from the current camera, clip plane and scene.
     pub fn frame_uniforms(&self, aspect: f32) -> FrameUniforms {
         let eye = self.camera.eye();
@@ -2198,6 +2564,7 @@ impl WorkbenchApp {
             Some((n, d)) => (true, [n.x, n.y, n.z], d),
             None => (false, [1.0f32, 0.0, 0.0], 0.0f32),
         };
+        let (vmin, vmax) = self.effective_scalar_range();
         FrameUniforms {
             view_proj: self.camera.view_proj(aspect).to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z],
@@ -2207,8 +2574,8 @@ impl WorkbenchApp {
             clip_enabled: active,
             selected_boundary: self.selected_boundary.unwrap_or(0),
             contour: self.scene_cache.contour,
-            vmin: self.scene_cache.vmin,
-            vmax: self.scene_cache.vmax,
+            vmin,
+            vmax,
             colormap: self.project.results.colormap.gpu_id(),
             highlight_strength: self.scene_cache.highlight,
             // Alpha carries the dark-theme flag for the viewport background shader.
@@ -2555,6 +2922,7 @@ impl eframe::App for WorkbenchApp {
                 self.history.apply_system_mutation(&mut self.project, |p| {
                     p.results.set_legacy_case(idx);
                 });
+                self.clear_click_eval_history();
                 self.invalidate_results();
             }
         }
@@ -2684,3 +3052,215 @@ impl eframe::App for WorkbenchApp {
     }
 }
 
+fn tri_visible_in_clip(tri: &SurfaceTri, cn: Vec3, cd: f32) -> bool {
+    tri.boundary_id == 0
+        || Vec3::from_array(tri.p[0]).dot(cn) <= cd
+        || Vec3::from_array(tri.p[1]).dot(cn) <= cd
+        || Vec3::from_array(tri.p[2]).dot(cn) <= cd
+}
+
+fn normalize_scalar_range(mut lo: f32, mut hi: f32) -> (f32, f32) {
+    if (hi - lo).abs() < 1e-9 {
+        lo -= 0.5;
+        hi += 0.5;
+    }
+    (lo, hi)
+}
+
+fn accumulate_clipped_tri_scalar_minmax(
+    tri: &SurfaceTri,
+    cn: Vec3,
+    cd: f32,
+    lo: &mut f32,
+    hi: &mut f32,
+) {
+    if tri.boundary_id == 0 {
+        for &s in &tri.scalar {
+            if s.is_finite() {
+                *lo = lo.min(s);
+                *hi = hi.max(s);
+            }
+        }
+        return;
+    }
+    let dist = [
+        Vec3::from_array(tri.p[0]).dot(cn) - cd,
+        Vec3::from_array(tri.p[1]).dot(cn) - cd,
+        Vec3::from_array(tri.p[2]).dot(cn) - cd,
+    ];
+    for i in 0..3 {
+        if dist[i] <= 0.0 && tri.scalar[i].is_finite() {
+            *lo = lo.min(tri.scalar[i]);
+            *hi = hi.max(tri.scalar[i]);
+        }
+    }
+    for (i, j) in [(0usize, 1usize), (1, 2), (2, 0)] {
+        if (dist[i] <= 0.0) == (dist[j] <= 0.0) {
+            continue;
+        }
+        let (si, sj) = (tri.scalar[i], tri.scalar[j]);
+        if !si.is_finite() || !sj.is_finite() {
+            continue;
+        }
+        let denom = dist[j] - dist[i];
+        if !denom.is_finite() || denom == 0.0 {
+            continue;
+        }
+        let frac = (-dist[i] / denom).clamp(0.0, 1.0);
+        let s_int = si + frac * (sj - si);
+        if s_int.is_finite() {
+            *lo = lo.min(s_int);
+            *hi = hi.max(s_int);
+        }
+    }
+}
+
+fn compute_clip_side_filter_cache(
+    all_tris: &[SurfaceTri],
+    kept_tris: &[SurfaceTri],
+    cn: Vec3,
+    cd: f32,
+    rescale_colorbar: bool,
+) -> ClipSideFilterCache {
+    let total = all_tris
+        .iter()
+        .filter(|t| tri_visible_in_clip(t, cn, cd))
+        .count();
+    let mut kept = 0usize;
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for t in kept_tris {
+        if !tri_visible_in_clip(t, cn, cd) {
+            continue;
+        }
+        kept += 1;
+        if rescale_colorbar {
+            accumulate_clipped_tri_scalar_minmax(t, cn, cd, &mut lo, &mut hi);
+        }
+    }
+    let rescaled_range = if rescale_colorbar && lo.is_finite() && hi.is_finite() {
+        Some(normalize_scalar_range(lo, hi))
+    } else {
+        None
+    };
+    ClipSideFilterCache {
+        stats: FilterStats { kept, total },
+        rescaled_range,
+    }
+}
+
+#[cfg(test)]
+mod clip_filter_side_tests {
+    use super::*;
+
+    fn mk_tri(x: f32, scalar: f32, boundary_id: u32) -> SurfaceTri {
+        SurfaceTri {
+            p: [[x, 0.0, 0.0], [x, 1.0, 0.0], [x, 0.0, 1.0]],
+            n: [[1.0, 0.0, 0.0]; 3],
+            color: [1.0; 3],
+            scalar: [scalar, scalar, scalar],
+            boundary_id,
+            domain: 1,
+        }
+    }
+
+    #[test]
+    fn clip_side_filter_cache_separates_halves_and_exempts_slice() {
+        let neg_lo = mk_tri(0.2, 100.0, 1);
+        let neg_hi = mk_tri(0.4, 200.0, 1);
+        let pos_lo = mk_tri(0.6, 500.0, 2);
+        let pos_hi = mk_tri(0.8, 900.0, 2);
+        let slice = mk_tri(0.5, 350.0, 0);
+
+        let all_tris = vec![
+            neg_lo.clone(),
+            neg_hi,
+            pos_lo,
+            pos_hi.clone(),
+            slice.clone(),
+        ];
+        // Suppose expression kept neg_lo, pos_hi, and slice.
+        let kept_tris = vec![neg_lo, pos_hi, slice];
+
+        // Plane x = 0.5 with +X normal keeps x <= 0.5 (neg_lo, neg_hi, slice).
+        let pos_side = compute_clip_side_filter_cache(
+            &all_tris,
+            &kept_tris,
+            Vec3::X,
+            0.5,
+            true,
+        );
+        assert_eq!(pos_side.stats, FilterStats { kept: 2, total: 3 });
+        assert_eq!(pos_side.rescaled_range, Some((100.0, 350.0)));
+
+        // Flipped -X normal keeps x >= 0.5 (pos_lo, pos_hi, slice).
+        let neg_side = compute_clip_side_filter_cache(
+            &all_tris,
+            &kept_tris,
+            -Vec3::X,
+            -0.5,
+            true,
+        );
+        assert_eq!(neg_side.stats, FilterStats { kept: 2, total: 3 });
+        assert_eq!(neg_side.rescaled_range, Some((350.0, 900.0)));
+
+        // With rescale disabled, range stays None while stats still track visible side.
+        let no_rescale = compute_clip_side_filter_cache(
+            &all_tris,
+            &kept_tris,
+            Vec3::X,
+            0.5,
+            false,
+        );
+        assert_eq!(no_rescale.stats, FilterStats { kept: 2, total: 3 });
+        assert_eq!(no_rescale.rescaled_range, None);
+    }
+
+    #[test]
+    fn clip_side_filter_cache_interpolates_crossing_triangle_extrema() {
+        let crossing = SurfaceTri {
+            p: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+            n: [[0.0, 0.0, 1.0]; 3],
+            color: [1.0; 3],
+            scalar: [0.0, 1.0, 1.0],
+            boundary_id: 1,
+            domain: 1,
+        };
+        let all_tris = vec![crossing.clone()];
+        let kept_tris = vec![crossing];
+
+        // Keep x <= 0.25: visible scalar range must be [0.0, 0.25], not [0.0, 1.0].
+        let pos = compute_clip_side_filter_cache(&all_tris, &kept_tris, Vec3::X, 0.25, true);
+        assert_eq!(pos.stats, FilterStats { kept: 1, total: 1 });
+        let (lo, hi) = pos.rescaled_range.expect("expected rescaled range");
+        assert!((lo - 0.0).abs() < 1e-6, "lo={lo}");
+        assert!((hi - 0.25).abs() < 1e-6, "hi={hi}");
+
+        // Flipped -X normal keeps x >= 0.25: visible scalar range must be [0.25, 1.0].
+        let neg = compute_clip_side_filter_cache(&all_tris, &kept_tris, -Vec3::X, -0.25, true);
+        assert_eq!(neg.stats, FilterStats { kept: 1, total: 1 });
+        let (lo, hi) = neg.rescaled_range.expect("expected rescaled range");
+        assert!((lo - 0.25).abs() < 1e-6, "lo={lo}");
+        assert!((hi - 1.0).abs() < 1e-6, "hi={hi}");
+
+        // Microscale crossing edge (< f32::EPSILON) must still interpolate visible extrema.
+        let micro = SurfaceTri {
+            p: [[0.0, 0.0, 0.0], [1e-7, 0.0, 0.0], [1e-7, 1e-7, 0.0]],
+            n: [[0.0, 0.0, 1.0]; 3],
+            color: [1.0; 3],
+            scalar: [0.0, 10.0, 10.0],
+            boundary_id: 1,
+            domain: 1,
+        };
+        let micro_cache = compute_clip_side_filter_cache(
+            &[micro.clone()],
+            &[micro],
+            Vec3::X,
+            5e-8,
+            true,
+        );
+        let (mlo, mhi) = micro_cache.rescaled_range.expect("expected microscale range");
+        assert!((mlo - 0.0).abs() < 1e-5, "mlo={mlo}");
+        assert!((mhi - 5.0).abs() < 1e-4, "mhi={mhi}");
+    }
+}

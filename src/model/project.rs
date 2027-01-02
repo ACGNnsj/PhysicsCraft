@@ -1052,6 +1052,7 @@ impl Project {
         // evaluators reject oversized expressions fail-closed.
         trim_in_place(&mut self.results.custom_expr);
         cap_display(&mut self.results.custom_expr_unit, 32);
+        trim_in_place(&mut self.results.filter_expr);
         for c in &mut self.results.clip_arbitrary.point {
             trim_in_place(c);
         }
@@ -1066,6 +1067,7 @@ impl Project {
                     dv.expression = None;
                 }
             }
+            trim_in_place(&mut dv.filter_expr);
         }
         for ds in &mut self.results.datasets {
             match &mut ds.kind {
@@ -2544,6 +2546,8 @@ $EndElements
             point: ["0".into(), "0".into(), "0".into()],
             expression: Some("   ".into()),
             custom_unit: "U".repeat(50),
+            filter_enabled: false,
+            filter_expr: String::default(),
         });
         let json = proj.to_json().unwrap();
         let loaded = Project::from_json(&json).unwrap();
@@ -2571,5 +2575,49 @@ $EndElements
         let legacy_loaded = Project::from_json(&serde_json::to_string(&v).unwrap()).unwrap();
         assert_eq!(legacy_loaded.results.clip_mode, CutPlaneMode::Orthogonal);
         assert_eq!(legacy_loaded.results.custom_expr, "");
+    }
+
+    #[test]
+    fn conditional_filter_fields_legacy_json_compat_and_sanitize() {
+        let mut proj = Project::blank();
+        proj.results.filter_enabled = true;
+        proj.results.filter_expr = "  T > 350 && x > 0  ".into();
+        proj.results.filter_rescale_colorbar = false;
+        proj.results.derived_values.clear();
+        proj.results.derived_values.push(DerivedValueDef {
+            id: "dv_f".into(),
+            name: "F".into(),
+            kind: DerivedValueKind::VolumeAverage,
+            domain: None,
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::default(),
+            filter_enabled: true,
+            filter_expr: "  x > 0.1  ".into(),
+        });
+        let json = proj.to_json().unwrap();
+        let reloaded = Project::from_json(&json).unwrap();
+        assert!(reloaded.results.filter_enabled);
+        assert_eq!(reloaded.results.filter_expr, "T > 350 && x > 0");
+        assert!(!reloaded.results.filter_rescale_colorbar);
+        assert!(reloaded.results.derived_values[0].filter_enabled);
+        assert_eq!(reloaded.results.derived_values[0].filter_expr, "x > 0.1");
+
+        // Legacy JSON missing new filter fields must deserialize with safe defaults
+        let mut val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let res_obj = val["results"].as_object_mut().unwrap();
+        res_obj.remove("filter_enabled");
+        res_obj.remove("filter_expr");
+        res_obj.remove("filter_rescale_colorbar");
+        let dv0 = res_obj["derived_values"][0].as_object_mut().unwrap();
+        dv0.remove("filter_enabled");
+        dv0.remove("filter_expr");
+        let legacy = Project::from_json(&serde_json::to_string(&val).unwrap()).unwrap();
+        assert!(!legacy.results.filter_enabled);
+        assert!(legacy.results.filter_expr.is_empty());
+        assert!(legacy.results.filter_rescale_colorbar);
+        assert!(!legacy.results.derived_values[0].filter_enabled);
+        assert!(legacy.results.derived_values[0].filter_expr.is_empty());
     }
 }

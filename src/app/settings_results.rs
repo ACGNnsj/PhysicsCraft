@@ -74,6 +74,7 @@ impl WorkbenchApp {
                 sol.active_case = i;
             }
             self.project.results.set_legacy_case(i);
+            self.clear_click_eval_history();
             self.invalidate_results();
         }
 
@@ -772,6 +773,49 @@ impl WorkbenchApp {
                     ui.label(RichText::new(err).size(11.5).color(pal.error));
                 }
             }
+            ui.add_space(3.0);
+            let mut filter_changed = ui
+                .checkbox(&mut self.project.results.filter_enabled, "表达式条件过滤 (非零显示)")
+                .changed();
+            if self.project.results.filter_enabled {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("条件").size(12.0).color(pal.text_muted));
+                    let resp = expr_edit(
+                        ui,
+                        pal,
+                        "plot_filter_expr",
+                        &mut self.project.results.filter_expr,
+                        185.0,
+                    );
+                    if resp.changed() {
+                        filter_changed = true;
+                    }
+                });
+                filter_changed |= ui
+                    .checkbox(
+                        &mut self.project.results.filter_rescale_colorbar,
+                        "过滤后自动重标色标范围",
+                    )
+                    .changed();
+                if let Some(stats) = self.effective_filter_stats() {
+                    let pct = stats.ratio() * 100.0;
+                    let col = if stats.kept == 0 { pal.warning } else { pal.accent };
+                    ui.label(
+                        RichText::new(format!(
+                            "命中面片：{} / {} ({:.1}%)",
+                            stats.kept, stats.total, pct
+                        ))
+                        .size(11.0)
+                        .color(col),
+                    );
+                }
+                if let Some(err) = self.filter_eval_error.as_deref() {
+                    ui.label(RichText::new(err).size(11.5).color(pal.error));
+                }
+            }
+            if filter_changed {
+                qty_changed = true;
+            }
             let mut vec_changed = false;
             if has_disp || physics.is_structural() {
                 ui.add_space(3.0);
@@ -920,6 +964,7 @@ impl WorkbenchApp {
                 });
             }
             if qty_changed || vec_changed {
+                self.active_click_eval = None;
                 self.invalidate_results();
             }
         });
@@ -948,6 +993,101 @@ impl WorkbenchApp {
         if ui.checkbox(&mut wire, "在云图上叠加线框").changed() {
             self.project.mesh.show_wireframe = wire;
             self.invalidate_results();
+        }
+        ui.add_space(6.0);
+        section_title(ui, pal, "3D 点击估值记录 (Click Evaluation)");
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.result_click_eval_mode, "启用视口点击估值");
+            if ui
+                .add_enabled(!self.click_eval_history.is_empty(), egui::Button::new("清空记录"))
+                .clicked()
+            {
+                self.clear_click_eval_history();
+            }
+        });
+        if self.click_eval_history.is_empty() {
+            ui.label(
+                RichText::new("在 3D 视口左键点击云图或切面，可即时读取坐标与物理场值并一键钉选为探针。")
+                    .size(11.0)
+                    .color(pal.text_faint),
+            );
+        } else {
+            let mut pin_idx: Option<usize> = None;
+            let mut select_idx: Option<usize> = None;
+            for (idx, rec) in self.click_eval_history.iter().enumerate() {
+                card(ui, pal, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "#{}: ({:.4}, {:.4}, {:.4}) m",
+                                idx + 1,
+                                rec.world_pos[0],
+                                rec.world_pos[1],
+                                rec.world_pos[2]
+                            ))
+                            .size(11.0)
+                            .monospace()
+                            .color(pal.text_muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.history_locked(),
+                                    egui::Button::new("钉选为探针").small(),
+                                )
+                                .clicked()
+                            {
+                                pin_idx = Some(idx);
+                            }
+                            if ui.small_button("定位").clicked() {
+                                select_idx = Some(idx);
+                            }
+                        });
+                    });
+                    if let Some(err) = &rec.active_error {
+                        ui.label(RichText::new(format!("表达式错误: {err}")).size(11.0).color(pal.error));
+                    } else if let Some(v) = rec.active_value {
+                        let unit_suffix = if rec.active_unit.trim().is_empty() {
+                            String::default()
+                        } else {
+                            format!(" {}", rec.active_unit)
+                        };
+                        ui.label(
+                            RichText::new(format!("{} = {}{}", rec.active_label, fmt_smart(v), unit_suffix))
+                                .size(11.5)
+                                .strong()
+                                .color(pal.accent),
+                        );
+                    }
+                    if rec.active_label != rec.primary_label {
+                        if let Some(pv) = rec.primary_value {
+                            let prim_text = if rec.primary_unit.trim().is_empty() {
+                                format!("主场 {} = {}", rec.primary_label, fmt_smart(pv))
+                            } else {
+                                format!(
+                                    "主场 {} = {} {}",
+                                    rec.primary_label,
+                                    fmt_smart(pv),
+                                    rec.primary_unit
+                                )
+                            };
+                            ui.label(
+                                RichText::new(prim_text)
+                                .size(10.5)
+                                .color(pal.text_faint),
+                            );
+                        }
+                    }
+                });
+            }
+            if let Some(idx) = select_idx {
+                if let Some(rec) = self.click_eval_history.get(idx).cloned() {
+                    self.active_click_eval = Some(rec);
+                }
+            }
+            if let Some(idx) = pin_idx {
+                self.pin_click_eval_as_probe(idx);
+            }
         }
     }
 
@@ -1274,6 +1414,8 @@ impl WorkbenchApp {
             def.point.hash(&mut h);
             def.expression.hash(&mut h);
             def.custom_unit.hash(&mut h);
+            def.filter_enabled.hash(&mut h);
+            def.filter_expr.hash(&mut h);
         }
         for func in &self.project.functions {
             func.name.hash(&mut h);
@@ -1494,6 +1636,18 @@ impl WorkbenchApp {
                         });
                     }
                 }
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut def.filter_enabled, "条件过滤");
+                    if def.filter_enabled {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut def.filter_expr)
+                                .id_salt(("dv_filter", i))
+                                .desired_width(135.0)
+                                .char_limit(crate::expr::MAX_EXPR_CHARS)
+                                .hint_text("如 T > 350 && x > 0"),
+                        );
+                    }
+                });
                 if let Some(ev) = active_eval {
                     ui.add_space(2.0);
                     if let Some(v) = ev.value {

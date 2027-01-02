@@ -84,6 +84,21 @@ impl TetLocator {
         let (ix, iy, iz) = Self::grid_index(p, self.min, self.cell, self.dims[0]);
         Some(&self.cells[ix + self.dims[0] * (iy + self.dims[0] * iz)])
     }
+
+    pub fn for_each_candidate_aabb(&self, lo: DVec3, hi: DVec3, mut f: impl FnMut(u32)) {
+        let res = self.dims[0];
+        let (x0, y0, z0) = Self::grid_index(lo, self.min, self.cell, res);
+        let (x1, y1, z1) = Self::grid_index(hi, self.min, self.cell, res);
+        for z in z0..=z1 {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    for &ti in &self.cells[x + res * (y + res * z)] {
+                        f(ti);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +163,53 @@ impl MeshData {
             }
         }
         None
+    }
+
+    /// Locate the tetrahedron containing `p`, or if `p` lies slightly outside (e.g. from
+    /// `f32` render coordinates or curved/oblique surface ray hits), project it onto the
+    /// closest containing tetrahedron within `max_dist`.
+    pub fn locate_nearest_within(
+        &self,
+        p: DVec3,
+        max_dist: f64,
+    ) -> Option<(usize, [f64; 4], DVec3)> {
+        if let Some((ti, b)) = self.locate(p) {
+            return Some((ti, b, p));
+        }
+        if !p.is_finite() || !max_dist.is_finite() || max_dist < 0.0 {
+            return None;
+        }
+        let pad = DVec3::splat(max_dist);
+        let mut best: Option<(usize, [f64; 4], DVec3, f64)> = None;
+        let max_d2 = max_dist * max_dist;
+        self.locator.for_each_candidate_aabb(p - pad, p + pad, |ti_u32| {
+            let ti = ti_u32 as usize;
+            let tet = self.tets[ti];
+            let p0 = self.node_vec(tet[0]);
+            let p1 = self.node_vec(tet[1]);
+            let p2 = self.node_vec(tet[2]);
+            let p3 = self.node_vec(tet[3]);
+            let j = DMat3::from_cols(p1 - p0, p2 - p0, p3 - p0);
+            let det = j.determinant();
+            if det.abs() < 1e-28 || !det.is_finite() {
+                return;
+            }
+            let l = j.inverse() * (p - p0);
+            let l0 = 1.0 - l.x - l.y - l.z;
+            let b = [l0.max(0.0), l.x.max(0.0), l.y.max(0.0), l.z.max(0.0)];
+            let s = b.iter().sum::<f64>();
+            if s <= 0.0 || !s.is_finite() {
+                return;
+            }
+            let inv = 1.0 / s;
+            let bn = [b[0] * inv, b[1] * inv, b[2] * inv, b[3] * inv];
+            let proj = p0 * bn[0] + p1 * bn[1] + p2 * bn[2] + p3 * bn[3];
+            let d2 = proj.distance_squared(p);
+            if d2 <= max_d2 && best.is_none_or(|(_, _, _, bd2)| d2 < bd2) {
+                best = Some((ti, bn, proj, d2));
+            }
+        });
+        best.map(|(ti, b, proj, _)| (ti, b, proj))
     }
 
     /// Interpolate a nodal field at a world point. Returns None outside the mesh.
