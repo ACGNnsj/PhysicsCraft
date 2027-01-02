@@ -883,6 +883,7 @@ struct JouleNewtonCtx<'a> {
     s_uses_t: &'a HashMap<usize, bool>,
     k_uses_t: &'a HashMap<usize, bool>,
     curr_src_asts: &'a [Expr],
+    curr_src_uses_t: &'a [bool],
     heat_src_asts: &'a [Expr],
     heat_src_uses_t: &'a [bool],
     coeffs: &'a HashMap<usize, TempCoeffEntry>,
@@ -956,14 +957,14 @@ fn assemble_joule_newton_system(
         let gv2 = grad_v.length_squared();
         let q_joule = sigma * gv2;
 
-        let (qv_load, _) = integrate_tet_source_4pt(
+        let (qv_load, dqv_load) = integrate_tet_source_4pt(
             tg,
             &ctx.curr_src_asts[tg.domain],
-            false,
+            ctx.curr_src_uses_t[tg.domain],
             ctx.params,
-            None,
+            Some(t_vec),
             ctx.axisymmetric,
-            false,
+            need_jac,
         )?;
         let (qh_load, dqh_load) = integrate_tet_source_4pt(
             tg,
@@ -1008,7 +1009,7 @@ fn assemble_joule_newton_system(
                     if j_vv != 0.0 {
                         jac_triplets.push((row_v, nb, j_vv));
                     }
-                    let j_vt = ds_fac * ga_dot_gv;
+                    let j_vt = ds_fac * ga_dot_gv - dqv_load[a][b];
                     if j_vt != 0.0 {
                         jac_triplets.push((row_v, col_t, j_vt));
                     }
@@ -1158,6 +1159,10 @@ pub(super) fn solve_joule_fully_coupled_newton(
         .enumerate()
         .map(|(i, m)| (i, expr_uses_temp(&m.k)))
         .collect();
+    let curr_src_uses_t: Vec<bool> = features
+        .iter()
+        .map(|f| expr_uses_temp(project.domain_condition_expr(PhysicsKind::ElectricCurrents, f.index)))
+        .collect();
     let heat_src_uses_t: Vec<bool> = features
         .iter()
         .map(|f| expr_uses_temp(project.domain_condition_expr(PhysicsKind::HeatTransfer, f.index)))
@@ -1194,6 +1199,7 @@ pub(super) fn solve_joule_fully_coupled_newton(
 
     let has_t_expr = s_uses_t.values().any(|&v| v)
         || k_uses_t.values().any(|&v| v)
+        || curr_src_uses_t.iter().any(|&v| v)
         || heat_src_uses_t.iter().any(|&v| v);
     let warm_p = warm_start_params(params, has_t_expr);
     let mut state = vec![0.0f64; dof];
@@ -1266,6 +1272,7 @@ pub(super) fn solve_joule_fully_coupled_newton(
         s_uses_t: &s_uses_t,
         k_uses_t: &k_uses_t,
         curr_src_asts: &curr_src_asts,
+        curr_src_uses_t: &curr_src_uses_t,
         heat_src_asts: &heat_src_asts,
         heat_src_uses_t: &heat_src_uses_t,
         coeffs,
@@ -2199,5 +2206,140 @@ mod tests {
             "converged plasticity step should not carry stale solver_diagnostic: {:?}",
             stats.solver_diagnostic
         );
+    }
+
+    #[test]
+    fn transient_laminar_damped_newton_millimeter_scale_evolves() {
+        // Millimeter-scale channel where weak-form residual norm is ~1e-8..1e-7 N:
+        // init_res_norm must NOT clamp to 1.0 (which would falsely converge on iter 1 with u=0).
+        let mut p = make_box("0.002", "0.001", "0.001", PhysicsKind::LaminarFlow, MeshPreset::Coarser);
+        p.materials[0].rho = "1000".into();
+        p.materials[0].mu = "0.001".into();
+        p.study.kind = crate::model::StudyKind::Transient;
+        p.study.time_step = "0.01".into();
+        p.study.time_steps = 2;
+        p.study.linear_solver = LinearSolverKind::Auto;
+        p.study.nonlinear.kind = NonlinearSolverKind::DampedNewton;
+        p.study.nonlinear.rel_tol = 1e-6;
+        p.study.nonlinear.max_iterations = 20;
+
+        let params = evaluate_project_parameters(&p).0;
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = std::sync::Arc::new(generate_mesh(&p, &params).unwrap());
+        let bx0 = bnd_by_tag(&mesh, "-X");
+        let bx1 = bnd_by_tag(&mesh, "+X");
+        p.physics.fluid.boundaries = vec![
+            FluidBc {
+                id: 1,
+                boundary: bx0,
+                kind: FluidBcKind::Inlet,
+                velocity: ["0.01".into(), "0".into(), "0".into()],
+                pressure: "0".into(),
+                selection: None,
+                named_selection_id: None,
+            },
+            FluidBc {
+                id: 2,
+                boundary: bx1,
+                kind: FluidBcKind::Outlet,
+                velocity: ["0".into(), "0".into(), "0".into()],
+                pressure: "0".into(),
+                selection: None,
+                named_selection_id: None,
+            },
+        ];
+
+        let cancel = AtomicBool::new(false);
+        let sols = crate::fem::solve_transient_cases(
+            &p,
+            &params,
+            &mesh,
+            &features,
+            &cancel,
+            |_, _, _| {},
+            |_, _, _, _, _, _| {},
+        )
+        .unwrap();
+        assert!(sols.len() >= 2, "expected initial + transient steps");
+        let last = sols.last().unwrap();
+        assert!(last.stats.converged, "micro-scale transient laminar Newton failed: {:?}", last.stats.solver_diagnostic);
+        // Check that interior velocity nodes evolved away from 0
+        let mut interior_max_u = 0.0f64;
+        for (i, pt) in mesh.nodes.iter().enumerate() {
+            if pt[0] > -0.0008 && pt[0] < 0.0008 && pt[1].abs() < 0.0004 && pt[2].abs() < 0.0004 {
+                interior_max_u = interior_max_u.max(last.result.values[i]);
+            }
+        }
+        assert!(
+            interior_max_u > 1e-4,
+            "millimeter-scale transient laminar flow stayed frozen at interior_max_u={interior_max_u:.3e}"
+        );
+    }
+
+    #[test]
+    fn joule_fully_coupled_temp_dependent_current_source_converges() {
+        let mut p = make_box("0.10", "0.02", "0.02", PhysicsKind::JouleHeating, MeshPreset::Coarser);
+        p.materials[0].k = "100".into();
+        p.materials[0].k_temp_coeff = "0".into();
+        p.materials[0].sigma = "1e5".into();
+        p.materials[0].sigma_temp_coeff = "0".into();
+        p.physics.heat.domain_sources[0].expression = "0".into();
+        p.physics.current.domain_sources[0].expression = "1e3 * (T - 293.15)".into();
+        p.study.linear_solver = LinearSolverKind::Auto;
+
+        let params = evaluate_project_parameters(&p).0;
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let bx0 = bnd_by_tag(&mesh, "-X");
+        let bx1 = bnd_by_tag(&mesh, "+X");
+        p.physics.heat.boundaries = vec![
+            heat_bc_temp(1, bx0, "300"),
+            heat_bc_temp(2, bx1, "320"),
+        ];
+        p.physics.current.boundaries = vec![
+            CurrentBc {
+                id: 10,
+                boundary: bx0,
+                kind: CurrentBcKind::Ground,
+                value: "0".into(),
+                selection: None,
+                named_selection_id: None,
+            },
+            CurrentBc {
+                id: 11,
+                boundary: bx1,
+                kind: CurrentBcKind::Potential,
+                value: "1.0".into(),
+                selection: None,
+                named_selection_id: None,
+            },
+        ];
+
+        let cancel = AtomicBool::new(false);
+        let mut p_fc = p.clone();
+        p_fc.study.nonlinear.coupling = CouplingStrategy::FullyCoupled;
+        p_fc.study.nonlinear.kind = NonlinearSolverKind::DampedNewton;
+        p_fc.study.nonlinear.rel_tol = 1e-6;
+        p_fc.study.nonlinear.max_iterations = 25;
+        let (r_fc, s_fc, _) =
+            solve_case(&p_fc, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(s_fc.converged, "Joule FC with T-dependent current source failed: {:?}", s_fc.solver_diagnostic);
+
+        let mut p_seg = p.clone();
+        p_seg.study.nonlinear.coupling = CouplingStrategy::Segregated;
+        p_seg.study.nonlinear.kind = NonlinearSolverKind::Picard;
+        p_seg.study.nonlinear.rel_tol = 1e-6;
+        p_seg.study.nonlinear.max_iterations = 25;
+        let (r_seg, s_seg, _) =
+            solve_case(&p_seg, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+        assert!(s_seg.converged, "Joule Seg with T-dependent current source failed: {:?}", s_seg.solver_diagnostic);
+
+        let max_t_diff = r_fc
+            .values
+            .iter()
+            .zip(&r_seg.values)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_t_diff < 1e-2, "T-dependent current source FC vs Seg T diff {max_t_diff:.4e}");
     }
 }

@@ -778,7 +778,7 @@ fn solve_laminar_flow_impl(
                     .sum::<f64>()
                     .sqrt();
                 init_res_norm = if inv_dt > 0.0 {
-                    res_norm.max(rhs_norm).max(1.0)
+                    res_norm.max(rhs_norm).max(1e-30)
                 } else {
                     res_norm.max(1e-30)
                 };
@@ -1091,52 +1091,20 @@ struct ChtCoupledSetup {
     sym_penalty: f64,
 }
 
-fn prepare_cht_coupled_setup(
+struct ChtFlowBcs {
+    oblique_symmetry: Vec<(u32, DVec3)>,
+    has_pressure_pin: bool,
+}
+
+fn parse_cht_flow_bcs(
     project: &Project,
     params: &HashMap<String, f64>,
     mesh: &MeshData,
-    features: &[ResolvedFeature],
-) -> Result<ChtCoupledSetup, String> {
-    let n = mesh.nodes.len();
-    let n_flow = 4 * n;
-    let dof = 5 * n;
-
-    // Parse material properties (rho, mu, k, cp)
-    let mut mat_props: Vec<(Expr, Expr, Expr, Expr)> = Vec::with_capacity(project.materials.len());
-    for mat in &project.materials {
-        let re = expr::parse(&mat.rho)
-            .map_err(|e| format!("材料 '{}' 密度 ρ '{}': {e}", mat.name, mat.rho))?;
-        let me = expr::parse(&mat.mu)
-            .map_err(|e| format!("材料 '{}' 动力粘度 μ '{}': {e}", mat.name, mat.mu))?;
-        let ke = expr::parse(&mat.k)
-            .map_err(|e| format!("材料 '{}' 导热系数 k '{}': {e}", mat.name, mat.k))?;
-        let ce = expr::parse(&mat.cp)
-            .map_err(|e| format!("材料 '{}' 比热容 Cp '{}': {e}", mat.name, mat.cp))?;
-        mat_props.push((re, me, ke, ce));
-    }
-
-    let n_domains = mesh.domains.len().max(1);
-    let mut bf_exprs: Vec<[Expr; 3]> = Vec::with_capacity(n_domains);
-    let mut q_exprs: Vec<Expr> = Vec::with_capacity(n_domains);
-    for d in 0..n_domains {
-        let raw = project.domain_condition_expr(PhysicsKind::LaminarFlow, d);
-        let parts = split_vec3_expr(raw, &format!("域 {} 流体体积力", d + 1))?;
-        bf_exprs.push([
-            expr::parse(&parts[0]).map_err(|e| format!("域 {} 体积力 fx: {e}", d + 1))?,
-            expr::parse(&parts[1]).map_err(|e| format!("域 {} 体积力 fy: {e}", d + 1))?,
-            expr::parse(&parts[2]).map_err(|e| format!("域 {} 体积力 fz: {e}", d + 1))?,
-        ]);
-        let qraw = project.domain_condition_expr(PhysicsKind::HeatTransfer, d);
-        q_exprs.push(expr::parse(qraw).map_err(|e| format!("域 {} 热源项: {e}", d + 1))?);
-    }
-
+    bnd_faces: &HashMap<u32, Vec<usize>>,
+    is_dir: &mut [bool],
+    dir_val: &mut [f64],
+) -> Result<ChtFlowBcs, String> {
     // Flow boundary conditions
-    let mut is_dir = vec![false; dof];
-    let mut dir_val = vec![0.0f64; dof];
-    let mut bnd_faces: HashMap<u32, Vec<usize>> = HashMap::new();
-    for (fi, f) in mesh.boundary_faces.iter().enumerate() {
-        bnd_faces.entry(f.boundary_id).or_default().push(fi);
-    }
     let face_normals = boundary_face_outward_normals(&mesh.nodes, &mesh.tets, &mesh.boundary_faces);
     let mut explicit_fluid_bnds: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for bc in &project.physics.fluid.boundaries {
@@ -1261,6 +1229,27 @@ fn prepare_cht_coupled_setup(
         }
     }
 
+    Ok(ChtFlowBcs { oblique_symmetry, has_pressure_pin })
+}
+
+struct ChtHeatBcs {
+    ht_bc_trip: Vec<(u32, u32, f64)>,
+    f_t_bc: Vec<f64>,
+    t_constrained: Vec<bool>,
+    explicit_heat_bnds: std::collections::HashSet<u32>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_cht_heat_bcs(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    bnd_faces: &HashMap<u32, Vec<usize>>,
+    n: usize,
+    n_flow: usize,
+    is_dir: &mut [bool],
+    dir_val: &mut [f64],
+) -> Result<ChtHeatBcs, String> {
     // Heat boundary conditions
     let mut ht_bc_trip: Vec<(u32, u32, f64)> = Vec::new();
     let mut f_t_bc = vec![0.0f64; n];
@@ -1332,6 +1321,58 @@ fn prepare_cht_coupled_setup(
             }
         }
     }
+    Ok(ChtHeatBcs { ht_bc_trip, f_t_bc, t_constrained, explicit_heat_bnds })
+}
+
+fn prepare_cht_coupled_setup(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+) -> Result<ChtCoupledSetup, String> {
+    let n = mesh.nodes.len();
+    let n_flow = 4 * n;
+    let dof = 5 * n;
+
+    // Parse material properties (rho, mu, k, cp)
+    let mut mat_props: Vec<(Expr, Expr, Expr, Expr)> = Vec::with_capacity(project.materials.len());
+    for mat in &project.materials {
+        let re = expr::parse(&mat.rho)
+            .map_err(|e| format!("材料 '{}' 密度 ρ '{}': {e}", mat.name, mat.rho))?;
+        let me = expr::parse(&mat.mu)
+            .map_err(|e| format!("材料 '{}' 动力粘度 μ '{}': {e}", mat.name, mat.mu))?;
+        let ke = expr::parse(&mat.k)
+            .map_err(|e| format!("材料 '{}' 导热系数 k '{}': {e}", mat.name, mat.k))?;
+        let ce = expr::parse(&mat.cp)
+            .map_err(|e| format!("材料 '{}' 比热容 Cp '{}': {e}", mat.name, mat.cp))?;
+        mat_props.push((re, me, ke, ce));
+    }
+
+    let n_domains = mesh.domains.len().max(1);
+    let mut bf_exprs: Vec<[Expr; 3]> = Vec::with_capacity(n_domains);
+    let mut q_exprs: Vec<Expr> = Vec::with_capacity(n_domains);
+    for d in 0..n_domains {
+        let raw = project.domain_condition_expr(PhysicsKind::LaminarFlow, d);
+        let parts = split_vec3_expr(raw, &format!("域 {} 流体体积力", d + 1))?;
+        bf_exprs.push([
+            expr::parse(&parts[0]).map_err(|e| format!("域 {} 体积力 fx: {e}", d + 1))?,
+            expr::parse(&parts[1]).map_err(|e| format!("域 {} 体积力 fy: {e}", d + 1))?,
+            expr::parse(&parts[2]).map_err(|e| format!("域 {} 体积力 fz: {e}", d + 1))?,
+        ]);
+        let qraw = project.domain_condition_expr(PhysicsKind::HeatTransfer, d);
+        q_exprs.push(expr::parse(qraw).map_err(|e| format!("域 {} 热源项: {e}", d + 1))?);
+    }
+
+    let mut is_dir = vec![false; dof];
+    let mut dir_val = vec![0.0f64; dof];
+    let mut bnd_faces: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (fi, f) in mesh.boundary_faces.iter().enumerate() {
+        bnd_faces.entry(f.boundary_id).or_default().push(fi);
+    }
+    let ChtFlowBcs { oblique_symmetry, has_pressure_pin } =
+        parse_cht_flow_bcs(project, params, mesh, &bnd_faces, &mut is_dir, &mut dir_val)?;
+    let ChtHeatBcs { ht_bc_trip, f_t_bc, t_constrained, explicit_heat_bnds } =
+        parse_cht_heat_bcs(project, params, mesh, &bnd_faces, n, n_flow, &mut is_dir, &mut dir_val)?;
     let active_pairs = project.active_identity_pairs(&mesh.identity_pairs);
 
     // Precompute tet geometry and base material props
