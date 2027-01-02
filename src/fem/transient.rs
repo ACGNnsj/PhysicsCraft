@@ -298,7 +298,7 @@ fn solve_transient_thermal_step(
         }
     }
 
-    let (t_next, conv, ok) = super::solve_linear_symmetric(
+    let solved = super::solve_linear_symmetric(
         project,
         &cached.mat,
         &step_rhs,
@@ -309,6 +309,9 @@ fn solve_transient_thermal_step(
         cancel,
         progress_cb,
     )?;
+    let t_next = solved.x;
+    let conv = solved.convergence;
+    let ok = solved.converged;
     Ok((t_next, conv, ok, nnz))
 }
 

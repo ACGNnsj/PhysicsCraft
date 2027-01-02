@@ -186,19 +186,6 @@ pub(super) fn solve_bicgstab(
     Ok((x, max_iter as usize, rel, rel <= tol))
 }
 
-/// Apply non-symmetric row-elimination Dirichlet conditions (`row i -> identity`, preserve column couplings cleanly).
-fn apply_dirichlet_nonsym(a: &mut Csr, is_dir: &[bool], g: &[f64], rhs: &mut [f64]) {
-    for i in 0..a.n {
-        if is_dir[i] {
-            let start = a.row_ptr[i];
-            let end = a.row_ptr[i + 1];
-            for k in start..end {
-                a.values[k] = if a.col_idx[k] as usize == i { 1.0 } else { 0.0 };
-            }
-            rhs[i] = g[i];
-        }
-    }
-}
 
 #[inline]
 fn is_fluid_domain(project: &Project, dom: usize) -> bool {
@@ -637,15 +624,14 @@ fn solve_laminar_flow_impl(
                 }
             }
         }
-        let mut a_mat = Csr::from_triplets(dof, triplets)?;
-        apply_dirichlet_nonsym(&mut a_mat, &is_dir, &dir_val, &mut rhs);
+        let a_mat = Csr::from_triplets(dof, triplets)?;
         last_nnz = a_mat.values.len();
         let solved = super::solver::solve_linear_nonsymmetric(
             project.study.linear_solver,
             &a_mat,
             &rhs,
-            None,
-            None,
+            Some(&is_dir),
+            Some(&dir_val),
             Some(&state),
             lin_tol,
             max_lin_iter as usize,
@@ -1010,8 +996,7 @@ fn solve_cht_energy_step(
         )?;
     }
 
-    let mut a_mat = Csr::from_triplets(n, triplets)?;
-    apply_dirichlet_nonsym(&mut a_mat, &is_dir, &dir_val, &mut rhs);
+    let a_mat = Csr::from_triplets(n, triplets)?;
     let tol = expr::eval(&project.study.tolerance, params)
         .unwrap_or(1e-8)
         .clamp(1e-12, 1e-2);
@@ -1029,8 +1014,8 @@ fn solve_cht_energy_step(
         project.study.linear_solver,
         &a_mat,
         &rhs,
-        None,
-        None,
+        Some(&is_dir),
+        Some(&dir_val),
         x_init_owned.as_deref(),
         tol,
         max_iter as usize,

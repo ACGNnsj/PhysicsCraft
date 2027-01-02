@@ -154,6 +154,25 @@ pub fn evaluate_project_parameters_with_overrides(
     (map, evals)
 }
 
+/// Fail-closed check for `evaluate_project_parameters_with_overrides`: returns an actionable
+/// error if any parameter expression failed to evaluate (e.g., division by zero or domain error)
+/// at a parametric sweep combination.
+pub fn validate_sweep_param_evals(
+    project: &Project,
+    evals: &[ParamEval],
+    case_label: &str,
+) -> Result<(), String> {
+    for (param, ev) in project.parameters.iter().zip(evals.iter()) {
+        if let Some(err) = ev.error.as_deref() {
+            return Err(format!(
+                "参数扫描算例 ({case_label}) 中依赖参数 '{}' 求值失败: {err}",
+                param.name.trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate the user-defined variables against an already resolved parameter
 /// map (each variable sees the parameters, the functions and earlier variables).
 pub fn evaluate_variables(vars: &[VariableDef], base: &HashMap<String, f64>) -> Vec<ParamEval> {

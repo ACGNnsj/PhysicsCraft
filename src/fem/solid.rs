@@ -1046,84 +1046,101 @@ pub(super) fn solve_linear_solid_symmetric(
     max_iter: u32,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
-) -> Result<(Vec<f64>, Vec<ConvergencePoint>, bool), String> {
+) -> Result<super::SymSolveResult, String> {
+    let mut fallback_diag = None;
     match project.study.linear_solver {
         crate::model::LinearSolverKind::DirectLu => {
             let x = direct::solve_direct_lu(matrix, rhs, is_dirichlet, dir_value, cancel)
                 .map_err(|e| e.to_string())?;
             let (res, rel) = super::compute_masked_residual(matrix, &x, rhs, is_dirichlet);
             progress(1, res, rel);
-            return Ok((
+            return Ok(super::SymSolveResult {
                 x,
-                vec![ConvergencePoint {
+                convergence: vec![ConvergencePoint {
                     iter: 1,
                     residual: res,
                     rel_residual: rel,
                 }],
-                rel.is_finite() && rel <= tol,
-            ));
+                converged: rel.is_finite() && rel <= tol,
+                solver_used: "DirectLU",
+                diagnostic: None,
+            });
         }
         crate::model::LinearSolverKind::Gmres => {
-            let (x, iters, res, true_rel, ok, _) = super::solver::solve_gmres_dirichlet_reduced(
-                matrix,
-                rhs,
-                is_dirichlet,
-                dir_value,
-                None,
-                tol,
-                max_iter as usize,
-                cancel,
-            )?;
+            let (x, iters, res, true_rel, ok, precond_label) =
+                super::solver::solve_gmres_dirichlet_reduced(
+                    matrix,
+                    rhs,
+                    is_dirichlet,
+                    dir_value,
+                    None,
+                    tol,
+                    max_iter as usize,
+                    cancel,
+                )?;
             progress(iters.max(1), res, true_rel);
-            return Ok((
+            let solver_used = super::gmres_precond_solver_label(precond_label);
+            let diagnostic = if precond_label != "ILUT" {
+                Some(format!("GMRES 预条件已自动降级为 {precond_label}"))
+            } else {
+                None
+            };
+            return Ok(super::SymSolveResult {
                 x,
-                vec![ConvergencePoint {
+                convergence: vec![ConvergencePoint {
                     iter: iters.max(1),
                     residual: res,
                     rel_residual: true_rel,
                 }],
-                ok,
-            ));
+                converged: ok,
+                solver_used,
+                diagnostic,
+            });
         }
         crate::model::LinearSolverKind::DirectLdlt => {
             let x = direct::solve_direct_ldlt(matrix, rhs, is_dirichlet, dir_value, cancel)?;
             let (res, rel) = super::compute_masked_residual(matrix, &x, rhs, is_dirichlet);
             progress(1, res, rel);
-            return Ok((
+            return Ok(super::SymSolveResult {
                 x,
-                vec![ConvergencePoint {
+                convergence: vec![ConvergencePoint {
                     iter: 1,
                     residual: res,
                     rel_residual: rel,
                 }],
-                rel.is_finite() && rel <= tol,
-            ));
+                converged: rel.is_finite() && rel <= tol,
+                solver_used: "DirectLDLT",
+                diagnostic: None,
+            });
         }
         crate::model::LinearSolverKind::Auto if matrix.n <= 2500 => {
             match direct::solve_direct_ldlt(matrix, rhs, is_dirichlet, dir_value, cancel) {
                 Ok(x) => {
                     let (res, rel) = super::compute_masked_residual(matrix, &x, rhs, is_dirichlet);
                     progress(1, res, rel);
-                    return Ok((
+                    return Ok(super::SymSolveResult {
                         x,
-                        vec![ConvergencePoint {
+                        convergence: vec![ConvergencePoint {
                             iter: 1,
                             residual: res,
                             rel_residual: rel,
                         }],
-                        rel.is_finite() && rel <= tol,
-                    ));
+                        converged: rel.is_finite() && rel <= tol,
+                        solver_used: "DirectLDLT",
+                        diagnostic: None,
+                    });
                 }
                 Err(e) => {
                     if e == CANCELLED_MSG {
                         return Err(e);
                     }
+                    fallback_diag = Some(format!("Auto 模式 DirectLDLT 回退至 CG：{e}"));
                 }
             }
         }
         crate::model::LinearSolverKind::Auto | crate::model::LinearSolverKind::IterativeCg => {}
     }
-    solve_cg_block3(
+    let (x, convergence, converged) = solve_cg_block3(
         matrix,
         rhs,
         is_dirichlet,
@@ -1132,7 +1149,14 @@ pub(super) fn solve_linear_solid_symmetric(
         max_iter,
         cancel,
         progress,
-    )
+    )?;
+    Ok(super::SymSolveResult {
+        x,
+        convergence,
+        converged,
+        solver_used: "CG",
+        diagnostic: fallback_diag,
+    })
 }
 
 /// Pre-solve steady thermal or electro-thermal field for coupled structural studies
@@ -1281,7 +1305,7 @@ pub(super) fn solve_solid_steady_with_history(
     let nnz = matrix.values.len();
     matrix.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut sys.rhs);
 
-    let (u_flat, convergence, converged) = solve_linear_solid_symmetric(
+    let solved = solve_linear_solid_symmetric(
         project,
         &matrix,
         &sys.rhs,
@@ -1292,6 +1316,9 @@ pub(super) fn solve_solid_steady_with_history(
         cancel,
         progress,
     )?;
+    let u_flat = solved.x;
+    let convergence = solved.convergence;
+    let converged = solved.converged;
 
     let mut disp = Vec::with_capacity(n);
     let mut mag = Vec::with_capacity(n);
@@ -1317,19 +1344,8 @@ pub(super) fn solve_solid_steady_with_history(
         converged,
         max_iterations: max_iter,
         external: false,
-        linear_solver_used: Some(
-            match project.study.linear_solver {
-                crate::model::LinearSolverKind::DirectLdlt => "DirectLDLT",
-                crate::model::LinearSolverKind::DirectLu => "DirectLU",
-                crate::model::LinearSolverKind::Gmres => "GMRES(ILUT)",
-                crate::model::LinearSolverKind::IterativeCg => "CG",
-                crate::model::LinearSolverKind::Auto => {
-                    if 3 * n <= 3500 { "DirectLDLT" } else { "CG" }
-                }
-            }
-            .to_owned(),
-        ),
-        ..Default::default()
+        linear_solver_used: Some(solved.solver_used.to_owned()),
+        solver_diagnostic: solved.diagnostic,
     };
     Ok((result, stats, convergence))
 }

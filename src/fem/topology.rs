@@ -90,7 +90,7 @@ fn solve_topology_fe(
     let mut rhs = f_total.to_vec();
     k_mat.apply_dirichlet(is_dirichlet, dir_value, &mut rhs);
     let nnz = k_mat.values.len();
-    let (sol, _, ok) = super::solve_linear_solid_symmetric(
+    let solved = super::solve_linear_solid_symmetric(
         project,
         &k_mat,
         &rhs,
@@ -101,6 +101,8 @@ fn solve_topology_fe(
         cancel,
         &mut |_, _, _| {},
     )?;
+    let sol = solved.x;
+    let ok = solved.converged;
     if !ok {
         return Err(format!("拓扑优化{step_label}线性求解未收敛"));
     }

@@ -1235,10 +1235,11 @@ fn run_external_solve(
         }
         let mut case_project = project.clone();
         case_project.study.kind = StudyKind::Stationary;
-        let (case_params, _) =
-            crate::model::evaluate_project_parameters_with_overrides(project, &tuple);
-        let param_value = tuple.first().map(|(_, v)| *v);
         let label = crate::model::format_param_tuple_label(&tuple);
+        let (case_params, evals) =
+            crate::model::evaluate_project_parameters_with_overrides(project, &tuple);
+        crate::model::validate_sweep_param_evals(project, &evals, &label)?;
+        let param_value = tuple.first().map(|(_, v)| *v);
         let case_dir = base_work_dir.join(format!("case_{idx}"));
         let (outcome, mesh) =
             run_external_single_case(&mut case_project, &case_params, args, &case_dir)?;

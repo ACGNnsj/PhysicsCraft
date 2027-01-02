@@ -2139,3 +2139,35 @@ fn topology_optimization_rejects_unresolved_named_selection_bc() {
     let msg = failed_msg.expect("TopologyOptimization must fail closed on unresolved NamedSelection BC");
     assert!(msg.contains("未解析"), "expected unresolved error, got: {msg}");
 }
+
+#[test]
+fn multiparam_sweep_fails_closed_on_dependent_param_eval_error() {
+    let mut project = Project::demo();
+    project.parameters.push(crate::model::Parameter {
+        name: "inv_k".to_owned(),
+        expression: "1 / k_mat".to_owned(),
+        description: "dependent param that divides by zero when k_mat=0".to_owned(),
+    });
+    project.study.kind = crate::model::StudyKind::Parametric;
+    project.study.sweep_params = vec![crate::model::SweepParamSpec {
+        parameter: "k_mat".to_owned(),
+        values: "10, 0".to_owned(),
+    }];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    run_study_with_mesh(project, None, tx, cancel);
+
+    let mut failed_msg = None;
+    while let Ok(msg) = rx.try_recv() {
+        if let SolverMsg::Failed { message } = msg {
+            failed_msg = Some(message);
+        }
+    }
+    let msg = failed_msg
+        .expect("parametric sweep must fail closed on dependent parameter div-by-zero");
+    assert!(
+        msg.contains("inv_k"),
+        "error should name failing dependent parameter, got: {msg}"
+    );
+}
+

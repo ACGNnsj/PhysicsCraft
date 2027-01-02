@@ -457,13 +457,16 @@ mod tests {
             })
             .collect();
 
-        let dir = std::env::temp_dir().join(format!(
-            "pcraft_pvd_multi_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_scratch")
+            .join(format!(
+                "pcraft_pvd_multi_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
         let pvd_path = export_solution_pvd(&dir, "multi", &cases).unwrap();
         let xml = std::fs::read_to_string(&pvd_path).unwrap();
         let _ = std::fs::remove_dir_all(&dir);

@@ -1440,7 +1440,7 @@ fn solve_single_steady(
     let nnz = matrix.values.len();
     matrix.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut sys.rhs);
 
-    let (values, convergence, converged) = solve_linear_symmetric(
+    let solved = solve_linear_symmetric(
         project,
         &matrix,
         &sys.rhs,
@@ -1451,6 +1451,9 @@ fn solve_single_steady(
         cancel,
         progress,
     )?;
+    let values = solved.x;
+    let convergence = solved.convergence;
+    let converged = solved.converged;
     let result = FieldResult::from_values(values, kind)?;
     let stats = SolveStats {
         iterations: convergence.last().map(|c| c.iter).unwrap_or(0),
@@ -1463,19 +1466,8 @@ fn solve_single_steady(
         converged,
         max_iterations: max_iter,
         external: false,
-        linear_solver_used: Some(
-            match project.study.linear_solver {
-                crate::model::LinearSolverKind::DirectLdlt => "DirectLDLT",
-                crate::model::LinearSolverKind::DirectLu => "DirectLU",
-                crate::model::LinearSolverKind::Gmres => "GMRES(ILUT)",
-                crate::model::LinearSolverKind::IterativeCg => "CG",
-                crate::model::LinearSolverKind::Auto => {
-                    if n <= 3500 { "DirectLDLT" } else { "CG" }
-                }
-            }
-            .to_owned(),
-        ),
-        ..Default::default()
+        linear_solver_used: Some(solved.solver_used.to_owned()),
+        solver_diagnostic: solved.diagnostic,
     };
     Ok((result, stats, convergence))
 }
@@ -1699,6 +1691,22 @@ pub fn solve_case(
 /// existing mesh, returning `(t = 0, t = dt, ..., t = N*dt)` results.
 pub use transient::solve_transient_cases;
 
+pub(super) struct SymSolveResult {
+    pub x: Vec<f64>,
+    pub convergence: Vec<ConvergencePoint>,
+    pub converged: bool,
+    pub solver_used: &'static str,
+    pub diagnostic: Option<String>,
+}
+
+pub(super) fn gmres_precond_solver_label(precond_label: &str) -> &'static str {
+    match precond_label {
+        "ILUT" => "GMRES(ILUT)",
+        "ILU0" => "GMRES(ILU0)",
+        _ => "GMRES(Jacobi)",
+    }
+}
+
 pub(self) fn solve_linear_symmetric(
     project: &Project,
     a: &Csr,
@@ -1709,25 +1717,28 @@ pub(self) fn solve_linear_symmetric(
     max_iter: u32,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
-) -> Result<(Vec<f64>, Vec<ConvergencePoint>, bool), String> {
+) -> Result<SymSolveResult, String> {
+    let mut fallback_diag = None;
     match project.study.linear_solver {
         crate::model::LinearSolverKind::DirectLu => {
             let x = direct::solve_direct_lu(a, rhs, is_dirichlet, dir_value, cancel)
                 .map_err(|e| e.to_string())?;
             let (res, rel) = compute_masked_residual(a, &x, rhs, is_dirichlet);
             progress(1, res, rel);
-            return Ok((
+            return Ok(SymSolveResult {
                 x,
-                vec![ConvergencePoint {
+                convergence: vec![ConvergencePoint {
                     iter: 1,
                     residual: res,
                     rel_residual: rel,
                 }],
-                rel.is_finite() && rel <= tol,
-            ));
+                converged: rel.is_finite() && rel <= tol,
+                solver_used: "DirectLU",
+                diagnostic: None,
+            });
         }
         crate::model::LinearSolverKind::Gmres => {
-            let (x, iters, res, true_rel, ok, _) = solver::solve_gmres_dirichlet_reduced(
+            let (x, iters, res, true_rel, ok, precond_label) = solver::solve_gmres_dirichlet_reduced(
                 a,
                 rhs,
                 is_dirichlet,
@@ -1738,56 +1749,76 @@ pub(self) fn solve_linear_symmetric(
                 cancel,
             )?;
             progress(iters.max(1), res, true_rel);
-            return Ok((
+            let solver_used = gmres_precond_solver_label(precond_label);
+            let diagnostic = if precond_label != "ILUT" {
+                Some(format!("GMRES 预条件已自动降级为 {precond_label}"))
+            } else {
+                None
+            };
+            return Ok(SymSolveResult {
                 x,
-                vec![ConvergencePoint {
+                convergence: vec![ConvergencePoint {
                     iter: iters.max(1),
                     residual: res,
                     rel_residual: true_rel,
                 }],
-                ok,
-            ));
+                converged: ok,
+                solver_used,
+                diagnostic,
+            });
         }
         crate::model::LinearSolverKind::DirectLdlt => {
             let x = direct::solve_direct_ldlt(a, rhs, is_dirichlet, dir_value, cancel)?;
             let (res, rel) = compute_masked_residual(a, &x, rhs, is_dirichlet);
             progress(1, res, rel);
-            return Ok((
+            return Ok(SymSolveResult {
                 x,
-                vec![ConvergencePoint {
+                convergence: vec![ConvergencePoint {
                     iter: 1,
                     residual: res,
                     rel_residual: rel,
                 }],
-                rel.is_finite() && rel <= tol,
-            ));
+                converged: rel.is_finite() && rel <= tol,
+                solver_used: "DirectLDLT",
+                diagnostic: None,
+            });
         }
         crate::model::LinearSolverKind::Auto if a.n <= 2500 => {
             match direct::solve_direct_ldlt(a, rhs, is_dirichlet, dir_value, cancel) {
                 Ok(x) => {
                     let (res, rel) = compute_masked_residual(a, &x, rhs, is_dirichlet);
                     progress(1, res, rel);
-                    return Ok((
+                    return Ok(SymSolveResult {
                         x,
-                        vec![ConvergencePoint {
+                        convergence: vec![ConvergencePoint {
                             iter: 1,
                             residual: res,
                             rel_residual: rel,
                         }],
-                        rel.is_finite() && rel <= tol,
-                    ));
+                        converged: rel.is_finite() && rel <= tol,
+                        solver_used: "DirectLDLT",
+                        diagnostic: None,
+                    });
                 }
                 Err(e) => {
                     if e == CANCELLED_MSG {
                         return Err(e);
                     }
-                    // Auto mode falls back gracefully to CG if direct skyline exceeds memory limit.
+                    fallback_diag = Some(format!("Auto 模式 DirectLDLT 回退至 CG：{e}"));
                 }
             }
         }
         crate::model::LinearSolverKind::Auto | crate::model::LinearSolverKind::IterativeCg => {}
     }
-    solve_cg(a, rhs, is_dirichlet, dir_value, tol, max_iter, cancel, progress)
+    let (x, convergence, converged) =
+        solve_cg(a, rhs, is_dirichlet, dir_value, tol, max_iter, cancel, progress)?;
+    Ok(SymSolveResult {
+        x,
+        convergence,
+        converged,
+        solver_used: "CG",
+        diagnostic: fallback_diag,
+    })
 }
 
 pub(self) fn compute_masked_residual(
@@ -2394,10 +2425,14 @@ pub fn run_study_with_mesh(
                 }
             };
             for tuple in combos {
-                let (case_params, _) =
-                    crate::model::evaluate_project_parameters_with_overrides(&project, &tuple);
-                let param_value = tuple.first().map(|(_, v)| *v);
                 let label = format_param_tuple_label(&tuple);
+                let (case_params, evals) =
+                    crate::model::evaluate_project_parameters_with_overrides(&project, &tuple);
+                if let Err(e) = crate::model::validate_sweep_param_evals(&project, &evals, &label) {
+                    let _ = tx.send(SolverMsg::Failed { message: e });
+                    return;
+                }
+                let param_value = tuple.first().map(|(_, v)| *v);
                 cases.push((param_value, tuple, case_params, label));
             }
         }

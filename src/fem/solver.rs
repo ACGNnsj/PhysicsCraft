@@ -914,7 +914,18 @@ pub(super) fn solve_gmres_dirichlet_reduced(
     for (ai, &gi) in active_to_global.iter().enumerate() {
         x_global[gi] = x_active[ai];
     }
-    let (res, true_rel) = super::compute_masked_residual(a, &x_global, rhs, is_dirichlet);
+    let (res, _) = super::compute_masked_residual(a, &x_global, rhs, is_dirichlet);
+    let lifted_b_norm = vec_norm(&red_rhs);
+    let tiny = f64::MIN_POSITIVE * 1e6;
+    let true_rel = if lifted_b_norm <= tiny {
+        if res <= tiny {
+            0.0
+        } else {
+            res / tiny
+        }
+    } else {
+        res / lifted_b_norm
+    };
     let converged = ok && true_rel.is_finite() && true_rel <= tol;
     Ok((x_global, iters, res, true_rel, converged, precond_label))
 }
@@ -958,10 +969,29 @@ pub(super) fn solve_linear_nonsymmetric(
                 continue;
             }
             r_vals.push(rhs[i] - ax[i]);
-            b_vals.push(rhs[i]);
+            let mut lifted_bi = rhs[i];
+            if let (Some(is_d), Some(dv)) = (is_dirichlet, dir_value) {
+                for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+                    let j = a.col_idx[k] as usize;
+                    if is_d[j] {
+                        lifted_bi -= a.values[k] * dv[j];
+                    }
+                }
+            }
+            b_vals.push(lifted_bi);
         }
-        let b_norm = vec_norm(&b_vals).max(f64::MIN_POSITIVE * 1e6);
-        let rel = vec_norm(&r_vals) / b_norm;
+        let r_norm = vec_norm(&r_vals);
+        let b_norm = vec_norm(&b_vals);
+        let tiny = f64::MIN_POSITIVE * 1e6;
+        let rel = if b_norm <= tiny {
+            if r_norm <= tiny {
+                0.0
+            } else {
+                r_norm / tiny
+            }
+        } else {
+            r_norm / b_norm
+        };
         NonSymSolveResult {
             x,
             iterations: 1,
@@ -1373,6 +1403,49 @@ mod tests {
         assert!(x[0] != 0.0 && x[1] != 0.0, "tiny RHS must not underflow to zero");
         assert!((x[0] - 1e-170).abs() / 1e-170 < 1e-10);
         assert!((x[1] - 2e-170).abs() / 2e-170 < 1e-10);
+    }
+
+    #[test]
+    fn nonsym_pure_dirichlet_driven_uses_lifted_rhs_norm() {
+        let cancel = AtomicBool::new(false);
+        // 3x3 non-symmetric system with zero RHS on free DOFs (1, 2), driven solely by Dirichlet DOF 0 = 10.0.
+        // Row 1: -2*x0 + 4*x1 - 1*x2 = 0  => 4*x1 - x2 = 20
+        // Row 2:  0*x0 - 1*x1 + 3*x2 = 0  => -x1 + 3*x2 = 0  => x1 = 60/11, x2 = 20/11
+        let a = Csr::from_triplets(
+            3,
+            vec![
+                (0, 0, 1.0),
+                (0, 1, 0.5),
+                (1, 0, -2.0),
+                (1, 1, 4.0),
+                (1, 2, -1.0),
+                (2, 1, -1.0),
+                (2, 2, 3.0),
+            ],
+        )
+        .unwrap();
+        let rhs = [0.0, 0.0, 0.0];
+        let is_dir = [true, false, false];
+        let dir_val = [10.0, 0.0, 0.0];
+        for kind in [LinearSolverKind::DirectLu, LinearSolverKind::Gmres] {
+            let res = solve_linear_nonsymmetric(
+                kind,
+                &a,
+                &rhs,
+                Some(&is_dir),
+                Some(&dir_val),
+                None,
+                1e-10,
+                100,
+                &cancel,
+            )
+            .unwrap();
+            assert!(res.converged, "{kind:?} should converge, rel={}", res.rel_residual);
+            assert!(res.rel_residual <= 1e-10);
+            assert!((res.x[0] - 10.0).abs() < 1e-12);
+            assert!((res.x[1] - 60.0 / 11.0).abs() < 1e-9);
+            assert!((res.x[2] - 20.0 / 11.0).abs() < 1e-9);
+        }
     }
 }
 
