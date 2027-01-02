@@ -642,32 +642,82 @@ fn entity_to_gmsh_selector(
                     }
                 }
             } else {
-                // ExplicitEntities with `entity_id == None`: upgrade built-in Cylinder lateral /
-                // Sphere sub-faces geometrically by centroid proximity to the primitive surface.
+                // ExplicitEntities with `entity_id == None`: upgrade built-in Cylinder / Sphere
+                // sub-faces only when both bbox containment and radial surface geometry match.
                 let c = sig.centroid;
+                let smin = sig.bbox_min;
+                let smax = sig.bbox_max;
                 for (di, feat) in feats.iter().enumerate() {
                     let b = feat.bbox;
-                    let inside_bbox = c[0] >= b.min.x - tol
-                        && c[0] <= b.max.x + tol
-                        && c[1] >= b.min.y - tol
-                        && c[1] <= b.max.y + tol
-                        && c[2] >= b.min.z - tol
-                        && c[2] <= b.max.z + tol;
-                    if !inside_bbox {
+                    let bbox_inside = smin[0] >= b.min.x - tol
+                        && smax[0] <= b.max.x + tol
+                        && smin[1] >= b.min.y - tol
+                        && smax[1] <= b.max.y + tol
+                        && smin[2] >= b.min.z - tol
+                        && smax[2] <= b.max.z + tol;
+                    if !bbox_inside {
                         continue;
                     }
                     match &feat.shape {
-                        crate::geometry::Shape::Sphere { .. } => {
-                            if let Some(sel) = analytical_face_selector(feats, (di * 6 + 1) as u32, tol) {
-                                return sel;
+                        crate::geometry::Shape::Sphere { radius } => {
+                            let dx = c[0] - feat.center.x;
+                            let dy = c[1] - feat.center.y;
+                            let dz = c[2] - feat.center.z;
+                            let r_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                            let on_surface = (r_dist - *radius).abs() <= tol.max(*radius * 0.05);
+                            let is_curved_sector = r_dist >= *radius * 0.65
+                                && r_dist <= *radius + tol
+                                && (smax[0] - smin[0]) > tol
+                                && (smax[1] - smin[1]) > tol
+                                && (smax[2] - smin[2]) > tol;
+                            let normal_ok = sig.direction.is_none_or(|n| {
+                                r_dist > 1e-12
+                                    && ((dx * n[0] + dy * n[1] + dz * n[2]) / r_dist).abs() > 0.85
+                            });
+                            if (on_surface || is_curved_sector) && normal_ok {
+                                if let Some(sel) =
+                                    analytical_face_selector(feats, (di * 6 + 1) as u32, tol)
+                                {
+                                    return sel;
+                                }
                             }
                         }
-                        crate::geometry::Shape::Cylinder { .. } => {
-                            let near_bot = (c[2] - b.min.z).abs() <= tol;
-                            let near_top = (c[2] - b.max.z).abs() <= tol;
-                            let bin = if near_bot { 4 } else if near_top { 5 } else { 0 };
-                            if let Some(sel) = analytical_face_selector(feats, (di * 6 + bin + 1) as u32, tol) {
-                                return sel;
+                        crate::geometry::Shape::Cylinder { radius, .. } => {
+                            let dx = c[0] - feat.center.x;
+                            let dy = c[1] - feat.center.y;
+                            let r_xy = dx.hypot(dy);
+                            let flat_z = (smax[2] - smin[2]) <= tol;
+                            let near_bot = flat_z && (c[2] - b.min.z).abs() <= tol;
+                            let near_top = flat_z && (c[2] - b.max.z).abs() <= tol;
+                            if near_bot || near_top {
+                                if r_xy <= *radius + tol {
+                                    let bin = if near_bot { 4 } else { 5 };
+                                    if let Some(sel) = analytical_face_selector(
+                                        feats,
+                                        (di * 6 + bin + 1) as u32,
+                                        tol,
+                                    ) {
+                                        return sel;
+                                    }
+                                }
+                            } else {
+                                let on_wall = (r_xy - *radius).abs() <= tol.max(*radius * 0.05);
+                                let is_curved_arc = r_xy >= *radius * 0.75
+                                    && r_xy <= *radius + tol
+                                    && (smax[0] - smin[0]) > tol
+                                    && (smax[1] - smin[1]) > tol;
+                                let normal_ok = sig.direction.is_none_or(|n| {
+                                    r_xy > 1e-12
+                                        && n[2].abs() <= 0.25
+                                        && ((dx * n[0] + dy * n[1]) / r_xy).abs() > 0.85
+                                });
+                                if (on_wall || is_curved_arc) && normal_ok {
+                                    if let Some(sel) =
+                                        analytical_face_selector(feats, (di * 6 + 1) as u32, tol)
+                                    {
+                                        return sel;
+                                    }
+                                }
                             }
                         }
                         _ => {}

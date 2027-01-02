@@ -970,15 +970,16 @@ impl Project {
             }
             let bad_h = !rule.h_min.is_finite() || rule.h_min <= 0.0;
             let bad_d = !rule.dist_max.is_finite() || rule.dist_max <= 0.0;
-            let bad_target = match &rule.target {
+            let bad_target = match &mut rule.target {
                 LocalSizeTarget::Entity { dim, entity_id } => {
                     *dim == crate::topology::EntityDim::Domain || *entity_id == 0
                 }
                 LocalSizeTarget::NamedSelection { selection_id } => {
-                    let sid = selection_id.trim();
-                    sid.is_empty()
+                    let trimmed_sid = selection_id.trim().to_owned();
+                    *selection_id = trimmed_sid;
+                    selection_id.is_empty()
                         || !ns_dims
-                            .get(sid)
+                            .get(selection_id.as_str())
                             .is_some_and(|&d| d != crate::topology::EntityDim::Domain)
                 }
             };

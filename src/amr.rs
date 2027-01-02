@@ -236,7 +236,7 @@ fn curve_meta_and_segs_into_groups(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BisectOutcome {
     Split,
-    HitCap,
+    HitCap { did_split: bool },
     GuardOrNoOp,
 }
 
@@ -383,7 +383,7 @@ impl LebState {
                 return if did_split { BisectOutcome::Split } else { BisectOutcome::GuardOrNoOp };
             }
             if self.active_tets.saturating_add(star_len) > max_tets {
-                return BisectOutcome::HitCap;
+                return BisectOutcome::HitCap { did_split };
             }
 
             // `e` is a terminal longest edge across its entire edge star: bisect it now.
@@ -1448,7 +1448,10 @@ pub fn refine_mesh_by_size_field(
             if state.tets[ti].is_some() {
                 match state.bisect_tet_conforming_budgeted(ti, max_tets) {
                     BisectOutcome::Split => any_split = true,
-                    BisectOutcome::HitCap => {
+                    BisectOutcome::HitCap { did_split } => {
+                        if did_split {
+                            any_split = true;
+                        }
                         hit_tet_cap = true;
                         break;
                     }
