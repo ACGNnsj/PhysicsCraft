@@ -1394,6 +1394,8 @@ pub(super) fn solve_solid_p2_steady(
         converged,
         max_iterations: max_iter,
         external: false,
+        linear_solver_used: Some(solved.solver_used.to_owned()),
+        solver_diagnostic: solved.diagnostic,
         ..Default::default()
     };
     Ok((result, stats, conv))

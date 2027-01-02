@@ -1238,7 +1238,7 @@ fn run_external_solve(
         let label = crate::model::format_param_tuple_label(&tuple);
         let (case_params, evals) =
             crate::model::evaluate_project_parameters_with_overrides(project, &tuple);
-        crate::model::validate_sweep_param_evals(project, &evals, &label)?;
+        crate::model::validate_sweep_param_evals(project, &case_params, &evals, &label)?;
         let param_value = tuple.first().map(|(_, v)| *v);
         let case_dir = base_work_dir.join(format!("case_{idx}"));
         let (outcome, mesh) =

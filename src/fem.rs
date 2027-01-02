@@ -217,6 +217,18 @@ impl CaseSolution {
             return base.clone();
         }
         let mut eff = base.clone();
+        for p in &project.parameters {
+            let name = p.name.trim();
+            if !name.is_empty() {
+                eff.remove(name);
+            }
+        }
+        for v in &project.variables {
+            let name = v.name.trim();
+            if !name.is_empty() {
+                eff.remove(name);
+            }
+        }
         let (re_eval, _) =
             crate::model::evaluate_project_parameters_with_overrides(project, &overrides);
         for (k, v) in re_eval {
@@ -2428,7 +2440,7 @@ pub fn run_study_with_mesh(
                 let label = format_param_tuple_label(&tuple);
                 let (case_params, evals) =
                     crate::model::evaluate_project_parameters_with_overrides(&project, &tuple);
-                if let Err(e) = crate::model::validate_sweep_param_evals(&project, &evals, &label) {
+                if let Err(e) = crate::model::validate_sweep_param_evals(&project, &case_params, &evals, &label) {
                     let _ = tx.send(SolverMsg::Failed { message: e });
                     return;
                 }

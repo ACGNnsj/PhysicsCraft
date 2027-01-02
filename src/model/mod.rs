@@ -159,6 +159,7 @@ pub fn evaluate_project_parameters_with_overrides(
 /// at a parametric sweep combination.
 pub fn validate_sweep_param_evals(
     project: &Project,
+    params: &HashMap<String, f64>,
     evals: &[ParamEval],
     case_label: &str,
 ) -> Result<(), String> {
@@ -167,6 +168,15 @@ pub fn validate_sweep_param_evals(
             return Err(format!(
                 "参数扫描算例 ({case_label}) 中依赖参数 '{}' 求值失败: {err}",
                 param.name.trim()
+            ));
+        }
+    }
+    let var_evals = evaluate_variables(&project.variables, params);
+    for (var, ev) in project.variables.iter().zip(var_evals.iter()) {
+        if let Some(err) = ev.error.as_deref() {
+            return Err(format!(
+                "参数扫描算例 ({case_label}) 中变量 '{}' 求值失败: {err}",
+                var.name.trim()
             ));
         }
     }
