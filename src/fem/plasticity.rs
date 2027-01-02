@@ -629,6 +629,86 @@ fn init_plastic_continuation(
 /// Solve a nonlinear J2 elastoplastic structural step, optionally continuing from and updating
 /// a committed `PlasticHistory` (used for path-dependent transient thermo-elastoplasticity).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+fn eval_plastic_trial_forces(
+    formulation: SolidFormulation,
+    tet_cache: &[TetCache],
+    gp_list: &[GaussPoint],
+    committed_states: &[TetPlasticState],
+    prev_eps_th_opt: Option<&[f64]>,
+    next_alpha: f64,
+    u_vec: &[f64],
+    f_int_out: &mut [f64],
+    mut states_out: Option<(&mut [TetPlasticState], &mut [f64], &mut [[f64; 6]])>,
+) {
+    f_int_out.fill(0.0);
+    for (ei, tc) in tet_cache.iter().enumerate() {
+        let mut u_loc = [0.0f64; 12];
+        for a in 0..4 {
+            let b_idx = 3 * tc.tet[a] as usize;
+            u_loc[3 * a] = u_vec[b_idx];
+            u_loc[3 * a + 1] = u_vec[b_idx + 1];
+            u_loc[3 * a + 2] = u_vec[b_idx + 2];
+        }
+        let mut vm_w_sum = 0.0;
+        let mut sig_w_sum = [0.0f64; 6];
+        let mut w_sum = 0.0;
+        for gp_idx in tc.gp_start..(tc.gp_start + tc.gp_len) {
+            let gp = &gp_list[gp_idx];
+            let mut strain = [0.0f64; 6];
+            for r in 0..6 {
+                let mut s = 0.0;
+                for c in 0..12 {
+                    s += gp.b[r][c] * u_loc[c];
+                }
+                strain[r] = s;
+            }
+            let eps_th_step = if let Some(prev_th) = prev_eps_th_opt {
+                prev_th[ei] + next_alpha * (tc.eps_th - prev_th[ei])
+            } else {
+                next_alpha * tc.eps_th
+            };
+            let ret = j2_return_for_formulation(
+                formulation,
+                &strain,
+                eps_th_step,
+                committed_states[gp_idx],
+                tc.e,
+                tc.nu,
+                &tc.d_el,
+                tc.plast,
+            );
+            if let Some((ref mut st, _, _)) = states_out {
+                st[gp_idx] = ret.new_state;
+                vm_w_sum += ret.vm_stress * gp.weight;
+                for k in 0..6 {
+                    sig_w_sum[k] += ret.stress[k] * gp.weight;
+                }
+                w_sum += gp.weight;
+            }
+            for a in 0..4 {
+                let b_idx = 3 * tc.tet[a] as usize;
+                for d in 0..3 {
+                    let col = 3 * a + d;
+                    let mut fe_a = 0.0;
+                    for r in 0..6 {
+                        fe_a += gp.b[r][col] * ret.stress[r];
+                    }
+                    f_int_out[b_idx + d] += gp.weight * fe_a;
+                }
+            }
+        }
+        if let Some((_, ref mut vm_out, ref mut sig_out)) = states_out {
+            vm_out[ei] = if w_sum > 0.0 { vm_w_sum / w_sum } else { 0.0 };
+            if w_sum > 0.0 {
+                for k in 0..6 {
+                    sig_out[ei][k] = sig_w_sum[k] / w_sum;
+                }
+            }
+        }
+    }
+}
+
 pub fn solve_solid_elastoplastic_with_history(
     project: &Project,
     params: &HashMap<String, f64>,
@@ -1026,53 +1106,17 @@ pub fn solve_solid_elastoplastic_with_history(
                             u_trial[i] = u[i] + ls_alpha * du[i];
                         }
                     }
-                    f_int_tr.fill(0.0);
-                    for (ei, tc) in tet_cache.iter().enumerate() {
-                        let mut u_loc = [0.0f64; 12];
-                        for a in 0..4 {
-                            let b_idx = 3 * tc.tet[a] as usize;
-                            u_loc[3 * a] = u_trial[b_idx];
-                            u_loc[3 * a + 1] = u_trial[b_idx + 1];
-                            u_loc[3 * a + 2] = u_trial[b_idx + 2];
-                        }
-                        for gp_idx in tc.gp_start..(tc.gp_start + tc.gp_len) {
-                            let gp = &gp_list[gp_idx];
-                            let mut strain = [0.0f64; 6];
-                            for r in 0..6 {
-                                let mut s = 0.0;
-                                for c in 0..12 {
-                                    s += gp.b[r][c] * u_loc[c];
-                                }
-                                strain[r] = s;
-                            }
-                            let eps_th_step = if let Some(prev_th) = prev_eps_th_opt {
-                                prev_th[ei] + next_alpha * (tc.eps_th - prev_th[ei])
-                            } else {
-                                next_alpha * tc.eps_th
-                            };
-                            let ret = j2_return_for_formulation(
-                                formulation,
-                                &strain,
-                                eps_th_step,
-                                committed_states[gp_idx],
-                                tc.e,
-                                tc.nu,
-                                &tc.d_el,
-                                tc.plast,
-                            );
-                            for a in 0..4 {
-                                let b_idx = 3 * tc.tet[a] as usize;
-                                for d in 0..3 {
-                                    let col = 3 * a + d;
-                                    let mut fe_a = 0.0;
-                                    for r in 0..6 {
-                                        fe_a += gp.b[r][col] * ret.stress[r];
-                                    }
-                                    f_int_tr[b_idx + d] += gp.weight * fe_a;
-                                }
-                            }
-                        }
-                    }
+                    eval_plastic_trial_forces(
+                        formulation,
+                        &tet_cache,
+                        &gp_list,
+                        &committed_states,
+                        prev_eps_th_opt,
+                        next_alpha,
+                        &u_trial,
+                        &mut f_int_tr,
+                        None,
+                    );
                     if let Some(ref kbc) = k_bc {
                         kbc.matvec(&u_trial, &mut k_bc_tr);
                     } else {
@@ -1109,6 +1153,49 @@ pub fn solve_solid_elastoplastic_with_history(
                     }
                 }
             }
+
+            if _nr_iter + 1 == max_nr_iters {
+                let mut f_int_fin = vec![0.0f64; dof];
+                eval_plastic_trial_forces(
+                    formulation,
+                    &tet_cache,
+                    &gp_list,
+                    &committed_states,
+                    prev_eps_th_opt,
+                    next_alpha,
+                    &u,
+                    &mut f_int_fin,
+                    Some((&mut trial_states, &mut trial_vm, &mut trial_sig)),
+                );
+                if let Some(ref kbc) = k_bc {
+                    kbc.matvec(&u, &mut k_bc_u);
+                } else {
+                    k_bc_u.fill(0.0);
+                }
+                let mut fin_res_sq = 0.0f64;
+                let mut fin_ref_sq = 0.0f64;
+                for i in 0..dof {
+                    if !is_dirichlet[i] {
+                        let fi = f_int_fin[i] + k_bc_u[i];
+                        let fe = ext_factor * f_ext_full[i];
+                        let r = fe - fi;
+                        fin_res_sq += r * r;
+                        fin_ref_sq += fe.abs().max(fi.abs()).powi(2);
+                    }
+                }
+                let fin_res = fin_res_sq.sqrt();
+                let fin_ref = fin_ref_sq.sqrt().max(1.0);
+                let fin_rel = fin_res / fin_ref;
+                if fin_res.is_finite() && fin_rel <= nl_tol {
+                    convergence.push(ConvergencePoint {
+                        iter: total_newton_iters,
+                        residual: fin_res,
+                        rel_residual: fin_rel,
+                    });
+                    progress(total_newton_iters, fin_res, fin_rel);
+                    step_converged = true;
+                }
+            }
         }
 
         if step_converged {
@@ -1117,14 +1204,19 @@ pub fn solve_solid_elastoplastic_with_history(
             final_sig_elem = trial_sig;
             alpha = next_alpha;
             substep_halvings = 0;
+            solver_diag = None;
         } else if substep_halvings < 4 {
             // Bisect load step and retry from last committed state.
             u = u_saved;
             d_alpha *= 0.5;
             substep_halvings += 1;
         } else {
+            let detail = solver_diag
+                .as_deref()
+                .map(|d| format!("（原因：{d}）"))
+                .unwrap_or_default();
             return Err(format!(
-                "J2 弹塑性载荷步 α = {:.3} 在多次步长二分后仍未收敛（已拒绝提交未平衡塑性历史），请减小载荷或增大强化模量 H",
+                "J2 弹塑性载荷步 α = {:.3} 在多次步长二分后仍未收敛{detail}（已拒绝提交未平衡塑性历史），请减小载荷或增大强化模量 H",
                 next_alpha
             ));
         }

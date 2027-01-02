@@ -295,20 +295,20 @@ impl WorkbenchApp {
                         .speed(1e-4),
                 );
             });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("最大迭代").size(11.5).color(pal.text_muted));
-                ui.add(
-                    egui::DragValue::new(&mut self.project.study.nonlinear.max_iterations)
-                        .range(1..=500),
-                );
-                ui.label(RichText::new("相对容差").size(11.5).color(pal.text_muted));
-                ui.add(
-                    egui::DragValue::new(&mut self.project.study.nonlinear.rel_tol)
-                        .range(1e-12..=1e-2)
-                        .speed(1e-6),
-                );
-            });
         }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("最大迭代").size(11.5).color(pal.text_muted));
+            ui.add(
+                egui::DragValue::new(&mut self.project.study.nonlinear.max_iterations)
+                    .range(1..=500),
+            );
+            ui.label(RichText::new("相对容差").size(11.5).color(pal.text_muted));
+            ui.add(
+                egui::DragValue::new(&mut self.project.study.nonlinear.rel_tol)
+                    .range(1e-12..=1e-2)
+                    .speed(1e-6),
+            );
+        });
         ui.checkbox(
             &mut self.project.study.elmer_abort_not_converged,
             "Elmer 线性不收敛即中止 (Abort Not Converged)",
