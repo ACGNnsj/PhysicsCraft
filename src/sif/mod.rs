@@ -1624,7 +1624,20 @@ fn fmt_matc_num(v: f64) -> String {
 
 /// Translate an `Expr` AST into an Elmer MATC expression string, substituting
 /// model parameters/constants and mapping `x, y, z` to `tx(0), tx(1), tx(2)`.
+const MAX_MATC_EXPR_DEPTH: usize = 128;
+
 pub fn expr_to_matc(ast: &Expr, params: &HashMap<String, f64>) -> Result<String, String> {
+    expr_to_matc_inner(ast, params, 0)
+}
+
+fn expr_to_matc_inner(
+    ast: &Expr,
+    params: &HashMap<String, f64>,
+    depth: usize,
+) -> Result<String, String> {
+    if depth > MAX_MATC_EXPR_DEPTH {
+        return Err(format!("MATC 表达式嵌套深度超过上限 ({MAX_MATC_EXPR_DEPTH})"));
+    }
     match ast {
         Expr::Num(v) => {
             if !v.is_finite() {
@@ -1646,11 +1659,11 @@ pub fn expr_to_matc(ast: &Expr, params: &HashMap<String, f64>) -> Result<String,
                 }
             }
         },
-        Expr::Neg(inner) => Ok(format!("(-({}))", expr_to_matc(inner, params)?)),
+        Expr::Neg(inner) => Ok(format!("(-({}))", expr_to_matc_inner(inner, params, depth + 1)?)),
         Expr::Not(_) => Err("MATC 空间表达式暂不支持逻辑非运算符 (!)".to_owned()),
         Expr::Bin(op, a, b) => {
-            let ma = expr_to_matc(a, params)?;
-            let mb = expr_to_matc(b, params)?;
+            let ma = expr_to_matc_inner(a, params, depth + 1)?;
+            let mb = expr_to_matc_inner(b, params, depth + 1)?;
             let out = match op {
                 BinOp::Add => format!("({ma} + {mb})"),
                 BinOp::Sub => format!("({ma} - {mb})"),
@@ -1674,7 +1687,7 @@ pub fn expr_to_matc(ast: &Expr, params: &HashMap<String, f64>) -> Result<String,
         Expr::Call(name, args) => {
             let mut margs = Vec::with_capacity(args.len());
             for a in args {
-                margs.push(expr_to_matc(a, params)?);
+                margs.push(expr_to_matc_inner(a, params, depth + 1)?);
             }
             let lname = name.to_ascii_lowercase();
             match lname.as_str() {

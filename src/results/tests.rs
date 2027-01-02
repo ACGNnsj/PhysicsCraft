@@ -2251,7 +2251,12 @@ fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
     } else {
         panic!("expected ResolvedDataset::Slice");
     }
-    let csv_path = std::env::temp_dir().join("physiccraft_cutplane_custom_test.csv");
+    let test_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("target"))
+        .join("test_tmp");
+    std::fs::create_dir_all(&test_dir).unwrap();
+    let csv_path = test_dir.join(format!("cutplane_custom_{}.csv", std::process::id()));
     export_resolved_dataset_csv(&csv_path, &resolved).unwrap();
     let csv_text = std::fs::read_to_string(&csv_path).unwrap();
     let _ = std::fs::remove_file(&csv_path);
@@ -2272,7 +2277,7 @@ fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
         plot_quantity_ctx: Some((&project, PlotQuantity::CustomExpression)),
     };
     let resolved_u = evaluate_dataset("cpl1", &datasets, &src_u, &params).unwrap();
-    let csv_path_u = std::env::temp_dir().join("physiccraft_cutplane_custom_unit_test.csv");
+    let csv_path_u = test_dir.join(format!("cutplane_custom_unit_{}.csv", std::process::id()));
     export_resolved_dataset_csv(&csv_path_u, &resolved_u).unwrap();
     let csv_text_u = std::fs::read_to_string(&csv_path_u).unwrap();
     let _ = std::fs::remove_file(&csv_path_u);
@@ -2463,4 +2468,90 @@ fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
         (got_ax - expected_ax).abs() / expected_ax < 0.03,
         "axisymmetric integral of T: got {got_ax}, expected {expected_ax}"
     );
+
+    // 6. OpenFOAM & CalculiX transient labels expose `t`, while bare stationary sweep `t = 0.25` does not
+    let mut of_case = (*case).clone();
+    of_case.case_label = "t = 2.5000e-01 s (OpenFOAM)".into();
+    of_case.param_value = Some(0.25);
+    let of_vals = evaluate_nodal_expression(&of_case, &project, &params, "t * 4").unwrap();
+    assert!((of_vals[0] - 1.0).abs() < 1e-12);
+    of_case.case_label = "CalculiX t = 0.25 s".into();
+    let ccx_vals = evaluate_nodal_expression(&of_case, &project, &params, "t * 4").unwrap();
+    assert!((ccx_vals[0] - 1.0).abs() < 1e-12);
+    of_case.case_label = "t = 0.25".into();
+    assert!(evaluate_nodal_expression(&of_case, &project, &params, "t * 4").is_err());
+
+    // 7. Untracked slice_tet_by_plane emits positive-side coplanar face and skips NaN coords
+    let mut untracked_out = Vec::new();
+    let plane_x0 = ResolvedClipPlane { point: DVec3::ZERO, normal: DVec3::X, d: 0.0 };
+    fields::slice_tet_by_plane(
+        [
+            DVec3::new(0.0, 0.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+            DVec3::new(0.0, 0.0, 1.0),
+            DVec3::new(1.0, 0.0, 0.0),
+        ],
+        [1.0, 2.0, 3.0, 4.0],
+        plane_x0,
+        0,
+        &mut untracked_out,
+    );
+    assert_eq!(untracked_out.len(), 1);
+    let mut nan_out = Vec::new();
+    fields::slice_tet_by_plane(
+        [
+            DVec3::new(f64::NAN, 0.0, 0.0),
+            DVec3::new(0.0, 1.0, 0.0),
+            DVec3::new(0.0, 0.0, 1.0),
+            DVec3::new(1.0, 0.0, 0.0),
+        ],
+        [1.0, 2.0, 3.0, 4.0],
+        plane_x0,
+        0,
+        &mut nan_out,
+    );
+    assert!(nan_out.is_empty());
+
+    // 8. CutLine3D dataset keeps raw field_label separate from unit (no duplicate [unit])
+    let cl_datasets = vec![
+        DatasetDef {
+            id: "dset1".into(),
+            name: "解 1".into(),
+            kind: DatasetKind::Solution { case_index: 0 },
+        },
+        DatasetDef {
+            id: "cl1".into(),
+            name: "截线 1".into(),
+            kind: DatasetKind::CutLine3D {
+                source: "dset1".into(),
+                cut_line: CutLineDef {
+                    start: ["0.0".into(), "0.5".into(), "0.5".into()],
+                    end: ["1.0".into(), "0.5".into(), "0.5".into()],
+                    samples: 5,
+                },
+            },
+        },
+    ];
+    project.results.custom_expr = "T - 273.15".into();
+    project.results.custom_expr_unit = "°C".into();
+    let cl_src = DatasetSource {
+        cases: std::slice::from_ref(&case),
+        fallback_mesh: Some(&mesh),
+        sweep_parameter: None,
+        axisym_revolve: None,
+        custom_field: None,
+        plot_quantity_ctx: Some((&project, PlotQuantity::CustomExpression)),
+    };
+    let cl_res = evaluate_dataset("cl1", &cl_datasets, &cl_src, &params).unwrap();
+    if let ResolvedDataset::CutLine { unit, field_label, .. } = cl_res {
+        assert_eq!(unit, "°C");
+        assert_eq!(field_label, "T - 273.15");
+    } else {
+        panic!("expected ResolvedDataset::CutLine");
+    }
+
+    // 9. MATC spatial translation enforces AST depth limit consistently with eval_ast
+    let deep_expr = format!("x{}", " + 1".repeat(140));
+    let deep_ast = crate::expr::parse(&deep_expr).unwrap();
+    assert!(crate::sif::expr_to_matc(&deep_ast, &params).is_err());
 }

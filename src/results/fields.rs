@@ -383,8 +383,8 @@ fn case_study_time_freq(case: &CaseSolution) -> (Option<f64>, Option<f64>) {
                 .then_some(case.param_value)
                 .flatten()
         });
-    let is_transient_label = (case.case_label.starts_with("t =")
-        && case.case_label.ends_with(" s"))
+    let is_transient_label = (case.case_label.contains("t =")
+        && (case.case_label.ends_with(" s") || case.case_label.contains(" s ")))
         || case.case_label.contains("瞬态");
     let time = if is_transient_label {
         Some(case.param_value.unwrap_or(0.0))
@@ -575,15 +575,7 @@ pub fn evaluate_nodal_expression(
 }
 
 fn interp_vec3_at(mesh: &MeshData, opt: Option<&[[f64; 3]]>, point: DVec3) -> Option<[f64; 3]> {
-    let v = opt?;
-    let xs: Vec<f64> = v.iter().map(|a| a[0]).collect();
-    let ys: Vec<f64> = v.iter().map(|a| a[1]).collect();
-    let zs: Vec<f64> = v.iter().map(|a| a[2]).collect();
-    Some([
-        mesh.interpolate(&xs, point)?,
-        mesh.interpolate(&ys, point)?,
-        mesh.interpolate(&zs, point)?,
-    ])
+    mesh.interpolate_vec3(opt?, point).map(|v| v.to_array())
 }
 
 /// Reusable point evaluator for custom post-processing expressions: parses once,
@@ -1921,18 +1913,10 @@ fn canonical_plane_sign(n: DVec3) -> f64 {
     }
 }
 
+#[derive(Default)]
 struct CoplanarFaceTracker<K> {
     emitted: HashSet<K>,
     pending: Vec<(K, SurfaceTri)>,
-}
-
-impl<K: Eq + std::hash::Hash> Default for CoplanarFaceTracker<K> {
-    fn default() -> Self {
-        Self {
-            emitted: HashSet::default(),
-            pending: Vec::default(),
-        }
-    }
 }
 
 impl<K: Eq + std::hash::Hash> CoplanarFaceTracker<K> {
@@ -1951,9 +1935,11 @@ fn make_oriented_slice_tri(
     c: (DVec3, f32),
     n_vec: DVec3,
     domain: u32,
+    edge_scale: f64,
 ) -> Option<SurfaceTri> {
     let cross = (b.0 - a.0).cross(c.0 - a.0);
-    if cross.length_squared() <= 1e-28 {
+    let min_cross_sq = (1e-12 * edge_scale * edge_scale).powi(2);
+    if !cross.is_finite() || cross.length_squared() <= min_cross_sq {
         return None;
     }
     let normal = [n_vec.x as f32, n_vec.y as f32, n_vec.z as f32];
@@ -1996,11 +1982,15 @@ fn slice_tet_by_plane_tracked<K, F>(
         pts[2].dot(cn) - cd,
         pts[3].dot(cn) - cd,
     ];
+    if !d.iter().all(|v| v.is_finite()) || !vals.iter().all(|v| v.is_finite()) {
+        return;
+    }
     let edge_scale = pts[0]
         .distance(pts[1])
         .max(pts[0].distance(pts[2]))
         .max(pts[0].distance(pts[3]))
-        .max(1e-12);
+        .max(pts[1].distance(pts[2]))
+        .max(1e-30);
     let coplanar_eps = 1e-12 * edge_scale;
 
     let mut on_plane = [0usize; 4];
@@ -2022,19 +2012,20 @@ fn slice_tet_by_plane_tracked<K, F>(
             (pts[c2], vals[c2] as f32),
             plane.normal,
             domain,
+            edge_scale,
         ) else {
             return;
         };
-        if d[off_idx] < 0.0 {
-            if let Some((ref mut tr, ref mut key_fn)) = tracker {
+        if let Some((ref mut tr, ref mut key_fn)) = tracker {
+            if d[off_idx] < 0.0 {
                 if tr.emitted.insert(key_fn(c0, c1, c2)) {
                     out.push(tri);
                 }
             } else {
-                out.push(tri);
+                tr.pending.push((key_fn(c0, c1, c2), tri));
             }
-        } else if let Some((ref mut tr, ref mut key_fn)) = tracker {
-            tr.pending.push((key_fn(c0, c1, c2), tri));
+        } else {
+            out.push(tri);
         }
         return;
     }
@@ -2069,7 +2060,7 @@ fn slice_tet_by_plane_tracked<K, F>(
         (p, s)
     };
     let mut push_tri = |a: (DVec3, f32), b: (DVec3, f32), c: (DVec3, f32)| {
-        if let Some(tri) = make_oriented_slice_tri(a, b, c, plane.normal, domain) {
+        if let Some(tri) = make_oriented_slice_tri(a, b, c, plane.normal, domain, edge_scale) {
             out.push(tri);
         }
     };
@@ -2150,9 +2141,23 @@ pub fn build_axisymmetric_revolved_slice_tris_plane(
         }
     }
 
-    let inv_q = 1e7 / mesh.bbox.extents().max_element().max(1e-12);
+    let mut max_coord = mesh.bbox.extents().max_element().max(1e-30);
+    for &(a, b, c, ..) in &sec_tris {
+        for idx in [a, b, c] {
+            let (r, z) = node_rz(idx);
+            if r.is_finite() && z.is_finite() {
+                max_coord = max_coord.max(r.abs()).max(z.abs());
+            }
+        }
+    }
+    let prism_eps = 1e-12 * max_coord;
+    let inv_q = 1e7 / max_coord;
     let qpt = |p: DVec3| -> [i64; 3] {
-        [(p.x * inv_q).round() as i64, (p.y * inv_q).round() as i64, (p.z * inv_q).round() as i64]
+        [
+            (p.x * inv_q).round().clamp(-1e15, 1e15) as i64,
+            (p.y * inv_q).round().clamp(-1e15, 1e15) as i64,
+            (p.z * inv_q).round().clamp(-1e15, 1e15) as i64,
+        ]
     };
     let mut out = Vec::new();
     let mut tracker: CoplanarFaceTracker<[[i64; 3]; 3]> = CoplanarFaceTracker::default();
@@ -2186,9 +2191,12 @@ pub fn build_axisymmetric_revolved_slice_tris_plane(
                 q1.dot(plane.normal) - plane.d,
                 q2.dot(plane.normal) - plane.d,
             ];
+            if !sd.iter().all(|v| v.is_finite()) {
+                continue;
+            }
             let smin = sd.iter().copied().fold(f64::INFINITY, f64::min);
             let smax = sd.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            if smax < -1e-12 || smin > 1e-12 {
+            if smax < -prism_eps || smin > prism_eps {
                 continue;
             }
             for (tpts, tvals) in [

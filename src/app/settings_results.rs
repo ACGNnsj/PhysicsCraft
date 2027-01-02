@@ -614,9 +614,9 @@ impl WorkbenchApp {
             Some(PlotGroupKind::LineGraph1D | PlotGroupKind::PointEval)
         );
         let active_err = if pg_is_sample {
-            self.sample_eval_error.clone()
+            self.sample_eval_error.as_deref().or(self.plot_eval_error.as_deref()).map(str::to_owned)
         } else {
-            self.plot_eval_error.clone()
+            self.plot_eval_error.as_deref().or(self.sample_eval_error.as_deref()).map(str::to_owned)
         };
         if let Some(err) = active_err {
             ui.add_space(4.0);

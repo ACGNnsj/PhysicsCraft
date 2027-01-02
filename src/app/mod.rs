@@ -1477,18 +1477,25 @@ impl WorkbenchApp {
                 probes_unit.clone_from(&cu);
                 cut_label.clone_from(&expr_src);
                 cut_unit.clone_from(&cu);
-                let p_res = evaluate_probes_expression(&probes_def, case, &self.project, &legacy_params, &expr_src);
-                let c_res = compute_cut_line_expression(&cut_def, case, &self.project, &legacy_params, &expr_src);
-                match (p_res, c_res) {
-                    (Ok(p), Ok(c)) => (p, c),
-                    (Err(e), _) | (_, Err(e)) => {
-                        self.sample_eval_error = Some(e.clone());
-                        (
-                            crate::results::make_error_probes(&probes_def, &e),
-                            CutLineResult { message: Some(e), ..CutLineResult::default() },
-                        )
+                let mut sample_err: Option<String> = None;
+                let p = match evaluate_probes_expression(&probes_def, case, &self.project, &legacy_params, &expr_src) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        sample_err = Some(e.clone());
+                        crate::results::make_error_probes(&probes_def, &e)
                     }
-                }
+                };
+                let c = match compute_cut_line_expression(&cut_def, case, &self.project, &legacy_params, &expr_src) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if sample_err.is_none() {
+                            sample_err = Some(e.clone());
+                        }
+                        CutLineResult { message: Some(e), ..CutLineResult::default() }
+                    }
+                };
+                self.sample_eval_error = sample_err;
+                (p, c)
             }
             (true, Some(case)) if qty != PlotQuantity::Primary => {
                 match compute_plot_nodal_values(case, &self.project, &legacy_params, qty) {
@@ -1745,10 +1752,8 @@ impl WorkbenchApp {
                             custom_qty_applied = true;
                         }
                         Ok(_) => {
-                            if results.plot_quantity == PlotQuantity::CustomExpression {
-                                self.plot_eval_error = Some("自定义表达式节点数与网格不匹配".to_owned());
-                                contour = false;
-                            }
+                            self.plot_eval_error = Some("派生场节点数与网格不匹配".to_owned());
+                            contour = false;
                         }
                         Err(e) => {
                             self.plot_eval_error = Some(e);

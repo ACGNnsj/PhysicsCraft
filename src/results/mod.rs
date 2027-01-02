@@ -835,18 +835,9 @@ fn resolve_sampling_field_for_case(
     eff_params: &HashMap<String, f64>,
 ) -> Result<(Option<Vec<f64>>, String, String), EvalError> {
     if let Some((vals, cl, cu)) = resolve_nodal_override_for_case(case, mesh, source, eff_params)? {
-        let lbl = format_field_label(&cl, &cu);
-        Ok((Some(vals), cu, lbl))
+        Ok((Some(vals), cu, cl))
     } else {
-        Ok((None, result.unit.clone(), result.label_with_unit()))
-    }
-}
-
-fn format_field_label(label: &str, unit: &str) -> String {
-    if unit.is_empty() {
-        label.to_owned()
-    } else {
-        format!("{label} [{unit}]")
+        Ok((None, result.unit.clone(), result.field_name.clone()))
     }
 }
 
@@ -926,6 +917,10 @@ fn evaluate_dataset_body<'a>(
                     result.min = mn;
                     result.max = mx;
                     result.avg = sum / (cnt as f64);
+                } else {
+                    result.min = f64::NAN;
+                    result.max = f64::NAN;
+                    result.avg = f64::NAN;
                 }
             }
             let active_vals = &result.values;
@@ -1003,7 +998,7 @@ fn evaluate_dataset_body<'a>(
                         let (project, _) = source.plot_quantity_ctx.unwrap();
                         let expr_src = project.results.custom_expr.trim();
                         let cu = project.results.custom_expr_unit.trim().to_owned();
-                        let lbl = format_field_label(expr_src, &cu);
+                        let lbl = expr_src.to_owned();
                         let cut = compute_cut_line_expression(cut_line, &case, project, eff_params, expr_src)
                             .map_err(EvalError::Other)?;
                         (cut, cu, lbl)
@@ -1052,7 +1047,7 @@ fn evaluate_dataset_body<'a>(
                         let (project, _) = source.plot_quantity_ctx.unwrap();
                         let expr_src = project.results.custom_expr.trim();
                         let cu = project.results.custom_expr_unit.trim().to_owned();
-                        let lbl = format_field_label(expr_src, &cu);
+                        let lbl = expr_src.to_owned();
                         let evals = evaluate_probes_expression(probes, &case, project, eff_params, expr_src)
                             .map_err(EvalError::Other)?;
                         (evals, cu, lbl)
