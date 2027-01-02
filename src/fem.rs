@@ -19,6 +19,7 @@ use std::time::Instant;
 
 pub mod buckling;
 mod continuation;
+pub(crate) use continuation::MIN_AUX_STEP_RATIO;
 mod multistep;
 pub mod direct;
 pub mod topology;
@@ -1516,6 +1517,7 @@ fn solve_single_steady(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn solve_heat_nonlinear_picard(
     project: &Project,
     params: &HashMap<String, f64>,
@@ -1523,6 +1525,23 @@ fn solve_heat_nonlinear_picard(
     features: &[ResolvedFeature],
     extra_tet_source: Option<&[f64]>,
     coeffs: &HashMap<usize, TempCoeffEntry>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    solve_heat_nonlinear_picard_with_init(
+        project, params, mesh, features, extra_tet_source, coeffs, None, cancel, progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_heat_nonlinear_picard_with_init(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    extra_tet_source: Option<&[f64]>,
+    coeffs: &HashMap<usize, TempCoeffEntry>,
+    init_t: Option<&[f64]>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
@@ -1535,12 +1554,19 @@ fn solve_heat_nonlinear_picard(
     } else {
         expr::eval(&project.study.tolerance, params).unwrap_or(1e-6).clamp(1e-8, 1e-3)
     };
-    let ws_params = newton::warm_start_params(params, true);
-    let (mut t_res, mut last_stats, _) = solve_single_steady(
-        project, &ws_params, mesh, features, PhysicsKind::HeatTransfer, extra_tet_source, None, cancel, &mut |_, _, _| {},
-    )?;
-    let mut t_cur = t_res.values.clone();
-    let mut total_iters = last_stats.iterations;
+    let n_nodes = mesh.nodes.len();
+    let (mut last_stats, mut t_cur, mut total_iters) =
+        if let Some(t0) = init_t.filter(|v| v.len() == n_nodes) {
+            (SolveStats::default(), t0.to_vec(), 0usize)
+        } else {
+            let ws_params = newton::warm_start_params(params, true);
+            let (tr, ts, _) = solve_single_steady(
+                project, &ws_params, mesh, features, PhysicsKind::HeatTransfer, extra_tet_source, None, cancel, &mut |_, _, _| {},
+            )?;
+            let it = ts.iterations;
+            (ts, tr.values, it)
+        };
+    let t_res;
     let mut nl_conv = Vec::new();
     let mut converged = false;
 
@@ -1598,6 +1624,22 @@ fn solve_joule_nonlinear_picard(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    solve_joule_nonlinear_picard_with_init(
+        project, params, mesh, features, coeffs, None, cancel, progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_joule_nonlinear_picard_with_init(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    coeffs: &HashMap<usize, TempCoeffEntry>,
+    init_vt: Option<(&[f64], &[f64])>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let start = Instant::now();
     let nl_cfg = &project.study.nonlinear;
     let max_nl = nl_cfg.max_iterations.clamp(1, 500) as usize;
@@ -1607,19 +1649,26 @@ fn solve_joule_nonlinear_picard(
     } else {
         expr::eval(&project.study.tolerance, params).unwrap_or(1e-6).clamp(1e-8, 1e-3)
     };
-    let ws_params = newton::warm_start_params(params, true);
-    let (mut v_res, mut v_stats, _) = solve_single_steady(
-        project, &ws_params, mesh, features, PhysicsKind::ElectricCurrents, None, None, cancel, &mut |_, _, _| {},
-    )?;
-    let q0 = compute_joule_heating_per_tet(project, &ws_params, mesh, features, &v_res.values, None)?;
-    let (t0_res, mut last_stats, _) = solve_single_steady(
-        project, &ws_params, mesh, features, PhysicsKind::HeatTransfer, Some(&q0), None, cancel, &mut |_, _, _| {},
-    )?;
+    let n_nodes = mesh.nodes.len();
+    let (mut v_res, mut v_stats, mut last_stats, mut t_cur, mut total_iters) =
+        if let Some((v0, t0)) = init_vt.filter(|(v, t)| v.len() == n_nodes && t.len() == n_nodes) {
+            let vr = FieldResult::from_values(v0.to_vec(), PhysicsKind::ElectricCurrents)?;
+            (vr, SolveStats::default(), SolveStats::default(), t0.to_vec(), 0usize)
+        } else {
+            let ws_params = newton::warm_start_params(params, true);
+            let (vr, vs, _) = solve_single_steady(
+                project, &ws_params, mesh, features, PhysicsKind::ElectricCurrents, None, None, cancel, &mut |_, _, _| {},
+            )?;
+            let q0 = compute_joule_heating_per_tet(project, &ws_params, mesh, features, &vr.values, None)?;
+            let (t0_res, ls, _) = solve_single_steady(
+                project, &ws_params, mesh, features, PhysicsKind::HeatTransfer, Some(&q0), None, cancel, &mut |_, _, _| {},
+            )?;
+            let it = vs.iterations + ls.iterations;
+            (vr, vs, ls, t0_res.values, it)
+        };
     let use_newton_thermal = nl_cfg.kind == NonlinearSolverKind::DampedNewton
         && (has_nonlinear_coeffs(coeffs, PhysicsKind::HeatTransfer)
             || newton::heat_expr_has_temp_dependence(project, features));
-    let mut t_cur = t0_res.values;
-    let mut total_iters = v_stats.iterations + last_stats.iterations;
     let mut nl_conv = Vec::new();
     let mut converged = false;
 
@@ -1740,12 +1789,20 @@ pub(super) fn solve_case_with_initial(
     }
     if project.physics.kind == PhysicsKind::ConjugateHeatTransfer {
         let init_flow = init.and_then(|r| fluid::pack_flow_state(r, n_nodes));
+        let init_temp = init.and_then(|r| {
+            r.temperature
+                .as_deref()
+                .filter(|t| t.len() == n_nodes)
+                .map(|t| t.as_slice())
+                .or_else(|| (r.values.len() == n_nodes && r.unit == "K").then_some(r.values.as_slice()))
+        });
         return fluid::solve_conjugate_heat_steady_with_init(
             project,
             params,
             mesh,
             features,
             init_flow.as_deref(),
+            init_temp,
             cancel,
             progress,
         );
@@ -1767,7 +1824,9 @@ pub(super) fn solve_case_with_initial(
         project.physics.kind,
         PhysicsKind::ThermalStress | PhysicsKind::ElectroThermalStress
     ) {
-        return solve_thermo_mechanical_steady(project, params, mesh, features, cancel, progress);
+        return solve_thermo_mechanical_steady_with_history(
+            project, params, mesh, features, plastic_history, cancel, progress,
+        );
     }
     let nl_coeffs = parse_temp_coeffs_for_kind(project, params, project.physics.kind)?;
     if project.physics.kind == PhysicsKind::JouleHeating {
@@ -1793,7 +1852,17 @@ pub(super) fn solve_case_with_initial(
         if has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::JouleHeating)
             || newton::joule_expr_has_temp_dependence(project, features)
         {
-            return solve_joule_nonlinear_picard(project, params, mesh, features, &nl_coeffs, cancel, progress);
+            let init_vt = init.and_then(|r| {
+                let v0 = r.secondary_values.as_deref()?;
+                if v0.len() == n_nodes && r.values.len() == n_nodes {
+                    Some((v0.as_slice(), r.values.as_slice()))
+                } else {
+                    None
+                }
+            });
+            return solve_joule_nonlinear_picard_with_init(
+                project, params, mesh, features, &nl_coeffs, init_vt, cancel, progress,
+            );
         }
         let start = Instant::now();
         let (v_res, v_stats, _) = solve_single_steady(
@@ -1835,7 +1904,10 @@ pub(super) fn solve_case_with_initial(
                 project, params, mesh, features, None, &nl_coeffs, init_t, cancel, progress,
             );
         }
-        return solve_heat_nonlinear_picard(project, params, mesh, features, None, &nl_coeffs, cancel, progress);
+        let init_t = init.and_then(|r| (r.values.len() == n_nodes).then_some(r.values.as_slice()));
+        return solve_heat_nonlinear_picard_with_init(
+            project, params, mesh, features, None, &nl_coeffs, init_t, cancel, progress,
+        );
     }
     solve_single_steady(
         project,
@@ -2332,6 +2404,18 @@ pub fn run_study_with_mesh(
         return;
     }
     if !project.study.steps.is_empty() {
+        if project.study.kind == crate::model::StudyKind::Parametric {
+            let _ = tx.send(SolverMsg::Failed {
+                message: "多研究步串联暂不支持与外层参数扫描（Parametric）同时启用；请将全局研究类型切换为非参数扫描，或在具体稳态研究步内使用辅助延拓".to_owned(),
+            });
+            return;
+        }
+        if project.mesh.amr_enabled {
+            let _ = tx.send(SolverMsg::Failed {
+                message: "多研究步串联需要共享网格进行跨步场传递，当前不支持同时启用自适应网格加密（AMR）；请关闭 AMR 后重试".to_owned(),
+            });
+            return;
+        }
         multistep::run_multi_step_study(&project, &params, initial_mesh.as_ref(), &tx, &cancel);
         return;
     }
@@ -2604,21 +2688,22 @@ pub fn run_study_with_mesh(
             }
         }
     }
-    let aux_spec = if project.study.aux_sweep.enabled {
-        let outer_names: Vec<String> = cases
-            .first()
-            .map(|(_, pv, _, _)| pv.iter().map(|(k, _)| k.clone()).collect())
-            .unwrap_or_default();
-        match continuation::validate_auxiliary_sweep(&project, &params, &outer_names) {
-            Ok(spec) => Some(spec),
-            Err(e) => {
-                let _ = tx.send(SolverMsg::Failed { message: e });
-                return;
-            }
+    let outer_param_names: Vec<String> = cases
+        .first()
+        .map(|(_, pv, _, _)| pv.iter().map(|(k, _)| k.clone()).collect())
+        .unwrap_or_default();
+    if project.study.aux_sweep.enabled {
+        if project.mesh.amr_enabled {
+            let _ = tx.send(SolverMsg::Failed {
+                message: "非线性辅助扫描（载荷延拓）需要在同一网格上传递热启动初值与塑性历史，当前不支持同时启用自适应网格加密（AMR）；请关闭 AMR 后重试".to_owned(),
+            });
+            return;
         }
-    } else {
-        None
-    };
+        if let Err(e) = continuation::validate_auxiliary_sweep(&project, &params, &outer_param_names) {
+            let _ = tx.send(SolverMsg::Failed { message: e });
+            return;
+        }
+    }
 
     let total = cases.len();
     let mut emitted_cases = 0usize;
@@ -2649,16 +2734,28 @@ pub fn run_study_with_mesh(
             });
         };
         let mut cur_mesh = mesh;
-        if let Some(ref spec) = aux_spec {
+        if project.study.aux_sweep.enabled {
+            let spec = match continuation::validate_auxiliary_sweep(
+                &project,
+                &case_params,
+                &outer_param_names,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.send(SolverMsg::Failed { message: e });
+                    return;
+                }
+            };
             let mut log_cb = |msg: String| {
                 let _ = tx.send(SolverMsg::Log(msg));
             };
             match continuation::run_auxiliary_continuation(
                 &project,
                 &param_values,
-                spec,
+                &spec,
                 &cur_mesh,
                 &features,
+                None,
                 &cancel,
                 &mut log_cb,
                 &mut progress_cb,

@@ -315,10 +315,13 @@ impl WorkbenchApp {
         )
         .on_hover_text("导出或运行 ElmerSolver 时写入 Linear System Abort Not Converged = True/False，避免未收敛结果被静默接受。");
         self.ui_elmer_solver_controls(ui, pal);
+        let can_edit_study = !self.solving && self.frame_export.is_none();
         ui.add_space(6.0);
-        self.ui_aux_sweep_controls(ui, pal);
-        ui.add_space(6.0);
-        self.ui_multi_step_controls(ui, pal);
+        ui.add_enabled_ui(can_edit_study, |ui| {
+            self.ui_aux_sweep_controls(ui, pal);
+            ui.add_space(6.0);
+            self.ui_multi_step_controls(ui, pal);
+        });
     }
 
     /// Render nonlinear load continuation (Auxiliary Sweep) controls (#93).
@@ -414,7 +417,11 @@ impl WorkbenchApp {
             );
             if ui.small_button("+ 添加研究步").clicked() {
                 if self.project.study.steps.is_empty() {
-                    let first_kind = self.project.study.kind;
+                    let first_kind = if self.project.study.kind == StudyKind::Parametric {
+                        StudyKind::Stationary
+                    } else {
+                        self.project.study.kind
+                    };
                     self.project.study.steps.push(StudyStepConfig {
                         id: 1,
                         name: format!("步骤 1：{}", first_kind.label()),
@@ -543,6 +550,13 @@ impl WorkbenchApp {
         }
         if let Some(rm) = remove_idx {
             self.project.study.steps.remove(rm);
+        }
+        if self.project.study.kind == StudyKind::Parametric {
+            ui.label(
+                RichText::new("提示：多研究步暂不支持与外层“参数化扫描”并存，运行前请将全局研究类型切换为非参数化模式。")
+                    .size(10.5)
+                    .color(pal.cat_amber),
+            );
         }
         ui.label(
             RichText::new("求解完成后将自动注册分步数据集 dset_step1..N，dset1 默认绑定最后一步。")

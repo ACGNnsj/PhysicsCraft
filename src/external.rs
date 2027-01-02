@@ -108,23 +108,38 @@ pub fn validate_external_backend_preflight(
     project: &Project,
 ) -> Result<(), String> {
     if !project.study.steps.is_empty() {
+        if project.study.enabled_steps().is_empty() {
+            return Err(format!(
+                "多研究步列表非空但未启用任何研究步；请启用研究步并改用内置求解器，或清空多研究步列表以继续使用 {}。",
+                backend.label()
+            ));
+        }
         return Err(format_unsupported_error(
             backend,
-            "多研究步串联（Multi-Step Study）与跨步场传递",
+            "多研究步串联（Multi-Step Study）与跨步场传递（也可清空多研究步列表以继续使用当前外部后端）",
             &["内置求解器"],
         ));
     }
     if project.study.aux_sweep.enabled {
         return Err(format_unsupported_error(
             backend,
-            "非线性辅助扫描 / 载荷延拓（Auxiliary Sweep）与自动子步回退",
+            "非线性辅助扫描 / 载荷延拓（Auxiliary Sweep）（也可关闭辅助扫描以继续使用当前外部后端）",
             &["内置求解器"],
         ));
     }
-    if project.study.nonlinear.coupling == crate::model::CouplingStrategy::FullyCoupled {
+    let is_coupled_physics = matches!(
+        project.physics.kind,
+        PhysicsKind::JouleHeating
+            | PhysicsKind::ConjugateHeatTransfer
+            | PhysicsKind::ThermalStress
+            | PhysicsKind::ElectroThermalStress
+    );
+    if is_coupled_physics
+        && project.study.nonlinear.coupling == crate::model::CouplingStrategy::FullyCoupled
+    {
         return Err(format_unsupported_error(
             backend,
-            "内置全耦合单块非线性求解（FullyCoupled）",
+            "内置全耦合单块非线性求解（FullyCoupled）（也可切换为分离式 Segregated 以继续使用当前外部后端）",
             &["内置求解器"],
         ));
     }

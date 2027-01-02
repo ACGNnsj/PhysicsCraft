@@ -980,6 +980,10 @@ impl WorkbenchApp {
             let fin_label = format!("{} (fin)", self.project.geometry_finalization.label());
             entries.push((fin_label, Icon::Layout, pal.text_muted, Selection::Geometry, RibbonTab::Geometry, Some("geometry"), None));
         }
+        for (idx, step) in self.project.study.steps.iter().enumerate() {
+            let step_label = format!("研究步 {}: {} ({})", idx + 1, step.name, step.kind.label());
+            entries.push((step_label, Icon::Study, pal.cat_cyan, Selection::Study, RibbonTab::Study, Some("study"), None));
+        }
         for m in &self.project.materials {
             entries.push((m.name.clone(), Icon::Material, pal.cat_amber, Selection::Materials, RibbonTab::Materials, Some("materials"), None));
         }

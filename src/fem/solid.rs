@@ -1358,6 +1358,21 @@ pub(super) fn solve_thermo_mechanical_steady(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    solve_thermo_mechanical_steady_with_history(
+        project, params, mesh, features, None, cancel, progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_thermo_mechanical_steady_with_history(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    plastic_history: Option<&mut Option<plasticity::PlasticHistory>>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let start = Instant::now();
     let mut extra_iters = 0usize;
     let mut pre_converged = true;
@@ -1436,13 +1451,14 @@ pub(super) fn solve_thermo_mechanical_steady(
     extra_iters += t_stats.iterations;
     pre_converged &= t_stats.converged;
 
-    let (mut u_res, mut u_stats, u_conv) = solve_solid_steady(
+    let (mut u_res, mut u_stats, u_conv) = solve_solid_steady_with_history(
         project,
         params,
         mesh,
         features,
         Some(&t_res.values),
         v_arc,
+        plastic_history,
         cancel,
         progress,
     )?;
@@ -2059,6 +2075,13 @@ pub(super) fn solve_eigenfrequency_cases_with_prestress(
     let mut out = Vec::with_capacity(n_modes);
 
     for m_idx in 0..n_modes {
+        if prestress.is_some() && lambdas[m_idx] < -1e-6 {
+            return Err(format!(
+                "预应力模态分析第 {} 阶检测到负特征值（λ = {:.3e} < 0），结构在当前压应力下已进入屈曲失稳状态；请减小预载荷或改用线性屈曲分析",
+                m_idx + 1,
+                lambdas[m_idx]
+            ));
+        }
         let lam = lambdas[m_idx].max(0.0);
         let freq_hz = lam.sqrt() / (2.0 * std::f64::consts::PI);
         let full_vec;

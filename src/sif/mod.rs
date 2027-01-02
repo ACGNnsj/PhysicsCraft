@@ -1318,6 +1318,7 @@ fn validate_and_prepare_elmer_case(
     mesh: &MeshData,
     options: &ElmerExportOptions,
 ) -> Result<(ResolvedElmerPhysics, ElmerMortarPlan, String), String> {
+    crate::external::validate_external_backend_preflight(crate::external::ExternalBackend::Elmer, project)?;
     let resolved = options.resolve_for_study(project.physics.kind, project.study.kind)?;
     if (resolved.uses_solid() && project.physics.solid.formulation.is_2d())
         || project.physics.is_axisymmetric_active()

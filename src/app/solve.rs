@@ -899,8 +899,11 @@ impl WorkbenchApp {
                     }
                 }
                 let is_multi_step = !step_last_cases.is_empty();
+                self.history.apply_system_mutation(&mut self.project, |p| {
+                    p.sync_step_datasets(&step_last_cases);
+                });
+                self.invalidate_results();
                 if is_multi_step {
-                    self.project.sync_step_datasets(&step_last_cases);
                     let ds_list: Vec<String> = step_last_cases
                         .iter()
                         .map(|(si, lbl, _)| format!("dset_step{}({})", si + 1, lbl))
@@ -936,12 +939,20 @@ impl WorkbenchApp {
                 self.solving = false;
                 self.solve_is_external = false;
                 self.solver_rx = None;
+                self.history.apply_system_mutation(&mut self.project, |p| {
+                    p.sync_step_datasets(&[]);
+                });
+                self.invalidate_results();
                 self.push_log(LogLevel::Error, format!("求解失败：{message}"));
             }
             SolverMsg::Cancelled => {
                 self.solving = false;
                 self.solve_is_external = false;
                 self.solver_rx = None;
+                self.history.apply_system_mutation(&mut self.project, |p| {
+                    p.sync_step_datasets(&[]);
+                });
+                self.invalidate_results();
                 self.push_log(LogLevel::Warn, "求解已取消");
             }
         }

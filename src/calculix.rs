@@ -111,6 +111,7 @@ fn calculix_dim_mode(project: &Project) -> CalculixDimMode {
 
 /// Validate that the project's physics and study type are supported by CalculiX.
 pub fn validate_calculix_project(project: &Project) -> Result<(), String> {
+    crate::external::validate_external_backend_preflight(crate::external::ExternalBackend::CalculiX, project)?;
     use crate::external::{format_unsupported_error, supporting_backends_for, ExternalBackend};
     match project.physics.kind {
         PhysicsKind::HeatTransfer | PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress => {}

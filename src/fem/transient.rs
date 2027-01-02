@@ -420,15 +420,29 @@ pub(super) fn solve_transient_cases_with_initial(
     let total_cases = cfg.steps + 1;
     let mut out = Vec::with_capacity(total_cases);
 
-    let mut t_prev = init_field
-        .and_then(|f| {
-            f.temperature
-                .as_deref()
-                .filter(|t| t.len() == cfg.dof)
-                .map(|t| t.to_vec())
-                .or_else(|| (f.values.len() == cfg.dof).then(|| f.values.clone()))
-        })
-        .unwrap_or_else(|| vec![cfg.t0; cfg.dof]);
+    let mut t_prev = if let Some(f) = init_field {
+        let mut init_t = if let Some(t) = f.temperature.as_deref().filter(|t| t.len() == cfg.dof) {
+            t.to_vec()
+        } else if f.unit == "K" && f.values.len() == cfg.dof {
+            f.values.clone()
+        } else {
+            return Err(format!(
+                "瞬态传热研究步无法继承前步非温度场（{}，单位 '{}'，节点数 {} != {}）；请关闭该步的“继承前步场”或使用兼容的传热稳态前步",
+                f.field_name,
+                f.unit,
+                f.values.len(),
+                cfg.dof
+            ));
+        };
+        for i in 0..cfg.dof {
+            if sys.is_dirichlet[i] {
+                init_t[i] = sys.dir_value[i];
+            }
+        }
+        init_t
+    } else {
+        vec![cfg.t0; cfg.dof]
+    };
     let mut t_prev2: Option<Vec<f64>> = None;
     let mut prev_dt: Option<f64> = None;
 

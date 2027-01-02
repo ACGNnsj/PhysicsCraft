@@ -357,10 +357,20 @@ fn multistep_stationary_to_linear_buckling_and_cross_physics_heat_to_solid() {
             ..Default::default()
         },
     ];
-    let (buck_cases, _) = run_sync(p_buck).expect("Stationary -> LinearBuckling should succeed");
+    let (buck_cases, _) = run_sync(p_buck.clone()).expect("Stationary -> LinearBuckling should succeed");
     assert_eq!(buck_cases.len(), 2);
     let lam = buck_cases[1].result.buckling_factor.expect("buckling factor");
     assert!(lam > 0.0 && lam.is_finite(), "expected positive buckling factor, got {lam}");
+
+    // Doubling compressive load must halve the linear buckling factor within 1%
+    let mut p_buck_2x = p_buck;
+    p_buck_2x.physics.solid.boundaries[1].values[0] = "-2e7".into();
+    let (buck_cases_2x, _) = run_sync(p_buck_2x).expect("2x load LinearBuckling should succeed");
+    let lam_2x = buck_cases_2x[1].result.buckling_factor.expect("buckling factor 2x");
+    assert!(
+        (lam_2x * 2.0 - lam).abs() / lam < 1e-2,
+        "doubling compressive load should halve buckling factor: lam={lam}, lam_2x={lam_2x}"
+    );
 
     // 2. Stationary (HeatTransfer) -> Stationary (SolidMechanics) cross-physics transfer
     let mut p_hs = Project::demo();
@@ -393,8 +403,12 @@ fn multistep_stationary_to_linear_buckling_and_cross_physics_heat_to_solid() {
     assert_eq!(hs_cases[0].physics, PhysicsKind::HeatTransfer);
     assert_eq!(hs_cases[1].physics, PhysicsKind::SolidMechanics);
     assert!(
-        hs_cases[1].result.max > 1e-7,
-        "thermal expansion displacement should be non-zero, got {}",
+        hs_cases[1].result.temperature.is_some(),
+        "Heat -> Solid step must preserve transferred temperature field on structural result"
+    );
+    assert!(
+        hs_cases[1].result.max > 1e-5 && hs_cases[1].result.max < 5e-3,
+        "thermal expansion displacement should match physical alpha*L*dT scale, got {}",
         hs_cases[1].result.max
     );
 
@@ -417,7 +431,26 @@ fn multistep_stationary_to_linear_buckling_and_cross_physics_heat_to_solid() {
             ..Default::default()
         },
     ];
-    let err = run_sync(p_fail).expect_err("step 1 failure must abort step 2 fail-closed");
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    run_study_with_mesh(p_fail, None, tx, cancel);
+    let mut step2_cases = 0usize;
+    let mut fail_msg = None;
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            SolverMsg::CaseDone { solution, .. } if solution.step_index == Some(1) => {
+                step2_cases += 1;
+            }
+            SolverMsg::Failed { message } => {
+                fail_msg = Some(message);
+                break;
+            }
+            SolverMsg::Finished { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(step2_cases, 0, "step 2 must emit zero CaseDone when step 1 fails");
+    let err = fail_msg.expect("step 1 failure must abort step 2 fail-closed");
     assert!(err.contains("无约束静力") || err.contains("终止"), "unexpected err: {err}");
 }
 
@@ -441,7 +474,23 @@ fn external_backend_preflight_blocks_builtin_only_and_cli_reports_steps() {
         let err_aux = validate_external_backend_preflight(backend, &p_aux).unwrap_err();
         assert!(err_aux.contains("内置求解器") && err_aux.contains("辅助扫描"));
 
+        let mut p_ms_disabled = base.clone();
+        p_ms_disabled.study.steps.push(StudyStepConfig {
+            enabled: false,
+            ..Default::default()
+        });
+        let err_dis = validate_external_backend_preflight(backend, &p_ms_disabled).unwrap_err();
+        assert!(err_dis.contains("未启用任何研究步") && err_dis.contains("清空"));
+
+        // Single-physics HeatTransfer + FullyCoupled should NOT be falsely blocked
+        let mut p_fc_single = base.clone();
+        p_fc_single.physics.kind = PhysicsKind::HeatTransfer;
+        p_fc_single.study.nonlinear.coupling = CouplingStrategy::FullyCoupled;
+        assert!(validate_external_backend_preflight(backend, &p_fc_single).is_ok());
+
+        // Coupled multiphysics ThermalStress + FullyCoupled MUST be blocked
         let mut p_fc = base.clone();
+        p_fc.physics.kind = PhysicsKind::ThermalStress;
         p_fc.study.nonlinear.coupling = CouplingStrategy::FullyCoupled;
         let err_fc = validate_external_backend_preflight(backend, &p_fc).unwrap_err();
         assert!(err_fc.contains("内置求解器") && err_fc.contains("FullyCoupled"));
@@ -516,4 +565,195 @@ fn external_backend_preflight_blocks_builtin_only_and_cli_reports_steps() {
     assert!(ext_err.contains("内置求解器") && ext_err.contains("多研究步"));
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn multistep_fluid_stationary_to_transient_preserves_aos_velocity_and_pressure() {
+    let mut p = Project::demo_poiseuille_channel();
+    p.mesh.preset = MeshPreset::Coarser;
+    p.study.steps = vec![
+        StudyStepConfig {
+            id: 1,
+            name: "稳态流场".into(),
+            kind: StudyKind::Stationary,
+            ..Default::default()
+        },
+        StudyStepConfig {
+            id: 2,
+            name: "瞬态流场".into(),
+            kind: StudyKind::Transient,
+            time_step: Some("0.01".into()),
+            time_steps: Some(1),
+            ..Default::default()
+        },
+    ];
+    let (cases, _) = run_sync(p).expect("Fluid Stationary -> Transient should succeed");
+    assert_eq!(cases.len(), 3); // 1 steady + t=0 + t=dt
+    let steady = &cases[0].result;
+    let t0 = &cases[1].result;
+    assert_eq!(cases[1].step_index, Some(1));
+    assert!(steady.max > 1e-6, "steady velocity should be non-zero");
+    assert!(
+        (t0.max - steady.max).abs() / steady.max.max(1e-12) < 1e-6,
+        "t=0 velocity max {} must match steady {} (AoS layout check)",
+        t0.max,
+        steady.max
+    );
+    let p_steady = steady.pressure.as_ref().expect("steady pressure");
+    let p_t0 = t0.pressure.as_ref().expect("t0 pressure");
+    assert_eq!(p_steady.len(), p_t0.len());
+    let max_p_diff = p_steady
+        .iter()
+        .zip(p_t0.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_p_diff < 1e-6,
+        "t=0 pressure must match steady pressure (max diff {max_p_diff})"
+    );
+}
+
+#[test]
+fn external_standalone_exports_reject_multistep_and_aux_sweep() {
+    let mut p = Project::demo();
+    p.mesh.preset = MeshPreset::Coarser;
+    p.study.steps.push(StudyStepConfig::default());
+    let params = crate::model::evaluate_parameters(&p.parameters).0;
+    let mesh = crate::mesh::generate_mesh(&p, &params).unwrap();
+
+    // Elmer SIF preview / export gate
+    let sif_err = crate::sif::build_sif_text_with_options(&p, &params, &mesh, &crate::sif::ElmerExportOptions::default())
+        .expect_err("Elmer SIF generation must reject multi-step");
+    assert!(sif_err.contains("多研究步") && sif_err.contains("内置求解器"));
+
+    // CalculiX standalone export gate
+    let mut p_ccx = Project::demo_cantilever_frf();
+    p_ccx.study.aux_sweep.enabled = true;
+    p_ccx.study.aux_sweep.parameter = "load_scale".into();
+    p_ccx.study.aux_sweep.values = "0.5, 1.0".into();
+    let ccx_err = crate::calculix::validate_calculix_project(&p_ccx)
+        .expect_err("CalculiX validation must reject aux_sweep");
+    assert!(ccx_err.contains("辅助扫描") && ccx_err.contains("内置求解器"));
+
+    // OpenFOAM standalone export gate
+    let mut p_of = Project::demo_poiseuille_channel();
+    p_of.study.steps.push(StudyStepConfig::default());
+    let of_err = crate::openfoam::validate_openfoam_project(&p_of)
+        .expect_err("OpenFOAM validation must reject multi-step");
+    assert!(of_err.contains("多研究步") && of_err.contains("内置求解器"));
+}
+
+#[test]
+fn aux_sweep_rejects_geometry_param_and_invalid_combinations() {
+    // 1. Geometry-driving parameter in aux_sweep must fail closed
+    let mut p_geom = Project::demo();
+    p_geom.mesh.preset = MeshPreset::Coarser;
+    p_geom.parameters.push(Parameter {
+        name: "bar_len".into(),
+        expression: "0.1".into(),
+        description: "geometry length".into(),
+    });
+    if let crate::model::GeometryKind::Box { ref mut width, .. } = p_geom.geometry[0].kind {
+        *width = "bar_len".into();
+    }
+    p_geom.study.aux_sweep = AuxiliarySweepConfig {
+        enabled: true,
+        parameter: "bar_len".into(),
+        values: "0.1, 0.2".into(),
+        auto_substep: true,
+        min_step_ratio: 1e-3,
+        keep_intermediate_steps: false,
+    };
+    let err_geom = run_sync(p_geom).expect_err("geometry-changing aux param must fail closed");
+    assert!(err_geom.contains("几何"), "unexpected geom error: {err_geom}");
+
+    // 2. Parametric + multi-step must fail closed
+    let mut p_par_ms = Project::demo();
+    p_par_ms.study.kind = StudyKind::Parametric;
+    p_par_ms.study.steps.push(StudyStepConfig::default());
+    let err_par = run_sync(p_par_ms).expect_err("Parametric + steps must fail closed");
+    assert!(err_par.contains("参数扫描") && err_par.contains("多研究步"));
+
+    // 3. AMR + aux_sweep must fail closed
+    let mut p_amr = make_nonlinear_heat_project();
+    p_amr.mesh.amr_enabled = true;
+    p_amr.study.aux_sweep = AuxiliarySweepConfig {
+        enabled: true,
+        parameter: "load_scale".into(),
+        values: "0.5, 1.0".into(),
+        auto_substep: true,
+        min_step_ratio: 1e-3,
+        keep_intermediate_steps: false,
+    };
+    let err_amr = run_sync(p_amr).expect_err("AMR + aux_sweep must fail closed");
+    assert!(err_amr.contains("自适应网格加密"));
+
+    // 4. Incompatible Solid -> Heat Transient field transfer must fail closed
+    let mut p_incompat = Project::demo();
+    p_incompat.mesh.preset = MeshPreset::Coarser;
+    p_incompat.physics.kind = PhysicsKind::SolidMechanics;
+    p_incompat.physics.solid.boundaries =
+        vec![make_solid_bc(1, 1, SolidBcKind::FixedConstraint, ["0", "0", "0"])];
+    p_incompat.study.steps = vec![
+        StudyStepConfig {
+            id: 1,
+            name: "结构静力".into(),
+            kind: StudyKind::Stationary,
+            physics_override: Some(PhysicsKind::SolidMechanics),
+            ..Default::default()
+        },
+        StudyStepConfig {
+            id: 2,
+            name: "传热瞬态".into(),
+            kind: StudyKind::Transient,
+            physics_override: Some(PhysicsKind::HeatTransfer),
+            time_step: Some("1.0".into()),
+            time_steps: Some(1),
+            ..Default::default()
+        },
+    ];
+    let err_inc = run_sync(p_incompat).expect_err("Solid -> Heat Transient must fail closed");
+    assert!(err_inc.contains("温度场") || err_inc.contains("不兼容"), "unexpected err: {err_inc}");
+
+    // 5. CLI rejects invalid --aux-sweep-min-ratio at parse time
+    for bad in ["nan", "inf", "-0.1", "0", "1e-9", "2.0"] {
+        assert!(
+            parse_cli_args(["solve", "--library", "heat_sink", "--aux-sweep-min-ratio", bad])
+                .is_err(),
+            "CLI must reject --aux-sweep-min-ratio {bad}"
+        );
+    }
+}
+
+#[test]
+fn sanitize_loaded_clamps_aux_sweep_and_deduplicates_steps() {
+    let mut p = Project::demo();
+    p.study.aux_sweep.min_step_ratio = f64::NAN;
+    p.study.steps = (0..40)
+        .map(|_| StudyStepConfig {
+            id: 1,
+            time_steps: Some(999_999),
+            eigen_modes: Some(999),
+            buckling_modes: Some(0),
+            aux_sweep_override: Some(AuxiliarySweepConfig {
+                min_step_ratio: f64::INFINITY,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .collect();
+    p.sanitize_loaded();
+    assert!(p.study.aux_sweep.min_step_ratio.is_finite());
+    assert!((1e-6..=1.0).contains(&p.study.aux_sweep.min_step_ratio));
+    assert_eq!(p.study.steps.len(), crate::model::MAX_STUDY_STEPS);
+    let ids: std::collections::HashSet<u32> = p.study.steps.iter().map(|st| st.id).collect();
+    assert_eq!(ids.len(), p.study.steps.len(), "step IDs must be unique");
+    assert!(ids.iter().all(|&id| id > 0), "step IDs must be positive");
+    for st in &p.study.steps {
+        assert_eq!(st.time_steps, Some(50_000));
+        assert_eq!(st.eigen_modes, Some(50));
+        assert_eq!(st.buckling_modes, Some(1));
+        let r = st.aux_sweep_override.as_ref().unwrap().min_step_ratio;
+        assert!(r.is_finite() && (1e-6..=1.0).contains(&r));
+    }
 }

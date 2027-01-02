@@ -2302,7 +2302,7 @@ pub struct AuxiliarySweepConfig {
     /// Automatically halve the parameter increment on nonlinear non-convergence.
     #[serde(default = "default_true")]
     pub auto_substep: bool,
-    /// Minimum allowed sub-step ratio relative to the target increment (clamped to `[1e-4, 0.5]`).
+    /// Minimum allowed sub-step ratio relative to the target increment (clamped to `[1e-6, 1.0]`).
     #[serde(default = "default_min_step_ratio")]
     pub min_step_ratio: f64,
     /// Keep all converged intermediate continuation steps in the result table (default false = final step only).
@@ -2310,12 +2310,15 @@ pub struct AuxiliarySweepConfig {
     pub keep_intermediate_steps: bool,
 }
 
+/// Hard upper bound on serialized study steps to bound loaded project resources.
+pub const MAX_STUDY_STEPS: usize = 32;
+
 impl Default for AuxiliarySweepConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            parameter: String::new(),
-            values: String::new(),
+            parameter: String::default(),
+            values: String::default(),
             auto_substep: true,
             min_step_ratio: default_min_step_ratio(),
             keep_intermediate_steps: false,
@@ -2326,6 +2329,14 @@ impl Default for AuxiliarySweepConfig {
 impl AuxiliarySweepConfig {
     pub fn is_active(&self) -> bool {
         self.enabled && !self.parameter.trim().is_empty() && !self.values.trim().is_empty()
+    }
+
+    pub fn sanitize(&mut self) {
+        self.min_step_ratio = if self.min_step_ratio.is_finite() {
+            self.min_step_ratio.clamp(1e-6, 1.0)
+        } else {
+            default_min_step_ratio()
+        };
     }
 }
 
@@ -2403,14 +2414,14 @@ impl StudyStepConfig {
             p.physics.kind = pk;
         }
         if let Some(nl) = &self.nonlinear_override {
-            p.study.nonlinear = nl.clone();
+            p.study.nonlinear.clone_from(nl);
         }
         if let Some(aux) = &self.aux_sweep_override {
-            p.study.aux_sweep = aux.clone();
+            p.study.aux_sweep.clone_from(aux);
         }
         if let Some(dt) = &self.time_step {
             if !dt.trim().is_empty() {
-                p.study.time_step = dt.clone();
+                p.study.time_step.clone_from(dt);
             }
         }
         if let Some(n_steps) = self.time_steps {
@@ -2423,6 +2434,24 @@ impl StudyStepConfig {
             p.study.buckling_modes = n_bmodes.clamp(1, 20);
         }
         p
+    }
+
+    pub fn sanitize(&mut self) {
+        if let Some(nl) = &mut self.nonlinear_override {
+            nl.sanitize();
+        }
+        if let Some(aux) = &mut self.aux_sweep_override {
+            aux.sanitize();
+        }
+        if let Some(n_steps) = &mut self.time_steps {
+            *n_steps = (*n_steps).clamp(1, 50_000);
+        }
+        if let Some(n_modes) = &mut self.eigen_modes {
+            *n_modes = (*n_modes).clamp(1, 50);
+        }
+        if let Some(n_bmodes) = &mut self.buckling_modes {
+            *n_bmodes = (*n_bmodes).clamp(1, 50);
+        }
     }
 }
 

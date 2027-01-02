@@ -108,10 +108,10 @@ impl Default for SolveArgs {
             aux_sweep_keep_intermediate: false,
             aux_sweep_no_substep: false,
             aux_sweep_min_ratio: None,
-            solver_bin: Default::default(),
+            solver_bin: String::default(),
             work_dir: None,
-            params: Default::default(),
-            local_sizes: Default::default(),
+            params: Vec::default(),
+            local_sizes: Vec::default(),
             curvature_elements: None,
             curvature_min_size: None,
             case_index: None,
@@ -186,6 +186,13 @@ GUI 选项:
   --library <id>               直接加载内置案例库模型（与 <project.json> 二选一）
   --backend <name>             求解后端: internal (默认) | elmer | calculix | openfoam
   --linear-solver <name>       内置线性求解器: cg | gmres | ldlt | lu | auto
+  --nonlinear-solver <name>    非线性求解策略: picard | newton | auto
+  --coupling <name>            多物理场耦合策略: segregated | fully-coupled
+  --aux-sweep-param <NAME>     启用辅助扫描/载荷延拓并指定延拓参数名
+  --aux-sweep-values <LIST>    辅助扫描目标值序列（如 0.2,0.5,1.0 或 range(0.1,0.1,1.0)）
+  --aux-sweep-keep-intermediate 保留辅助扫描所有收敛中间步结果
+  --aux-sweep-no-substep       禁用辅助扫描未收敛自动子步折半回退
+  --aux-sweep-min-ratio <R>    辅助扫描自动子步最小步长比 (1e-6..=1.0)
   --solver-bin <path>          外部求解器可执行文件或安装目录覆盖路径
   --work-dir <dir>             外部求解器临时工作目录
   --param <NAME=EXPR>          覆盖或新增全局参数（可重复指定）
@@ -336,7 +343,22 @@ fn parse_solve_args(args: &[String]) -> Result<SolveArgs, String> {
             "--aux-sweep-values" => out.aux_sweep_values = Some(take_val("--aux-sweep-values")?),
             "--aux-sweep-keep-intermediate" => out.aux_sweep_keep_intermediate = true,
             "--aux-sweep-no-substep" => out.aux_sweep_no_substep = true,
-            "--aux-sweep-min-ratio" => out.aux_sweep_min_ratio = Some(take_val("--aux-sweep-min-ratio")?),
+            "--aux-sweep-min-ratio" => {
+                let raw = take_val("--aux-sweep-min-ratio")?;
+                let parsed = raw
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("无效的 --aux-sweep-min-ratio 数值: '{raw}'"))?;
+                if !parsed.is_finite()
+                    || !(crate::fem::MIN_AUX_STEP_RATIO..=1.0).contains(&parsed)
+                {
+                    return Err(format!(
+                        "--aux-sweep-min-ratio 必须在 {}..=1.0 范围内，收到 '{raw}'",
+                        crate::fem::MIN_AUX_STEP_RATIO
+                    ));
+                }
+                out.aux_sweep_min_ratio = Some(raw);
+            }
             "--solver-bin" => out.solver_bin = take_val("--solver-bin")?,
             "--work-dir" => out.work_dir = Some(PathBuf::from(take_val("--work-dir")?)),
             "--param" => out.params.push(parse_param_assignment(&take_val("--param")?)?),
@@ -1469,11 +1491,11 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     }
     if let Some(ref p_name) = args.aux_sweep_param {
         project.study.aux_sweep.enabled = true;
-        project.study.aux_sweep.parameter = p_name.clone();
+        project.study.aux_sweep.parameter.clone_from(p_name);
     }
     if let Some(ref vals) = args.aux_sweep_values {
         project.study.aux_sweep.enabled = true;
-        project.study.aux_sweep.values = vals.clone();
+        project.study.aux_sweep.values.clone_from(vals);
     }
     if args.aux_sweep_keep_intermediate {
         project.study.aux_sweep.keep_intermediate_steps = true;
@@ -1540,32 +1562,6 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     }
     let selection_warnings = collect_selection_warnings(&project);
 
-    validate_postproc_expressions(&project, &params, &cases)?;
-
-    let case_summaries: Vec<CaseSummaryJson> = cases
-        .iter()
-        .enumerate()
-        .map(|(index, case)| summarize_case(index, &project, &params, case))
-        .collect::<Result<Vec<_>, _>>()?;
-    for cs in &case_summaries {
-        for (def, ev) in project.results.derived_values.iter().zip(cs.derived_values.iter()) {
-            let has_expr = def
-                .expression
-                .as_deref()
-                .is_some_and(|e| !e.trim().is_empty());
-            if (has_expr || def.filter_enabled) && ev.value.is_none() {
-                let msg = ev.message.as_deref().unwrap_or("求值失败");
-                if def.filter_enabled && msg.starts_with(results::EMPTY_FILTER_HIT_PREFIX) {
-                    continue;
-                }
-                return Err(format!(
-                    "派生值「{}」表达式或条件过滤求值失败 (工况 {}): {msg}",
-                    def.name, cs.label
-                ));
-            }
-        }
-    }
-
     let mut step_last_cases: Vec<(usize, String, usize)> = Vec::new();
     let mut step_summaries: Vec<StepSummaryJson> = Vec::new();
     for (ci, c) in cases.iter().enumerate() {
@@ -1595,8 +1591,32 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
             }
         }
     }
-    if !step_last_cases.is_empty() {
-        project.sync_step_datasets(&step_last_cases);
+    project.sync_step_datasets(&step_last_cases);
+
+    validate_postproc_expressions(&project, &params, &cases)?;
+
+    let case_summaries: Vec<CaseSummaryJson> = cases
+        .iter()
+        .enumerate()
+        .map(|(index, case)| summarize_case(index, &project, &params, case))
+        .collect::<Result<Vec<_>, _>>()?;
+    for cs in &case_summaries {
+        for (def, ev) in project.results.derived_values.iter().zip(cs.derived_values.iter()) {
+            let has_expr = def
+                .expression
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty());
+            if (has_expr || def.filter_enabled) && ev.value.is_none() {
+                let msg = ev.message.as_deref().unwrap_or("求值失败");
+                if def.filter_enabled && msg.starts_with(results::EMPTY_FILTER_HIT_PREFIX) {
+                    continue;
+                }
+                return Err(format!(
+                    "派生值「{}」表达式或条件过滤求值失败 (工况 {}): {msg}",
+                    def.name, cs.label
+                ));
+            }
+        }
     }
 
     run_exports(args, &project, &params, &cases, active_case, &mut exports)?;

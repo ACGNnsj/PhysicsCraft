@@ -219,7 +219,8 @@ fn tet_geom_and_mat(
 }
 
 /// Solve 3D incompressible laminar Navier-Stokes using stabilized P1-P1 PSPG+SUPG Picard iteration.
-/// Pack a previous flow `FieldResult` into the `[u, v, w, p]` 4N state vector for warm-starting.
+/// Pack a previous flow `FieldResult` into the node-interleaved AoS 4N state vector
+/// `[u_0, v_0, w_0, p_0, u_1, v_1, w_1, p_1, ...]` matching `solve_laminar_flow_impl`.
 pub(super) fn pack_flow_state(res: &FieldResult, n: usize) -> Option<Vec<f64>> {
     let vel = res.velocity.as_ref()?;
     if vel.len() != n {
@@ -227,14 +228,15 @@ pub(super) fn pack_flow_state(res: &FieldResult, n: usize) -> Option<Vec<f64>> {
     }
     let mut state = vec![0.0f64; 4 * n];
     for i in 0..n {
-        state[i] = vel[i][0] as f64;
-        state[n + i] = vel[i][1] as f64;
-        state[2 * n + i] = vel[i][2] as f64;
+        let base = 4 * i;
+        state[base] = vel[i][0];
+        state[base + 1] = vel[i][1];
+        state[base + 2] = vel[i][2];
     }
     if let Some(pres) = res.pressure.as_ref() {
         if pres.len() == n {
             for i in 0..n {
-                state[3 * n + i] = pres[i];
+                state[4 * i + 3] = pres[i];
             }
         }
     }
@@ -1011,7 +1013,7 @@ pub(super) fn solve_conjugate_heat_steady(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
-    solve_conjugate_heat_steady_with_init(project, params, mesh, features, None, cancel, on_progress)
+    solve_conjugate_heat_steady_with_init(project, params, mesh, features, None, None, cancel, on_progress)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1021,6 +1023,7 @@ pub(super) fn solve_conjugate_heat_steady_with_init(
     mesh: &MeshData,
     features: &[ResolvedFeature],
     init_flow: Option<&[f64]>,
+    init_temp: Option<&[f64]>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
@@ -1031,7 +1034,9 @@ pub(super) fn solve_conjugate_heat_steady_with_init(
                     .to_owned(),
             );
         }
-        return solve_conjugate_heat_fully_coupled(project, params, mesh, features, cancel, on_progress);
+        return solve_conjugate_heat_fully_coupled_with_init(
+            project, params, mesh, features, init_flow, init_temp, cancel, on_progress,
+        );
     }
     let start = Instant::now();
     let nl_coeffs = super::parse_temp_coeffs_for_kind(project, params, PhysicsKind::ConjugateHeatTransfer)?;
@@ -1887,11 +1892,14 @@ fn assemble_cht_coupled_system(
     Ok((res, jac, ref_f_sq.sqrt(), ref_t_sq.sqrt()))
 }
 
-fn solve_conjugate_heat_fully_coupled(
+#[allow(clippy::too_many_arguments)]
+fn solve_conjugate_heat_fully_coupled_with_init(
     project: &Project,
     params: &HashMap<String, f64>,
     mesh: &MeshData,
     features: &[ResolvedFeature],
+    init_flow: Option<&[f64]>,
+    init_temp: Option<&[f64]>,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
@@ -1917,9 +1925,16 @@ fn solve_conjugate_heat_fully_coupled(
     let is_dir = &setup.is_dir;
     let dir_val = &setup.dir_val;
 
-    // Warm start from initial segregated flow + energy pass
+    // Warm start from previous continuation state when provided, otherwise segregated flow + energy pass
     let mut state = vec![0.0f64; dof];
     let mut total_iters = 0usize;
+    if let (Some(f_init), Some(t_init)) = (
+        init_flow.filter(|f| f.len() == n_flow),
+        init_temp.filter(|t| t.len() == n),
+    ) {
+        state[..n_flow].copy_from_slice(f_init);
+        state[n_flow..n_flow + n].copy_from_slice(t_init);
+    } else {
     match solve_laminar_flow_impl(project, params, mesh, features, None, 0.0, None, cancel, &mut |_, _, _| {}) {
         Ok((f0, fs0, _, f_state)) => {
             total_iters += fs0.iterations;
@@ -1943,6 +1958,7 @@ fn solve_conjugate_heat_fully_coupled(
         }
         Err(e) if e == CANCELLED_MSG => return Err(e),
         Err(_) => {}
+    }
     }
     for i in 0..dof {
         if is_dir[i] {
@@ -2426,14 +2442,18 @@ pub(super) fn solve_fluid_transient_cases_with_initial(
         })
         .unwrap_or_else(|| vec![t0; n]);
     let init_vel: Vec<[f64; 3]> = (0..n)
-        .map(|i| [prev_state[i], prev_state[n + i], prev_state[2 * n + i]])
+        .map(|i| {
+            let base = 4 * i;
+            [prev_state[base], prev_state[base + 1], prev_state[base + 2]]
+        })
         .collect();
-    let init_pres: Vec<f64> = (0..n).map(|i| prev_state[3 * n + i]).collect();
+    let init_pres: Vec<f64> = (0..n).map(|i| prev_state[4 * i + 3]).collect();
     let init_speed: Vec<f64> = (0..n)
         .map(|i| {
-            let u = prev_state[i];
-            let v = prev_state[n + i];
-            let w = prev_state[2 * n + i];
+            let base = 4 * i;
+            let u = prev_state[base];
+            let v = prev_state[base + 1];
+            let w = prev_state[base + 2];
             (u * u + v * v + w * w).sqrt()
         })
         .collect();

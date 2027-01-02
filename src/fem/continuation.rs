@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use crate::geometry::ResolvedFeature;
+use crate::geometry::{resolve_features, ResolvedFeature};
 use crate::mesh::MeshData;
 use crate::model::{
     evaluate_project_parameters_with_overrides, parse_sweep_values, validate_sweep_param_evals,
@@ -19,6 +19,11 @@ use super::{
     fmt_num, plasticity, solve_case_with_initial, ConvergencePoint, FieldResult, SolveStats,
     CANCELLED_MSG,
 };
+
+/// Single source of truth for the minimum allowed `min_step_ratio` across Model, UI, CLI, and solver.
+pub(crate) const MIN_AUX_STEP_RATIO: f64 = 1e-6;
+/// Hard safety cap on sub-step attempts per target value to prevent pathological loops.
+const MAX_AUX_SUBSTEPS_PER_TARGET: usize = 256;
 
 /// Result of one converged target step in an auxiliary continuation sweep.
 pub(super) struct ContinuationStepOutput {
@@ -75,10 +80,10 @@ pub(super) fn validate_auxiliary_sweep(
         ));
     }
     let min_step_ratio = aux.min_step_ratio;
-    if !min_step_ratio.is_finite() || min_step_ratio <= 0.0 || min_step_ratio > 1.0 {
+    if !min_step_ratio.is_finite() || !(MIN_AUX_STEP_RATIO..=1.0).contains(&min_step_ratio) {
         return Err(format!(
-            "辅助扫描最小步长比例 min_step_ratio 必须在 (0, 1] 范围内，当前为 {}",
-            min_step_ratio
+            "辅助扫描最小步长比例 min_step_ratio 必须在 [{:.0e}, 1] 范围内，当前为 {}",
+            MIN_AUX_STEP_RATIO, min_step_ratio
         ));
     }
     Ok(ValidatedAuxSweep {
@@ -105,6 +110,23 @@ fn build_step_params(
     Ok(params)
 }
 
+fn features_geometry_changed(a: &[ResolvedFeature], b: &[ResolvedFeature]) -> bool {
+    if a.len() != b.len() {
+        return true;
+    }
+    for (fa, fb) in a.iter().zip(b.iter()) {
+        if fa.index != fb.index
+            || (fa.center - fb.center).length() > 1e-12
+            || (fa.bbox.min - fb.bbox.min).length() > 1e-12
+            || (fa.bbox.max - fb.bbox.max).length() > 1e-12
+            || format!("{:?}", fa.shape) != format!("{:?}", fb.shape)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Run warm-start continuation across `spec.targets` with automatic sub-step halving on failure.
 ///
 /// Returns one `ContinuationStepOutput` per target value in `spec.targets`.
@@ -115,11 +137,25 @@ pub(super) fn run_auxiliary_continuation(
     spec: &ValidatedAuxSweep,
     mesh: &Arc<MeshData>,
     features: &[ResolvedFeature],
+    initial_field: Option<&FieldResult>,
     cancel: &AtomicBool,
     on_log: &mut dyn FnMut(String),
     on_progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<Vec<ContinuationStepOutput>, String> {
-    let mut prev_result: Option<FieldResult> = None;
+    // Reject continuation parameters that alter resolved geometry (shared mesh cannot be reused).
+    for &target_val in &spec.targets {
+        let trial_params = build_step_params(project, base_overrides, &spec.param_name, target_val)?;
+        let trial_features = resolve_features(project, &trial_params)?;
+        if features_geometry_changed(features, &trial_features) {
+            return Err(format!(
+                "辅助扫描参数 '{}' 在目标值 {} 处改变了几何尺寸或拓扑；辅助延拓需在共享网格上传递热启动初值，暂不支持几何参数，请改用外层参数扫描（Parametric）",
+                spec.param_name,
+                fmt_num(target_val)
+            ));
+        }
+    }
+
+    let mut prev_result: Option<FieldResult> = initial_field.cloned();
     let mut prev_value: Option<f64> = None;
     let mut plastic_history: Option<plasticity::PlasticHistory> = None;
     let mut outputs = Vec::with_capacity(spec.targets.len());
@@ -137,20 +173,50 @@ pub(super) fn run_auxiliary_continuation(
             fmt_num(target_val)
         ));
 
-        let anchor_val = prev_value.unwrap_or(0.0);
+        // Only use 0.0 as implicit starting anchor on the first target for dimensionless load ramps
+        // (single target or |target| <= 2.0); for physical-unit sweeps like "300, 400, 500" K,
+        // avoid inventing an unphysical 0.0 anchor on target 0.
+        let (anchor_val, allow_substep_for_target) = match prev_value {
+            Some(v) => (v, spec.auto_substep && (target_val - v).abs() > 1e-15),
+            None => {
+                let dimensionless_ramp = total_targets == 1 || target_val.abs() <= 2.0;
+                if dimensionless_ramp && target_val.abs() > 1e-15 {
+                    (0.0, spec.auto_substep)
+                } else {
+                    (target_val, false)
+                }
+            }
+        };
         let span = target_val - anchor_val;
-        let can_substep = spec.auto_substep && span.abs() > 1e-15;
 
         let mut cur_progress = 0.0f64;
         let mut step_ratio = 1.0f64;
         let mut substeps_used = 0usize;
+        let mut attempts = 0usize;
         let mut target_outcome: Option<(FieldResult, SolveStats, Vec<ConvergencePoint>)> = None;
 
         while cur_progress < 1.0 - 1e-12 {
             if cancel.load(Ordering::Relaxed) {
                 return Err(CANCELLED_MSG.to_owned());
             }
+            attempts += 1;
+            if attempts > MAX_AUX_SUBSTEPS_PER_TARGET {
+                return Err(format!(
+                    "辅助延拓在 {} = {} 处超过最大子步尝试上限（{} 次），已中止",
+                    spec.param_name,
+                    fmt_num(target_val),
+                    MAX_AUX_SUBSTEPS_PER_TARGET
+                ));
+            }
             let trial_progress = (cur_progress + step_ratio).min(1.0);
+            if trial_progress <= cur_progress + 1e-15 {
+                return Err(format!(
+                    "辅助延拓在 {} = {} 处步长已无法继续推进（步长比例 {:.4e}）",
+                    spec.param_name,
+                    fmt_num(target_val),
+                    step_ratio
+                ));
+            }
             let trial_val = if (trial_progress - 1.0).abs() <= 1e-12 {
                 target_val
             } else {
@@ -183,7 +249,6 @@ pub(super) fn run_auxiliary_continuation(
                     if (cur_progress - 1.0).abs() <= 1e-12 {
                         target_outcome = Some((res, stats, conv));
                     } else if step_ratio < 1.0 {
-                        // Cautiously grow sub-step after a converged recovery step.
                         let remaining = 1.0 - cur_progress;
                         step_ratio = (step_ratio * 1.5).min(remaining).min(1.0);
                     }
@@ -193,62 +258,28 @@ pub(super) fn run_auxiliary_continuation(
                         "未收敛（迭代 {} 次，最终相对残差 {:.3e}）",
                         stats.iterations, stats.final_rel_residual
                     );
-                    if !can_substep {
-                        return Err(format!(
-                            "辅助延拓在 {} = {} 处失败：{}",
-                            spec.param_name,
-                            fmt_num(trial_val),
-                            diag
-                        ));
-                    }
-                    step_ratio *= 0.5;
-                    if step_ratio < spec.min_step_ratio - 1e-15 {
-                        return Err(format!(
-                            "辅助延拓在 {} = {}（目标 {}）处失败：步长比例降至 {:.4e}，低于最小步长比例 {:.4e}；最近诊断：{}",
-                            spec.param_name,
-                            fmt_num(trial_val),
-                            fmt_num(target_val),
-                            step_ratio,
-                            spec.min_step_ratio,
-                            diag
-                        ));
-                    }
-                    on_log(format!(
-                        "自动子步回退：{} = {} {}，步长比例折半至 {:.4}",
-                        spec.param_name,
-                        fmt_num(trial_val),
-                        diag,
-                        step_ratio
-                    ));
+                    step_ratio = handle_substep_failure(
+                        allow_substep_for_target,
+                        step_ratio,
+                        spec.min_step_ratio,
+                        &spec.param_name,
+                        trial_val,
+                        target_val,
+                        &diag,
+                        on_log,
+                    )?;
                 }
                 Err(err_msg) => {
-                    if !can_substep {
-                        return Err(format!(
-                            "辅助延拓在 {} = {} 处求解报错：{}",
-                            spec.param_name,
-                            fmt_num(trial_val),
-                            err_msg
-                        ));
-                    }
-                    step_ratio *= 0.5;
-                    if step_ratio < spec.min_step_ratio - 1e-15 {
-                        return Err(format!(
-                            "辅助延拓在 {} = {}（目标 {}）处失败：步长比例降至 {:.4e}，低于最小步长比例 {:.4e}；最近错误：{}",
-                            spec.param_name,
-                            fmt_num(trial_val),
-                            fmt_num(target_val),
-                            step_ratio,
-                            spec.min_step_ratio,
-                            err_msg
-                        ));
-                    }
-                    on_log(format!(
-                        "自动子步回退：{} = {} 求解报错（{}），步长比例折半至 {:.4}",
-                        spec.param_name,
-                        fmt_num(trial_val),
-                        err_msg,
-                        step_ratio
-                    ));
+                    step_ratio = handle_substep_failure(
+                        allow_substep_for_target,
+                        step_ratio,
+                        spec.min_step_ratio,
+                        &spec.param_name,
+                        trial_val,
+                        target_val,
+                        &err_msg,
+                        on_log,
+                    )?;
                 }
             }
         }
@@ -281,4 +312,45 @@ pub(super) fn run_auxiliary_continuation(
     }
 
     Ok(outputs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_substep_failure(
+    can_substep: bool,
+    step_ratio: f64,
+    min_step_ratio: f64,
+    param_name: &str,
+    trial_val: f64,
+    target_val: f64,
+    diag: &str,
+    on_log: &mut dyn FnMut(String),
+) -> Result<f64, String> {
+    if !can_substep {
+        return Err(format!(
+            "辅助延拓在 {} = {} 处失败：{}",
+            param_name,
+            fmt_num(trial_val),
+            diag
+        ));
+    }
+    let next_ratio = step_ratio * 0.5;
+    if next_ratio < min_step_ratio {
+        return Err(format!(
+            "辅助延拓在 {} = {}（目标 {}）处失败：步长比例降至 {:.4e}，低于最小步长比例 {:.4e}；最近诊断：{}",
+            param_name,
+            fmt_num(trial_val),
+            fmt_num(target_val),
+            next_ratio,
+            min_step_ratio,
+            diag
+        ));
+    }
+    on_log(format!(
+        "自动子步回退：{} = {} {}，步长比例折半至 {:.4}",
+        param_name,
+        fmt_num(trial_val),
+        diag,
+        next_ratio
+    ));
+    Ok(next_ratio)
 }
