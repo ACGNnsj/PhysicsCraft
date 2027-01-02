@@ -486,6 +486,7 @@ pub fn solve_frequency_domain_cases(
             converged,
             max_iterations: max_iter,
             external: false,
+            ..Default::default()
         };
         let sol = Arc::new(CaseSolution {
             mesh: mesh.clone(),

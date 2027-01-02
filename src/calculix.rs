@@ -2312,6 +2312,7 @@ pub fn build_solutions_from_frd(
             converged: true,
             max_iterations: 1,
             external: true,
+            ..Default::default()
         };
         out.push(Arc::new(CaseSolution {
             physics,

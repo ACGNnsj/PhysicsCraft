@@ -138,7 +138,7 @@ impl FieldResult {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct SolveStats {
     pub iterations: usize,
     pub final_rel_residual: f64,
@@ -150,6 +150,8 @@ pub struct SolveStats {
     pub converged: bool,
     pub max_iterations: u32,
     pub external: bool,
+    pub linear_solver_used: Option<String>,
+    pub solver_diagnostic: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +176,21 @@ pub struct CaseSolution {
 }
 
 impl CaseSolution {
+    /// Effective parameter overrides for this case (tuple or legacy single parameter).
+    pub fn effective_param_overrides(&self, legacy_sweep_param: Option<&str>) -> Vec<(String, f64)> {
+        if !self.param_values.is_empty() {
+            self.param_values.clone()
+        } else if let (Some(name), Some(val)) = (legacy_sweep_param, self.param_value) {
+            if !name.is_empty() {
+                vec![(name.to_owned(), val)]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Return `base` overridden by this case's parameter tuple (or legacy single `sweep_parameter` + `param_value`).
     pub fn apply_params(
         &self,
@@ -181,14 +198,29 @@ impl CaseSolution {
         legacy_sweep_param: Option<&str>,
     ) -> HashMap<String, f64> {
         let mut eff = base.clone();
-        if !self.param_values.is_empty() {
-            for (k, v) in &self.param_values {
-                eff.insert(k.clone(), *v);
-            }
-        } else if let (Some(name), Some(val)) = (legacy_sweep_param, self.param_value) {
-            if !name.is_empty() {
-                eff.insert(name.to_owned(), val);
-            }
+        for (k, v) in self.effective_param_overrides(legacy_sweep_param) {
+            eff.insert(k, v);
+        }
+        eff
+    }
+
+    /// Return `base` updated by re-evaluating the project's full parameter dependency graph
+    /// and user variables with this case's swept parameter overrides applied.
+    pub fn apply_params_for_project(
+        &self,
+        project: &Project,
+        base: &HashMap<String, f64>,
+        legacy_sweep_param: Option<&str>,
+    ) -> HashMap<String, f64> {
+        let overrides = self.effective_param_overrides(legacy_sweep_param);
+        if overrides.is_empty() {
+            return base.clone();
+        }
+        let mut eff = base.clone();
+        let (re_eval, _) =
+            crate::model::evaluate_project_parameters_with_overrides(project, &overrides);
+        for (k, v) in re_eval {
+            eff.insert(k, v);
         }
         eff
     }
@@ -1431,6 +1463,19 @@ fn solve_single_steady(
         converged,
         max_iterations: max_iter,
         external: false,
+        linear_solver_used: Some(
+            match project.study.linear_solver {
+                crate::model::LinearSolverKind::DirectLdlt => "DirectLDLT",
+                crate::model::LinearSolverKind::DirectLu => "DirectLU",
+                crate::model::LinearSolverKind::Gmres => "GMRES(ILUT)",
+                crate::model::LinearSolverKind::IterativeCg => "CG",
+                crate::model::LinearSolverKind::Auto => {
+                    if n <= 3500 { "DirectLDLT" } else { "CG" }
+                }
+            }
+            .to_owned(),
+        ),
+        ..Default::default()
     };
     Ok((result, stats, convergence))
 }
@@ -1682,49 +1727,25 @@ pub(self) fn solve_linear_symmetric(
             ));
         }
         crate::model::LinearSolverKind::Gmres => {
-            let mut x_rhs = rhs.to_vec();
-            let mut a_dir = a.clone();
-            // Apply symmetric-compatible Dirichlet elimination for GMRES call.
-            for i in 0..a.n {
-                if is_dirichlet[i] {
-                    x_rhs[i] = dir_value[i];
-                    for k in a_dir.row_ptr[i]..a_dir.row_ptr[i + 1] {
-                        let col = a_dir.col_idx[k] as usize;
-                        a_dir.values[k] = if col == i { 1.0 } else { 0.0 };
-                    }
-                }
-            }
-            for i in 0..a.n {
-                if is_dirichlet[i] {
-                    continue;
-                }
-                for k in a_dir.row_ptr[i]..a_dir.row_ptr[i + 1] {
-                    let col = a_dir.col_idx[k] as usize;
-                    if is_dirichlet[col] {
-                        x_rhs[i] -= a_dir.values[k] * dir_value[col];
-                        a_dir.values[k] = 0.0;
-                    }
-                }
-            }
-            let (x, iters, rel, ok, _) = solver::solve_gmres(
-                &a_dir,
-                &x_rhs,
+            let (x, iters, res, true_rel, ok, _) = solver::solve_gmres_dirichlet_reduced(
+                a,
+                rhs,
+                is_dirichlet,
+                dir_value,
                 None,
                 tol,
                 max_iter as usize,
-                solver::DEFAULT_GMRES_RESTART,
                 cancel,
             )?;
-            let (res, true_rel) = compute_masked_residual(a, &x, rhs, is_dirichlet);
-            progress(iters.max(1), res, true_rel.min(rel));
+            progress(iters.max(1), res, true_rel);
             return Ok((
                 x,
                 vec![ConvergencePoint {
                     iter: iters.max(1),
                     residual: res,
-                    rel_residual: true_rel.min(rel),
+                    rel_residual: true_rel,
                 }],
-                ok && true_rel.is_finite() && true_rel <= tol,
+                ok,
             ));
         }
         crate::model::LinearSolverKind::DirectLdlt => {
@@ -2373,10 +2394,8 @@ pub fn run_study_with_mesh(
                 }
             };
             for tuple in combos {
-                let mut case_params = params.clone();
-                for (k, v) in &tuple {
-                    case_params.insert(k.clone(), *v);
-                }
+                let (case_params, _) =
+                    crate::model::evaluate_project_parameters_with_overrides(&project, &tuple);
                 let param_value = tuple.first().map(|(_, v)| *v);
                 let label = format_param_tuple_label(&tuple);
                 cases.push((param_value, tuple, case_params, label));

@@ -1050,6 +1050,7 @@ fn cutplane_dataset_matches_revolved_axisymmetric_bounds_and_csv_export() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
@@ -1165,6 +1166,7 @@ fn axisymmetric_revolved_vector_arrows_preserve_meridian_geometry_and_deform() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
@@ -1345,6 +1347,7 @@ fn axisymmetric_revolved_streamlines_follow_meridians_and_respect_cutaway() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
@@ -1743,6 +1746,7 @@ fn custom_expression_nodal_cutline_point_probe_and_derived_values() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
@@ -1964,6 +1968,7 @@ fn custom_expression_axisymmetric_2pi_r_integral() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
@@ -2120,6 +2125,7 @@ fn arbitrary_cut_plane_45_degree_area_interpolation_deformed_and_axisym() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
@@ -2237,6 +2243,7 @@ fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         param_value: None,
@@ -2646,6 +2653,7 @@ fn conditional_filter_3d_surface_slice_deformed_and_fail_closed() {
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
     };
@@ -2788,6 +2796,7 @@ fn conditional_filter_derived_values_analytical_axisym_scoped_singularity_and_em
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
     };
@@ -2951,6 +2960,7 @@ fn conditional_filter_round2_deformed_multi_tet_non_dyadic_nan_and_fail_closed_s
             converged: true,
             max_iterations: 100,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
     };

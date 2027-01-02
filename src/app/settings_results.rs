@@ -268,6 +268,7 @@ impl WorkbenchApp {
                                     changed |= expr_edit(ui, pal, ("ds_cpl_n", idx, *k), v, 56.0).changed();
                                 }
                             });
+                            let arb_snapshot = arbitrary.clone();
                             let bound_res = {
                                 let case_idx = crate::results::resolve_dataset_case_index(&ds_snapshot, source);
                                 let mut p = self.params.clone();
@@ -284,7 +285,7 @@ impl WorkbenchApp {
                                 }
                                 match oob_err {
                                     Some(e) => Err(e),
-                                    None => ResolvedClipPlane::from_arbitrary(arbitrary, &p),
+                                    None => ResolvedClipPlane::from_arbitrary(&arb_snapshot, &p),
                                 }
                             };
                             match bound_res {

@@ -1064,48 +1064,25 @@ pub(super) fn solve_linear_solid_symmetric(
             ));
         }
         crate::model::LinearSolverKind::Gmres => {
-            let mut x_rhs = rhs.to_vec();
-            let mut a_dir = matrix.clone();
-            for i in 0..matrix.n {
-                if is_dirichlet[i] {
-                    x_rhs[i] = dir_value[i];
-                    for k in a_dir.row_ptr[i]..a_dir.row_ptr[i + 1] {
-                        let col = a_dir.col_idx[k] as usize;
-                        a_dir.values[k] = if col == i { 1.0 } else { 0.0 };
-                    }
-                }
-            }
-            for i in 0..matrix.n {
-                if is_dirichlet[i] {
-                    continue;
-                }
-                for k in a_dir.row_ptr[i]..a_dir.row_ptr[i + 1] {
-                    let col = a_dir.col_idx[k] as usize;
-                    if is_dirichlet[col] {
-                        x_rhs[i] -= a_dir.values[k] * dir_value[col];
-                        a_dir.values[k] = 0.0;
-                    }
-                }
-            }
-            let (x, iters, rel, ok, _) = super::solver::solve_gmres(
-                &a_dir,
-                &x_rhs,
+            let (x, iters, res, true_rel, ok, _) = super::solver::solve_gmres_dirichlet_reduced(
+                matrix,
+                rhs,
+                is_dirichlet,
+                dir_value,
                 None,
                 tol,
                 max_iter as usize,
-                super::solver::DEFAULT_GMRES_RESTART,
                 cancel,
             )?;
-            let (res, true_rel) = super::compute_masked_residual(matrix, &x, rhs, is_dirichlet);
-            progress(iters.max(1), res, true_rel.min(rel));
+            progress(iters.max(1), res, true_rel);
             return Ok((
                 x,
                 vec![ConvergencePoint {
                     iter: iters.max(1),
                     residual: res,
-                    rel_residual: true_rel.min(rel),
+                    rel_residual: true_rel,
                 }],
-                ok && true_rel.is_finite() && true_rel <= tol,
+                ok,
             ));
         }
         crate::model::LinearSolverKind::DirectLdlt => {
@@ -1340,6 +1317,19 @@ pub(super) fn solve_solid_steady_with_history(
         converged,
         max_iterations: max_iter,
         external: false,
+        linear_solver_used: Some(
+            match project.study.linear_solver {
+                crate::model::LinearSolverKind::DirectLdlt => "DirectLDLT",
+                crate::model::LinearSolverKind::DirectLu => "DirectLU",
+                crate::model::LinearSolverKind::Gmres => "GMRES(ILUT)",
+                crate::model::LinearSolverKind::IterativeCg => "CG",
+                crate::model::LinearSolverKind::Auto => {
+                    if 3 * n <= 3500 { "DirectLDLT" } else { "CG" }
+                }
+            }
+            .to_owned(),
+        ),
+        ..Default::default()
     };
     Ok((result, stats, convergence))
 }
@@ -2040,6 +2030,7 @@ pub fn solve_eigenfrequency_cases(
             converged: mode_residuals[m_idx] <= eig_tol,
             max_iterations: 45,
             external: false,
+            ..Default::default()
         };
         let sol = Arc::new(CaseSolution {
             mesh: mesh.clone(),

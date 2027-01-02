@@ -886,6 +886,7 @@ pub fn parse_external_result_json(
         converged: true,
         max_iterations: 0,
         external: true,
+        ..Default::default()
     };
     Ok(CaseSolution {
         mesh,

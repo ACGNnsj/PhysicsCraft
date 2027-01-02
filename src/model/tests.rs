@@ -454,3 +454,38 @@ fn linear_solver_kind_roundtrip_and_backward_compat() {
     let loaded = Project::from_json(&serde_json::to_string(&raw).unwrap()).unwrap();
     assert_eq!(loaded.study.linear_solver, LinearSolverKind::IterativeCg);
 }
+
+#[test]
+fn evaluate_project_parameters_with_overrides_updates_dependents_and_variables() {
+    let mut p = Project::demo();
+    p.parameters.push(Parameter {
+        name: "h_test".into(),
+        expression: "10".into(),
+        description: String::new(),
+    });
+    p.parameters.push(Parameter {
+        name: "h_eff".into(),
+        expression: "2 * h_test".into(),
+        description: String::new(),
+    });
+    p.variables.push(VariableDef {
+        name: "q_eff".into(),
+        expression: "h_eff + 5".into(),
+        description: String::new(),
+    });
+
+    let overrides = vec![("h_test".to_owned(), 25.0)];
+    let (map, _) = evaluate_project_parameters_with_overrides(&p, &overrides);
+    assert_eq!(map.get("h_test").copied(), Some(25.0));
+    assert_eq!(map.get("h_eff").copied(), Some(50.0));
+    assert_eq!(map.get("q_eff").copied(), Some(55.0));
+}
+
+#[test]
+fn format_param_tuple_label_distinguishes_closely_spaced_large_values() {
+    let a = format_param_tuple_label(&[("E".to_owned(), 100_000.0)]);
+    let b = format_param_tuple_label(&[("E".to_owned(), 100_010.0)]);
+    assert_ne!(a, b, "labels collided: {a} vs {b}");
+    assert!(a.contains("100000"), "unexpected label {a}");
+    assert!(b.contains("100010"), "unexpected label {b}");
+}

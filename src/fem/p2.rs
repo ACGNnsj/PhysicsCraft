@@ -1391,6 +1391,7 @@ pub(super) fn solve_solid_p2_steady(
         converged,
         max_iterations: max_iter,
         external: false,
+        ..Default::default()
     };
     Ok((result, stats, conv))
 }

@@ -866,7 +866,12 @@ fn evaluate_dataset_body<'a>(
             let case_params = if !case.param_values.is_empty()
                 || matches!((source.sweep_parameter, case.param_value), (Some(name), Some(_)) if !name.is_empty())
             {
-                Some(case.apply_params(params, source.sweep_parameter))
+                Some(match source.plot_quantity_ctx {
+                    Some((project, _)) => {
+                        case.apply_params_for_project(project, params, source.sweep_parameter)
+                    }
+                    None => case.apply_params(params, source.sweep_parameter),
+                })
             } else {
                 None
             };

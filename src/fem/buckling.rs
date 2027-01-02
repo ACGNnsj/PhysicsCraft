@@ -513,6 +513,7 @@ pub fn solve_linear_buckling_cases(
             converged,
             max_iterations: max_sub_iters as u32,
             external: false,
+            ..Default::default()
         };
         let label = format!("屈曲模态 {}: λ = {:.4}", mi + 1, lambda);
         let case = Arc::new(CaseSolution {

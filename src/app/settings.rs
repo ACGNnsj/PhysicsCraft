@@ -2595,36 +2595,38 @@ impl WorkbenchApp {
 
         if self.project.study.kind == StudyKind::Parametric {
             card(ui, pal, |ui| {
-                if self.project.study.sweep_params.is_empty() {
-                    let seed = crate::model::effective_sweep_specs(&self.project.study);
-                    self.project.study.sweep_params = seed;
-                }
+                let mut mode = self.project.study.sweep_combine_mode;
+                let mut mode_changed = false;
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("组合模式").size(12.5).color(pal.text_muted));
-                    let mode = &mut self.project.study.sweep_combine_mode;
-                    ui.selectable_value(mode, crate::model::SweepCombineMode::Cartesian, "全组合 (Cartesian)");
-                    ui.selectable_value(mode, crate::model::SweepCombineMode::Specified, "按行配对 (Specified)");
+                    mode_changed |= ui
+                        .selectable_value(&mut mode, crate::model::SweepCombineMode::Cartesian, "全组合 (Cartesian)")
+                        .changed();
+                    mode_changed |= ui
+                        .selectable_value(&mut mode, crate::model::SweepCombineMode::Specified, "按行配对 (Specified)")
+                        .changed();
                 });
                 ui.add_space(4.0);
                 let names: Vec<String> = self.project.parameters.iter().map(|p| p.name.clone()).collect();
+                let mut specs = crate::model::effective_sweep_specs(&self.project.study);
                 let mut remove_idx: Option<usize> = None;
                 let mut edited = false;
-                let row_count = self.project.study.sweep_params.len();
-                for idx in 0..row_count {
+                let row_count = specs.len();
+                for (idx, spec) in specs.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
-                        let current = self.project.study.sweep_params[idx].parameter.clone();
+                        let current = spec.parameter.clone();
                         egui::ComboBox::from_id_salt(("sweep_param_combo", idx))
-                            .selected_text(if current.is_empty() { "选择参数".to_owned() } else { current.clone() })
+                            .selected_text(if current.is_empty() { "选择参数".to_owned() } else { current })
                             .width(108.0)
                             .show_ui(ui, |ui| {
                                 for name in &names {
-                                    if ui.selectable_value(&mut self.project.study.sweep_params[idx].parameter, name.clone(), name).changed() {
+                                    if ui.selectable_value(&mut spec.parameter, name.clone(), name).changed() {
                                         edited = true;
                                     }
                                 }
                             });
                         let width = (ui.available_width() - 28.0).clamp(80.0, 175.0);
-                        if expr_edit(ui, pal, ("sweep_values", idx), &mut self.project.study.sweep_params[idx].values, width).changed() {
+                        if expr_edit(ui, pal, ("sweep_values", idx), &mut spec.values, width).changed() {
                             edited = true;
                         }
                         let can_remove = row_count > 1;
@@ -2635,15 +2637,12 @@ impl WorkbenchApp {
                     ui.add_space(2.0);
                 }
                 if let Some(i) = remove_idx {
-                    self.project.study.sweep_params.remove(i);
+                    specs.remove(i);
                     edited = true;
                 }
                 ui.horizontal(|ui| {
                     if ui.small_button("+ 添加参数").clicked() {
-                        let used: std::collections::HashSet<&str> = self
-                            .project
-                            .study
-                            .sweep_params
+                        let used: std::collections::HashSet<&str> = specs
                             .iter()
                             .map(|s| s.parameter.as_str())
                             .collect();
@@ -2659,14 +2658,18 @@ impl WorkbenchApp {
                             .copied()
                             .map(|v| format!("{}, {}", fmt_smart(v), fmt_smart(if v == 0.0 { 1.0 } else { v * 2.0 })))
                             .unwrap_or_else(|| "1, 2".to_owned());
-                        self.project.study.sweep_params.push(crate::model::SweepParamSpec {
+                        specs.push(crate::model::SweepParamSpec {
                             parameter: next_name,
                             values: default_vals,
                         });
                         edited = true;
                     }
                 });
+                if mode_changed {
+                    self.project.study.sweep_combine_mode = mode;
+                }
                 if edited {
+                    self.project.study.sweep_params = specs;
                     crate::model::sync_legacy_sweep_fields(&mut self.project.study);
                 }
                 match crate::model::expand_sweep_combinations(&self.project.study, &self.params) {

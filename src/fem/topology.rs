@@ -657,6 +657,7 @@ pub fn solve_topology_optimization(
         converged,
         max_iterations: max_opt_iter as u32,
         external: false,
+        ..Default::default()
     };
 
     let final_vf = tets_data

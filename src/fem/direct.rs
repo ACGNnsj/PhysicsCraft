@@ -499,27 +499,24 @@ pub(super) fn solve_direct_lu_with_limit(
     Ok(x_global)
 }
 
-/// Core non-symmetric RCM + LAPACK-style banded LU (`DGBTRF`/`DGBTRS`) with partial pivoting.
-pub(super) fn solve_direct_lu_active_with_limit(
+struct BandedLuSystem {
+    m: usize,
+    kl: usize,
+    klku: usize,
+    ldab: usize,
+    perm: Vec<usize>,
+    ab: Vec<f64>,
+    b: Vec<f64>,
+    col_scales: Vec<f64>,
+}
+
+fn assemble_rcm_band(
     a: &Csr,
     rhs: &[f64],
     max_entries: usize,
     cancel: &AtomicBool,
-) -> Result<Vec<f64>, DirectLuError> {
+) -> Result<BandedLuSystem, DirectLuError> {
     let m = a.n;
-    if rhs.len() != m {
-        return Err(DirectLuError::InvalidInput(
-            "非对称直接求解器输入维度不匹配".to_owned(),
-        ));
-    }
-    if m == 0 {
-        return Ok(Vec::new());
-    }
-    if cancel.load(Ordering::Relaxed) {
-        return Err(DirectLuError::Cancelled);
-    }
-
-    // Build symmetrized adjacency list (A + A^T) for RCM ordering.
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); m];
     for i in 0..m {
         for k in a.row_ptr[i]..a.row_ptr[i + 1] {
@@ -544,13 +541,11 @@ pub(super) fn solve_direct_lu_active_with_limit(
         inv_perm[old_i] = new_i;
     }
 
-    // Compute lower (kl) and upper (ku) half-bandwidths in permuted ordering.
     let mut kl = 0usize;
     let mut ku = 0usize;
     for (new_i, &old_i) in perm.iter().enumerate() {
         for k in a.row_ptr[old_i]..a.row_ptr[old_i + 1] {
-            let val = a.values[k];
-            if val == 0.0 {
+            if a.values[k] == 0.0 {
                 continue;
             }
             let new_j = inv_perm[a.col_idx[k] as usize];
@@ -593,6 +588,8 @@ pub(super) fn solve_direct_lu_active_with_limit(
     let klku = kl + ku;
     let mut ab = vec![0.0f64; total_entries];
     let mut b = vec![0.0f64; m];
+    let mut col_scales = vec![0.0f64; m];
+    let mut row_scales = vec![0.0f64; m];
     let mut max_abs = 0.0f64;
 
     for (new_i, &old_i) in perm.iter().enumerate() {
@@ -606,6 +603,12 @@ pub(super) fn solve_direct_lu_active_with_limit(
             let slot = klku + new_i - new_j;
             ab[new_j * ldab + slot] += val;
             let av = ab[new_j * ldab + slot].abs();
+            if av > col_scales[new_j] {
+                col_scales[new_j] = av;
+            }
+            if av > row_scales[new_i] {
+                row_scales[new_i] = av;
+            }
             if av > max_abs {
                 max_abs = av;
             }
@@ -618,28 +621,56 @@ pub(super) fn solve_direct_lu_active_with_limit(
             pivot_abs: 0.0,
         });
     }
-    let pivot_tol = (1e-18 * max_abs).max(f64::MIN_POSITIVE * 1e6);
+    for j in 0..m {
+        if col_scales[j] == 0.0 {
+            col_scales[j] = row_scales[j];
+        }
+    }
+
+    Ok(BandedLuSystem {
+        m,
+        kl,
+        klku,
+        ldab,
+        perm,
+        ab,
+        b,
+        col_scales,
+    })
+}
+
+fn column_pivot_tol(col_scale: f64) -> f64 {
+    (1e-15 * col_scale).max(f64::MIN_POSITIVE * 1e6)
+}
+
+fn factorize_banded_lu(
+    sys: &mut BandedLuSystem,
+    cancel: &AtomicBool,
+) -> Result<Vec<usize>, DirectLuError> {
+    let m = sys.m;
+    let kl = sys.kl;
+    let klku = sys.klku;
+    let ldab = sys.ldab;
     let mut ipiv = vec![0usize; m];
 
-    // Banded LU factorization with partial pivoting.
     for j in 0..m {
         if j & 63 == 0 && cancel.load(Ordering::Relaxed) {
             return Err(DirectLuError::Cancelled);
         }
         let i_max = (j + kl).min(m - 1);
         let j_base = j * ldab;
+        let pivot_tol = column_pivot_tol(sys.col_scales[j]);
 
-        // Find pivot row p in j..=i_max maximizing |A[p, j]|.
         let mut piv_row = j;
-        let mut piv_abs = ab[j_base + klku].abs();
+        let mut piv_abs = sys.ab[j_base + klku].abs();
         for i in (j + 1)..=i_max {
-            let av = ab[j_base + (klku + i - j)].abs();
+            let av = sys.ab[j_base + (klku + i - j)].abs();
             if av > piv_abs {
                 piv_abs = av;
                 piv_row = i;
             }
         }
-        let piv_val = ab[j_base + (klku + piv_row - j)];
+        let piv_val = sys.ab[j_base + (klku + piv_row - j)];
         if !piv_val.is_finite() || piv_abs <= pivot_tol {
             return Err(DirectLuError::Singular {
                 row: j,
@@ -654,43 +685,55 @@ pub(super) fn solve_direct_lu_active_with_limit(
                 let c_base = c * ldab;
                 let idx_j = c_base + (klku + j - c);
                 let idx_p = c_base + (klku + piv_row - c);
-                ab.swap(idx_j, idx_p);
+                sys.ab.swap(idx_j, idx_p);
             }
         }
 
-        let inv_piv = 1.0 / ab[j_base + klku];
+        let inv_piv = 1.0 / sys.ab[j_base + klku];
         for i in (j + 1)..=i_max {
             let l_idx = j_base + (klku + i - j);
-            let l_ij = ab[l_idx] * inv_piv;
-            ab[l_idx] = l_ij;
+            let l_ij = sys.ab[l_idx] * inv_piv;
+            sys.ab[l_idx] = l_ij;
             if l_ij == 0.0 {
                 continue;
             }
             for c in (j + 1)..=c_max {
                 let c_base = c * ldab;
-                let u_jc = ab[c_base + (klku + j - c)];
+                let u_jc = sys.ab[c_base + (klku + j - c)];
                 if u_jc != 0.0 {
-                    ab[c_base + (klku + i - c)] -= l_ij * u_jc;
+                    sys.ab[c_base + (klku + i - c)] -= l_ij * u_jc;
                 }
             }
         }
     }
+    Ok(ipiv)
+}
 
-    // Forward substitution: P L y = b (apply swaps and multipliers in elimination order).
+fn solve_banded_lu_triangular(
+    sys: &mut BandedLuSystem,
+    ipiv: &[usize],
+    cancel: &AtomicBool,
+) -> Result<Vec<f64>, DirectLuError> {
+    let m = sys.m;
+    let kl = sys.kl;
+    let klku = sys.klku;
+    let ldab = sys.ldab;
+
+    // Forward substitution: P L y = b.
     for j in 0..m {
         if j & 255 == 0 && cancel.load(Ordering::Relaxed) {
             return Err(DirectLuError::Cancelled);
         }
         let p = ipiv[j];
         if p != j {
-            b.swap(j, p);
+            sys.b.swap(j, p);
         }
-        let yj = b[j];
+        let yj = sys.b[j];
         if yj != 0.0 {
             let i_max = (j + kl).min(m - 1);
             let j_base = j * ldab;
             for i in (j + 1)..=i_max {
-                b[i] -= ab[j_base + (klku + i - j)] * yj;
+                sys.b[i] -= sys.ab[j_base + (klku + i - j)] * yj;
             }
         }
     }
@@ -701,27 +744,52 @@ pub(super) fn solve_direct_lu_active_with_limit(
             return Err(DirectLuError::Cancelled);
         }
         let c_max = (i + klku).min(m - 1);
-        let mut sum = b[i];
+        let mut sum = sys.b[i];
         for c in (i + 1)..=c_max {
-            let u_ic = ab[c * ldab + (klku + i - c)];
-            sum -= u_ic * b[c];
+            let u_ic = sys.ab[c * ldab + (klku + i - c)];
+            sum -= u_ic * sys.b[c];
         }
-        let diag_val = ab[i * ldab + klku];
+        let diag_val = sys.ab[i * ldab + klku];
+        let pivot_tol = column_pivot_tol(sys.col_scales[i]);
         if !diag_val.is_finite() || diag_val.abs() <= pivot_tol {
             return Err(DirectLuError::Singular {
                 row: i,
                 pivot_abs: diag_val.abs(),
             });
         }
-        b[i] = sum / diag_val;
+        sys.b[i] = sum / diag_val;
     }
 
-    // Scatter solution back to original ordering.
     let mut x = vec![0.0f64; m];
-    for (new_i, &old_i) in perm.iter().enumerate() {
-        x[old_i] = b[new_i];
+    for (new_i, &old_i) in sys.perm.iter().enumerate() {
+        x[old_i] = sys.b[new_i];
     }
     Ok(x)
+}
+
+/// Core non-symmetric RCM + LAPACK-style banded LU (`DGBTRF`/`DGBTRS`) with partial pivoting.
+pub(super) fn solve_direct_lu_active_with_limit(
+    a: &Csr,
+    rhs: &[f64],
+    max_entries: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<f64>, DirectLuError> {
+    let m = a.n;
+    if rhs.len() != m {
+        return Err(DirectLuError::InvalidInput(
+            "非对称直接求解器输入维度不匹配".to_owned(),
+        ));
+    }
+    if m == 0 {
+        return Ok(Vec::new());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DirectLuError::Cancelled);
+    }
+
+    let mut sys = assemble_rcm_band(a, rhs, max_entries, cancel)?;
+    let ipiv = factorize_banded_lu(&mut sys, cancel)?;
+    solve_banded_lu_triangular(&mut sys, &ipiv, cancel)
 }
 
 #[cfg(test)]

@@ -93,10 +93,10 @@ impl Default for SolveArgs {
             library_id: None,
             backend: SolverBackend::Internal,
             linear_solver: None,
-            solver_bin: String::new(),
+            solver_bin: Default::default(),
             work_dir: None,
-            params: Vec::new(),
-            local_sizes: Vec::new(),
+            params: Default::default(),
+            local_sizes: Default::default(),
             curvature_elements: None,
             curvature_min_size: None,
             case_index: None,
@@ -685,6 +685,10 @@ pub struct CaseSummaryJson {
     pub converged: bool,
     pub iterations: usize,
     pub final_rel_residual: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_solver_used: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solver_diagnostic: Option<String>,
     pub time_ms: Option<f64>,
     pub dof: usize,
     pub field: String,
@@ -966,7 +970,8 @@ fn finalize_non_converged_abort(
             physics: project.physics.kind.label().to_owned(),
             study: project.study.kind.label().to_owned(),
             backend: args.backend.as_str().to_owned(),
-            linear_solver: Some(project.study.linear_solver.cli_name().to_owned()),
+            linear_solver: (args.backend == SolverBackend::Internal)
+                .then(|| project.study.linear_solver.cli_name().to_owned()),
             nodes: fallback_nodes,
             tets: fallback_tets,
             case_count: 0,
@@ -1230,10 +1235,8 @@ fn run_external_solve(
         }
         let mut case_project = project.clone();
         case_project.study.kind = StudyKind::Stationary;
-        let mut case_params = params.clone();
-        for (k, v) in &tuple {
-            case_params.insert(k.clone(), *v);
-        }
+        let (case_params, _) =
+            crate::model::evaluate_project_parameters_with_overrides(project, &tuple);
         let param_value = tuple.first().map(|(_, v)| *v);
         let label = crate::model::format_param_tuple_label(&tuple);
         let case_dir = base_work_dir.join(format!("case_{idx}"));
@@ -1345,7 +1348,7 @@ fn build_case_params(
     let legacy = (project.study.kind == StudyKind::Parametric)
         .then(|| project.study.sweep_parameter.trim())
         .filter(|s| !s.is_empty());
-    case.apply_params(params, legacy)
+    case.apply_params_for_project(project, params, legacy)
 }
 
 fn dispatch_cli_solve(
@@ -1492,7 +1495,8 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         physics: project.physics.kind.label().to_owned(),
         study: project.study.kind.label().to_owned(),
         backend: args.backend.as_str().to_owned(),
-        linear_solver: Some(project.study.linear_solver.cli_name().to_owned()),
+        linear_solver: (args.backend == SolverBackend::Internal)
+            .then(|| project.study.linear_solver.cli_name().to_owned()),
         nodes: active_case.mesh.nodes.len(),
         tets: active_case.mesh.tets.len(),
         case_count: cases.len(),
@@ -1744,6 +1748,8 @@ fn summarize_case(
         converged: case.stats.converged,
         iterations: case.stats.iterations,
         final_rel_residual: finite_opt(case.stats.final_rel_residual),
+        linear_solver_used: case.stats.linear_solver_used.clone(),
+        solver_diagnostic: case.stats.solver_diagnostic.clone(),
         time_ms: finite_opt(case.stats.time_ms),
         dof: case.stats.dof,
         field: case.result.field.clone(),

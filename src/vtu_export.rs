@@ -264,12 +264,15 @@ pub fn export_solution_pvd(
             return Err(e);
         }
         created_vtus.push(vtu_path);
-        let ts = case
-            .param_value
-            .or(case.result.frequency_hz)
-            .or(case.result.eigenfrequency_hz)
-            .or(case.result.buckling_factor)
-            .unwrap_or(idx as f64);
+        let ts = if case.param_values.len() > 1 {
+            idx as f64
+        } else {
+            case.param_value
+                .or(case.result.frequency_hz)
+                .or(case.result.eigenfrequency_hz)
+                .or(case.result.buckling_factor)
+                .unwrap_or(idx as f64)
+        };
         let _ = writeln!(
             pvd,
             "    <DataSet timestep=\"{ts}\" group=\"\" part=\"0\" file=\"{}\"/>",
@@ -425,5 +428,47 @@ mod tests {
             distinct_x.len() >= 2,
             "translated mesh X coordinates collapsed in VTU: {distinct_x:?}"
         );
+    }
+
+    #[test]
+    fn pvd_multidimensional_sweep_has_distinct_timesteps() {
+        let mut p = Project::demo();
+        p.mesh.preset = MeshPreset::Coarser;
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_study(p, tx, Arc::new(AtomicBool::new(false)));
+        let base_case = rx
+            .into_iter()
+            .find_map(|m| match m {
+                SolverMsg::CaseDone { solution, .. } => Some(solution),
+                SolverMsg::Failed { message } => panic!("study failed: {message}"),
+                _ => None,
+            })
+            .expect("missing case");
+
+        let combos = [(10.0, 290.0), (10.0, 310.0), (20.0, 290.0), (20.0, 310.0)];
+        let cases: Vec<Arc<CaseSolution>> = combos
+            .iter()
+            .map(|&(h, t)| {
+                let mut c = (*base_case).clone();
+                c.param_value = Some(h);
+                c.param_values = vec![("h_conv".to_owned(), h), ("T_amb".to_owned(), t)];
+                c.case_label = crate::model::format_param_tuple_label(&c.param_values);
+                Arc::new(c)
+            })
+            .collect();
+
+        let dir = std::env::temp_dir().join(format!(
+            "pcraft_pvd_multi_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pvd_path = export_solution_pvd(&dir, "multi", &cases).unwrap();
+        let xml = std::fs::read_to_string(&pvd_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        for step in ["timestep=\"0\"", "timestep=\"1\"", "timestep=\"2\"", "timestep=\"3\""] {
+            assert!(xml.contains(step), "missing {step} in PVD:\n{xml}");
+        }
     }
 }

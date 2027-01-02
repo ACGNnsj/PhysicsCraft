@@ -100,6 +100,60 @@ pub fn evaluate_project_parameters(project: &Project) -> (HashMap<String, f64>, 
     (map, evals)
 }
 
+/// Evaluate a project's parameters and variables with swept parameter overrides applied
+/// before dependency resolution, so dependent parameters and user variables update for
+/// every sweep combination.
+pub fn evaluate_project_parameters_with_overrides(
+    project: &Project,
+    overrides: &[(String, f64)],
+) -> (HashMap<String, f64>, Vec<ParamEval>) {
+    if overrides.is_empty() {
+        return evaluate_project_parameters(project);
+    }
+    let funcs: Vec<(String, Vec<String>, String)> = project
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f.args.clone(), f.expression.clone()))
+        .collect();
+    expr::set_user_functions(&funcs);
+
+    let mut params = project.parameters.clone();
+    for (name, val) in overrides {
+        let key = name.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let expr_str = format!("{val:.17e}");
+        if let Some(p) = params.iter_mut().find(|p| p.name.trim() == key) {
+            p.expression = expr_str;
+        } else {
+            params.push(Parameter {
+                name: key.to_owned(),
+                expression: expr_str,
+                description: String::new(),
+            });
+        }
+    }
+
+    let (mut map, evals) = evaluate_parameters(&params);
+    for (name, val) in overrides {
+        let key = name.trim();
+        if !key.is_empty() {
+            map.insert(key.to_owned(), *val);
+        }
+    }
+    for v in &project.variables {
+        let name = v.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Ok(val) = expr::eval(&v.expression, &map) {
+            map.insert(name.to_owned(), val);
+        }
+    }
+    (map, evals)
+}
+
 /// Evaluate the user-defined variables against an already resolved parameter
 /// map (each variable sees the parameters, the functions and earlier variables).
 pub fn evaluate_variables(vars: &[VariableDef], base: &HashMap<String, f64>) -> Vec<ParamEval> {
@@ -300,8 +354,8 @@ pub fn effective_sweep_specs(study: &StudyConfig) -> Vec<SweepParamSpec> {
 /// Keep legacy `sweep_parameter` / `sweep_values` synced with row 0 of `sweep_params`.
 pub fn sync_legacy_sweep_fields(study: &mut StudyConfig) {
     if let Some(first) = study.sweep_params.first() {
-        study.sweep_parameter = first.parameter.clone();
-        study.sweep_values = first.values.clone();
+        study.sweep_parameter.clone_from(&first.parameter);
+        study.sweep_values.clone_from(&first.values);
     }
 }
 
@@ -325,8 +379,13 @@ pub fn format_param_tuple_label(tuple: &[(String, f64)]) -> String {
     tuple
         .iter()
         .map(|(k, v)| {
-            let v_str = if v.abs() != 0.0 && (v.abs() < 1e-3 || v.abs() >= 1e5) {
-                format!("{v:.3e}")
+            let v_str = if v.abs() != 0.0 && (v.abs() < 1e-3 || v.abs() >= 1e6) {
+                let s = format!("{v:.6e}");
+                if let Some((mant, exp)) = s.split_once('e') {
+                    format!("{}e{exp}", mant.trim_end_matches('0').trim_end_matches('.'))
+                } else {
+                    s
+                }
             } else {
                 let s = format!("{v:.6}");
                 s.trim_end_matches('0').trim_end_matches('.').to_owned()

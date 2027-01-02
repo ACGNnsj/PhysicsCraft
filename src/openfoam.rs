@@ -1602,6 +1602,7 @@ fn read_openfoam_results_cancellable(
             converged: verified_converged,
             max_iterations: max_iterations.max(iter_num) as u32,
             external: true,
+            ..Default::default()
         };
         out.push(Arc::new(CaseSolution {
             physics,

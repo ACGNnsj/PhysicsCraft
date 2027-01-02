@@ -525,6 +525,8 @@ fn solve_laminar_flow_impl(
     let mut last_nnz = 0usize;
     let max_picard = if inv_dt > 0.0 { 12 } else { 25 };
 
+    let mut last_solver_used: Option<String> = None;
+    let mut solver_diag: Option<String> = None;
     for picard in 1..=max_picard {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED_MSG.to_owned());
@@ -653,6 +655,10 @@ fn solve_laminar_flow_impl(
         let iters = solved.iterations;
         let lin_rel = solved.rel_residual;
         let lin_ok = solved.converged;
+        last_solver_used = Some(solved.solver_used.to_owned());
+        if solver_diag.is_none() {
+            solver_diag = solved.diagnostic;
+        }
         total_iters += iters;
         if !lin_ok && lin_rel > 1e-2 {
             return Err(format!(
@@ -713,6 +719,8 @@ fn solve_laminar_flow_impl(
         converged,
         max_iterations: max_picard as u32,
         external: false,
+        linear_solver_used: last_solver_used,
+        solver_diagnostic: solver_diag,
     };
     Ok((result, stats, conv, state))
 }
@@ -1049,6 +1057,8 @@ fn solve_cht_energy_step(
         converged: h_ok,
         max_iterations: max_iter,
         external: false,
+        linear_solver_used: Some(solved.solver_used.to_owned()),
+        solver_diagnostic: solved.diagnostic,
     };
     Ok((result, stats))
 }
@@ -1106,6 +1116,7 @@ pub(super) fn solve_fluid_transient_cases(
             converged: true,
             max_iterations: 0,
             external: false,
+            ..Default::default()
         },
         convergence: Vec::new(),
         physics: kind,

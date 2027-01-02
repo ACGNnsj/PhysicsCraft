@@ -1059,6 +1059,7 @@ pub fn solve_solid_elastoplastic_with_history(
         converged: true,
         max_iterations: max_iter,
         external: false,
+        ..Default::default()
     };
     Ok((result, stats, convergence))
 }

@@ -22,6 +22,7 @@ pub struct DerivedSweepRow {
     pub case_label: String,
     pub param_value: Option<f64>,
     pub param_values: Vec<(String, f64)>,
+    pub converged: bool,
     pub evals: Vec<DerivedValueEval>,
 }
 
@@ -1550,12 +1551,13 @@ pub fn evaluate_derived_values_sweep(
 ) -> Vec<DerivedSweepRow> {
     let mut rows = Vec::with_capacity(cases.len());
     for case in cases {
-        let eff_params = case.apply_params(base_params, sweep_param);
+        let eff_params = case.apply_params_for_project(project, base_params, sweep_param);
         let evals = evaluate_derived_values(defs, project, &eff_params, case);
         rows.push(DerivedSweepRow {
             case_label: case.case_label.clone(),
             param_value: case.param_value,
             param_values: case.param_values.clone(),
+            converged: case.stats.converged,
             evals,
         });
     }
@@ -1567,7 +1569,8 @@ pub fn write_derived_values_csv(
     writer: &mut impl Write,
     rows: &[DerivedSweepRow],
 ) -> Result<(), String> {
-    if rows.len() <= 1 {
+    let has_multi_param_row = rows.iter().any(|r| r.param_values.len() > 1);
+    if rows.len() <= 1 && !has_multi_param_row {
         writeln!(writer, "id,name,kind,scope,value,unit,measure").map_err(io_err)?;
         if let Some(row) = rows.first() {
             for ev in &row.evals {
@@ -1601,6 +1604,7 @@ pub fn write_derived_values_csv(
         for p in &param_cols {
             header.push(csv_escape(p));
         }
+        header.push("converged".to_owned());
     } else {
         header.push("param_value".to_owned());
     }
@@ -1627,6 +1631,7 @@ pub fn write_derived_values_csv(
                     .unwrap_or_default();
                 cols.push(v);
             }
+            cols.push(if row.converged { "true" } else { "false" }.to_owned());
         } else {
             cols.push(
                 row.param_value

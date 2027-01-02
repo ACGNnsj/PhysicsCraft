@@ -342,15 +342,15 @@ impl IlutPrecond {
             l_cand.clear();
             u_cand.clear();
 
-            // Load row i into sparse accumulator and compute row 2-norm.
-            let mut row_norm_sq = 0.0f64;
+            // Load row i into sparse accumulator and compute scale-safe row 2-norm.
+            let mut row_max = 0.0f64;
             for k in a.row_ptr[i]..a.row_ptr[i + 1] {
                 let col = a.col_idx[k] as usize;
                 let val = a.values[k];
                 if val == 0.0 {
                     continue;
                 }
-                row_norm_sq += val * val;
+                row_max = row_max.max(val.abs());
                 if !in_w[col] {
                     in_w[col] = true;
                     touched.push(col);
@@ -362,7 +362,19 @@ impl IlutPrecond {
                     w[col] += val;
                 }
             }
-            let row_norm = row_norm_sq.sqrt();
+            if !row_max.is_finite() {
+                return None;
+            }
+            let row_norm = if row_max == 0.0 {
+                0.0
+            } else {
+                let mut sum_sq = 0.0f64;
+                for k in a.row_ptr[i]..a.row_ptr[i + 1] {
+                    let s = a.values[k] / row_max;
+                    sum_sq += s * s;
+                }
+                row_max * sum_sq.sqrt()
+            };
             if !row_norm.is_finite() {
                 return None;
             }
@@ -371,6 +383,9 @@ impl IlutPrecond {
             // Eliminate columns k < i in strictly ascending order.
             while let Some(Reverse(k)) = lower_heap.pop() {
                 let wk = w[k];
+                if wk.abs() <= tau_i {
+                    continue;
+                }
                 let uk = u_diag[k];
                 if !uk.is_finite() || uk.abs() <= 1e-24 {
                     return None;
@@ -378,9 +393,6 @@ impl IlutPrecond {
                 let l_ik = wk / uk;
                 if !l_ik.is_finite() {
                     return None;
-                }
-                if l_ik.abs() <= tau_i {
-                    continue;
                 }
                 l_cand.push((k, l_ik));
 
@@ -408,17 +420,7 @@ impl IlutPrecond {
             }
             u_diag[i] = u_ii;
 
-            // Keep at most `p` largest-by-magnitude L entries (sorted by column).
-            if l_cand.len() > p {
-                l_cand.sort_unstable_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-                l_cand.truncate(p);
-            }
-            l_cand.sort_unstable_by_key(|&(c, _)| c);
-            for &(c, v) in &l_cand {
-                l_col.push(c as u32);
-                l_val.push(v);
-            }
-            l_row_ptr.push(l_col.len());
+            push_ilut_row(&mut l_cand, p, &mut l_col, &mut l_val, &mut l_row_ptr);
 
             // Collect strictly upper candidates w[j] for j > i passing threshold.
             for &j in &touched {
@@ -429,16 +431,7 @@ impl IlutPrecond {
                     }
                 }
             }
-            if u_cand.len() > p {
-                u_cand.sort_unstable_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
-                u_cand.truncate(p);
-            }
-            u_cand.sort_unstable_by_key(|&(c, _)| c);
-            for &(c, v) in &u_cand {
-                u_col.push(c as u32);
-                u_val.push(v);
-            }
-            u_row_ptr.push(u_col.len());
+            push_ilut_row(&mut u_cand, p, &mut u_col, &mut u_val, &mut u_row_ptr);
 
             // Reset sparse accumulator entries touched in this row.
             for &col in &touched {
@@ -531,8 +524,47 @@ pub(super) const DEFAULT_GMRES_RESTART: usize = 35;
 pub(super) const DEFAULT_ILUT_DROP_TOL: f64 = 1e-3;
 pub(super) const DEFAULT_ILUT_MAX_FILL: usize = 25;
 
+fn push_ilut_row(
+    cands: &mut Vec<(usize, f64)>,
+    max_fill: usize,
+    cols: &mut Vec<u32>,
+    vals: &mut Vec<f64>,
+    row_ptr: &mut Vec<usize>,
+) {
+    if cands.len() > max_fill {
+        cands.sort_unstable_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+        cands.truncate(max_fill);
+    }
+    cands.sort_unstable_by_key(|&(c, _)| c);
+    for &(c, v) in cands.iter() {
+        cols.push(c as u32);
+        vals.push(v);
+    }
+    row_ptr.push(cols.len());
+}
+
+/// Scale-safe Euclidean norm that avoids underflow for tiny vectors (e.g. `1e-170`)
+/// and overflow for very large vectors.
 fn vec_norm(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+    let mut max_abs = 0.0f64;
+    for &x in v {
+        let ax = x.abs();
+        if !ax.is_finite() {
+            return f64::NAN;
+        }
+        if ax > max_abs {
+            max_abs = ax;
+        }
+    }
+    if max_abs == 0.0 {
+        return 0.0;
+    }
+    let mut sum_sq = 0.0f64;
+    for &x in v {
+        let s = x / max_abs;
+        sum_sq += s * s;
+    }
+    max_abs * sum_sq.sqrt()
 }
 
 fn vec_dot(a: &[f64], b: &[f64]) -> f64 {
@@ -599,7 +631,7 @@ pub(super) fn solve_gmres_with_ilut_params(
         .zip(eq.row_scale.iter())
         .map(|(&bi, &dr)| bi * dr)
         .collect();
-    let b_s_norm = vec_norm(&b_s).max(1e-30);
+    let b_s_norm = vec_norm(&b_s).max(f64::MIN_POSITIVE * 1e6);
 
     let mut y = match x0 {
         Some(g) if g.len() == n => g
@@ -634,12 +666,10 @@ pub(super) fn solve_gmres_with_ilut_params(
             x_out[i] = y_vec[i] * eq.col_scale[i];
         }
         parallel_spmv(a, x_out, w_buf, n_threads);
-        let mut r_sq = 0.0f64;
         for i in 0..n {
-            let ri = rhs[i] - w_buf[i];
-            r_sq += ri * ri;
+            w_buf[i] = rhs[i] - w_buf[i];
         }
-        r_sq.sqrt() / b_norm_true
+        vec_norm(w_buf) / b_norm_true
     };
 
     // Check initial guess residual first.
@@ -669,7 +699,7 @@ pub(super) fn solve_gmres_with_ilut_params(
             }
         }
 
-        let inv_beta = 1.0 / beta.max(1e-30);
+        let inv_beta = 1.0 / beta.max(f64::MIN_POSITIVE * 1e6);
         for i in 0..n {
             v_basis[0][i] = r[i] * inv_beta;
         }
@@ -799,10 +829,100 @@ pub(super) struct NonSymSolveResult {
     pub diagnostic: Option<String>,
 }
 
+/// Extract the reduced free-DOF linear system for Dirichlet-constrained problems and solve
+/// it with restarted GMRES(m). Prescribed DOFs are scattered back exactly, and the returned
+/// residual is the true free-DOF relative residual (never polluted by large Dirichlet values).
+pub(super) fn solve_gmres_dirichlet_reduced(
+    a: &Csr,
+    rhs: &[f64],
+    is_dirichlet: &[bool],
+    dir_value: &[f64],
+    x0: Option<&[f64]>,
+    tol: f64,
+    max_iters: usize,
+    cancel: &AtomicBool,
+) -> Result<(Vec<f64>, usize, f64, f64, bool, &'static str), String> {
+    let n_total = a.n;
+    let mut active_to_global = Vec::with_capacity(n_total);
+    let mut global_to_active = vec![usize::MAX; n_total];
+    let mut x_global = vec![0.0f64; n_total];
+    for i in 0..n_total {
+        if is_dirichlet[i] {
+            x_global[i] = dir_value[i];
+        } else {
+            global_to_active[i] = active_to_global.len();
+            active_to_global.push(i);
+        }
+    }
+    let m = active_to_global.len();
+    if m == 0 {
+        return Ok((x_global, 0, 0.0, 0.0, true, "ILUT"));
+    }
+
+    let mut row_ptr = Vec::with_capacity(m + 1);
+    let mut col_idx = Vec::new();
+    let mut values = Vec::new();
+    let mut red_rhs = vec![0.0f64; m];
+    row_ptr.push(0usize);
+    for (ai, &gi) in active_to_global.iter().enumerate() {
+        let mut bi = rhs[gi];
+        for k in a.row_ptr[gi]..a.row_ptr[gi + 1] {
+            let gj = a.col_idx[k] as usize;
+            let val = a.values[k];
+            if val == 0.0 {
+                continue;
+            }
+            if is_dirichlet[gj] {
+                bi -= val * dir_value[gj];
+                continue;
+            }
+            let aj = global_to_active[gj];
+            if aj != usize::MAX {
+                col_idx.push(aj as u32);
+                values.push(val);
+            }
+        }
+        red_rhs[ai] = bi;
+        row_ptr.push(col_idx.len());
+    }
+    let mut diag = vec![0usize; m];
+    for i in 0..m {
+        let rs = row_ptr[i];
+        let re = row_ptr[i + 1];
+        diag[i] = (rs..re).find(|&k| col_idx[k] as usize == i).unwrap_or(rs);
+    }
+    let red_csr = Csr {
+        n: m,
+        row_ptr,
+        col_idx,
+        values,
+        diag,
+    };
+    let red_x0: Option<Vec<f64>> = x0
+        .filter(|g| g.len() == n_total)
+        .map(|g| active_to_global.iter().map(|&gi| g[gi]).collect());
+
+    let (x_active, iters, _rel, ok, precond_label) = solve_gmres(
+        &red_csr,
+        &red_rhs,
+        red_x0.as_deref(),
+        tol,
+        max_iters,
+        DEFAULT_GMRES_RESTART,
+        cancel,
+    )?;
+    for (ai, &gi) in active_to_global.iter().enumerate() {
+        x_global[gi] = x_active[ai];
+    }
+    let (res, true_rel) = super::compute_masked_residual(a, &x_global, rhs, is_dirichlet);
+    let converged = ok && true_rel.is_finite() && true_rel <= tol;
+    Ok((x_global, iters, res, true_rel, converged, precond_label))
+}
+
 /// Route a general non-symmetric linear system `A x = rhs` according to `LinearSolverKind`:
 /// - `DirectLu` -> RCM + banded LU with partial pivoting (fail-closed on memory limit / singular pivot)
 /// - `DirectLdlt` -> routed to `DirectLu` to honor direct solver intent on non-symmetric systems (fail-closed)
-/// - `Auto` -> try `DirectLu` when `a.n <= 2500`; on memory limit fall back seamlessly to `GMRES + ILUT`
+/// - `Auto` -> try `DirectLu` when `a.n <= 2500`; on memory limit or singular pivot fall back to `GMRES + ILUT`
 /// - `Gmres` -> restarted right-preconditioned `GMRES(m)` + Ruiz equilibration + `ILUT` (-> `ILU0` -> `Jacobi`)
 /// - `IterativeCg` -> routed to `GMRES + ILUT` (CG is symmetric-only) with diagnostic note
 #[allow(clippy::too_many_arguments)]
@@ -831,17 +951,17 @@ pub(super) fn solve_linear_nonsymmetric(
     let finish_direct = |x: Vec<f64>, diag: Option<String>| -> NonSymSolveResult {
         let mut ax = vec![0.0f64; a.n];
         a.matvec(&x, &mut ax);
-        let mut r_sq = 0.0f64;
-        let mut b_sq = 0.0f64;
+        let mut r_vals = Vec::with_capacity(a.n);
+        let mut b_vals = Vec::with_capacity(a.n);
         for i in 0..a.n {
             if is_dirichlet.is_some_and(|d| d[i]) {
                 continue;
             }
-            let ri = rhs[i] - ax[i];
-            r_sq += ri * ri;
-            b_sq += rhs[i] * rhs[i];
+            r_vals.push(rhs[i] - ax[i]);
+            b_vals.push(rhs[i]);
         }
-        let rel = r_sq.sqrt() / b_sq.sqrt().max(1e-30);
+        let b_norm = vec_norm(&b_vals).max(f64::MIN_POSITIVE * 1e6);
+        let rel = vec_norm(&r_vals) / b_norm;
         NonSymSolveResult {
             x,
             iterations: 1,
@@ -875,22 +995,26 @@ pub(super) fn solve_linear_nonsymmetric(
                             "Auto 模式 DirectLU 触发内存上限，已自动回退至 GMRES + ILUT：{err}"
                         ));
                     }
+                    Err(err @ direct::DirectLuError::Singular { .. }) => {
+                        fallback_diag = Some(format!(
+                            "Auto 模式 DirectLU 检测到奇异/近零主元，已自动回退至 GMRES + ILUT：{err}"
+                        ));
+                    }
                     Err(err) => return Err(err.to_string()),
                 }
             }
-            let (x, iters, rel, ok, precond_label) = solve_gmres(
-                a,
-                rhs,
-                x0,
-                tol,
-                max_iters,
-                DEFAULT_GMRES_RESTART,
-                cancel,
-            )?;
+            let (x, iters, rel, ok, precond_label) = match (is_dirichlet, dir_value) {
+                (Some(is_d), Some(dv)) => {
+                    let (xg, it, _res, trel, conv, lbl) =
+                        solve_gmres_dirichlet_reduced(a, rhs, is_d, dv, x0, tol, max_iters, cancel)?;
+                    (xg, it, trel, conv, lbl)
+                }
+                _ => solve_gmres(a, rhs, x0, tol, max_iters, DEFAULT_GMRES_RESTART, cancel)?,
+            };
             let solver_used = match precond_label {
-                "ILUT" => "GMRES+ILUT",
-                "ILU0" => "GMRES+ILU0",
-                _ => "GMRES+Jacobi",
+                "ILUT" => "GMRES(ILUT)",
+                "ILU0" => "GMRES(ILU0)",
+                _ => "GMRES(Jacobi)",
             };
             Ok(NonSymSolveResult {
                 x,
@@ -907,19 +1031,18 @@ pub(super) fn solve_linear_nonsymmetric(
             } else {
                 None
             };
-            let (x, iters, rel, ok, precond_label) = solve_gmres(
-                a,
-                rhs,
-                x0,
-                tol,
-                max_iters,
-                DEFAULT_GMRES_RESTART,
-                cancel,
-            )?;
+            let (x, iters, rel, ok, precond_label) = match (is_dirichlet, dir_value) {
+                (Some(is_d), Some(dv)) => {
+                    let (xg, it, _res, trel, conv, lbl) =
+                        solve_gmres_dirichlet_reduced(a, rhs, is_d, dv, x0, tol, max_iters, cancel)?;
+                    (xg, it, trel, conv, lbl)
+                }
+                _ => solve_gmres(a, rhs, x0, tol, max_iters, DEFAULT_GMRES_RESTART, cancel)?,
+            };
             let solver_used = match precond_label {
-                "ILUT" => "GMRES+ILUT",
-                "ILU0" => "GMRES+ILU0",
-                _ => "GMRES+Jacobi",
+                "ILUT" => "GMRES(ILUT)",
+                "ILU0" => "GMRES(ILU0)",
+                _ => "GMRES(Jacobi)",
             };
             Ok(NonSymSolveResult {
                 x,
@@ -1008,7 +1131,7 @@ mod tests {
             r_gmres.rel_residual,
             r_gmres.iterations
         );
-        assert_eq!(r_gmres.solver_used, "GMRES+ILUT");
+        assert_eq!(r_gmres.solver_used, "GMRES(ILUT)");
 
         let max_cross_diff = r_lu
             .x
@@ -1115,8 +1238,141 @@ mod tests {
         )
         .unwrap();
         assert!(r_cg.converged);
-        assert!(r_cg.solver_used.starts_with("GMRES+"));
+        assert!(r_cg.solver_used.starts_with("GMRES("));
         assert!(r_cg.diagnostic.is_some());
+    }
+
+    #[test]
+    fn ilut_high_norm_row_retains_valid_lower_factors() {
+        // Row 1 has large entries (1e6) so tau_i = tau * row_norm ≈ 1e3 >> |l_10| = 0.5.
+        // Comparing wk.abs() <= tau_i BEFORE dividing by uk keeps l_10 = 0.5 intact.
+        let a = Csr::from_triplets(
+            2,
+            vec![
+                (0, 0, 1e6),
+                (0, 1, 2e5),
+                (1, 0, 5e5),
+                (1, 1, 1e6),
+            ],
+        )
+        .unwrap();
+        let pre = IlutPrecond::factorize(&a, 1e-3, 10).expect("ILUT should succeed");
+        assert_eq!(
+            pre.l_row_ptr[2] - pre.l_row_ptr[1],
+            1,
+            "L factor entry for high-norm row must NOT be dropped"
+        );
+        assert!((pre.l_val[0] - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn gmres_dirichlet_reduced_converges_with_large_prescribed_values_and_tiny_stiffness() {
+        let cancel = AtomicBool::new(false);
+        let scale = 1e-3;
+        let a = Csr::from_triplets(
+            4,
+            vec![
+                (0, 0, 2.0 * scale),
+                (0, 1, -scale),
+                (1, 0, -scale),
+                (1, 1, 2.0 * scale),
+                (1, 2, -scale),
+                (2, 1, -scale),
+                (2, 2, 2.0 * scale),
+                (2, 3, -scale),
+                (3, 2, -scale),
+                (3, 3, 2.0 * scale),
+            ],
+        )
+        .unwrap();
+        let is_dir = [true, false, false, true];
+        let dir_val = [293.0, 0.0, 0.0, 373.0];
+        let rhs = [0.0, 0.01, -0.005, 0.0];
+        let (x, _iters, _res, true_rel, converged, _lbl) = solve_gmres_dirichlet_reduced(
+            &a,
+            &rhs,
+            &is_dir,
+            &dir_val,
+            None,
+            1e-10,
+            200,
+            &cancel,
+        )
+        .unwrap();
+        assert!(converged, "reduced GMRES must converge, true_rel={true_rel}");
+        assert!(true_rel <= 1e-10);
+        assert_eq!(x[0], 293.0);
+        assert_eq!(x[3], 373.0);
+    }
+
+    #[test]
+    fn auto_solves_badly_scaled_microscale_system_and_fails_closed_on_singular() {
+        let cancel = AtomicBool::new(false);
+        // Unit Dirichlet rows + 1e-20 interior block.
+        let a = Csr::from_triplets(
+            3,
+            vec![
+                (0, 0, 1.0),
+                (1, 1, 2e-20),
+                (1, 2, -1e-20),
+                (2, 1, -1e-20),
+                (2, 2, 2e-20),
+            ],
+        )
+        .unwrap();
+        let rhs = [0.0, 1e-20, 2e-20];
+        let is_dir = [true, false, false];
+        let dir_val = [5.0, 0.0, 0.0];
+        let res = solve_linear_nonsymmetric(
+            LinearSolverKind::Auto,
+            &a,
+            &rhs,
+            Some(&is_dir),
+            Some(&dir_val),
+            None,
+            1e-10,
+            200,
+            &cancel,
+        )
+        .unwrap();
+        assert!(res.converged, "Auto must solve badly-scaled microscale system");
+        assert!((res.x[0] - 5.0).abs() < 1e-12);
+        assert!((res.x[1] - 4.0 / 3.0).abs() < 1e-9);
+        assert!((res.x[2] - 5.0 / 3.0).abs() < 1e-9);
+
+        // Truly singular system must NOT report converged in Auto mode.
+        let sing = Csr::from_triplets(
+            2,
+            vec![(0, 0, 1.0), (0, 1, 2.0), (1, 0, 2.0), (1, 1, 4.0)],
+        )
+        .unwrap();
+        let sing_res = solve_linear_nonsymmetric(
+            LinearSolverKind::Auto,
+            &sing,
+            &[1.0, 3.0],
+            None,
+            None,
+            None,
+            1e-10,
+            100,
+            &cancel,
+        );
+        if let Ok(r) = sing_res {
+            assert!(!r.converged, "truly singular inconsistent system must not converge");
+        }
+    }
+
+    #[test]
+    fn gmres_handles_tiny_rhs_without_norm_underflow() {
+        let cancel = AtomicBool::new(false);
+        let a = Csr::from_triplets(2, vec![(0, 0, 1.0), (1, 1, 1.0)]).unwrap();
+        let rhs = [1e-170, 2e-170];
+        let (x, _iters, rel, ok, _lbl) =
+            solve_gmres(&a, &rhs, None, 1e-10, 50, DEFAULT_GMRES_RESTART, &cancel).unwrap();
+        assert!(ok, "tiny RHS must converge, rel={rel}");
+        assert!(x[0] != 0.0 && x[1] != 0.0, "tiny RHS must not underflow to zero");
+        assert!((x[0] - 1e-170).abs() / 1e-170 < 1e-10);
+        assert!((x[1] - 2e-170).abs() / 2e-170 < 1e-10);
     }
 }
 

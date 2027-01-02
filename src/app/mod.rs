@@ -1964,8 +1964,11 @@ impl WorkbenchApp {
         self.sweep_plot.clear();
         if let Some(sol) = &self.solution {
             if sol.cases.len() > 1 {
-                for c in &sol.cases {
-                    if let Some(p) = c.param_value {
+                let is_multi_param = sol.cases.iter().any(|c| c.param_values.len() > 1);
+                for (idx, c) in sol.cases.iter().enumerate() {
+                    if is_multi_param {
+                        self.sweep_plot.push(((idx + 1) as f64, c.result.max));
+                    } else if let Some(p) = c.param_value {
                         self.sweep_plot.push((p, c.result.max));
                     }
                 }
@@ -1976,7 +1979,7 @@ impl WorkbenchApp {
 
     fn effective_case_params(&self, case: &CaseSolution) -> HashMap<String, f64> {
         let legacy = self.solution.as_ref().and_then(|s| s.sweep_parameter.as_deref());
-        case.apply_params(&self.params, legacy)
+        case.apply_params_for_project(&self.project, &self.params, legacy)
     }
 
     #[allow(clippy::type_complexity)]

@@ -2412,6 +2412,7 @@ impl ElmerPostContext {
             converged: self.converged,
             max_iterations: self.max_iter,
             external: true,
+            ..Default::default()
         }
     }
 

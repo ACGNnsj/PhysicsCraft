@@ -405,6 +405,7 @@ pub fn solve_transient_cases(
         converged: ec_converged,
         max_iterations: cfg.max_iter,
         external: false,
+        ..Default::default()
     };
     let case0 = build_transient_step_solution(
         project,
@@ -585,6 +586,7 @@ pub fn solve_transient_cases(
             converged: ec_converged && step_converged && time_tol_met,
             max_iterations: cfg.max_iter,
             external: false,
+            ..Default::default()
         };
         let case = build_transient_step_solution(
             project,
