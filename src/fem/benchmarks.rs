@@ -925,3 +925,123 @@ fn benchmark_geometric_unit_scaling_m_vs_mm_invariance() {
         "solid unit-scaling nodal displacement vector L2 mismatch: {u_rel_l2:.3e}"
     );
 }
+
+#[test]
+fn benchmark_local_and_curvature_refinement_radial_cylinder_convergence() {
+    use crate::model::{CurvatureRefinement, LocalSizeRule, LocalSizeTarget};
+    use crate::topology::EntityDim;
+
+    // Solid cylinder r in [0, R], uniform heat source Q, T(R) = T0, insulated caps:
+    // Exact analytical solution: T(r) = T0 + Q / (4*k) * (R^2 - r^2).
+    // Steepest temperature gradient |dT/dr| = Q*r/(2*k) occurs at the curved outer wall r = R.
+    let (r_outer, height) = (0.05_f64, 0.06_f64);
+    let (k, q_vol, t0) = (20.0_f64, 4.0e5_f64, 300.0_f64);
+    let t_exact = |x: f64, y: f64| -> f64 {
+        let r2 = (x * x + y * y).min(r_outer * r_outer);
+        t0 + (q_vol / (4.0 * k)) * (r_outer * r_outer - r2)
+    };
+
+    let solve_cyl = |preset: MeshPreset,
+                     curv: CurvatureRefinement,
+                     rules: Vec<LocalSizeRule>|
+     -> (usize, f64, crate::mesh_quality::MeshQualityReport) {
+        let mut p = Project::blank();
+        p.physics.kind = PhysicsKind::HeatTransfer;
+        p.mesh.preset = preset;
+        p.mesh.curvature_refinement = curv;
+        p.mesh.local_size_rules = rules;
+        p.geometry = vec![GeometryFeature {
+            name: "Cyl".into(),
+            kind: GeometryKind::Cylinder {
+                radius: format!("{r_outer}"),
+                height: format!("{height}"),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        p.materials[0].k = format!("{k}");
+        p.physics.heat.domain_sources[0].expression = format!("{q_vol}");
+
+        let params = evaluate_project_parameters(&p).0;
+        let features = resolve_features(&p, &params).unwrap();
+        let mesh = generate_mesh(&p, &params).unwrap();
+        let q_rep = crate::mesh_quality::evaluate_mesh(&mesh);
+
+        // All 4 lateral cylinder quadrants (bins 0..4) carry fixed outer temperature T(R) = T0.
+        p.physics.heat.boundaries = mesh
+            .boundaries
+            .iter()
+            .filter(|b| b.bin < 4)
+            .enumerate()
+            .map(|(i, b)| HeatBc {
+                id: (i + 1) as u32,
+                boundary: b.id,
+                kind: HeatBcKind::Temperature,
+                value: format!("{t0}"),
+                h: "0".into(),
+                t_inf: "0".into(),
+                selection: None,
+                named_selection_id: None,
+            })
+            .collect();
+
+        let (res, stats, _) =
+            solve_case(&p, &params, &mesh, &features, &no_cancel(), &mut |_, _, _| {}).unwrap();
+        assert!(stats.converged, "cylindrical heat solve did not converge");
+
+        let (mut sq_err, mut sq_ref) = (0.0_f64, 0.0_f64);
+        for (i, pt) in mesh.nodes.iter().enumerate() {
+            let te = t_exact(pt[0], pt[1]);
+            let dt = res.values[i] - te;
+            sq_err += dt * dt;
+            sq_ref += (te - t0).powi(2);
+        }
+        let rel_l2 = (sq_err / sq_ref.max(1e-12)).sqrt();
+        (mesh.nodes.len(), rel_l2, q_rep)
+    };
+
+    // 1. Uniform coarse baseline
+    let (dof_coarse, err_coarse, rep_coarse) =
+        solve_cyl(MeshPreset::ExtremelyCoarse, CurvatureRefinement::default(), Vec::new());
+
+    // 2. Local + curvature refined from the same coarse base
+    let (dof_local, err_local, rep_local) = solve_cyl(
+        MeshPreset::ExtremelyCoarse,
+        CurvatureRefinement {
+            enabled: true,
+            elements_per_2pi: 24,
+            min_size: 0.008,
+        },
+        vec![LocalSizeRule {
+            id: "lsr_wall".into(),
+            name: "OuterWall".into(),
+            enabled: true,
+            target: LocalSizeTarget::Entity {
+                dim: EntityDim::Face,
+                entity_id: 3,
+            },
+            h_min: 0.012,
+            dist_max: 0.02,
+        }],
+    );
+
+    // 3. Global uniform fine reference
+    let (dof_fine, _err_fine, _rep_fine) =
+        solve_cyl(MeshPreset::Finer, CurvatureRefinement::default(), Vec::new());
+
+    assert_eq!(rep_coarse.inverted_count, 0);
+    assert_eq!(rep_local.inverted_count, 0);
+    assert!(
+        rep_local.scaled_jacobian.min > 0.15,
+        "locally refined min Scaled Jacobian {:.3} fell below healthy threshold 0.15",
+        rep_local.scaled_jacobian.min
+    );
+    assert!(
+        err_local < err_coarse * 0.85,
+        "local+curvature refined rel L2 error ({err_local:.4e}, {dof_local} DOFs) should be < 0.85x coarse ({err_coarse:.4e}, {dof_coarse} DOFs)"
+    );
+    assert!(
+        dof_local < dof_fine,
+        "local+curvature refined DOF ({dof_local}) should stay below global uniform fine ({dof_fine})"
+    );
+}

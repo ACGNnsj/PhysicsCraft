@@ -1355,6 +1355,91 @@ impl ElementOrder {
     }
 }
 
+pub const MAX_LOCAL_SIZE_RULES: usize = 128;
+pub const MIN_CURVATURE_ELEMENTS_PER_2PI: u32 = 4;
+pub const MAX_CURVATURE_ELEMENTS_PER_2PI: u32 = 256;
+
+/// Target entity binding for a local mesh size control rule.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalSizeTarget {
+    /// Bind by a project `NamedSelection` ID (Face / Edge / Vertex selections).
+    NamedSelection { selection_id: String },
+    /// Bind directly to a persistent topological entity `(dim, entity_id)` (Face / Edge / Vertex).
+    Entity {
+        dim: crate::topology::EntityDim,
+        entity_id: u32,
+    },
+}
+
+impl Default for LocalSizeTarget {
+    fn default() -> Self {
+        Self::Entity {
+            dim: crate::topology::EntityDim::Face,
+            entity_id: 1,
+        }
+    }
+}
+
+/// Local mesh size control rule anchored to a Face, Edge, Vertex, or `NamedSelection`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalSizeRule {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub target: LocalSizeTarget,
+    /// Minimum target element size at the bound entity [m] (must be > 0 and finite).
+    pub h_min: f64,
+    /// Transition distance over which element size ramps back to background size [m] (must be > 0 and finite).
+    pub dist_max: f64,
+}
+
+impl Default for LocalSizeRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "局部尺寸控制".to_owned(),
+            enabled: true,
+            target: LocalSizeTarget::default(),
+            h_min: 0.005,
+            dist_max: 0.02,
+        }
+    }
+}
+
+/// Curvature-adaptive mesh refinement configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CurvatureRefinement {
+    pub enabled: bool,
+    /// Target number of mesh elements per 2π radians (360°) of surface curvature.
+    #[serde(default = "default_curvature_elements_per_2pi")]
+    pub elements_per_2pi: u32,
+    /// Minimum allowed element size floor [m] (must be > 0 and finite when enabled).
+    #[serde(default = "default_curvature_min_size")]
+    pub min_size: f64,
+}
+
+fn default_curvature_elements_per_2pi() -> u32 {
+    12
+}
+
+fn default_curvature_min_size() -> f64 {
+    0.002
+}
+
+impl Default for CurvatureRefinement {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            elements_per_2pi: default_curvature_elements_per_2pi(),
+            min_size: default_curvature_min_size(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MeshSettings {
@@ -1366,6 +1451,12 @@ pub struct MeshSettings {
     /// Per-domain local mesh size multipliers `(domain_index, factor)` (`< 1.0` refines).
     #[serde(default)]
     pub domain_size_factors: Vec<(usize, f64)>,
+    /// Face / Edge / Vertex / NamedSelection local size control rules.
+    #[serde(default)]
+    pub local_size_rules: Vec<LocalSizeRule>,
+    /// Curvature-adaptive mesh refinement controls.
+    #[serde(default)]
+    pub curvature_refinement: CurvatureRefinement,
     /// Optional path to an imported external mesh (.msh or .stl). Empty = built-in geometry mesher.
     #[serde(default)]
     pub imported_mesh_path: String,
@@ -1390,6 +1481,8 @@ impl Default for MeshSettings {
             show_wireframe: true,
             element_order: ElementOrder::LinearP1,
             domain_size_factors: Vec::new(),
+            local_size_rules: Vec::new(),
+            curvature_refinement: CurvatureRefinement::default(),
             imported_mesh_path: String::new(),
             feature_angle_deg: default_feature_angle_deg(),
             amr_enabled: false,
@@ -1427,6 +1520,123 @@ impl MeshSettings {
             self.domain_size_factors.push((domain, clamped));
             self.domain_size_factors.sort_by_key(|(d, _)| *d);
         }
+    }
+
+    /// True when at least one local size rule or curvature refinement is enabled.
+    pub fn has_active_local_refinement(&self) -> bool {
+        self.curvature_refinement.enabled || self.local_size_rules.iter().any(|r| r.enabled)
+    }
+
+    /// Allocate a deterministic unique local size rule ID (`lsr_<n>`) strictly above existing suffixes.
+    pub fn next_local_size_rule_id(&self) -> String {
+        let max_n = self
+            .local_size_rules
+            .iter()
+            .filter_map(|r| r.id.strip_prefix("lsr_").and_then(|s| s.parse::<usize>().ok()))
+            .max()
+            .unwrap_or(0);
+        let mut candidate = max_n.saturating_add(1).max(self.local_size_rules.len().saturating_add(1));
+        while self.local_size_rules.iter().any(|r| r.id == format!("lsr_{candidate}")) {
+            candidate = candidate.saturating_add(1);
+        }
+        format!("lsr_{candidate}")
+    }
+
+    /// Smallest active local size floor across enabled local size rules and curvature refinement.
+    pub fn smallest_active_size_floor(&self) -> Option<f64> {
+        let mut min_h = f64::INFINITY;
+        for r in &self.local_size_rules {
+            if r.enabled && r.h_min.is_finite() && r.h_min > 0.0 {
+                min_h = min_h.min(r.h_min);
+            }
+        }
+        if self.curvature_refinement.enabled
+            && self.curvature_refinement.min_size.is_finite()
+            && self.curvature_refinement.min_size > 0.0
+        {
+            min_h = min_h.min(self.curvature_refinement.min_size);
+        }
+        if min_h.is_finite() { Some(min_h) } else { None }
+    }
+
+    /// Strict fail-closed validation of local size rules and curvature refinement settings.
+    pub fn validate_local_sizing(&self, named_selections: &[NamedSelection]) -> Result<(), String> {
+        if self.local_size_rules.len() > MAX_LOCAL_SIZE_RULES {
+            return Err(format!(
+                "局部尺寸控制规则数量 ({}) 超过上限 ({MAX_LOCAL_SIZE_RULES})",
+                self.local_size_rules.len()
+            ));
+        }
+        for (idx, rule) in self.local_size_rules.iter().enumerate() {
+            if !rule.enabled {
+                continue;
+            }
+            let label = if rule.name.trim().is_empty() {
+                format!("#{}", idx + 1)
+            } else {
+                format!("「{}」", rule.name.trim())
+            };
+            if !rule.h_min.is_finite() || rule.h_min <= 0.0 {
+                return Err(format!(
+                    "局部尺寸规则 {label} 的目标最小尺寸 h_min ({}) 必须为正有限数",
+                    rule.h_min
+                ));
+            }
+            if !rule.dist_max.is_finite() || rule.dist_max <= 0.0 {
+                return Err(format!(
+                    "局部尺寸规则 {label} 的过渡半径 dist_max ({}) 必须为正有限数",
+                    rule.dist_max
+                ));
+            }
+            match &rule.target {
+                LocalSizeTarget::Entity { dim, entity_id } => {
+                    if *dim == crate::topology::EntityDim::Domain {
+                        return Err(format!(
+                            "局部尺寸规则 {label} 不支持直接绑定 3D 域，请改用「按几何域倍率」或绑定面/边/点"
+                        ));
+                    }
+                    if *entity_id == 0 {
+                        return Err(format!(
+                            "局部尺寸规则 {label} 的实体 ID 必须 >= 1"
+                        ));
+                    }
+                }
+                LocalSizeTarget::NamedSelection { selection_id } => {
+                    let sid = selection_id.trim();
+                    if sid.is_empty() {
+                        return Err(format!(
+                            "局部尺寸规则 {label} 未绑定有效的命名选择集"
+                        ));
+                    }
+                    let Some(ns) = named_selections.iter().find(|n| n.id == sid) else {
+                        return Err(format!(
+                            "局部尺寸规则 {label} 引用的命名选择集 '{sid}' 不存在（可能已被删除）"
+                        ));
+                    };
+                    if ns.dim == crate::topology::EntityDim::Domain {
+                        return Err(format!(
+                            "局部尺寸规则 {label} 引用的命名选择集「{}」为 3D 域选择，局部尺寸场仅支持面/边/点选择集",
+                            ns.name
+                        ));
+                    }
+                }
+            }
+        }
+        if self.curvature_refinement.enabled {
+            let n = self.curvature_refinement.elements_per_2pi;
+            if n < MIN_CURVATURE_ELEMENTS_PER_2PI || n > MAX_CURVATURE_ELEMENTS_PER_2PI {
+                return Err(format!(
+                    "曲率自适应加密每 2π 弧度单元数 ({n}) 必须在 {MIN_CURVATURE_ELEMENTS_PER_2PI}..={MAX_CURVATURE_ELEMENTS_PER_2PI} 范围内"
+                ));
+            }
+            let ms = self.curvature_refinement.min_size;
+            if !ms.is_finite() || ms <= 0.0 {
+                return Err(format!(
+                    "曲率自适应加密最小尺寸下限 min_size ({ms}) 必须为正有限数"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

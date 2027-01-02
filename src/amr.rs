@@ -448,138 +448,139 @@ pub fn refine_mesh_adaptive(
         }
     }
 
-    let out_nodes = state.nodes;
-    let out_tets_ref = state.tets;
-    let out_doms_ref = state.tet_domain;
-    let out_bfaces_ref = state.bfaces;
-    let out_curve_meta = state.curve_meta;
-    let out_curve_segs = state.curve_segs;
-
-    let mut out_tets = Vec::with_capacity(state.active_tets);
-    let mut out_doms = Vec::with_capacity(state.active_tets);
-    for (ti, opt) in out_tets_ref.into_iter().enumerate() {
-        if let Some(t) = opt {
-            out_tets.push(t);
-            out_doms.push(out_doms_ref[ti]);
-        }
-    }
-    let out_bfaces: Vec<BoundaryFace> = out_bfaces_ref.into_iter().flatten().collect();
-
-    let native_curves = curve_meta_and_segs_into_groups(out_curve_meta, out_curve_segs);
-
-    // Recompute boundary areas.
-    let mut area_map: HashMap<u32, f64> = HashMap::new();
-    for bf in &out_bfaces {
-        let a = DVec3::from_array(out_nodes[bf.tri[0] as usize]);
-        let b = DVec3::from_array(out_nodes[bf.tri[1] as usize]);
-        let c = DVec3::from_array(out_nodes[bf.tri[2] as usize]);
-        *area_map.entry(bf.boundary_id).or_insert(0.0) += (b - a).cross(c - a).length() * 0.5;
-    }
-    let out_boundaries: Vec<BoundaryInfo> = mesh
-        .boundaries
-        .iter()
-        .map(|bi| BoundaryInfo {
-            id: bi.id,
-            domain: bi.domain,
-            bin: bi.bin,
-            name: bi.name.clone(),
-            area: *area_map.get(&bi.id).unwrap_or(&0.0),
-            native_tag: bi.native_tag,
-            native_name: bi.native_name.clone(),
-        })
-        .collect();
-
-    // Rebuild per-domain node lists.
-    let mut dom_node_sets: Vec<HashSet<u32>> = vec![HashSet::new(); mesh.domains.len()];
-    for (&t, &d) in out_tets.iter().zip(out_doms.iter()) {
-        if let Some(set) = dom_node_sets.get_mut(d as usize) {
-            for &ni in &t {
-                set.insert(ni);
-            }
-        }
-    }
-    let out_domains: Vec<DomainInfo> = mesh
-        .domains
-        .iter()
-        .enumerate()
-        .map(|(di, dom)| {
-            let mut nodes_vec: Vec<u32> = dom_node_sets[di].iter().copied().collect();
-            nodes_vec.sort_unstable();
-            let node_offset = nodes_vec.first().copied().unwrap_or(0);
-            let node_count = nodes_vec.len() as u32;
-            DomainInfo {
-                index: dom.index,
-                name: dom.name.clone(),
-                material: dom.material,
-                node_offset,
-                node_count,
-                nodes: nodes_vec,
-                bbox: dom.bbox,
-                native_tag: dom.native_tag,
-                native_name: dom.native_name.clone(),
-            }
-        })
-        .collect();
-
-    // Rebuild unique boundary wireframe edges.
-    let mut edge_set: HashSet<(u32, u32)> = HashSet::with_capacity(out_bfaces.len() * 2);
-    for bf in &out_bfaces {
-        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
-            edge_set.insert(canon_edge(bf.tri[i], bf.tri[j]));
-        }
-    }
-    let mut edges: Vec<[u32; 2]> = edge_set.into_iter().map(|(a, b)| [a, b]).collect();
-    edges.sort_unstable();
-
-    let locator = TetLocator::build(&out_nodes, &out_tets, mesh.bbox);
+    let refined = state.into_mesh_data(mesh, start.elapsed().as_secs_f64() * 1000.0);
     let stats = AmrStats {
         marked_tets: marked_count,
         tets_before,
-        tets_after: out_tets.len(),
+        tets_after: refined.tets.len(),
         nodes_before,
-        nodes_after: out_nodes.len(),
+        nodes_after: refined.nodes.len(),
         max_indicator,
         mean_indicator,
     };
+    Ok((Arc::new(refined), stats))
+}
 
-    let mut topology = crate::topology::TopologyTable::extract_with_native_curves(
-        &out_nodes,
-        &out_tets,
-        &out_doms,
-        &out_bfaces,
-        &out_boundaries,
-        &out_domains,
-        mesh.topology.feature_angle_deg,
-        &native_curves,
-    );
-    if !mesh.topology.extra_native_groups.is_empty() {
-        for (&(dim, old_id), extras) in &mesh.topology.extra_native_groups {
-            match dim {
-                crate::topology::EntityDim::Domain | crate::topology::EntityDim::Face => {
-                    if topology.entity(dim, old_id).is_some() {
-                        topology
-                            .extra_native_groups
-                            .insert((dim, old_id), extras.clone());
+impl LebState {
+    fn into_mesh_data(self, mesh: &MeshData, elapsed_ms: f64) -> MeshData {
+        let out_nodes = self.nodes;
+        let out_tets_ref = self.tets;
+        let out_doms_ref = self.tet_domain;
+        let out_bfaces_ref = self.bfaces;
+        let out_curve_meta = self.curve_meta;
+        let out_curve_segs = self.curve_segs;
+
+        let mut out_tets = Vec::with_capacity(self.active_tets);
+        let mut out_doms = Vec::with_capacity(self.active_tets);
+        for (ti, opt) in out_tets_ref.into_iter().enumerate() {
+            if let Some(t) = opt {
+                out_tets.push(t);
+                out_doms.push(out_doms_ref[ti]);
+            }
+        }
+        let out_bfaces: Vec<BoundaryFace> = out_bfaces_ref.into_iter().flatten().collect();
+        let native_curves = curve_meta_and_segs_into_groups(out_curve_meta, out_curve_segs);
+
+        let mut area_map: HashMap<u32, f64> = HashMap::new();
+        for bf in &out_bfaces {
+            let a = DVec3::from_array(out_nodes[bf.tri[0] as usize]);
+            let b = DVec3::from_array(out_nodes[bf.tri[1] as usize]);
+            let c = DVec3::from_array(out_nodes[bf.tri[2] as usize]);
+            *area_map.entry(bf.boundary_id).or_insert(0.0) += (b - a).cross(c - a).length() * 0.5;
+        }
+        let out_boundaries: Vec<BoundaryInfo> = mesh
+            .boundaries
+            .iter()
+            .map(|bi| BoundaryInfo {
+                id: bi.id,
+                domain: bi.domain,
+                bin: bi.bin,
+                name: bi.name.clone(),
+                area: *area_map.get(&bi.id).unwrap_or(&0.0),
+                native_tag: bi.native_tag,
+                native_name: bi.native_name.clone(),
+            })
+            .collect();
+
+        let mut dom_node_sets: Vec<HashSet<u32>> = vec![HashSet::new(); mesh.domains.len()];
+        for (&t, &d) in out_tets.iter().zip(out_doms.iter()) {
+            if let Some(set) = dom_node_sets.get_mut(d as usize) {
+                for &ni in &t {
+                    set.insert(ni);
+                }
+            }
+        }
+        let out_domains: Vec<DomainInfo> = mesh
+            .domains
+            .iter()
+            .enumerate()
+            .map(|(di, dom)| {
+                let mut nodes_vec: Vec<u32> = dom_node_sets[di].iter().copied().collect();
+                nodes_vec.sort_unstable();
+                let node_offset = nodes_vec.first().copied().unwrap_or(0);
+                let node_count = nodes_vec.len() as u32;
+                DomainInfo {
+                    index: dom.index,
+                    name: dom.name.clone(),
+                    material: dom.material,
+                    node_offset,
+                    node_count,
+                    nodes: nodes_vec,
+                    bbox: dom.bbox,
+                    native_tag: dom.native_tag,
+                    native_name: dom.native_name.clone(),
+                }
+            })
+            .collect();
+
+        let mut edge_set: HashSet<(u32, u32)> = HashSet::with_capacity(out_bfaces.len() * 2);
+        for bf in &out_bfaces {
+            for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+                edge_set.insert(canon_edge(bf.tri[i], bf.tri[j]));
+            }
+        }
+        let mut edges: Vec<[u32; 2]> = edge_set.into_iter().map(|(a, b)| [a, b]).collect();
+        edges.sort_unstable();
+
+        let locator = TetLocator::build(&out_nodes, &out_tets, mesh.bbox);
+
+        let mut topology = crate::topology::TopologyTable::extract_with_native_curves(
+            &out_nodes,
+            &out_tets,
+            &out_doms,
+            &out_bfaces,
+            &out_boundaries,
+            &out_domains,
+            mesh.topology.feature_angle_deg,
+            &native_curves,
+        );
+        if !mesh.topology.extra_native_groups.is_empty() {
+            for (&(dim, old_id), extras) in &mesh.topology.extra_native_groups {
+                match dim {
+                    crate::topology::EntityDim::Domain | crate::topology::EntityDim::Face => {
+                        if topology.entity(dim, old_id).is_some() {
+                            topology
+                                .extra_native_groups
+                                .insert((dim, old_id), extras.clone());
+                        }
                     }
-                }
-                crate::topology::EntityDim::Edge => {
-                    // Preserved per-partition via `NativeCurveGroup.extra_groups` during extraction.
-                }
-                crate::topology::EntityDim::Vertex => {
-                    if let Some(old_tag) = mesh
-                        .topology
-                        .entity(dim, old_id)
-                        .and_then(|e| e.signature.native_tag)
-                    {
-                        for new_v in &topology.vertices {
-                            if new_v.signature.native_tag == Some(old_tag) {
-                                let entry = topology
-                                    .extra_native_groups
-                                    .entry((dim, new_v.id))
-                                    .or_default();
-                                for g in extras {
-                                    if !entry.contains(g) {
-                                        entry.push(g.clone());
+                    crate::topology::EntityDim::Edge => {}
+                    crate::topology::EntityDim::Vertex => {
+                        if let Some(old_tag) = mesh
+                            .topology
+                            .entity(dim, old_id)
+                            .and_then(|e| e.signature.native_tag)
+                        {
+                            for new_v in &topology.vertices {
+                                if new_v.signature.native_tag == Some(old_tag) {
+                                    let entry = topology
+                                        .extra_native_groups
+                                        .entry((dim, new_v.id))
+                                        .or_default();
+                                    for g in extras {
+                                        if !entry.contains(g) {
+                                            entry.push(g.clone());
+                                        }
                                     }
                                 }
                             }
@@ -588,22 +589,625 @@ pub fn refine_mesh_adaptive(
                 }
             }
         }
+
+        MeshData {
+            nodes: out_nodes,
+            tets: out_tets,
+            tet_domain: out_doms,
+            boundary_faces: out_bfaces,
+            boundaries: out_boundaries,
+            domains: out_domains,
+            bbox: mesh.bbox,
+            edges,
+            locator,
+            generation_ms: elapsed_ms,
+            preset: mesh.preset,
+            identity_pairs: mesh.identity_pairs.clone(),
+            contact_tol: mesh.contact_tol,
+            topology,
+        }
     }
-    let refined = MeshData {
-        nodes: out_nodes,
-        tets: out_tets,
-        tet_domain: out_doms,
-        boundary_faces: out_bfaces,
-        boundaries: out_boundaries,
-        domains: out_domains,
-        bbox: mesh.bbox,
-        edges,
-        locator,
-        generation_ms: start.elapsed().as_secs_f64() * 1000.0,
-        preset: mesh.preset,
-        identity_pairs: mesh.identity_pairs.clone(),
-        contact_tol: mesh.contact_tol,
-        topology,
+}
+
+/// Default safety caps for built-in local size / curvature LEB refinement.
+pub const DEFAULT_LOCAL_REFINE_MAX_PASSES: usize = 6;
+pub const DEFAULT_LOCAL_REFINE_MAX_TETS: usize = 120_000;
+
+/// Summary metrics for size-field / curvature-driven LEB refinement.
+#[derive(Clone, Debug, Default)]
+pub struct LocalRefineStats {
+    pub passes_executed: usize,
+    pub tets_before: usize,
+    pub tets_after: usize,
+    pub nodes_before: usize,
+    pub nodes_after: usize,
+    pub hit_tet_cap: bool,
+}
+
+enum RulePrimitives {
+    Triangles(Vec<[DVec3; 3]>),
+    Segments(Vec<[DVec3; 2]>),
+    Points(Vec<DVec3>),
+}
+
+struct CompiledLocalRule {
+    h_min: f64,
+    dist_max: f64,
+    aabb_min: DVec3,
+    aabb_max: DVec3,
+    primitives: RulePrimitives,
+}
+
+struct CurvatureSample {
+    pos: DVec3,
+    h_target: f64,
+    influence_radius: f64,
+}
+
+#[inline]
+fn dist_point_segment(p: DVec3, a: DVec3, b: DVec3) -> f64 {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    if len2 <= 1e-30 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+/// Exact Euclidean distance from point `p` to triangle `(a, b, c)`.
+#[inline]
+fn dist_point_triangle(p: DVec3, a: DVec3, b: DVec3, c: DVec3) -> f64 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return p.distance(a);
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return p.distance(b);
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return p.distance(a + ab * v);
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return p.distance(c);
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return p.distance(a + ac * w);
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return p.distance(b + (c - b) * w);
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    p.distance(a + ab * v + ac * w)
+}
+
+impl CompiledLocalRule {
+    fn eval_size(&self, p: DVec3, h_base: f64) -> f64 {
+        if p.x < self.aabb_min.x
+            || p.x > self.aabb_max.x
+            || p.y < self.aabb_min.y
+            || p.y > self.aabb_max.y
+            || p.z < self.aabb_min.z
+            || p.z > self.aabb_max.z
+        {
+            return f64::INFINITY;
+        }
+        let d = match &self.primitives {
+            RulePrimitives::Triangles(tris) => tris
+                .iter()
+                .map(|t| dist_point_triangle(p, t[0], t[1], t[2]))
+                .fold(f64::INFINITY, f64::min),
+            RulePrimitives::Segments(segs) => segs
+                .iter()
+                .map(|s| dist_point_segment(p, s[0], s[1]))
+                .fold(f64::INFINITY, f64::min),
+            RulePrimitives::Points(pts) => pts
+                .iter()
+                .map(|&q| p.distance(q))
+                .fold(f64::INFINITY, f64::min),
+        };
+        if d >= self.dist_max {
+            return f64::INFINITY;
+        }
+        let t = (d / self.dist_max).clamp(0.0, 1.0);
+        let h_max = h_base.max(self.h_min);
+        self.h_min + (h_max - self.h_min) * t
+    }
+}
+
+fn compile_local_rules(
+    mesh: &MeshData,
+    project: &crate::model::Project,
+    params: &HashMap<String, f64>,
+) -> Vec<CompiledLocalRule> {
+    let mut resolved_project = project.clone();
+    if project
+        .mesh
+        .local_size_rules
+        .iter()
+        .any(|r| r.enabled && matches!(r.target, crate::model::LocalSizeTarget::NamedSelection { .. }))
+    {
+        resolved_project.resolve_named_selections(&mesh.topology, mesh.bbox, params);
+    }
+
+    let mut out = Vec::new();
+    for rule in &resolved_project.mesh.local_size_rules {
+        if !rule.enabled {
+            continue;
+        }
+        let (dim, ids): (crate::topology::EntityDim, Vec<u32>) = match &rule.target {
+            crate::model::LocalSizeTarget::Entity { dim, entity_id } => (*dim, vec![*entity_id]),
+            crate::model::LocalSizeTarget::NamedSelection { selection_id } => {
+                let Some(ns) = resolved_project
+                    .named_selections
+                    .iter()
+                    .find(|n| n.id == selection_id.trim())
+                else {
+                    continue;
+                };
+                (ns.dim, ns.resolved_ids.clone())
+            }
+        };
+        if ids.is_empty() {
+            continue;
+        }
+        let mut bmin = DVec3::splat(f64::INFINITY);
+        let mut bmax = DVec3::splat(f64::NEG_INFINITY);
+        let primitives = match dim {
+            crate::topology::EntityDim::Face => {
+                let mut tris = Vec::new();
+                for id in ids {
+                    if let Some(ent) = mesh.topology.entity(dim, id) {
+                        for &fi in &ent.members {
+                            if let Some(bf) = mesh.boundary_faces.get(fi as usize) {
+                                let a = DVec3::from_array(mesh.nodes[bf.tri[0] as usize]);
+                                let b = DVec3::from_array(mesh.nodes[bf.tri[1] as usize]);
+                                let c = DVec3::from_array(mesh.nodes[bf.tri[2] as usize]);
+                                bmin = bmin.min(a).min(b).min(c);
+                                bmax = bmax.max(a).max(b).max(c);
+                                tris.push([a, b, c]);
+                            }
+                        }
+                    }
+                }
+                if tris.is_empty() {
+                    continue;
+                }
+                RulePrimitives::Triangles(tris)
+            }
+            crate::topology::EntityDim::Edge => {
+                let mut segs = Vec::new();
+                for id in ids {
+                    if let Some(ent) = mesh.topology.entity(dim, id) {
+                        for &si in &ent.members {
+                            if let Some(seg) = mesh.topology.edge_segments.get(si as usize) {
+                                let a = DVec3::from_array(mesh.nodes[seg.nodes[0] as usize]);
+                                let b = DVec3::from_array(mesh.nodes[seg.nodes[1] as usize]);
+                                bmin = bmin.min(a).min(b);
+                                bmax = bmax.max(a).max(b);
+                                segs.push([a, b]);
+                            }
+                        }
+                    }
+                }
+                if segs.is_empty() {
+                    continue;
+                }
+                RulePrimitives::Segments(segs)
+            }
+            crate::topology::EntityDim::Vertex => {
+                let mut pts = Vec::new();
+                for id in ids {
+                    if let Some(ent) = mesh.topology.entity(dim, id) {
+                        for &ni in &ent.members {
+                            if let Some(raw) = mesh.nodes.get(ni as usize) {
+                                let q = DVec3::from_array(*raw);
+                                bmin = bmin.min(q);
+                                bmax = bmax.max(q);
+                                pts.push(q);
+                            }
+                        }
+                    }
+                }
+                if pts.is_empty() {
+                    continue;
+                }
+                RulePrimitives::Points(pts)
+            }
+            crate::topology::EntityDim::Domain => continue,
+        };
+        let pad = DVec3::splat(rule.dist_max);
+        out.push(CompiledLocalRule {
+            h_min: rule.h_min,
+            dist_max: rule.dist_max,
+            aabb_min: bmin - pad,
+            aabb_max: bmax + pad,
+            primitives,
+        });
+    }
+    out
+}
+
+fn build_curvature_samples(
+    mesh: &MeshData,
+    cr: &crate::model::CurvatureRefinement,
+    features: &[crate::geometry::ResolvedFeature],
+) -> Vec<CurvatureSample> {
+    if !cr.enabled {
+        return Vec::new();
+    }
+    let n_2pi = cr.elements_per_2pi as f64;
+    let h_floor = cr.min_size;
+    let feature_angle_rad = mesh.topology.feature_angle_deg.to_radians();
+    let mut samples = Vec::new();
+
+    // 1. Discrete dihedral curvature on smooth boundary face pairs (same boundary_id).
+    let mut edge_to_tris: HashMap<(u32, u32), Vec<(u32, DVec3, DVec3)>> = HashMap::new();
+    for bf in &mesh.boundary_faces {
+        let a = DVec3::from_array(mesh.nodes[bf.tri[0] as usize]);
+        let b = DVec3::from_array(mesh.nodes[bf.tri[1] as usize]);
+        let c = DVec3::from_array(mesh.nodes[bf.tri[2] as usize]);
+        let n = (b - a).cross(c - a);
+        let len = n.length();
+        if len <= 1e-20 {
+            continue;
+        }
+        let normal = n / len;
+        let centroid = (a + b + c) / 3.0;
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            edge_to_tris
+                .entry(canon_edge(bf.tri[i], bf.tri[j]))
+                .or_default()
+                .push((bf.boundary_id, normal, centroid));
+        }
+    }
+    for ((u, v), inc) in edge_to_tris {
+        if inc.len() != 2 || inc[0].0 != inc[1].0 {
+            continue;
+        }
+        let cos_a = inc[0].1.dot(inc[1].1).clamp(-1.0, 1.0);
+        let theta = cos_a.acos();
+        if theta <= 1e-3 || theta >= feature_angle_rad {
+            continue;
+        }
+        let p_u = DVec3::from_array(mesh.nodes[u as usize]);
+        let p_v = DVec3::from_array(mesh.nodes[v as usize]);
+        let mid = (p_u + p_v) * 0.5;
+        let span = inc[0].2.distance(inc[1].2);
+        if span <= 1e-12 {
+            continue;
+        }
+        let radius_curv = span / theta;
+        let h_curv = (2.0 * std::f64::consts::PI * radius_curv / n_2pi).max(h_floor);
+        let influence = (span * 1.5).max(h_curv * 1.5);
+        samples.push(CurvatureSample {
+            pos: mid,
+            h_target: h_curv,
+            influence_radius: influence,
+        });
+    }
+
+    // 2. Analytical surface curvature for built-in Cylinder / Sphere primitives.
+    let mut bnd_dom: HashMap<u32, usize> = HashMap::new();
+    for bi in &mesh.boundaries {
+        bnd_dom.insert(bi.id, bi.domain);
+    }
+    for bf in &mesh.boundary_faces {
+        let Some(&dom) = bnd_dom.get(&bf.boundary_id) else { continue };
+        let Some(feat) = features.get(dom) else { continue };
+        let a = DVec3::from_array(mesh.nodes[bf.tri[0] as usize]);
+        let b = DVec3::from_array(mesh.nodes[bf.tri[1] as usize]);
+        let c = DVec3::from_array(mesh.nodes[bf.tri[2] as usize]);
+        let n = (b - a).cross(c - a);
+        let len = n.length();
+        if len <= 1e-20 {
+            continue;
+        }
+        let normal = n / len;
+        let centroid = (a + b + c) / 3.0;
+        let analytical_r = match &feat.shape {
+            crate::geometry::Shape::Cylinder { radius, .. } if normal.z.abs() < 0.5 => Some(*radius),
+            crate::geometry::Shape::Sphere { radius } => Some(*radius),
+            _ => None,
+        };
+        if let Some(r) = analytical_r {
+            if r > 1e-12 {
+                let h_curv = (2.0 * std::f64::consts::PI * r / n_2pi).max(h_floor);
+                let influence = (h_curv * 1.75).max(r * 0.25);
+                samples.push(CurvatureSample {
+                    pos: centroid,
+                    h_target: h_curv,
+                    influence_radius: influence,
+                });
+            }
+        }
+    }
+    samples
+}
+
+fn eval_target_size(
+    p: DVec3,
+    h_base: f64,
+    rules: &[CompiledLocalRule],
+    curv_samples: &[CurvatureSample],
+) -> f64 {
+    let mut h_req = f64::INFINITY;
+    for r in rules {
+        h_req = h_req.min(r.eval_size(p, h_base));
+    }
+    for cs in curv_samples {
+        let d = p.distance(cs.pos);
+        if d < cs.influence_radius {
+            let t = (d / cs.influence_radius).clamp(0.0, 1.0);
+            let h_max = h_base.max(cs.h_target);
+            let h_c = cs.h_target + (h_max - cs.h_target) * t;
+            h_req = h_req.min(h_c);
+        }
+    }
+    h_req
+}
+
+
+/// Safely project newly created boundary nodes on analytical curved surfaces (Cylinder lateral /
+/// Sphere) onto the exact primitive radius `R`, accepting each move only when all incident tets
+/// preserve strictly positive orientation and healthy Scaled Jacobian (>= 0.15).
+fn project_curved_boundary_nodes_safely(
+    state: &mut LebState,
+    mesh: &MeshData,
+    features: &[crate::geometry::ResolvedFeature],
+) {
+    if features.is_empty() {
+        return;
+    }
+    let mut bnd_dom_bin: HashMap<u32, (usize, usize)> = HashMap::new();
+    for bi in &mesh.boundaries {
+        bnd_dom_bin.insert(bi.id, (bi.domain, bi.bin));
+    }
+
+    // Collect candidate (node_idx -> target position) for curved boundary faces.
+    let mut candidates: HashMap<u32, [f64; 3]> = HashMap::new();
+    let mut non_curved_nodes: HashSet<u32> = HashSet::new();
+    for bf in state.bfaces.iter().flatten() {
+        let Some(&(dom, bin)) = bnd_dom_bin.get(&bf.boundary_id) else { continue };
+        let Some(feat) = features.get(dom) else { continue };
+        let is_curved = match &feat.shape {
+            crate::geometry::Shape::Cylinder { .. } => bin < 4,
+            crate::geometry::Shape::Sphere { .. } => true,
+            _ => false,
+        };
+        if !is_curved {
+            for &ni in &bf.tri {
+                non_curved_nodes.insert(ni);
+            }
+            continue;
+        }
+        for &ni in &bf.tri {
+            if candidates.contains_key(&ni) {
+                continue;
+            }
+            let p = DVec3::from_array(state.nodes[ni as usize]);
+            let target = match &feat.shape {
+                crate::geometry::Shape::Cylinder { radius, .. } => {
+                    let dx = p.x - feat.center.x;
+                    let dy = p.y - feat.center.y;
+                    let r = (dx * dx + dy * dy).sqrt();
+                    if r > 1e-12 && (radius - r).abs() > 1e-9 * radius {
+                        let s = radius / r;
+                        Some([feat.center.x + dx * s, feat.center.y + dy * s, p.z])
+                    } else {
+                        None
+                    }
+                }
+                crate::geometry::Shape::Sphere { radius } => {
+                    let d = p - feat.center;
+                    let r = d.length();
+                    if r > 1e-12 && (radius - r).abs() > 1e-9 * radius {
+                        let q = feat.center + d * (*radius / r);
+                        Some([q.x, q.y, q.z])
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(pos) = target {
+                candidates.insert(ni, pos);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+
+    // Build node -> incident active tet indices.
+    let mut node_tets: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (ti, opt) in state.tets.iter().enumerate() {
+        let Some(t) = opt else { continue };
+        for &ni in t {
+            if candidates.contains_key(&ni) {
+                node_tets.entry(ni).or_default().push(ti);
+            }
+        }
+    }
+
+    // Only project cylinder cap-rim nodes radially (keeping z unchanged), which preserves planar caps!
+    let mut ordered: Vec<(u32, [f64; 3])> = candidates.into_iter().collect();
+    ordered.sort_by_key(|(ni, _)| *ni);
+    for (ni, new_pos) in ordered {
+        // For sphere intersections with planar boundaries, skip nodes shared with non-curved faces
+        // unless z is preserved (cylinder rim preserves z automatically).
+        let old_pos = state.nodes[ni as usize];
+        if non_curved_nodes.contains(&ni) && (new_pos[2] - old_pos[2]).abs() > 1e-12 {
+            continue;
+        }
+        let Some(inc) = node_tets.get(&ni) else { continue };
+        state.nodes[ni as usize] = new_pos;
+        let mut ok = true;
+        for &ti in inc {
+            let Some(t) = state.tets[ti] else { continue };
+            if tet_signed_vol6(&state.nodes, t) <= 1e-24 {
+                ok = false;
+                break;
+            }
+            let sj = crate::mesh_quality::evaluate_tet(
+                DVec3::from_array(state.nodes[t[0] as usize]),
+                DVec3::from_array(state.nodes[t[1] as usize]),
+                DVec3::from_array(state.nodes[t[2] as usize]),
+                DVec3::from_array(state.nodes[t[3] as usize]),
+            )
+            .scaled_jacobian;
+            if !sj.is_finite() || sj < 0.15 {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            state.nodes[ni as usize] = old_pos;
+        }
+    }
+}
+
+/// Refine a tetrahedral mesh using conforming 3D Rivara Longest-Edge Bisection (LEB)
+/// driven by `MeshSettings::local_size_rules` and `MeshSettings::curvature_refinement`.
+///
+/// Enforces positive tetrahedron orientation, boundary conformity, persistent topology
+/// refresh, and strict `max_passes` / `max_tets` safety caps.
+pub fn refine_mesh_by_size_field(
+    mesh: &MeshData,
+    project: &crate::model::Project,
+    params: &HashMap<String, f64>,
+    features: &[crate::geometry::ResolvedFeature],
+    max_passes: usize,
+    max_tets: usize,
+) -> Result<(Arc<MeshData>, LocalRefineStats), String> {
+    project.mesh.validate_local_sizing(&project.named_selections)?;
+    let tets_before = mesh.tets.len();
+    let nodes_before = mesh.nodes.len();
+    if tets_before == 0 || !project.mesh.has_active_local_refinement() {
+        return Ok((
+            Arc::new(mesh.clone()),
+            LocalRefineStats {
+                passes_executed: 0,
+                tets_before,
+                tets_after: tets_before,
+                nodes_before,
+                nodes_after: nodes_before,
+                hit_tet_cap: false,
+            },
+        ));
+    }
+
+    let start = Instant::now();
+    let compiled_rules = compile_local_rules(mesh, project, params);
+    let curv_samples = build_curvature_samples(mesh, &project.mesh.curvature_refinement, features);
+    if compiled_rules.is_empty() && curv_samples.is_empty() {
+        return Ok((
+            Arc::new(mesh.clone()),
+            LocalRefineStats {
+                passes_executed: 0,
+                tets_before,
+                tets_after: tets_before,
+                nodes_before,
+                nodes_after: nodes_before,
+                hit_tet_cap: false,
+            },
+        ));
+    }
+
+    let ext = mesh.bbox.extents().max_element().max(1e-6);
+    let h_base = (ext / project.mesh.preset.factor()).max(1e-6);
+    let mut state = LebState::from_mesh(mesh);
+    let mut passes_executed = 0usize;
+    let mut hit_tet_cap = state.active_tets >= max_tets;
+
+    for _pass in 0..max_passes {
+        if state.active_tets >= max_tets {
+            hit_tet_cap = true;
+            break;
+        }
+        let mut marked: Vec<(usize, f64)> = Vec::new();
+        for (ti, opt) in state.tets.iter().enumerate() {
+            let Some(t) = opt else { continue };
+            let p0 = DVec3::from_array(state.nodes[t[0] as usize]);
+            let p1 = DVec3::from_array(state.nodes[t[1] as usize]);
+            let p2 = DVec3::from_array(state.nodes[t[2] as usize]);
+            let p3 = DVec3::from_array(state.nodes[t[3] as usize]);
+            let centroid = (p0 + p1 + p2 + p3) * 0.25;
+            let l_max = p0
+                .distance_squared(p1)
+                .max(p0.distance_squared(p2))
+                .max(p0.distance_squared(p3))
+                .max(p1.distance_squared(p2))
+                .max(p1.distance_squared(p3))
+                .max(p2.distance_squared(p3))
+                .sqrt();
+            let h_req = eval_target_size(centroid, h_base, &compiled_rules, &curv_samples);
+            if h_req.is_finite() && l_max > h_req * 1.15 {
+                marked.push((ti, l_max / h_req));
+            }
+        }
+        if marked.is_empty() {
+            break;
+        }
+        marked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let mut any_split = false;
+        for (ti, _) in marked {
+            if state.active_tets >= max_tets {
+                hit_tet_cap = true;
+                break;
+            }
+            if state.tets[ti].is_some() {
+                state.bisect_tet_conforming(ti);
+                any_split = true;
+            }
+        }
+        if !any_split {
+            break;
+        }
+        project_curved_boundary_nodes_safely(&mut state, mesh, features);
+        passes_executed += 1;
+    }
+
+    if passes_executed == 0 {
+        return Ok((
+            Arc::new(mesh.clone()),
+            LocalRefineStats {
+                passes_executed: 0,
+                tets_before,
+                tets_after: tets_before,
+                nodes_before,
+                nodes_after: nodes_before,
+                hit_tet_cap,
+            },
+        ));
+    }
+
+    let refined = state.into_mesh_data(mesh, start.elapsed().as_secs_f64() * 1000.0);
+    let stats = LocalRefineStats {
+        passes_executed,
+        tets_before,
+        tets_after: refined.tets.len(),
+        nodes_before,
+        nodes_after: refined.nodes.len(),
+        hit_tet_cap,
     };
     Ok((Arc::new(refined), stats))
 }
@@ -794,5 +1398,205 @@ $EndElements
         );
     }
 
-}
 
+    #[test]
+    fn local_size_face_edge_vertex_and_named_selection_refinement_preserves_quality() {
+        use crate::model::{
+            GeometryFeature, GeometryKind, LocalSizeRule, LocalSizeTarget, NamedSelection,
+            SelectionRule,
+        };
+        use crate::topology::{EntityDim, RebindStatus};
+
+        let mut base = Project::blank();
+        base.mesh.preset = MeshPreset::Coarser;
+        base.geometry = vec![GeometryFeature {
+            name: "Block".into(),
+            kind: GeometryKind::Box {
+                width: "0.20".into(),
+                depth: "0.08".into(),
+                height: "0.04".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        let params = HashMap::new();
+        let mesh_coarse = generate_mesh(&base, &params).unwrap();
+        let vol_coarse: f64 = mesh_coarse
+            .tets
+            .iter()
+            .map(|&t| tet_signed_vol6(&mesh_coarse.nodes, t) / 6.0)
+            .sum();
+        let area_coarse: f64 = mesh_coarse.boundaries.iter().map(|b| b.area).sum();
+
+        // 1. Face refinement via NamedSelection (-X face at x = -0.10)
+        let mut p_face = base.clone();
+        p_face.named_selections.push(NamedSelection {
+            id: "ns_left".into(),
+            name: "LeftFace".into(),
+            dim: EntityDim::Face,
+            rule: SelectionRule::BoundingBox {
+                min: ["-0.105".into(), "-0.05".into(), "-0.03".into()],
+                max: ["-0.095".into(), "0.05".into(), "0.03".into()],
+            },
+            resolved_ids: Vec::new(),
+            status: RebindStatus::Unresolved,
+            status_message: None,
+        });
+        p_face.mesh.local_size_rules.push(LocalSizeRule {
+            id: "lsr_face".into(),
+            name: "RefineLeftFace".into(),
+            enabled: true,
+            target: LocalSizeTarget::NamedSelection {
+                selection_id: "ns_left".into(),
+            },
+            h_min: 0.012,
+            dist_max: 0.045,
+        });
+        let mesh_face = generate_mesh(&p_face, &params).unwrap();
+        assert!(
+            mesh_face.tets.len() > mesh_coarse.tets.len(),
+            "local face refinement must increase tet count ({} vs {})",
+            mesh_face.tets.len(),
+            mesh_coarse.tets.len()
+        );
+
+        // Near-field (-X: x < -0.06) elements must be significantly smaller than far-field (x > 0.04)
+        let avg_edge = |m: &MeshData, x_pred: fn(f64) -> bool| -> f64 {
+            let mut sum = 0.0;
+            let mut cnt = 0usize;
+            for &t in &m.tets {
+                let p0 = DVec3::from_array(m.nodes[t[0] as usize]);
+                let p1 = DVec3::from_array(m.nodes[t[1] as usize]);
+                let p2 = DVec3::from_array(m.nodes[t[2] as usize]);
+                let p3 = DVec3::from_array(m.nodes[t[3] as usize]);
+                let cx = (p0.x + p1.x + p2.x + p3.x) * 0.25;
+                if x_pred(cx) {
+                    let lmax = p0
+                        .distance(p1)
+                        .max(p0.distance(p2))
+                        .max(p0.distance(p3))
+                        .max(p1.distance(p2))
+                        .max(p1.distance(p3))
+                        .max(p2.distance(p3));
+                    sum += lmax;
+                    cnt += 1;
+                }
+            }
+            assert!(cnt > 0, "expected tets in sampled region");
+            sum / cnt as f64
+        };
+        let near_h = avg_edge(&mesh_face, |x| x < -0.06);
+        let far_h = avg_edge(&mesh_face, |x| x > 0.04);
+        assert!(
+            near_h < far_h * 0.75,
+            "near-field mean edge {near_h:.5} should be < 0.75 * far-field {far_h:.5}"
+        );
+
+        // Positive orientation, volume & boundary area conservation, healthy quality, and NS rebinding
+        for &t in &mesh_face.tets {
+            assert!(tet_signed_vol6(&mesh_face.nodes, t) > 0.0, "inverted tet after LEB");
+        }
+        let vol_face: f64 = mesh_face
+            .tets
+            .iter()
+            .map(|&t| tet_signed_vol6(&mesh_face.nodes, t) / 6.0)
+            .sum();
+        let area_face: f64 = mesh_face.boundaries.iter().map(|b| b.area).sum();
+        assert!(((vol_face - vol_coarse) / vol_coarse).abs() < 1e-6);
+        assert!(((area_face - area_coarse) / area_coarse).abs() < 1e-6);
+
+        let report = crate::mesh_quality::evaluate_mesh(&mesh_face);
+        assert_eq!(report.inverted_count, 0);
+        assert!(
+            report.scaled_jacobian.min > 0.15,
+            "min scaled Jacobian {:.3} too low",
+            report.scaled_jacobian.min
+        );
+
+        p_face.resolve_named_selections(&mesh_face.topology, mesh_face.bbox, &params);
+        assert_eq!(p_face.named_selections[0].status, RebindStatus::Resolved);
+        assert!(!p_face.named_selections[0].resolved_ids.is_empty());
+
+        // 2. Direct Edge & Vertex entity refinement
+        let edge_id = mesh_coarse.topology.edges[0].id;
+        let vert_id = mesh_coarse.topology.vertices[0].id;
+        let mut p_ev = base.clone();
+        p_ev.mesh.local_size_rules = vec![
+            LocalSizeRule {
+                id: "lsr_e".into(),
+                name: "Edge1".into(),
+                enabled: true,
+                target: LocalSizeTarget::Entity {
+                    dim: EntityDim::Edge,
+                    entity_id: edge_id,
+                },
+                h_min: 0.015,
+                dist_max: 0.03,
+            },
+            LocalSizeRule {
+                id: "lsr_v".into(),
+                name: "Vert1".into(),
+                enabled: true,
+                target: LocalSizeTarget::Entity {
+                    dim: EntityDim::Vertex,
+                    entity_id: vert_id,
+                },
+                h_min: 0.010,
+                dist_max: 0.025,
+            },
+        ];
+        let mesh_ev = generate_mesh(&p_ev, &params).unwrap();
+        assert!(mesh_ev.tets.len() > mesh_coarse.tets.len());
+        let rep_ev = crate::mesh_quality::evaluate_mesh(&mesh_ev);
+        assert_eq!(rep_ev.inverted_count, 0);
+        assert!(rep_ev.scaled_jacobian.min > 0.15);
+    }
+
+    #[test]
+    fn curvature_refinement_refines_cylinder_and_respects_max_tets_cap() {
+        use crate::model::{CurvatureRefinement, GeometryFeature, GeometryKind};
+
+        let mut p = Project::blank();
+        p.mesh.preset = MeshPreset::ExtremelyCoarse;
+        p.geometry = vec![GeometryFeature {
+            name: "Cyl".into(),
+            kind: GeometryKind::Cylinder {
+                radius: "0.04".into(),
+                height: "0.10".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        let params = HashMap::new();
+        let features = crate::geometry::resolve_features(&p, &params).unwrap();
+        let coarse = generate_mesh(&p, &params).unwrap();
+
+        p.mesh.curvature_refinement = CurvatureRefinement {
+            enabled: true,
+            elements_per_2pi: 24,
+            min_size: 0.005,
+        };
+        let refined = generate_mesh(&p, &params).unwrap();
+        assert!(
+            refined.tets.len() > coarse.tets.len(),
+            "curvature refinement should refine cylinder ({} vs {})",
+            refined.tets.len(),
+            coarse.tets.len()
+        );
+        let rep = crate::mesh_quality::evaluate_mesh(&refined);
+        assert_eq!(rep.inverted_count, 0);
+        assert!(
+            rep.scaled_jacobian.min > 0.15,
+            "cylinder min SJ {:.3} too low",
+            rep.scaled_jacobian.min
+        );
+
+        // Safety cap: tight max_tets stops cleanly with hit_tet_cap = true
+        let cap = coarse.tets.len() + 20;
+        let (capped, stats) =
+            refine_mesh_by_size_field(&coarse, &p, &params, &features, 6, cap).unwrap();
+        assert!(stats.hit_tet_cap, "expected hit_tet_cap=true under tight cap");
+        assert!(capped.tets.len() < refined.tets.len());
+        assert_eq!(crate::mesh_quality::evaluate_mesh(&capped).inverted_count, 0);
+    }
+}

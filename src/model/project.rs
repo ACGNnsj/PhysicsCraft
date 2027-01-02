@@ -543,6 +543,12 @@ impl Project {
                 p.named_selections.len()
             ));
         }
+        if p.mesh.local_size_rules.len() > MAX_LOCAL_SIZE_RULES {
+            return Err(format!(
+                "局部尺寸控制规则数量 ({}) 超过上限 ({MAX_LOCAL_SIZE_RULES})",
+                p.mesh.local_size_rules.len()
+            ));
+        }
         for ns in &p.named_selections {
             if let SelectionRule::ExplicitEntities { entities } = &ns.rule {
                 if entities.len() > MAX_SELECTION_ENTITIES {
@@ -910,6 +916,50 @@ impl Project {
         };
         for (_, factor) in &mut self.mesh.domain_size_factors {
             *factor = if factor.is_finite() { factor.clamp(0.25, 2.0) } else { 1.0 };
+        }
+        self.mesh.local_size_rules.truncate(MAX_LOCAL_SIZE_RULES);
+        let mut used_lsr_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut next_lsr = 1usize;
+        for rule in &mut self.mesh.local_size_rules {
+            let trimmed = rule.id.trim().to_owned();
+            if trimmed.is_empty() || used_lsr_ids.contains(&trimmed) {
+                while used_lsr_ids.contains(&format!("lsr_{next_lsr}")) {
+                    next_lsr = next_lsr.saturating_add(1);
+                }
+                rule.id = format!("lsr_{next_lsr}");
+                next_lsr = next_lsr.saturating_add(1);
+            } else {
+                rule.id = trimmed;
+            }
+            used_lsr_ids.insert(rule.id.clone());
+            let bad_h = !rule.h_min.is_finite() || rule.h_min <= 0.0;
+            let bad_d = !rule.dist_max.is_finite() || rule.dist_max <= 0.0;
+            if bad_h || bad_d {
+                rule.enabled = false;
+                if bad_h {
+                    rule.h_min = 0.005;
+                }
+                if bad_d {
+                    rule.dist_max = 0.02;
+                }
+            }
+        }
+        {
+            let cr = &mut self.mesh.curvature_refinement;
+            let bad_n = cr.elements_per_2pi < MIN_CURVATURE_ELEMENTS_PER_2PI
+                || cr.elements_per_2pi > MAX_CURVATURE_ELEMENTS_PER_2PI;
+            let bad_ms = !cr.min_size.is_finite() || cr.min_size <= 0.0;
+            if cr.enabled && (bad_n || bad_ms) {
+                cr.enabled = false;
+            }
+            if bad_n {
+                cr.elements_per_2pi = cr
+                    .elements_per_2pi
+                    .clamp(MIN_CURVATURE_ELEMENTS_PER_2PI, MAX_CURVATURE_ELEMENTS_PER_2PI);
+            }
+            if bad_ms {
+                cr.min_size = 0.002;
+            }
         }
         self.results.clip_offset = if self.results.clip_offset.is_finite() {
             self.results.clip_offset.clamp(-1.0, 1.0)
@@ -2216,4 +2266,109 @@ $EndElements
             assert_eq!(project.named_selections.len(), 1);
         }
 
+
+    #[test]
+    fn local_size_rules_and_curvature_serde_validation_and_sanitization() {
+        let mut p = Project::blank();
+        p.named_selections.push(NamedSelection {
+            id: "ns_hot_face".into(),
+            name: "HotFace".into(),
+            dim: crate::topology::EntityDim::Face,
+            rule: SelectionRule::BoundingBox {
+                min: ["-0.1".into(), "-0.1".into(), "-0.1".into()],
+                max: ["0.0".into(), "0.1".into(), "0.1".into()],
+            },
+            resolved_ids: Vec::new(),
+            status: crate::topology::RebindStatus::Unresolved,
+            status_message: None,
+        });
+        p.mesh.local_size_rules.push(LocalSizeRule {
+            id: "lsr_1".into(),
+            name: "FaceRefine".into(),
+            enabled: true,
+            target: LocalSizeTarget::Entity {
+                dim: crate::topology::EntityDim::Face,
+                entity_id: 1,
+            },
+            h_min: 0.004,
+            dist_max: 0.025,
+        });
+        p.mesh.local_size_rules.push(LocalSizeRule {
+            id: "lsr_2".into(),
+            name: "NsRefine".into(),
+            enabled: true,
+            target: LocalSizeTarget::NamedSelection {
+                selection_id: "ns_hot_face".into(),
+            },
+            h_min: 0.003,
+            dist_max: 0.02,
+        });
+        p.mesh.curvature_refinement = CurvatureRefinement {
+            enabled: true,
+            elements_per_2pi: 24,
+            min_size: 0.0015,
+        };
+        assert!(p.mesh.validate_local_sizing(&p.named_selections).is_ok());
+        assert_eq!(p.mesh.smallest_active_size_floor(), Some(0.0015));
+
+        // JSON round-trip
+        let json = p.to_json().unwrap();
+        let loaded = Project::from_json(&json).unwrap();
+        assert_eq!(loaded.mesh.local_size_rules.len(), 2);
+        assert_eq!(loaded.mesh.curvature_refinement.elements_per_2pi, 24);
+        assert!((loaded.mesh.curvature_refinement.min_size - 0.0015).abs() < 1e-12);
+
+        // Validation rejects non-positive / NaN / Inf / Domain / dangling NS / bad curvature
+        let mut bad = p.clone();
+        bad.mesh.local_size_rules[0].h_min = 0.0;
+        assert!(bad.mesh.validate_local_sizing(&bad.named_selections).is_err());
+        bad.mesh.local_size_rules[0].h_min = f64::NAN;
+        assert!(bad.mesh.validate_local_sizing(&bad.named_selections).is_err());
+        bad.mesh.local_size_rules[0].h_min = 0.004;
+        bad.mesh.local_size_rules[0].dist_max = -0.01;
+        assert!(bad.mesh.validate_local_sizing(&bad.named_selections).is_err());
+        bad.mesh.local_size_rules[0].dist_max = f64::INFINITY;
+        assert!(bad.mesh.validate_local_sizing(&bad.named_selections).is_err());
+        bad.mesh.local_size_rules[0].dist_max = 0.02;
+        bad.mesh.local_size_rules[0].target = LocalSizeTarget::Entity {
+            dim: crate::topology::EntityDim::Domain,
+            entity_id: 1,
+        };
+        assert!(bad.mesh.validate_local_sizing(&bad.named_selections).is_err());
+        bad.mesh.local_size_rules[0].target = LocalSizeTarget::NamedSelection {
+            selection_id: "ns_missing".into(),
+        };
+        assert!(bad.mesh.validate_local_sizing(&bad.named_selections).is_err());
+        // Disabling a broken rule allows validation to pass
+        bad.mesh.local_size_rules[0].enabled = false;
+        assert!(bad.mesh.validate_local_sizing(&bad.named_selections).is_ok());
+
+        bad.mesh.curvature_refinement.elements_per_2pi = 0;
+        assert!(bad.mesh.validate_local_sizing(&bad.named_selections).is_err());
+        bad.mesh.curvature_refinement.elements_per_2pi = 16;
+        bad.mesh.curvature_refinement.min_size = -1.0;
+        assert!(bad.mesh.validate_local_sizing(&bad.named_selections).is_err());
+
+        // Sanitization disables corrupted JSON rules and deduplicates IDs
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["mesh"]["local_size_rules"][0]["id"] = serde_json::json!("");
+        v["mesh"]["local_size_rules"][0]["h_min"] = serde_json::json!(-5.0);
+        v["mesh"]["curvature_refinement"]["min_size"] = serde_json::json!(-2.0);
+        let sanitized = Project::from_json(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert!(!sanitized.mesh.local_size_rules[0].id.is_empty());
+        assert!(!sanitized.mesh.local_size_rules[0].enabled);
+        assert!(sanitized.mesh.local_size_rules[0].h_min > 0.0);
+        assert!(!sanitized.mesh.curvature_refinement.enabled);
+        assert!(sanitized.mesh.curvature_refinement.min_size > 0.0);
+
+        // Cap enforcement in from_json
+        let mut over = Project::blank();
+        for i in 0..=MAX_LOCAL_SIZE_RULES {
+            over.mesh.local_size_rules.push(LocalSizeRule {
+                id: format!("lsr_{i}"),
+                ..Default::default()
+            });
+        }
+        assert!(Project::from_json(&over.to_json().unwrap()).is_err());
+    }
 }

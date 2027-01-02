@@ -1895,6 +1895,9 @@ impl WorkbenchApp {
         }
 
         ui.add_space(6.0);
+        self.settings_local_sizing_and_curvature(ui, pal);
+
+        ui.add_space(6.0);
         section_title(ui, pal, "外部网格 / CAD 导入 (.msh / .stl)");
         let mut import_clicked = false;
         let mut clear_clicked = false;
@@ -2033,6 +2036,259 @@ impl WorkbenchApp {
         }
         ui.add_space(2.0);
         hint_card(ui, pal, "网格类型：长方体采用结构化 Kuhn 四面体剖分；圆柱与球体采用贴体网格；导入 STL/OBJ 采用体素化四面体剖分。求解时会在后台按当前参数重建网格。");
+    }
+
+    fn settings_local_sizing_and_curvature(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        use crate::model::{
+            LocalSizeRule, LocalSizeTarget, MAX_CURVATURE_ELEMENTS_PER_2PI, MAX_LOCAL_SIZE_RULES,
+            MIN_CURVATURE_ELEMENTS_PER_2PI,
+        };
+        use crate::topology::EntityDim;
+
+        section_title(ui, pal, "局部尺寸场控制（面 / 边 / 点 / 命名选择）");
+        let mut sizing_changed = false;
+        let non_domain_sels: Vec<(String, String, EntityDim)> = self
+            .project
+            .named_selections
+            .iter()
+            .filter(|ns| ns.dim != EntityDim::Domain)
+            .map(|ns| (ns.id.clone(), ns.name.clone(), ns.dim))
+            .collect();
+
+        card(ui, pal, |ui| {
+            let can_add = self.project.mesh.local_size_rules.len() < MAX_LOCAL_SIZE_RULES;
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(can_add && !self.solving, egui::Button::new("+ 添加局部尺寸规则"))
+                    .clicked()
+                {
+                    let new_id = self.project.mesh.next_local_size_rule_id();
+                    let idx = self.project.mesh.local_size_rules.len() + 1;
+                    self.project.mesh.local_size_rules.push(LocalSizeRule {
+                        id: new_id,
+                        name: format!("局部加密 {idx}"),
+                        enabled: true,
+                        target: LocalSizeTarget::Entity {
+                            dim: EntityDim::Face,
+                            entity_id: 1,
+                        },
+                        h_min: 0.005,
+                        dist_max: 0.02,
+                    });
+                    sizing_changed = true;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "{} / {} 条",
+                        self.project.mesh.local_size_rules.len(),
+                        MAX_LOCAL_SIZE_RULES
+                    ))
+                    .size(11.0)
+                    .color(pal.text_faint),
+                );
+            });
+
+            let mut remove_idx: Option<usize> = None;
+            for (idx, rule) in self.project.mesh.local_size_rules.iter_mut().enumerate() {
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(pal.panel_bg)
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut rule.enabled, "").changed() {
+                                sizing_changed = true;
+                            }
+                            if ui
+                                .add(egui::TextEdit::singleline(&mut rule.name).desired_width(130.0))
+                                .changed()
+                            {
+                                sizing_changed = true;
+                            }
+                            if ui
+                                .add_enabled(!self.solving, egui::Button::new("✕").small())
+                                .on_hover_text("删除此局部尺寸规则")
+                                .clicked()
+                            {
+                                remove_idx = Some(idx);
+                            }
+                        });
+
+                        let is_ns = matches!(rule.target, LocalSizeTarget::NamedSelection { .. });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("目标类型").size(11.0).color(pal.text_muted));
+                            if ui.selectable_label(!is_ns, "实体 ID").clicked() && is_ns {
+                                rule.target = LocalSizeTarget::Entity {
+                                    dim: EntityDim::Face,
+                                    entity_id: 1,
+                                };
+                                sizing_changed = true;
+                            }
+                            if ui.selectable_label(is_ns, "命名选择").clicked() && !is_ns {
+                                let default_sid = non_domain_sels
+                                    .first()
+                                    .map(|(id, _, _)| id.clone())
+                                    .unwrap_or_default();
+                                rule.target = LocalSizeTarget::NamedSelection {
+                                    selection_id: default_sid,
+                                };
+                                sizing_changed = true;
+                            }
+                        });
+
+                        match &mut rule.target {
+                            LocalSizeTarget::Entity { dim, entity_id } => {
+                                ui.horizontal(|ui| {
+                                    egui::ComboBox::from_id_salt(format!("lsr_dim_{}_{}", rule.id, idx))
+                                        .selected_text(dim.label())
+                                        .width(86.0)
+                                        .show_ui(ui, |ui| {
+                                            for cand in [EntityDim::Face, EntityDim::Edge, EntityDim::Vertex] {
+                                                if ui.selectable_value(dim, cand, cand.label()).changed() {
+                                                    sizing_changed = true;
+                                                }
+                                            }
+                                        });
+                                    ui.label(RichText::new("ID").size(11.0).color(pal.text_muted));
+                                    if ui
+                                        .add(egui::DragValue::new(entity_id).range(1..=100_000).speed(1))
+                                        .changed()
+                                    {
+                                        sizing_changed = true;
+                                    }
+                                });
+                            }
+                            LocalSizeTarget::NamedSelection { selection_id } => {
+                                let selected_label = non_domain_sels
+                                    .iter()
+                                    .find(|(id, _, _)| id == selection_id)
+                                    .map(|(_, name, dim)| format!("{} ({})", name, dim.label()))
+                                    .unwrap_or_else(|| {
+                                        if selection_id.is_empty() {
+                                            "请选择命名选择集…".to_owned()
+                                        } else {
+                                            format!("⚠ 已失效: {selection_id}")
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt(format!("lsr_ns_{}_{}", rule.id, idx))
+                                    .selected_text(selected_label)
+                                    .width(200.0)
+                                    .show_ui(ui, |ui| {
+                                        for (sid, sname, sdim) in &non_domain_sels {
+                                            let lbl = format!("{} ({})", sname, sdim.label());
+                                            if ui.selectable_value(selection_id, sid.clone(), lbl).changed() {
+                                                sizing_changed = true;
+                                            }
+                                        }
+                                    });
+                                if !selection_id.is_empty()
+                                    && !non_domain_sels.iter().any(|(id, _, _)| id == selection_id)
+                                {
+                                    ui.label(
+                                        RichText::new("所绑定的命名选择集已不存在，请重新选择或禁用此规则。")
+                                            .size(10.5)
+                                            .color(pal.error),
+                                    );
+                                }
+                            }
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("h_min [m]").size(11.0).color(pal.text_muted));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut rule.h_min)
+                                        .range(1e-5..=10.0)
+                                        .speed(0.0005)
+                                        .max_decimals(5),
+                                )
+                                .changed()
+                            {
+                                sizing_changed = true;
+                            }
+                            ui.label(RichText::new("过渡半径 [m]").size(11.0).color(pal.text_muted));
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut rule.dist_max)
+                                        .range(1e-5..=100.0)
+                                        .speed(0.001)
+                                        .max_decimals(5),
+                                )
+                                .changed()
+                            {
+                                sizing_changed = true;
+                            }
+                        });
+                    });
+            }
+            if let Some(rm) = remove_idx {
+                self.project.mesh.local_size_rules.remove(rm);
+                sizing_changed = true;
+            }
+            if self.project.mesh.local_size_rules.is_empty() {
+                ui.label(
+                    RichText::new("暂无局部尺寸规则。可绑定面/边/点或命名选择集，在内置 LEB 网格器与 Gmsh 管线中统一生效。")
+                        .size(11.0)
+                        .color(pal.text_faint),
+                );
+            }
+        });
+
+        ui.add_space(6.0);
+        section_title(ui, pal, "曲率自适应加密");
+        card(ui, pal, |ui| {
+            let cr = &mut self.project.mesh.curvature_refinement;
+            if ui.checkbox(&mut cr.enabled, "启用曲率自适应加密（曲面按曲率自动加密）").changed() {
+                sizing_changed = true;
+            }
+            if cr.enabled {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("每 2π 弧度单元数").size(11.5).color(pal.text_muted));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut cr.elements_per_2pi)
+                                .range(MIN_CURVATURE_ELEMENTS_PER_2PI..=MAX_CURVATURE_ELEMENTS_PER_2PI)
+                                .speed(1),
+                        )
+                        .changed()
+                    {
+                        sizing_changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("最小尺寸下限 [m]").size(11.5).color(pal.text_muted));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut cr.min_size)
+                                .range(1e-5..=10.0)
+                                .speed(0.0005)
+                                .max_decimals(5),
+                        )
+                        .changed()
+                    {
+                        sizing_changed = true;
+                    }
+                });
+            }
+        });
+
+        if let Err(err) = self
+            .project
+            .mesh
+            .validate_local_sizing(&self.project.named_selections)
+        {
+            ui.add_space(2.0);
+            ui.label(RichText::new(format!("⚠ 尺寸场配置无效：{err}")).size(11.0).color(pal.error));
+        }
+
+        if sizing_changed {
+            if self.mesh.is_some() {
+                self.mesh_stale = true;
+            }
+            self.solution = None;
+            self.invalidate_results();
+        }
     }
 
     fn settings_mesh_quality(&mut self, ui: &mut egui::Ui, pal: &Palette) {

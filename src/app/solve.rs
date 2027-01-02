@@ -634,7 +634,9 @@ impl WorkbenchApp {
                         self.project.sync_native_group_selections(&mesh.topology);
                         self.project.resolve_named_selections(&mesh.topology, mesh.bbox, &self.params);
                     }
+                    let q_report = crate::mesh_quality::evaluate_mesh(&mesh);
                     self.set_mesh(mesh);
+                    self.mesh_quality.set_report(q_report);
                     self.mesh_stale = false;
                     self.amr_mesh_override = None;
                     self.solution = None;

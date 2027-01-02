@@ -1086,6 +1086,7 @@ impl WorkbenchApp {
                 gmsh_bin_override: this.gmsh_bin.clone(),
                 binary_msh: false,
                 element_order,
+                reference_topology: this.mesh.as_ref().map(|m| m.topology.clone()),
             })
         };
         if export_geo_clicked {

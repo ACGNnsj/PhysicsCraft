@@ -11,8 +11,10 @@ use crate::expr;
 use crate::mesh::MeshData;
 use crate::mesh_import::import_mesh_file;
 use crate::model::{
-    BooleanOp, GeometryFeature, GeometryFinalization, GeometryKind, MeshPreset, MirrorAxis, Project,
+    BooleanOp, GeometryFeature, GeometryFinalization, GeometryKind, LocalSizeTarget, MeshPreset,
+    MirrorAxis, Project, SelectionRule,
 };
+use crate::topology::{EntityDim, TopologyTable};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
@@ -40,6 +42,8 @@ pub struct GmshOptions {
     pub binary_msh: bool,
     /// Gmsh element order (`1` = linear Tet4/Tri3, `2` = quadratic Tet10/Tri6).
     pub element_order: u8,
+    /// Optional reference topology from the active mesh used to resolve direct Entity local size rules.
+    pub reference_topology: Option<TopologyTable>,
 }
 
 impl Default for GmshOptions {
@@ -51,6 +55,7 @@ impl Default for GmshOptions {
             gmsh_bin_override: String::new(),
             binary_msh: false,
             element_order: 1,
+            reference_topology: None,
         }
     }
 }
@@ -517,6 +522,317 @@ EndIf\n",
     );
 }
 
+enum GmshTargetSelector {
+    Tags(Vec<i64>),
+    BoundingBoxes(Vec<([f64; 3], [f64; 3])>),
+}
+
+fn expand_bbox(bmin: [f64; 3], bmax: [f64; 3], tol: f64) -> ([f64; 3], [f64; 3]) {
+    (
+        [bmin[0] - tol, bmin[1] - tol, bmin[2] - tol],
+        [bmax[0] + tol, bmax[1] + tol, bmax[2] + tol],
+    )
+}
+
+fn analytical_face_bbox(
+    feats: &[crate::geometry::ResolvedFeature],
+    entity_id: u32,
+    tol: f64,
+) -> Option<([f64; 3], [f64; 3])> {
+    if entity_id == 0 {
+        return None;
+    }
+    let idx = (entity_id - 1) as usize;
+    let dom = idx / 6;
+    let bin = idx % 6;
+    let feat = feats.get(dom)?;
+    let b = feat.bbox;
+    match &feat.shape {
+        crate::geometry::Shape::Box { .. } => {
+            let (bmin, bmax) = match bin {
+                0 => ([b.min.x, b.min.y, b.min.z], [b.min.x, b.max.y, b.max.z]),
+                1 => ([b.max.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z]),
+                2 => ([b.min.x, b.min.y, b.min.z], [b.max.x, b.min.y, b.max.z]),
+                3 => ([b.min.x, b.max.y, b.min.z], [b.max.x, b.max.y, b.max.z]),
+                4 => ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.min.z]),
+                5 => ([b.min.x, b.min.y, b.max.z], [b.max.x, b.max.y, b.max.z]),
+                _ => return None,
+            };
+            Some(expand_bbox(bmin, bmax, tol))
+        }
+        crate::geometry::Shape::Cylinder { .. } => {
+            let (bmin, bmax) = match bin {
+                0..=3 => ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z]),
+                4 => ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.min.z]),
+                5 => ([b.min.x, b.min.y, b.max.z], [b.max.x, b.max.y, b.max.z]),
+                _ => return None,
+            };
+            Some(expand_bbox(bmin, bmax, tol))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_gmsh_rule_selector(
+    rule: &crate::model::LocalSizeRule,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    options: &GmshOptions,
+    resolved_feats: Option<&[crate::geometry::ResolvedFeature]>,
+    scale_hint: f64,
+    is_cad: bool,
+) -> Result<(EntityDim, GmshTargetSelector), String> {
+    let tol = (scale_hint * 1e-4).max(1e-6);
+    match &rule.target {
+        LocalSizeTarget::NamedSelection { selection_id } => {
+            let ns = project
+                .named_selections
+                .iter()
+                .find(|n| n.id == selection_id.trim())
+                .ok_or_else(|| format!("局部尺寸规则引用的命名选择集 '{}' 不存在", selection_id))?;
+            if ns.dim == EntityDim::Domain {
+                return Err(format!(
+                    "局部尺寸规则不支持 3D 域命名选择集「{}」",
+                    ns.name
+                ));
+            }
+            let selector = match &ns.rule {
+                SelectionRule::BoundingBox { min, max } => {
+                    let mut bmin = [0.0; 3];
+                    let mut bmax = [0.0; 3];
+                    for axis in 0..3 {
+                        bmin[axis] = expr::eval(&min[axis], params).map_err(|e| {
+                            format!("命名选择集「{}」包围盒下界表达式无效: {e}", ns.name)
+                        })?;
+                        bmax[axis] = expr::eval(&max[axis], params).map_err(|e| {
+                            format!("命名选择集「{}」包围盒上界表达式无效: {e}", ns.name)
+                        })?;
+                        if !bmin[axis].is_finite() || !bmax[axis].is_finite() || bmin[axis] > bmax[axis] {
+                            return Err(format!(
+                                "命名选择集「{}」包围盒坐标区间无效",
+                                ns.name
+                            ));
+                        }
+                    }
+                    GmshTargetSelector::BoundingBoxes(vec![expand_bbox(bmin, bmax, tol)])
+                }
+                SelectionRule::NativeGroup { tag, name } => {
+                    if let Some(t) = *tag {
+                        if t > 0 {
+                            GmshTargetSelector::Tags(vec![t])
+                        } else {
+                            return Err(format!(
+                                "命名选择集「{}」的原生标签 ({t}) 无效",
+                                ns.name
+                            ));
+                        }
+                    } else if let Some(topo) = options.reference_topology.as_ref() {
+                        let matched: Vec<_> = topo
+                            .entities_of_dim(ns.dim)
+                            .iter()
+                            .filter(|e| e.signature.native_name.as_deref() == Some(name.as_str()))
+                            .collect();
+                        if matched.is_empty() {
+                            return Err(format!(
+                                "命名选择集「{}」的原生组 '{}' 未匹配到拓扑实体",
+                                ns.name, name
+                            ));
+                        }
+                        if is_cad && matched.iter().all(|e| e.signature.native_tag.is_some_and(|t| t > 0)) {
+                            GmshTargetSelector::Tags(
+                                matched.iter().filter_map(|e| e.signature.native_tag).collect(),
+                            )
+                        } else {
+                            GmshTargetSelector::BoundingBoxes(
+                                matched
+                                    .iter()
+                                    .map(|e| expand_bbox(e.signature.bbox_min, e.signature.bbox_max, tol))
+                                    .collect(),
+                            )
+                        }
+                    } else {
+                        return Err(format!(
+                            "命名选择集「{}」缺少原生组标签且无参考拓扑，无法生成 Gmsh 局部尺寸场",
+                            ns.name
+                        ));
+                    }
+                }
+                SelectionRule::ExplicitEntities { entities } => {
+                    let valid: Vec<_> = entities
+                        .iter()
+                        .filter(|e| !e.signature.invalid_geometry)
+                        .collect();
+                    if valid.is_empty() {
+                        return Err(format!(
+                            "命名选择集「{}」没有有效的几何实体引用",
+                            ns.name
+                        ));
+                    }
+                    if is_cad && valid.iter().all(|e| e.signature.native_tag.is_some_and(|t| t > 0)) {
+                        GmshTargetSelector::Tags(
+                            valid.iter().filter_map(|e| e.signature.native_tag).collect(),
+                        )
+                    } else {
+                        GmshTargetSelector::BoundingBoxes(
+                            valid
+                                .iter()
+                                .map(|e| expand_bbox(e.signature.bbox_min, e.signature.bbox_max, tol))
+                                .collect(),
+                        )
+                    }
+                }
+            };
+            Ok((ns.dim, selector))
+        }
+        LocalSizeTarget::Entity { dim, entity_id } => {
+            if let Some(topo) = options.reference_topology.as_ref() {
+                if let Some(ent) = topo.entity(*dim, *entity_id) {
+                    if is_cad && ent.signature.native_tag.is_some_and(|t| t > 0) {
+                        return Ok((*dim, GmshTargetSelector::Tags(vec![ent.signature.native_tag.unwrap()])));
+                    }
+                    return Ok((
+                        *dim,
+                        GmshTargetSelector::BoundingBoxes(vec![expand_bbox(
+                            ent.signature.bbox_min,
+                            ent.signature.bbox_max,
+                            tol,
+                        )]),
+                    ));
+                }
+            }
+            if !is_cad && *dim == EntityDim::Face {
+                if let Some(feats) = resolved_feats {
+                    if let Some(bb) = analytical_face_bbox(feats, *entity_id, tol) {
+                        return Ok((*dim, GmshTargetSelector::BoundingBoxes(vec![bb])));
+                    }
+                }
+            }
+            Ok((*dim, GmshTargetSelector::Tags(vec![*entity_id as i64])))
+        }
+    }
+}
+
+fn emit_local_size_fields(
+    buf: &mut String,
+    project: &Project,
+    params: &HashMap<String, f64>,
+    options: &GmshOptions,
+    base_h: f64,
+    scale_hint: f64,
+    existing_field_ids: &[usize],
+    next_field_id: &mut usize,
+    resolved_feats: Option<&[crate::geometry::ResolvedFeature]>,
+    is_cad: bool,
+) -> Result<(), String> {
+    let enabled_rules: Vec<_> = project
+        .mesh
+        .local_size_rules
+        .iter()
+        .filter(|r| r.enabled)
+        .collect();
+    if enabled_rules.is_empty() {
+        return Ok(());
+    }
+
+    buf.push_str("\n// Local size control fields (Distance + Threshold + Min)\n");
+    if existing_field_ids.is_empty() {
+        buf.push_str("lsr_fields[] = {};\n");
+    } else {
+        let init_csv = existing_field_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(buf, "lsr_fields[] = {{{init_csv}}};");
+    }
+
+    for (idx, rule) in enabled_rules.iter().enumerate() {
+        let rnum = idx + 1;
+        let (dim, selector) = resolve_gmsh_rule_selector(
+            rule,
+            project,
+            params,
+            options,
+            resolved_feats,
+            scale_hint,
+            is_cad,
+        )?;
+        let list_attr = match dim {
+            EntityDim::Vertex => "PointsList",
+            EntityDim::Edge => "CurvesList",
+            EntityDim::Face => "SurfacesList",
+            EntityDim::Domain => return Err("局部尺寸场不支持 3D 域".to_owned()),
+        };
+        let occ_kind = match dim {
+            EntityDim::Vertex => "Point",
+            EntityDim::Edge => "Curve",
+            EntityDim::Face => "Surface",
+            EntityDim::Domain => unreachable!(),
+        };
+        let dist_id = *next_field_id;
+        *next_field_id += 1;
+        let thresh_id = *next_field_id;
+        *next_field_id += 1;
+        let size_max = base_h.max(rule.h_min);
+
+        match selector {
+            GmshTargetSelector::Tags(tags) => {
+                let csv = tags
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(buf, "Field[{dist_id}] = Distance;");
+                let _ = writeln!(buf, "Field[{dist_id}].{list_attr} = {{{csv}}};");
+                if dim != EntityDim::Vertex {
+                    let _ = writeln!(buf, "Field[{dist_id}].Sampling = 20;");
+                }
+                let _ = writeln!(buf, "Field[{thresh_id}] = Threshold;");
+                let _ = writeln!(buf, "Field[{thresh_id}].InField = {dist_id};");
+                let _ = writeln!(buf, "Field[{thresh_id}].SizeMin = {:.8e};", rule.h_min);
+                let _ = writeln!(buf, "Field[{thresh_id}].SizeMax = {:.8e};", size_max);
+                let _ = writeln!(buf, "Field[{thresh_id}].DistMin = 0.0;");
+                let _ = writeln!(buf, "Field[{thresh_id}].DistMax = {:.8e};", rule.dist_max);
+                let _ = writeln!(buf, "lsr_fields[] += {{{thresh_id}}};");
+            }
+            GmshTargetSelector::BoundingBoxes(boxes) => {
+                let _ = writeln!(buf, "lsr_ents_{rnum}[] = {{}};");
+                for (bmin, bmax) in boxes {
+                    let _ = writeln!(
+                        buf,
+                        "lsr_ents_{rnum}[] += {occ_kind} In BoundingBox {{{:.8e}, {:.8e}, {:.8e}, {:.8e}, {:.8e}, {:.8e}}};",
+                        bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2]
+                    );
+                }
+                let _ = writeln!(buf, "If (#lsr_ents_{rnum}[] > 0)");
+                let _ = writeln!(buf, "  Field[{dist_id}] = Distance;");
+                let _ = writeln!(buf, "  Field[{dist_id}].{list_attr} = {{lsr_ents_{rnum}[]}};");
+                if dim != EntityDim::Vertex {
+                    let _ = writeln!(buf, "  Field[{dist_id}].Sampling = 20;");
+                }
+                let _ = writeln!(buf, "  Field[{thresh_id}] = Threshold;");
+                let _ = writeln!(buf, "  Field[{thresh_id}].InField = {dist_id};");
+                let _ = writeln!(buf, "  Field[{thresh_id}].SizeMin = {:.8e};", rule.h_min);
+                let _ = writeln!(buf, "  Field[{thresh_id}].SizeMax = {:.8e};", size_max);
+                let _ = writeln!(buf, "  Field[{thresh_id}].DistMin = 0.0;");
+                let _ = writeln!(buf, "  Field[{thresh_id}].DistMax = {:.8e};", rule.dist_max);
+                let _ = writeln!(buf, "  lsr_fields[] += {{{thresh_id}}};");
+                let _ = writeln!(buf, "EndIf");
+            }
+        }
+    }
+
+    let bg_id = *next_field_id;
+    *next_field_id += 1;
+    let _ = writeln!(buf, "If (#lsr_fields[] > 0)");
+    let _ = writeln!(buf, "  Field[{bg_id}] = Min;");
+    let _ = writeln!(buf, "  Field[{bg_id}].FieldsList = {{lsr_fields[]}};");
+    let _ = writeln!(buf, "  Background Field = {bg_id};");
+    let _ = writeln!(buf, "  Mesh.MeshSizeExtendFromBoundary = 0;");
+    let _ = writeln!(buf, "EndIf");
+    Ok(())
+}
+
 /// Build an OpenCASCADE `.geo` script for either parametric project geometry or a STEP/IGES CAD file.
 pub fn build_gmsh_geo(
     project: &Project,
@@ -535,6 +851,7 @@ pub fn build_gmsh_geo(
             return Err(format!("Gmsh 目标网格尺寸必须为正数 ({ts})"));
         }
     }
+    project.mesh.validate_local_sizing(&project.named_selections)?;
 
     match &options.source {
         GmshSource::CadFile(cad_path) => {
@@ -558,14 +875,46 @@ pub fn build_gmsh_geo(
                 buf.push_str("vols[] = Volume{:};\nIf (#vols[] > 1)\n  BooleanFragments{ Volume{:}; Delete; }{}\nEndIf\n");
             }
             emit_cad_physical_groups(&mut buf);
-            if let Some(h) = options.target_size {
-                let _ = writeln!(buf, "Mesh.CharacteristicLengthMin = {:.8e};", h * 0.4);
+            let active_floor = project.mesh.smallest_active_size_floor();
+            let cad_base_h = if let Some(h) = options.target_size {
+                let min_h = active_floor.map_or(h * 0.4, |f| (h * 0.4).min(f));
+                let _ = writeln!(buf, "Mesh.CharacteristicLengthMin = {:.8e};", min_h);
                 let _ = writeln!(buf, "Mesh.CharacteristicLengthMax = {:.8e};", h);
+                if project.mesh.curvature_refinement.enabled {
+                    let _ = writeln!(
+                        buf,
+                        "Mesh.MeshSizeFromCurvature = {};",
+                        project.mesh.curvature_refinement.elements_per_2pi
+                    );
+                }
+                h
             } else {
                 let frac = preset_size_fraction(project.mesh.preset);
-                let _ = writeln!(buf, "Mesh.MeshSizeFromCurvature = {};", (1.0 / frac).round() as u32);
+                let curv_n = if project.mesh.curvature_refinement.enabled {
+                    project.mesh.curvature_refinement.elements_per_2pi
+                } else {
+                    (1.0 / frac).round() as u32
+                };
+                let _ = writeln!(buf, "Mesh.MeshSizeFromCurvature = {curv_n};");
                 let _ = writeln!(buf, "Mesh.MeshSizeFactor = {:.4};", frac * 6.0);
-            }
+                if let Some(f) = active_floor {
+                    let _ = writeln!(buf, "Mesh.CharacteristicLengthMin = {:.8e};", f);
+                }
+                active_floor.map_or(0.05, |f| (f * 5.0).max(0.02))
+            };
+            let mut next_field_id = 1usize;
+            emit_local_size_fields(
+                &mut buf,
+                project,
+                params,
+                options,
+                cad_base_h,
+                1.0,
+                &[],
+                &mut next_field_id,
+                None,
+                true,
+            )?;
             let _ = writeln!(
                 buf,
                 "Mesh.ElementOrder = {};\nMesh.MshFileVersion = 4.1;\nMesh.Binary = {};",
@@ -603,6 +952,14 @@ pub fn build_gmsh_geo(
                 (scale * preset_size_fraction(project.mesh.preset)).max(1e-6)
             });
             gb.buf.push_str("\n// Mesh sizing & output format\n");
+
+            let active_floor = project.mesh.smallest_active_size_floor();
+            let has_local_rules = project.mesh.local_size_rules.iter().any(|r| r.enabled);
+            let scale_hint = if gb.extent_hint > 0.0 { gb.extent_hint } else { 1.0 };
+            let mut existing_field_ids: Vec<usize> = Vec::new();
+            let mut next_field_id = 1usize;
+            let mut resolved_feats_cache: Option<Vec<crate::geometry::ResolvedFeature>> = None;
+            let mut effective_max_h = base_h;
 
             if fused_union {
                 let mut factor_map: HashMap<usize, f64> = HashMap::new();
@@ -663,12 +1020,14 @@ pub fn build_gmsh_geo(
                             }
                         }
                     }
-                    let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMin = {:.8e};", min_local_h * 0.35);
+                    let min_h = active_floor.map_or(min_local_h * 0.35, |f| (min_local_h * 0.35).min(f));
+                    let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMin = {:.8e};", min_h);
                     let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMax = {:.8e};", max_local_h);
-                    let mut field_ids: Vec<usize> = Vec::new();
+                    effective_max_h = max_local_h;
                     for (di, feat) in resolved_feats.iter().enumerate() {
                         let lh = dom_h[di];
-                        let fid = di + 1;
+                        let fid = next_field_id;
+                        next_field_id += 1;
                         let b = feat.bbox;
                         let _ = writeln!(gb.buf, "Field[{fid}] = Box;");
                         let _ = writeln!(gb.buf, "Field[{fid}].VIn = {lh:.8e};");
@@ -679,21 +1038,26 @@ pub fn build_gmsh_geo(
                         let _ = writeln!(gb.buf, "Field[{fid}].YMax = {:.8e};", b.max.y);
                         let _ = writeln!(gb.buf, "Field[{fid}].ZMin = {:.8e};", b.min.z);
                         let _ = writeln!(gb.buf, "Field[{fid}].ZMax = {:.8e};", b.max.z);
-                        field_ids.push(fid);
+                        existing_field_ids.push(fid);
                     }
-                    let bg_id = field_ids.len() + 1;
-                    let list_str = field_ids
-                        .iter()
-                        .map(|id| id.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let _ = writeln!(gb.buf, "Field[{bg_id}] = Min;");
-                    let _ = writeln!(gb.buf, "Field[{bg_id}].FieldsList = {{{list_str}}};");
-                    let _ = writeln!(gb.buf, "Background Field = {bg_id};");
-                    gb.buf.push_str("Mesh.MeshSizeExtendFromBoundary = 0;
+                    if !has_local_rules {
+                        let bg_id = next_field_id;
+                        next_field_id += 1;
+                        let list_str = existing_field_ids
+                            .iter()
+                            .map(|id| id.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let _ = writeln!(gb.buf, "Field[{bg_id}] = Min;");
+                        let _ = writeln!(gb.buf, "Field[{bg_id}].FieldsList = {{{list_str}}};");
+                        let _ = writeln!(gb.buf, "Background Field = {bg_id};");
+                        gb.buf.push_str("Mesh.MeshSizeExtendFromBoundary = 0;
 ");
+                    }
+                    resolved_feats_cache = Some(resolved_feats);
                 } else {
-                    let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMin = {:.8e};", base_h * 0.35);
+                    let min_h = active_floor.map_or(base_h * 0.35, |f| (base_h * 0.35).min(f));
+                    let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMin = {:.8e};", min_h);
                     let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMax = {:.8e};", base_h);
                 }
             } else {
@@ -713,14 +1077,42 @@ pub fn build_gmsh_geo(
                     max_local_h = max_local_h.max(local_h);
                     per_dom_h.push((vol_expr.as_str(), local_h));
                 }
-                let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMin = {:.8e};", min_local_h * 0.35);
+                let min_h = active_floor.map_or(min_local_h * 0.35, |f| (min_local_h * 0.35).min(f));
+                let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMin = {:.8e};", min_h);
                 let _ = writeln!(gb.buf, "Mesh.CharacteristicLengthMax = {:.8e};", max_local_h);
+                effective_max_h = max_local_h;
                 for (vol_expr, local_h) in per_dom_h {
                     let _ = writeln!(
                         gb.buf,
                         "Characteristic Length {{ PointsOf{{ Volume{{{vol_expr}}}; }} }} = {local_h:.8e};"
                     );
                 }
+            }
+
+            if project.mesh.curvature_refinement.enabled {
+                let _ = writeln!(
+                    gb.buf,
+                    "Mesh.MeshSizeFromCurvature = {};",
+                    project.mesh.curvature_refinement.elements_per_2pi
+                );
+            }
+
+            if has_local_rules {
+                if resolved_feats_cache.is_none() {
+                    resolved_feats_cache = crate::geometry::resolve_features(project, params).ok();
+                }
+                emit_local_size_fields(
+                    &mut gb.buf,
+                    project,
+                    params,
+                    options,
+                    effective_max_h,
+                    scale_hint,
+                    &existing_field_ids,
+                    &mut next_field_id,
+                    resolved_feats_cache.as_deref(),
+                    false,
+                )?;
             }
 
             let _ = writeln!(
@@ -1463,5 +1855,130 @@ mod tests {
                 "element_order={bad_order} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn gmsh_geo_emits_local_size_distance_threshold_min_and_curvature() {
+        let mut p = Project::blank();
+        p.geometry = vec![GeometryFeature {
+            name: "Block".into(),
+            kind: GeometryKind::Box {
+                width: "0.20".into(),
+                depth: "0.08".into(),
+                height: "0.04".into(),
+            },
+            position: ["0".into(), "0".into(), "0".into()],
+            material: 0,
+        }];
+        p.named_selections.push(crate::model::NamedSelection {
+            id: "ns_top_edge".into(),
+            name: "TopEdge".into(),
+            dim: EntityDim::Edge,
+            rule: SelectionRule::BoundingBox {
+                min: ["-0.11".into(), "-0.05".into(), "0.015".into()],
+                max: ["-0.09".into(), "0.05".into(), "0.025".into()],
+            },
+            resolved_ids: Vec::new(),
+            status: crate::topology::RebindStatus::Unresolved,
+            status_message: None,
+        });
+        p.mesh.local_size_rules = vec![
+            crate::model::LocalSizeRule {
+                id: "lsr_1".into(),
+                name: "LeftFace".into(),
+                enabled: true,
+                target: LocalSizeTarget::Entity {
+                    dim: EntityDim::Face,
+                    entity_id: 1,
+                },
+                h_min: 0.003,
+                dist_max: 0.03,
+            },
+            crate::model::LocalSizeRule {
+                id: "lsr_2".into(),
+                name: "EdgeSel".into(),
+                enabled: true,
+                target: LocalSizeTarget::NamedSelection {
+                    selection_id: "ns_top_edge".into(),
+                },
+                h_min: 0.002,
+                dist_max: 0.02,
+            },
+            crate::model::LocalSizeRule {
+                id: "lsr_3".into(),
+                name: "CornerPt".into(),
+                enabled: true,
+                target: LocalSizeTarget::Entity {
+                    dim: EntityDim::Vertex,
+                    entity_id: 1,
+                },
+                h_min: 0.0015,
+                dist_max: 0.015,
+            },
+        ];
+        p.mesh.curvature_refinement = crate::model::CurvatureRefinement {
+            enabled: true,
+            elements_per_2pi: 24,
+            min_size: 0.001,
+        };
+        let params = HashMap::new();
+        let geo = build_gmsh_geo(&p, &params, &GmshOptions::default()).unwrap();
+
+        assert!(geo.contains("Mesh.MeshSizeFromCurvature = 24;"), "geo:\n{geo}");
+        assert!(geo.contains("Mesh.CharacteristicLengthMin = 1.00000000e-3;")
+            || geo.contains("Mesh.CharacteristicLengthMin = 1.00000000e-03;"), "geo:\n{geo}");
+        assert!(geo.contains("= Distance;"), "geo:\n{geo}");
+        assert!(geo.contains(".SurfacesList ="), "geo:\n{geo}");
+        assert!(geo.contains(".CurvesList ="), "geo:\n{geo}");
+        assert!(geo.contains(".PointsList ="), "geo:\n{geo}");
+        assert!(geo.contains("= Threshold;"), "geo:\n{geo}");
+        assert!(geo.contains(".SizeMin ="), "geo:\n{geo}");
+        assert!(geo.contains(".DistMax ="), "geo:\n{geo}");
+        assert!(geo.contains("= Min;"), "geo:\n{geo}");
+        assert!(geo.contains("Background Field ="), "geo:\n{geo}");
+
+        // Invalid rules are rejected fail-closed
+        let mut bad = p.clone();
+        bad.mesh.local_size_rules[0].h_min = -0.001;
+        assert!(build_gmsh_geo(&bad, &params, &GmshOptions::default()).is_err());
+
+        let mut bad_curv = p.clone();
+        bad_curv.mesh.curvature_refinement.elements_per_2pi = 0;
+        assert!(build_gmsh_geo(&bad_curv, &params, &GmshOptions::default()).is_err());
+    }
+
+    #[test]
+    fn gmsh_geo_composes_form_union_box_fields_with_local_size_rules() {
+        let mut p = Project::demo();
+        p.geometry.push(GeometryFeature {
+            name: "AdjacentBlock".into(),
+            kind: GeometryKind::Box {
+                width: "0.06".into(),
+                depth: "0.08".into(),
+                height: "0.02".into(),
+            },
+            position: ["0.09".into(), "0".into(), "0".into()],
+            material: 0,
+        });
+        p.geometry_finalization = GeometryFinalization::FormUnion;
+        p.mesh.domain_size_factors = vec![(0, 0.5)];
+        p.mesh.local_size_rules = vec![crate::model::LocalSizeRule {
+            id: "lsr_1".into(),
+            name: "FaceRefine".into(),
+            enabled: true,
+            target: LocalSizeTarget::Entity {
+                dim: EntityDim::Face,
+                entity_id: 1,
+            },
+            h_min: 0.002,
+            dist_max: 0.02,
+        }];
+        let params = crate::model::evaluate_project_parameters(&p).0;
+        let geo = build_gmsh_geo(&p, &params, &GmshOptions::default()).unwrap();
+        assert!(geo.contains("Field[1] = Box;"), "geo:\n{geo}");
+        assert!(geo.contains("= Distance;"), "geo:\n{geo}");
+        assert!(geo.contains("= Threshold;"), "geo:\n{geo}");
+        assert!(geo.contains("= Min;"), "geo:\n{geo}");
+        assert_eq!(geo.matches("Background Field =").count(), 1, "must emit exactly one Background Field");
     }
 }
