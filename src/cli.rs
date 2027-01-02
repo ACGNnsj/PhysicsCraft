@@ -660,10 +660,18 @@ pub struct SolveSummaryJson {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct ParamValueJson {
+    pub name: String,
+    pub value: f64,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct CaseSummaryJson {
     pub index: usize,
     pub label: String,
     pub param_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_values: Vec<ParamValueJson>,
     pub converged: bool,
     pub iterations: usize,
     pub final_rel_residual: Option<f64>,
@@ -1099,14 +1107,14 @@ fn prepare_params_and_mesh(
     Ok((features, mesh))
 }
 
-fn run_external_solve(
+fn run_external_single_case(
     project: &mut Project,
     params: &HashMap<String, f64>,
     args: &SolveArgs,
+    work_dir: &Path,
 ) -> Result<(CollectOutcome, Arc<mesh::MeshData>), String> {
     let (features, mesh) = prepare_params_and_mesh(project, params)?;
     let mesh_for_summary = mesh.clone();
-    let _sigint_guard = crate::external::SigintCancelGuard::install();
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
 
@@ -1114,11 +1122,10 @@ fn run_external_solve(
         SolverBackend::Elmer => {
             let opts = build_elmer_options(project, params)?;
             let solver = crate::sif::find_elmer_solver_with_override(&args.solver_bin)?;
-            let work_dir = resolve_work_dir(args, "elmer");
-            crate::sif::write_elmer_case_with_options(project, params, &mesh, &work_dir, &opts)?;
+            crate::sif::write_elmer_case_with_options(project, params, &mesh, work_dir, &opts)?;
             crate::sif::spawn_elmer_solver(
                 &solver,
-                &work_dir,
+                work_dir,
                 mesh,
                 features,
                 project.physics.kind,
@@ -1131,15 +1138,14 @@ fn run_external_solve(
         SolverBackend::Calculix => {
             crate::calculix::validate_calculix_project(project)?;
             let solver = crate::calculix::find_calculix_solver(&args.solver_bin)?;
-            let work_dir = resolve_work_dir(args, "calculix");
             let opts = crate::calculix::CalculixOptions {
                 nlgeom: false,
                 solver_path: args.solver_bin.clone(),
             };
-            crate::calculix::write_calculix_case(project, params, &mesh, &work_dir, &opts)?;
+            crate::calculix::write_calculix_case(project, params, &mesh, work_dir, &opts)?;
             crate::calculix::spawn_calculix_solver(
                 &solver,
-                &work_dir,
+                work_dir,
                 mesh,
                 Arc::new(features),
                 project.physics.kind,
@@ -1155,17 +1161,16 @@ fn run_external_solve(
                 crate::openfoam::openfoam_solver_name(project.physics.kind, project.study.kind)?;
             let solver_bin =
                 crate::openfoam::find_openfoam_solver(solver_name, &args.solver_bin)?;
-            let work_dir = resolve_work_dir(args, "openfoam");
             let opts = crate::openfoam::OpenFoamOptions {
                 turbulence: crate::openfoam::OpenFoamTurbulence::Laminar,
                 max_iterations: project.study.max_iterations.clamp(50, 5000),
                 bin_dir_override: args.solver_bin.clone(),
             };
             let summary =
-                crate::openfoam::write_openfoam_case(project, params, &mesh, &work_dir, &opts)?;
+                crate::openfoam::write_openfoam_case(project, params, &mesh, work_dir, &opts)?;
             crate::openfoam::spawn_openfoam_solver(
                 &solver_bin,
-                &work_dir,
+                work_dir,
                 mesh,
                 Arc::new(features),
                 project.physics.kind,
@@ -1184,6 +1189,76 @@ fn run_external_solve(
         return Err("求解已取消".to_owned());
     }
     Ok((outcome, mesh_for_summary))
+}
+
+fn run_external_solve(
+    project: &mut Project,
+    params: &HashMap<String, f64>,
+    args: &SolveArgs,
+) -> Result<(CollectOutcome, Arc<mesh::MeshData>), String> {
+    let _sigint_guard = crate::external::SigintCancelGuard::install();
+    let backend_tag = match args.backend {
+        SolverBackend::Elmer => "elmer",
+        SolverBackend::Calculix => "calculix",
+        SolverBackend::OpenFoam => "openfoam",
+        SolverBackend::Internal => unreachable!(),
+    };
+    let base_work_dir = resolve_work_dir(args, backend_tag);
+
+    if project.study.kind != StudyKind::Parametric {
+        return run_external_single_case(project, params, args, &base_work_dir);
+    }
+
+    let combos = crate::model::expand_sweep_combinations(&project.study, params)?;
+    let mut all_cases: Vec<Arc<CaseSolution>> = Vec::with_capacity(combos.len());
+    let mut all_warnings: Vec<String> = Vec::new();
+    let mut last_mesh: Option<Arc<mesh::MeshData>> = None;
+    for (idx, tuple) in combos.into_iter().enumerate() {
+        if crate::external::is_sigint_cancelled() {
+            return Err("求解已取消".to_owned());
+        }
+        let mut case_project = project.clone();
+        case_project.study.kind = StudyKind::Stationary;
+        let mut case_params = params.clone();
+        for (k, v) in &tuple {
+            case_params.insert(k.clone(), *v);
+        }
+        let param_value = tuple.first().map(|(_, v)| *v);
+        let label = crate::model::format_param_tuple_label(&tuple);
+        let case_dir = base_work_dir.join(format!("case_{idx}"));
+        let (outcome, mesh) =
+            run_external_single_case(&mut case_project, &case_params, args, &case_dir)?;
+        last_mesh = Some(mesh.clone());
+        match outcome {
+            CollectOutcome::Solved { cases, warnings } => {
+                all_warnings.extend(warnings);
+                if let Some(mut sol) = cases.into_iter().last().map(|c| (*c).clone()) {
+                    sol.param_value = param_value;
+                    sol.param_values = tuple;
+                    sol.case_label = label;
+                    all_cases.push(Arc::new(sol));
+                }
+            }
+            CollectOutcome::NonConvergedAbort { message, warnings } => {
+                all_warnings.extend(warnings);
+                return Ok((
+                    CollectOutcome::NonConvergedAbort {
+                        message: format!("工况 '{label}' 未收敛: {message}"),
+                        warnings: all_warnings,
+                    },
+                    mesh,
+                ));
+            }
+        }
+    }
+    let mesh = last_mesh.ok_or_else(|| "参数扫描未产生任何工况".to_owned())?;
+    Ok((
+        CollectOutcome::Solved {
+            cases: all_cases,
+            warnings: all_warnings,
+        },
+        mesh,
+    ))
 }
 
 fn build_elmer_options(
@@ -1256,14 +1331,10 @@ fn build_case_params(
     params: &HashMap<String, f64>,
     case: &CaseSolution,
 ) -> HashMap<String, f64> {
-    let mut case_params = params.clone();
-    if let Some(pv) = case.param_value {
-        let sweep_name = project.study.sweep_parameter.trim();
-        if !sweep_name.is_empty() && project.study.kind == StudyKind::Parametric {
-            case_params.insert(sweep_name.to_owned(), pv);
-        }
-    }
-    case_params
+    let legacy = (project.study.kind == StudyKind::Parametric)
+        .then(|| project.study.sweep_parameter.trim())
+        .filter(|s| !s.is_empty());
+    case.apply_params(params, legacy)
 }
 
 fn dispatch_cli_solve(
@@ -1645,6 +1716,16 @@ fn summarize_case(
         index,
         label: case.case_label.clone(),
         param_value: case.param_value.and_then(finite_opt),
+        param_values: case
+            .param_values
+            .iter()
+            .filter_map(|(name, v)| {
+                finite_opt(*v).map(|value| ParamValueJson {
+                    name: name.clone(),
+                    value,
+                })
+            })
+            .collect(),
         converged: case.stats.converged,
         iterations: case.stats.iterations,
         final_rel_residual: finite_opt(case.stats.final_rel_residual),
@@ -2176,6 +2257,64 @@ mod tests {
             .unwrap_err();
         assert!(trunc_err.contains("未收到完成信号"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_multiparam_sweep_emits_tuple_json_and_derived_csv() {
+        let dir = test_scratch_dir("multiparam_sweep");
+        let proj_path = dir.join("proj.json");
+        let json_path = dir.join("summary.json");
+        let derived_csv_path = dir.join("derived.csv");
+        let mut p = crate::model::Project::demo();
+        p.mesh.preset = crate::model::MeshPreset::Coarser;
+        p.study.kind = StudyKind::Parametric;
+        p.study.sweep_combine_mode = crate::model::SweepCombineMode::Specified;
+        p.study.sweep_params = vec![
+            crate::model::SweepParamSpec {
+                parameter: "h_conv".into(),
+                values: "10, 50".into(),
+            },
+            crate::model::SweepParamSpec {
+                parameter: "T_amb".into(),
+                values: "290, 310".into(),
+            },
+        ];
+        p.results.derived_values.push(crate::model::DerivedValueDef {
+            id: "dv_max".into(),
+            name: "T_max".into(),
+            kind: crate::model::DerivedValueKind::VolumeMax,
+            domain: None,
+            boundary: None,
+            point: [String::new(), String::new(), String::new()],
+            expression: None,
+            custom_unit: String::new(),
+            filter_enabled: false,
+            filter_expr: String::new(),
+        });
+        fs::write(&proj_path, p.to_json().unwrap()).unwrap();
+        let report = execute_solve(&SolveArgs {
+            project_file: Some(proj_path),
+            summary_json: Some(json_path.clone()),
+            export_derived_csv: Some(derived_csv_path.clone()),
+            quiet: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(report.all_converged);
+        assert_eq!(report.cases.len(), 2);
+        assert_eq!(report.cases[0].label, "h_conv=10, T_amb=290");
+        assert_eq!(report.cases[1].label, "h_conv=50, T_amb=310");
+        assert_eq!(report.cases[0].param_values.len(), 2);
+        assert_eq!(report.cases[0].param_values[0].name, "h_conv");
+        assert_eq!(report.cases[0].param_values[1].name, "T_amb");
+        let summary_text = fs::read_to_string(&json_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&summary_text).unwrap();
+        assert_eq!(parsed["cases"][0]["param_values"].as_array().unwrap().len(), 2);
+        let csv_text = fs::read_to_string(&derived_csv_path).unwrap();
+        let header = csv_text.lines().next().unwrap();
+        assert!(header.starts_with("case,h_conv,T_amb,"), "unexpected header: {header}");
+        assert_eq!(csv_text.lines().count(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]

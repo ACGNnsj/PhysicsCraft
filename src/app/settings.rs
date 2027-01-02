@@ -8,7 +8,7 @@ use super::widgets::{
 use super::*;
 use crate::expr;
 use crate::model::{
-    builtin_materials, parse_sweep_values, CurrentBcKind, FluidBcKind, GeometryKind, HeatBcKind,
+    builtin_materials, CurrentBcKind, FluidBcKind, GeometryKind, HeatBcKind,
     MaterialDef, MeshPreset, SolidBcKind, StudyKind,
 };
 use crate::results::fmt_smart;
@@ -2595,31 +2595,99 @@ impl WorkbenchApp {
 
         if self.project.study.kind == StudyKind::Parametric {
             card(ui, pal, |ui| {
+                if self.project.study.sweep_params.is_empty() {
+                    let seed = crate::model::effective_sweep_specs(&self.project.study);
+                    self.project.study.sweep_params = seed;
+                }
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("扫描参数").size(12.5).color(pal.text_muted));
-                    let names: Vec<String> = self.project.parameters.iter().map(|p| p.name.clone()).collect();
-                    let current = self.project.study.sweep_parameter.clone();
-                    egui::ComboBox::from_id_salt("sweep_param_combo")
-                        .selected_text(if current.is_empty() { "选择参数".to_owned() } else { current.clone() })
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            for name in names {
-                                ui.selectable_value(&mut self.project.study.sweep_parameter, name.clone(), name);
-                            }
+                    ui.label(RichText::new("组合模式").size(12.5).color(pal.text_muted));
+                    let mode = &mut self.project.study.sweep_combine_mode;
+                    ui.selectable_value(mode, crate::model::SweepCombineMode::Cartesian, "全组合 (Cartesian)");
+                    ui.selectable_value(mode, crate::model::SweepCombineMode::Specified, "按行配对 (Specified)");
+                });
+                ui.add_space(4.0);
+                let names: Vec<String> = self.project.parameters.iter().map(|p| p.name.clone()).collect();
+                let mut remove_idx: Option<usize> = None;
+                let mut edited = false;
+                let row_count = self.project.study.sweep_params.len();
+                for idx in 0..row_count {
+                    ui.horizontal(|ui| {
+                        let current = self.project.study.sweep_params[idx].parameter.clone();
+                        egui::ComboBox::from_id_salt(("sweep_param_combo", idx))
+                            .selected_text(if current.is_empty() { "选择参数".to_owned() } else { current.clone() })
+                            .width(108.0)
+                            .show_ui(ui, |ui| {
+                                for name in &names {
+                                    if ui.selectable_value(&mut self.project.study.sweep_params[idx].parameter, name.clone(), name).changed() {
+                                        edited = true;
+                                    }
+                                }
+                            });
+                        let width = (ui.available_width() - 28.0).clamp(80.0, 175.0);
+                        if expr_edit(ui, pal, ("sweep_values", idx), &mut self.project.study.sweep_params[idx].values, width).changed() {
+                            edited = true;
+                        }
+                        let can_remove = row_count > 1;
+                        if ui.add_enabled(can_remove, egui::Button::new("×").small()).on_hover_text("删除此参数行").clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                    ui.add_space(2.0);
+                }
+                if let Some(i) = remove_idx {
+                    self.project.study.sweep_params.remove(i);
+                    edited = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("+ 添加参数").clicked() {
+                        let used: std::collections::HashSet<&str> = self
+                            .project
+                            .study
+                            .sweep_params
+                            .iter()
+                            .map(|s| s.parameter.as_str())
+                            .collect();
+                        let next_name = names
+                            .iter()
+                            .find(|n| !used.contains(n.as_str()))
+                            .cloned()
+                            .or_else(|| names.first().cloned())
+                            .unwrap_or_default();
+                        let default_vals = self
+                            .params
+                            .get(&next_name)
+                            .copied()
+                            .map(|v| format!("{}, {}", fmt_smart(v), fmt_smart(if v == 0.0 { 1.0 } else { v * 2.0 })))
+                            .unwrap_or_else(|| "1, 2".to_owned());
+                        self.project.study.sweep_params.push(crate::model::SweepParamSpec {
+                            parameter: next_name,
+                            values: default_vals,
                         });
+                        edited = true;
+                    }
                 });
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(92.0, 22.0), egui::Sense::hover());
-                    ui.painter().text(Pos2::new(r.left(), r.center().y), egui::Align2::LEFT_CENTER, "取值列表", egui::FontId::proportional(12.5), pal.text_muted);
-                    let width = (ui.available_width() - 4.0).clamp(100.0, 190.0);
-                    expr_edit(ui, pal, "sweep_values", &mut self.project.study.sweep_values, width);
-                });
-                match parse_sweep_values(&self.project.study.sweep_values, &self.params) {
-                    Ok(vals) => {
-                        let preview: Vec<String> = vals.iter().take(8).map(|v| fmt_smart(*v)).collect();
-                        let more = if vals.len() > 8 { " …" } else { "" };
-                        ui.label(RichText::new(format!("= {} 个工况: {}{}", vals.len(), preview.join(", "), more)).size(11.5).color(pal.success));
+                if edited {
+                    crate::model::sync_legacy_sweep_fields(&mut self.project.study);
+                }
+                match crate::model::expand_sweep_combinations(&self.project.study, &self.params) {
+                    Ok(combos) => {
+                        let preview: Vec<String> = combos
+                            .iter()
+                            .take(4)
+                            .map(|t| format!("({})", crate::model::format_param_tuple_label(t)))
+                            .collect();
+                        let more = if combos.len() > 4 { " …" } else { "" };
+                        ui.label(
+                            RichText::new(format!(
+                                "= {} 个工况 (上限 {}): {}{}",
+                                combos.len(),
+                                crate::model::MAX_SWEEP_COMBINATIONS,
+                                preview.join("  "),
+                                more
+                            ))
+                            .size(11.5)
+                            .color(pal.success),
+                        );
                     }
                     Err(e) => {
                         ui.label(RichText::new(format!("× {e}")).size(11.5).color(pal.error));

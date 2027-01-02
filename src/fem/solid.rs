@@ -1990,6 +1990,7 @@ pub fn solve_eigenfrequency_cases(
             stats,
             convergence: Vec::new(),
             param_value: Some(freq_hz),
+            param_values: Vec::new(),
             physics: project.physics.kind,
             case_label: format!("模态 {} ({:.2} Hz)", m_idx + 1, freq_hz),
         });

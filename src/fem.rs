@@ -7,7 +7,7 @@ use crate::geometry::{resolve_features, ResolvedFeature};
 use crate::mesh::{boundary_face_outward_normals, coplanar_triangle_overlap, generate_mesh, triangle_barycentric, MeshData, UniformGrid3D};
 use crate::model::{
     SolidFormulation,
-    evaluate_project_parameters, parse_sweep_values, CurrentBcKind, ElectroBcKind, HeatBcKind,
+    evaluate_project_parameters, expand_sweep_combinations, format_param_tuple_label, CurrentBcKind, ElectroBcKind, HeatBcKind,
     PhysicsKind, Project, SolidBcKind, EPS0,
 };
 use glam::DVec3;
@@ -167,8 +167,31 @@ pub struct CaseSolution {
     pub stats: SolveStats,
     pub convergence: Vec<ConvergencePoint>,
     pub param_value: Option<f64>,
+    /// Full parameter tuple for multi-parameter sweeps (empty for non-parametric studies or legacy cases).
+    pub param_values: Vec<(String, f64)>,
     pub physics: PhysicsKind,
     pub case_label: String,
+}
+
+impl CaseSolution {
+    /// Return `base` overridden by this case's parameter tuple (or legacy single `sweep_parameter` + `param_value`).
+    pub fn apply_params(
+        &self,
+        base: &HashMap<String, f64>,
+        legacy_sweep_param: Option<&str>,
+    ) -> HashMap<String, f64> {
+        let mut eff = base.clone();
+        if !self.param_values.is_empty() {
+            for (k, v) in &self.param_values {
+                eff.insert(k.clone(), *v);
+            }
+        } else if let (Some(name), Some(val)) = (legacy_sweep_param, self.param_value) {
+            if !name.is_empty() {
+                eff.insert(name.to_owned(), val);
+            }
+        }
+        eff
+    }
 }
 
 #[derive(Debug)]
@@ -2013,7 +2036,7 @@ pub fn run_study_with_mesh(
         });
         return;
     }
-    let mut cases: Vec<(Option<f64>, HashMap<String, f64>, String)> = Vec::new();
+    let mut cases: Vec<(Option<f64>, Vec<(String, f64)>, HashMap<String, f64>, String)> = Vec::new();
     if project.study.kind == crate::model::StudyKind::Transient {
         let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "瞬态求解网格", initial_mesh.as_ref(), &tx) else {
             return;
@@ -2254,7 +2277,7 @@ pub fn run_study_with_mesh(
     }
     match project.study.kind {
         crate::model::StudyKind::Stationary => {
-            cases.push((None, params.clone(), "稳态".to_owned()));
+            cases.push((None, Vec::new(), params.clone(), "稳态".to_owned()));
         }
         crate::model::StudyKind::Transient
         | crate::model::StudyKind::Eigenfrequency
@@ -2262,33 +2285,26 @@ pub fn run_study_with_mesh(
         | crate::model::StudyKind::LinearBuckling
         | crate::model::StudyKind::TopologyOptimization => unreachable!(),
         crate::model::StudyKind::Parametric => {
-            let pname = project.study.sweep_parameter.trim().to_owned();
-            if pname.is_empty() {
-                let _ = tx.send(SolverMsg::Failed { message: "请选择要扫描的参数".to_owned() });
-                return;
-            }
-            if !params.contains_key(&pname) {
-                let _ = tx.send(SolverMsg::Failed {
-                    message: format!("扫描参数 '{pname}' 不存在或无法求值"),
-                });
-                return;
-            }
-            let values = match parse_sweep_values(&project.study.sweep_values, &params) {
-                Ok(v) => v,
+            let combos = match expand_sweep_combinations(&project.study, &params) {
+                Ok(c) => c,
                 Err(e) => {
-                    let _ = tx.send(SolverMsg::Failed { message: format!("参数扫描取值无效: {e}") });
+                    let _ = tx.send(SolverMsg::Failed { message: e });
                     return;
                 }
             };
-            for v in values {
+            for tuple in combos {
                 let mut case_params = params.clone();
-                case_params.insert(pname.clone(), v);
-                cases.push((Some(v), case_params, format!("{pname} = {}", fmt_num(v))));
+                for (k, v) in &tuple {
+                    case_params.insert(k.clone(), *v);
+                }
+                let param_value = tuple.first().map(|(_, v)| *v);
+                let label = format_param_tuple_label(&tuple);
+                cases.push((param_value, tuple, case_params, label));
             }
         }
     }
     let total = cases.len();
-    for (idx, (param_value, case_params, case_label)) in cases.into_iter().enumerate() {
+    for (idx, (param_value, param_values, case_params, case_label)) in cases.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             let _ = tx.send(SolverMsg::Cancelled);
             return;
@@ -2370,6 +2386,7 @@ pub fn run_study_with_mesh(
                     stats,
                     convergence,
                     param_value,
+                    param_values,
                     physics: project.physics.kind,
                     case_label,
                 };

@@ -2432,6 +2432,7 @@ impl ElmerPostContext {
             stats: self.build_stats(run_stats),
             convergence,
             param_value,
+            param_values: Vec::new(),
             physics: self.display_physics,
             case_label,
         };

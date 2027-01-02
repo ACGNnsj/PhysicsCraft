@@ -255,6 +255,172 @@ pub fn parse_sweep_values(text: &str, vars: &HashMap<String, f64>) -> Result<Vec
     Ok(out)
 }
 
+/// Default safety cap on the total number of combinations in a parametric sweep.
+pub const MAX_SWEEP_COMBINATIONS: usize = 256;
+
+/// How multiple sweep parameter lists are combined into study cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SweepCombineMode {
+    /// Full Cartesian product of all parameter value lists.
+    #[default]
+    Cartesian,
+    /// Row-wise zip: all parameter value lists must have equal length.
+    Specified,
+}
+
+impl SweepCombineMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SweepCombineMode::Cartesian => "全组合 (Cartesian)",
+            SweepCombineMode::Specified => "按行配对 (Specified)",
+        }
+    }
+}
+
+/// One parameter row in a multi-parameter sweep definition.
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SweepParamSpec {
+    pub parameter: String,
+    pub values: String,
+}
+
+/// Resolve effective sweep parameter specs, falling back to legacy single-parameter
+/// fields when `sweep_params` is empty.
+pub fn effective_sweep_specs(study: &StudyConfig) -> Vec<SweepParamSpec> {
+    if !study.sweep_params.is_empty() {
+        study.sweep_params.clone()
+    } else {
+        vec![SweepParamSpec {
+            parameter: study.sweep_parameter.clone(),
+            values: study.sweep_values.clone(),
+        }]
+    }
+}
+
+/// Keep legacy `sweep_parameter` / `sweep_values` synced with row 0 of `sweep_params`.
+pub fn sync_legacy_sweep_fields(study: &mut StudyConfig) {
+    if let Some(first) = study.sweep_params.first() {
+        study.sweep_parameter = first.parameter.clone();
+        study.sweep_values = first.values.clone();
+    }
+}
+
+/// Short summary label listing the swept parameter name(s).
+pub fn sweep_summary_label(study: &StudyConfig) -> String {
+    let specs = effective_sweep_specs(study);
+    let names: Vec<&str> = specs
+        .iter()
+        .map(|s| s.parameter.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        "未选择".to_owned()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// Format a parameter tuple into a compact, unambiguous case label such as `h_conv=10, q_src=500`.
+pub fn format_param_tuple_label(tuple: &[(String, f64)]) -> String {
+    tuple
+        .iter()
+        .map(|(k, v)| {
+            let v_str = if v.abs() != 0.0 && (v.abs() < 1e-3 || v.abs() >= 1e5) {
+                format!("{v:.3e}")
+            } else {
+                let s = format!("{v:.6}");
+                s.trim_end_matches('0').trim_end_matches('.').to_owned()
+            };
+            format!("{k}={v_str}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Expand the configured parametric sweep into concrete `(param_name, value)` tuples.
+///
+/// Validates duplicate parameter names, missing/unresolvable parameters, equal list
+/// lengths in `Specified` mode, and enforces `MAX_SWEEP_COMBINATIONS`.
+pub fn expand_sweep_combinations(
+    study: &StudyConfig,
+    params: &HashMap<String, f64>,
+) -> Result<Vec<Vec<(String, f64)>>, String> {
+    let specs = effective_sweep_specs(study);
+    if specs.is_empty() {
+        return Err("请至少添加一个扫描参数".to_owned());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut columns: Vec<(String, Vec<f64>)> = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        let name = spec.parameter.trim();
+        if name.is_empty() {
+            return Err("请选择要扫描的参数".to_owned());
+        }
+        if !seen.insert(name.to_owned()) {
+            return Err(format!("扫描参数 '{name}' 重复，请移除重复项"));
+        }
+        if !params.contains_key(name) {
+            return Err(format!("扫描参数 '{name}' 不存在或无法求值"));
+        }
+        let values = parse_sweep_values(&spec.values, params)
+            .map_err(|e| format!("参数 '{name}' 取值无效: {e}"))?;
+        columns.push((name.to_owned(), values));
+    }
+
+    match study.sweep_combine_mode {
+        SweepCombineMode::Cartesian => {
+            let mut total: usize = 1;
+            for (_, vals) in &columns {
+                total = total.saturating_mul(vals.len());
+                if total > MAX_SWEEP_COMBINATIONS {
+                    return Err(format!(
+                        "参数扫描组合总数超过安全上限 {MAX_SWEEP_COMBINATIONS} 组，请减少参数数量或取值个数"
+                    ));
+                }
+            }
+            let mut combos: Vec<Vec<(String, f64)>> = vec![Vec::with_capacity(columns.len())];
+            for (name, vals) in &columns {
+                let mut next = Vec::with_capacity(combos.len() * vals.len());
+                for prefix in &combos {
+                    for &v in vals {
+                        let mut row = prefix.clone();
+                        row.push((name.clone(), v));
+                        next.push(row);
+                    }
+                }
+                combos = next;
+            }
+            Ok(combos)
+        }
+        SweepCombineMode::Specified => {
+            let (first_name, first_vals) = &columns[0];
+            let expected = first_vals.len();
+            for (name, vals) in &columns[1..] {
+                if vals.len() != expected {
+                    return Err(format!(
+                        "按行配对模式下各参数取值数量必须一致：'{first_name}' 有 {expected} 个，'{name}' 有 {} 个",
+                        vals.len()
+                    ));
+                }
+            }
+            if expected > MAX_SWEEP_COMBINATIONS {
+                return Err(format!(
+                    "参数扫描组合总数 {expected} 超过安全上限 {MAX_SWEEP_COMBINATIONS} 组，请减少取值个数"
+                ));
+            }
+            let mut combos = Vec::with_capacity(expected);
+            for row_idx in 0..expected {
+                let row = columns
+                    .iter()
+                    .map(|(name, vals)| (name.clone(), vals[row_idx]))
+                    .collect();
+                combos.push(row);
+            }
+            Ok(combos)
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Geometry
 // ---------------------------------------------------------------------------
@@ -1817,6 +1983,12 @@ pub struct StudyConfig {
     pub kind: StudyKind,
     pub sweep_parameter: String,
     pub sweep_values: String,
+    /// Multi-parameter sweep specifications; when empty, falls back to legacy `sweep_parameter` / `sweep_values`.
+    #[serde(default)]
+    pub sweep_params: Vec<SweepParamSpec>,
+    /// Combination mode for multi-parameter sweeps (`Cartesian` full product or `Specified` row-wise zip).
+    #[serde(default)]
+    pub sweep_combine_mode: SweepCombineMode,
     pub tolerance: String,
     pub max_iterations: u32,
     #[serde(default = "default_time_step")]
@@ -1912,6 +2084,8 @@ impl Default for StudyConfig {
             kind: StudyKind::Stationary,
             sweep_parameter: "h_conv".into(),
             sweep_values: "10, 25, 50, 100".into(),
+            sweep_params: Vec::new(),
+            sweep_combine_mode: SweepCombineMode::Cartesian,
             tolerance: "1e-8".into(),
             max_iterations: 4000,
             time_step: default_time_step(),

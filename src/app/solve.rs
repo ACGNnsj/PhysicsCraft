@@ -131,8 +131,8 @@ impl WorkbenchApp {
         self.live_residual = 1.0;
         self.live_param_value = None;
         self.active_solve_sweep_param = if self.project.study.kind == StudyKind::Parametric {
-            let trimmed = self.project.study.sweep_parameter.trim();
-            if trimmed.is_empty() { None } else { Some(trimmed.to_owned()) }
+            let label = crate::model::sweep_summary_label(&self.project.study);
+            if label == "未选择" { None } else { Some(label) }
         } else if self.project.study.kind == StudyKind::FrequencyDomain {
             Some("频率 f [Hz]".to_owned())
         } else {
@@ -748,7 +748,11 @@ impl WorkbenchApp {
             }
             SolverMsg::CaseDone { index, solution } => {
                 let external = solution.stats.external;
-                let sweep_param = if external { None } else { self.active_solve_sweep_param.clone() };
+                let sweep_param = if external && solution.param_values.is_empty() {
+                    None
+                } else {
+                    self.active_solve_sweep_param.clone()
+                };
                 let is_transient = self.active_solve_is_transient;
                 let mut sol = self.solution.take().unwrap_or(SolutionData {
                     generation: 0,

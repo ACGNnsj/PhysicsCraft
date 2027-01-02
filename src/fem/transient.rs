@@ -116,6 +116,7 @@ fn build_transient_case(
         stats,
         convergence,
         param_value: Some(t_now),
+        param_values: Vec::new(),
         physics: kind,
         case_label,
     }))
@@ -161,6 +162,7 @@ fn build_transient_step_solution(
             stats: s_stats,
             convergence: s_conv,
             param_value: Some(t_now),
+            param_values: Vec::new(),
             physics: kind,
             case_label,
         }));

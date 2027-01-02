@@ -136,6 +136,106 @@ fn sweep_parser() {
 }
 
 #[test]
+fn multiparam_sweep_cartesian_and_specified_expansion() {
+    let mut vars = HashMap::new();
+    vars.insert("h_conv".into(), 20.0);
+    vars.insert("q_src".into(), 100.0);
+
+    let mut study = StudyConfig::default();
+    study.kind = StudyKind::Parametric;
+    study.sweep_combine_mode = SweepCombineMode::Cartesian;
+    study.sweep_params = vec![
+        SweepParamSpec {
+            parameter: "h_conv".into(),
+            values: "10, 20".into(),
+        },
+        SweepParamSpec {
+            parameter: "q_src".into(),
+            values: "100, 200, 300".into(),
+        },
+    ];
+    let combos = expand_sweep_combinations(&study, &vars).unwrap();
+    assert_eq!(combos.len(), 6);
+    assert_eq!(combos[0], vec![("h_conv".into(), 10.0), ("q_src".into(), 100.0)]);
+    assert_eq!(combos[5], vec![("h_conv".into(), 20.0), ("q_src".into(), 300.0)]);
+    assert_eq!(format_param_tuple_label(&combos[0]), "h_conv=10, q_src=100");
+    assert_eq!(sweep_summary_label(&study), "h_conv, q_src");
+
+    // Specified (row-wise zip) mode
+    study.sweep_combine_mode = SweepCombineMode::Specified;
+    study.sweep_params[1].values = "100, 500".into();
+    let zipped = expand_sweep_combinations(&study, &vars).unwrap();
+    assert_eq!(zipped.len(), 2);
+    assert_eq!(zipped[0], vec![("h_conv".into(), 10.0), ("q_src".into(), 100.0)]);
+    assert_eq!(zipped[1], vec![("h_conv".into(), 20.0), ("q_src".into(), 500.0)]);
+}
+
+#[test]
+fn multiparam_sweep_rejects_mismatched_lengths_duplicates_and_over_cap() {
+    let mut vars = HashMap::new();
+    vars.insert("h_conv".into(), 20.0);
+    vars.insert("q_src".into(), 100.0);
+    vars.insert("T_amb".into(), 293.15);
+
+    // 1. Mismatched lengths in Specified mode -> fail closed
+    let mut study = StudyConfig::default();
+    study.kind = StudyKind::Parametric;
+    study.sweep_combine_mode = SweepCombineMode::Specified;
+    study.sweep_params = vec![
+        SweepParamSpec {
+            parameter: "h_conv".into(),
+            values: "10, 20, 30".into(),
+        },
+        SweepParamSpec {
+            parameter: "q_src".into(),
+            values: "100, 200".into(),
+        },
+    ];
+    let err = expand_sweep_combinations(&study, &vars).unwrap_err();
+    assert!(err.contains("一致"), "unexpected mismatch error: {err}");
+
+    // 2. Duplicate parameter -> fail closed
+    study.sweep_combine_mode = SweepCombineMode::Cartesian;
+    study.sweep_params[1].parameter = "h_conv".into();
+    let err = expand_sweep_combinations(&study, &vars).unwrap_err();
+    assert!(err.contains("重复"), "unexpected duplicate error: {err}");
+
+    // 3. Exceeding MAX_SWEEP_COMBINATIONS (17 * 16 = 272 > 256) -> fail closed
+    study.sweep_params = vec![
+        SweepParamSpec {
+            parameter: "h_conv".into(),
+            values: "range(1, 1, 17)".into(),
+        },
+        SweepParamSpec {
+            parameter: "q_src".into(),
+            values: "range(1, 1, 16)".into(),
+        },
+    ];
+    let err = expand_sweep_combinations(&study, &vars).unwrap_err();
+    assert!(err.contains("256"), "unexpected cap error: {err}");
+}
+
+#[test]
+fn multiparam_sweep_legacy_json_migration() {
+    let mut legacy = Project::demo();
+    legacy.study.kind = StudyKind::Parametric;
+    legacy.study.sweep_parameter = "h_conv".into();
+    legacy.study.sweep_values = "15, 30".into();
+    let mut val: serde_json::Value = serde_json::from_str(&legacy.to_json().unwrap()).unwrap();
+    let study_obj = val["study"].as_object_mut().unwrap();
+    study_obj.remove("sweep_params");
+    study_obj.remove("sweep_combine_mode");
+    let loaded = Project::from_json(&serde_json::to_string(&val).unwrap()).unwrap();
+    assert!(loaded.study.sweep_params.is_empty());
+    assert_eq!(loaded.study.sweep_combine_mode, SweepCombineMode::Cartesian);
+    let vars = evaluate_project_parameters(&loaded).0;
+    let combos = expand_sweep_combinations(&loaded.study, &vars).unwrap();
+    assert_eq!(combos.len(), 2);
+    assert_eq!(combos[0], vec![("h_conv".into(), 15.0)]);
+    assert_eq!(combos[1], vec![("h_conv".into(), 30.0)]);
+}
+
+#[test]
 fn project_json_roundtrip() {
     let mut demo = Project::demo();
     demo.results.colormap = ColormapKind::Rainbow;

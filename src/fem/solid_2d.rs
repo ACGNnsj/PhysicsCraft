@@ -1069,6 +1069,7 @@ mod tests {
         let case = crate::fem::CaseSolution {
             case_label: "plane_stress".into(),
             param_value: None,
+            param_values: Vec::new(),
             physics: PhysicsKind::SolidMechanics,
             mesh: std::sync::Arc::clone(&mesh),
             features: std::sync::Arc::new(feats.clone()),
@@ -1209,6 +1210,7 @@ mod tests {
         let case = crate::fem::CaseSolution {
             case_label: "axi_heat".into(),
             param_value: None,
+            param_values: Vec::new(),
             physics: p.physics.kind,
             mesh: std::sync::Arc::clone(&mesh),
             features: std::sync::Arc::new(feats),
@@ -1350,6 +1352,7 @@ mod tests {
         let case_l = crate::fem::CaseSolution {
             case_label: "axi_lame".into(),
             param_value: None,
+            param_values: Vec::new(),
             physics: p_lame.physics.kind,
             mesh: std::sync::Arc::clone(&mesh_l),
             features: std::sync::Arc::new(feats_l),
@@ -1413,6 +1416,7 @@ mod tests {
         let case_a = crate::fem::CaseSolution {
             case_label: "axi_axial".into(),
             param_value: None,
+            param_values: Vec::new(),
             physics: p_ax.physics.kind,
             mesh: std::sync::Arc::clone(&mesh_a),
             features: std::sync::Arc::new(feats_a),
@@ -1545,6 +1549,7 @@ mod tests {
         let case_m = crate::fem::CaseSolution {
             case_label: "staggered_y".into(),
             param_value: None,
+            param_values: Vec::new(),
             physics: PhysicsKind::HeatTransfer,
             mesh: std::sync::Arc::clone(&mesh_m),
             features: std::sync::Arc::new(feats_m),
@@ -2189,6 +2194,7 @@ mod tests {
             stats: st_ps.clone(),
             convergence: Vec::new(),
             param_value: None,
+            param_values: Vec::new(),
             physics: p_ps.physics.kind,
             case_label: "ps_j2".into(),
         };
@@ -2268,6 +2274,7 @@ mod tests {
             stats: st_below,
             convergence: Vec::new(),
             param_value: None,
+            param_values: Vec::new(),
             physics: p_axi.physics.kind,
             case_label: "axi_below_py".into(),
         };
@@ -2346,6 +2353,7 @@ mod tests {
             stats: st_axi_pl.clone(),
             convergence: Vec::new(),
             param_value: None,
+            param_values: Vec::new(),
             physics: p_axi.physics.kind,
             case_label: "axi_yielded".into(),
         };
@@ -2418,6 +2426,7 @@ mod tests {
             stats: st_p2.clone(),
             convergence: Vec::new(),
             param_value: None,
+            param_values: Vec::new(),
             physics: p_beam.physics.kind,
             case_label: "ps_p2".into(),
         };
@@ -2745,6 +2754,7 @@ mod tests {
             stats: st_loc,
             convergence: Vec::new(),
             param_value: None,
+            param_values: Vec::new(),
             physics: p_loc.physics.kind,
             case_label: "p2_snapshot".into(),
         };
@@ -2956,6 +2966,7 @@ mod tests {
             stats: st_axi,
             convergence: Vec::new(),
             param_value: None,
+            param_values: Vec::new(),
             physics: p_axi.physics.kind,
             case_label: "axi_p2_flux".into(),
         };

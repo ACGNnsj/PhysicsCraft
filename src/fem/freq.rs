@@ -494,6 +494,7 @@ pub fn solve_frequency_domain_cases(
             stats,
             convergence: Vec::new(),
             param_value: Some(f_hz),
+            param_values: Vec::new(),
             physics: project.physics.kind,
             case_label: format!("频率 {:.2} Hz", f_hz),
         });

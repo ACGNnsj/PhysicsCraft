@@ -1606,6 +1606,7 @@ fn read_openfoam_results_cancellable(
         out.push(Arc::new(CaseSolution {
             physics,
             param_value: if study == StudyKind::Transient { Some(t_val) } else { None },
+            param_values: Vec::new(),
             case_label: label,
             mesh: Arc::clone(mesh),
             features: Arc::clone(features),

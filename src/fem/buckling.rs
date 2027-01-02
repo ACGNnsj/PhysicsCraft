@@ -522,6 +522,7 @@ pub fn solve_linear_buckling_cases(
             stats,
             convergence: convergence.clone(),
             param_value: Some(lambda),
+            param_values: Vec::new(),
             physics: project.physics.kind,
             case_label: label,
         });

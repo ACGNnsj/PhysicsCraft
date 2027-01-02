@@ -21,6 +21,7 @@ pub struct DerivedValueEval {
 pub struct DerivedSweepRow {
     pub case_label: String,
     pub param_value: Option<f64>,
+    pub param_values: Vec<(String, f64)>,
     pub evals: Vec<DerivedValueEval>,
 }
 
@@ -1549,16 +1550,12 @@ pub fn evaluate_derived_values_sweep(
 ) -> Vec<DerivedSweepRow> {
     let mut rows = Vec::with_capacity(cases.len());
     for case in cases {
-        let mut eff_params = base_params.clone();
-        if let (Some(pname), Some(pval)) = (sweep_param, case.param_value) {
-            if !pname.is_empty() {
-                eff_params.insert(pname.to_owned(), pval);
-            }
-        }
+        let eff_params = case.apply_params(base_params, sweep_param);
         let evals = evaluate_derived_values(defs, project, &eff_params, case);
         rows.push(DerivedSweepRow {
             case_label: case.case_label.clone(),
             param_value: case.param_value,
+            param_values: case.param_values.clone(),
             evals,
         });
     }
@@ -1590,7 +1587,23 @@ pub fn write_derived_values_csv(
         }
         return Ok(());
     }
-    let mut header = vec!["case".to_owned(), "param_value".to_owned()];
+    let mut param_cols: Vec<String> = Vec::new();
+    for row in rows {
+        for (k, _) in &row.param_values {
+            if !param_cols.iter().any(|c| c == k) {
+                param_cols.push(k.clone());
+            }
+        }
+    }
+    let multi_param = param_cols.len() > 1;
+    let mut header = vec!["case".to_owned()];
+    if multi_param {
+        for p in &param_cols {
+            header.push(csv_escape(p));
+        }
+    } else {
+        header.push("param_value".to_owned());
+    }
     if let Some(first) = rows.first() {
         for ev in &first.evals {
             let col_title = if ev.unit.trim().is_empty() {
@@ -1603,12 +1616,24 @@ pub fn write_derived_values_csv(
     }
     writeln!(writer, "{}", header.join(",")).map_err(io_err)?;
     for row in rows {
-        let mut cols = vec![
-            csv_escape(&row.case_label),
-            row.param_value
-                .map(|v| format!("{v:.9e}"))
-                .unwrap_or_default(),
-        ];
+        let mut cols = vec![csv_escape(&row.case_label)];
+        if multi_param {
+            for p in &param_cols {
+                let v = row
+                    .param_values
+                    .iter()
+                    .find(|(k, _)| k == p)
+                    .map(|(_, val)| format!("{val:.9e}"))
+                    .unwrap_or_default();
+                cols.push(v);
+            }
+        } else {
+            cols.push(
+                row.param_value
+                    .map(|v| format!("{v:.9e}"))
+                    .unwrap_or_default(),
+            );
+        }
         for ev in &row.evals {
             cols.push(ev.value.map(|v| format!("{v:.9e}")).unwrap_or_default());
         }

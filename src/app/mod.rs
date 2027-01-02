@@ -1975,15 +1975,8 @@ impl WorkbenchApp {
     }
 
     fn effective_case_params(&self, case: &CaseSolution) -> HashMap<String, f64> {
-        let mut eff = self.params.clone();
-        if let (Some(sol), Some(pval)) = (&self.solution, case.param_value) {
-            if let Some(pname) = sol.sweep_parameter.as_deref() {
-                if !pname.is_empty() {
-                    eff.insert(pname.to_owned(), pval);
-                }
-            }
-        }
-        eff
+        let legacy = self.solution.as_ref().and_then(|s| s.sweep_parameter.as_deref());
+        case.apply_params(&self.params, legacy)
     }
 
     #[allow(clippy::type_complexity)]

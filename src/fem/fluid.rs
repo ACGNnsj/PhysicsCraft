@@ -1079,6 +1079,7 @@ pub(super) fn solve_fluid_transient_cases(
     res0.pressure = Some(Arc::new(vec![0.0; n]));
     let case0 = Arc::new(CaseSolution {
         param_value: Some(0.0),
+        param_values: Vec::new(),
         case_label: "t = 0 s".to_owned(),
         mesh: Arc::clone(mesh),
         features: Arc::clone(&shared_features),
@@ -1153,6 +1154,7 @@ pub(super) fn solve_fluid_transient_cases(
 
         let case = Arc::new(CaseSolution {
             param_value: Some(time_s),
+            param_values: Vec::new(),
             case_label: format!("t = {} s", fmt_num(time_s)),
             mesh: Arc::clone(mesh),
             features: Arc::clone(&shared_features),

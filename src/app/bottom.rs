@@ -403,10 +403,7 @@ impl WorkbenchApp {
                 let step = (sol.cases.len() / 6).max(1);
                 for (ci, case) in sol.cases.iter().enumerate() {
                     if ci % step == 0 || ci + 1 == sol.cases.len() || ci == sol.active_case {
-                        let mut case_params = self.params.clone();
-                        if let (Some(sw_name), Some(val)) = (sol.sweep_parameter.as_deref(), case.param_value) {
-                            case_params.insert(sw_name.to_owned(), val);
-                        }
+                        let case_params = case.apply_params(&self.params, sol.sweep_parameter.as_deref());
                         let c = if qty == crate::model::PlotQuantity::CustomExpression {
                             match crate::results::compute_cut_line_expression(
                                 &active_cut_def,
@@ -575,7 +572,7 @@ impl WorkbenchApp {
             .solution
             .as_ref()
             .and_then(|s| s.sweep_parameter.clone())
-            .unwrap_or_else(|| self.project.study.sweep_parameter.clone());
+            .unwrap_or_else(|| crate::model::sweep_summary_label(&self.project.study));
         let has_multi = self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false);
         let is_freq = self.solution.as_ref()
             .and_then(|s| s.cases.first())
