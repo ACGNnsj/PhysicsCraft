@@ -1053,6 +1053,7 @@ impl Project {
         trim_in_place(&mut self.results.custom_expr);
         cap_display(&mut self.results.custom_expr_unit, 32);
         trim_in_place(&mut self.results.filter_expr);
+        self.results.animation.sanitize();
         for c in &mut self.results.clip_arbitrary.point {
             trim_in_place(c);
         }
@@ -2575,6 +2576,43 @@ $EndElements
         let legacy_loaded = Project::from_json(&serde_json::to_string(&v).unwrap()).unwrap();
         assert_eq!(legacy_loaded.results.clip_mode, CutPlaneMode::Orthogonal);
         assert_eq!(legacy_loaded.results.custom_expr, "");
+    }
+
+    #[test]
+    fn animation_export_config_legacy_json_compat_and_sanitize() {
+        let mut proj = Project::blank();
+        proj.results.animation = AnimationExportConfig {
+            format: AnimationFormat::PngSequence,
+            source: AnimationFrameSource::HarmonicPhase,
+            fps: 24,
+            loop_count: 3,
+            resolution_scale: 1.5,
+            phase_frame_count: 36,
+        };
+        let json = proj.to_json().expect("serialize");
+        let reloaded = Project::from_json(&json).expect("reload");
+        assert_eq!(reloaded.results.animation, proj.results.animation);
+
+        // Legacy JSON missing `animation` field must default cleanly.
+        let mut val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        val["results"].as_object_mut().unwrap().remove("animation");
+        let legacy = Project::from_json(&val.to_string()).expect("legacy load");
+        assert_eq!(legacy.results.animation, AnimationExportConfig::default());
+
+        // Extreme / non-finite values must be clamped on load.
+        val["results"]["animation"] = serde_json::json!({
+            "format": "Gif",
+            "source": "ParametricSweep",
+            "fps": 999,
+            "loop_count": 5000,
+            "resolution_scale": 99.0,
+            "phase_frame_count": 1
+        });
+        let clamped = Project::from_json(&val.to_string()).expect("clamped load");
+        assert_eq!(clamped.results.animation.fps, ANIM_MAX_FPS);
+        assert_eq!(clamped.results.animation.loop_count, ANIM_MAX_LOOP_COUNT);
+        assert_eq!(clamped.results.animation.resolution_scale, ANIM_MAX_RES_SCALE);
+        assert_eq!(clamped.results.animation.phase_frame_count, ANIM_MIN_PHASE_FRAMES);
     }
 
     #[test]

@@ -375,6 +375,7 @@ impl WorkbenchApp {
             }
         };
         let solving = self.solving;
+        let busy = self.history_locked();
         match self.active_ribbon {
             RibbonTab::Home => {
                 group(ui, pal, "文件", |ui| {
@@ -401,8 +402,8 @@ impl WorkbenchApp {
                 group(ui, pal, "模型", |ui| {
                     btn(ui, Icon::Library, "案例库", true, false, false, "浏览并一键加载 8 个内置经典多物理场案例（传热/焦耳热/模态/FRF/屈曲/拓扑优化/层流/CHT）", RibbonAction::OpenAppLibrary);
                     btn(ui, Icon::Demo, "热传导案例", true, false, false, "快速加载：带局部热源与对流散热的 3D 金属散热块", RibbonAction::Demo);
-                    btn(ui, Icon::Mesh, "生成网格", !solving, false, false, "按当前网格预设生成 3D 四面体网格并显示线框", RibbonAction::GenerateMesh);
-                    btn(ui, Icon::Solve, "计算", !solving, true, false, "在后台运行内置 3D 有限元求解器（CSR + CG）", RibbonAction::Solve);
+                    btn(ui, Icon::Mesh, "生成网格", !busy, false, false, "按当前网格预设生成 3D 四面体网格并显示线框", RibbonAction::GenerateMesh);
+                    btn(ui, Icon::Solve, "计算", !busy, true, false, "在后台运行内置 3D 有限元求解器（CSR + CG）", RibbonAction::Solve);
                     btn(ui, Icon::Stop, "停止", solving, false, false, "取消当前求解任务", RibbonAction::Cancel);
                 });
                 group(ui, pal, "视图", |ui| {
@@ -473,19 +474,19 @@ impl WorkbenchApp {
                 });
                 let has_two = self.project.geometry.len() >= 2;
                 group(ui, pal, "布尔与组合", |ui| {
-                    btn(ui, Icon::Layout, "并集", has_two && !solving, false, false, "对两个几何对象执行布尔并集 (A ∪ B)", RibbonAction::Boolean(BooleanOp::Union));
-                    btn(ui, Icon::Layout, "差集", has_two && !solving, false, false, "对两个几何对象执行布尔差集 (A − B)", RibbonAction::Boolean(BooleanOp::Difference));
-                    btn(ui, Icon::Layout, "交集", has_two && !solving, false, false, "对两个几何对象执行布尔交集 (A ∩ B)", RibbonAction::Boolean(BooleanOp::Intersection));
-                    btn(ui, Icon::Layout, "组合", has_two && !solving, false, false, "将多个几何对象组合成单一复合几何体", RibbonAction::Combine);
+                    btn(ui, Icon::Layout, "并集", has_two && !busy, false, false, "对两个几何对象执行布尔并集 (A ∪ B)", RibbonAction::Boolean(BooleanOp::Union));
+                    btn(ui, Icon::Layout, "差集", has_two && !busy, false, false, "对两个几何对象执行布尔差集 (A − B)", RibbonAction::Boolean(BooleanOp::Difference));
+                    btn(ui, Icon::Layout, "交集", has_two && !busy, false, false, "对两个几何对象执行布尔交集 (A ∩ B)", RibbonAction::Boolean(BooleanOp::Intersection));
+                    btn(ui, Icon::Layout, "组合", has_two && !busy, false, false, "将多个几何对象组合成单一复合几何体", RibbonAction::Combine);
                 });
                 group(ui, pal, "完成几何", |ui| {
                     let fin = self.project.geometry_finalization;
-                    btn(ui, Icon::Cube, "形成联合体", !solving, false, fin == GeometryFinalization::FormUnion, GeometryFinalization::FormUnion.short_desc(), RibbonAction::SetFinalization(GeometryFinalization::FormUnion));
-                    btn(ui, Icon::Layout, "形成装配", !solving, false, fin == GeometryFinalization::FormAssembly, GeometryFinalization::FormAssembly.short_desc(), RibbonAction::SetFinalization(GeometryFinalization::FormAssembly));
+                    btn(ui, Icon::Cube, "形成联合体", !busy, false, fin == GeometryFinalization::FormUnion, GeometryFinalization::FormUnion.short_desc(), RibbonAction::SetFinalization(GeometryFinalization::FormUnion));
+                    btn(ui, Icon::Layout, "形成装配", !busy, false, fin == GeometryFinalization::FormAssembly, GeometryFinalization::FormAssembly.short_desc(), RibbonAction::SetFinalization(GeometryFinalization::FormAssembly));
                 });
                 group(ui, pal, "操作", |ui| {
                     btn(ui, Icon::Cube, "几何设置", true, false, false, "打开几何设置面板", RibbonAction::OpenGeometry);
-                    btn(ui, Icon::Mesh, "生成网格", !solving, true, false, "按当前网格预设生成四面体网格", RibbonAction::GenerateMesh);
+                    btn(ui, Icon::Mesh, "生成网格", !busy, true, false, "按当前网格预设生成四面体网格", RibbonAction::GenerateMesh);
                 });
             }
             RibbonTab::Materials => {
@@ -533,9 +534,9 @@ impl WorkbenchApp {
                     }
                 });
                 group(ui, pal, "操作", |ui| {
-                    btn(ui, Icon::Mesh, "生成网格", !solving, true, false, "一键生成 3D 四面体网格并在视口显示线框", RibbonAction::GenerateMesh);
-                    btn(ui, Icon::Open, "导入网格", !solving, false, false, "导入外部 Gmsh (.msh) 或 STL (.stl) 3D 网格并自动分组边界面", RibbonAction::ImportMesh);
-                    btn(ui, Icon::Mesh, "Gmsh / STEP", !solving, false, false, "使用外部 Gmsh 划分参数化几何或导入 STEP/IGES CAD 文件", RibbonAction::OpenGmsh);
+                    btn(ui, Icon::Mesh, "生成网格", !busy, true, false, "一键生成 3D 四面体网格并在视口显示线框", RibbonAction::GenerateMesh);
+                    btn(ui, Icon::Open, "导入网格", !busy, false, false, "导入外部 Gmsh (.msh) 或 STL (.stl) 3D 网格并自动分组边界面", RibbonAction::ImportMesh);
+                    btn(ui, Icon::Mesh, "Gmsh / STEP", !busy, false, false, "使用外部 Gmsh 划分参数化几何或导入 STEP/IGES CAD 文件", RibbonAction::OpenGmsh);
                     btn(ui, Icon::Wireframe, "线框", true, false, self.project.mesh.show_wireframe, "显示 / 隐藏线框叠加", RibbonAction::ToggleWireframe);
                     btn(ui, Icon::Info, "网格设置", true, false, false, "打开网格设置面板", RibbonAction::OpenMesh);
                 });
@@ -551,14 +552,14 @@ impl WorkbenchApp {
                     btn(ui, Icon::Study, "拓扑优化", true, false, self.project.study.kind == StudyKind::TopologyOptimization, "3D SIMP 密度法柔度最小化拓扑优化", RibbonAction::StudyKind(StudyKind::TopologyOptimization));
                 });
                 group(ui, pal, "求解", |ui| {
-                    btn(ui, Icon::Solve, "计算", !solving, true, false, "运行内置有限元求解器", RibbonAction::Solve);
+                    btn(ui, Icon::Solve, "计算", !busy, true, false, "运行内置有限元求解器", RibbonAction::Solve);
                     btn(ui, Icon::Stop, "停止", solving, false, false, "取消当前求解任务", RibbonAction::Cancel);
                     btn(ui, Icon::Info, "研究设置", true, false, false, "打开研究设置面板", RibbonAction::OpenStudy);
                 });
                 group(ui, pal, "外部求解器", |ui| {
                     btn(ui, Icon::Job, "导出 job", true, false, false, "导出标准 job.json 供外部 CLI 求解器使用", RibbonAction::ExportJob);
-                    btn(ui, Icon::External, "运行外部", !solving, false, false, "调用外部求解器命令，解析 stdout 进度并回读结果", RibbonAction::RunExternal);
-                    btn(ui, Icon::Solve, "Elmer 求解", !solving, false, false, "导出并后台运行 ElmerSolver，实时绘制残差曲线并回读 ASCII VTU 云图", RibbonAction::RunElmer);
+                    btn(ui, Icon::External, "运行外部", !busy, false, false, "调用外部求解器命令，解析 stdout 进度并回读结果", RibbonAction::RunExternal);
+                    btn(ui, Icon::Solve, "Elmer 求解", !busy, false, false, "导出并后台运行 ElmerSolver，实时绘制残差曲线并回读 ASCII VTU 云图", RibbonAction::RunElmer);
                 });
             }
             RibbonTab::Results => {

@@ -37,7 +37,7 @@ impl WorkbenchApp {
         self.active_solve_sweep_param = None;
         self.solving = false;
         self.solve_is_external = false;
-        self.frame_export = None;
+        self.abort_frame_export_discard();
         self.expanded = default_expanded();
         self.selection = Selection::Parameters;
         self.active_ribbon = RibbonTab::Home;

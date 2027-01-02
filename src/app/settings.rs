@@ -2047,7 +2047,7 @@ impl WorkbenchApp {
 
         section_title(ui, pal, "局部尺寸场控制（面 / 边 / 点 / 命名选择）");
         let mut sizing_changed = false;
-        let editable = !self.solving && !self.gmsh_running;
+        let editable = !self.solving && !self.gmsh_running && self.frame_export.is_none();
         let non_domain_sels: Vec<(String, String, EntityDim)> = if self.project.mesh.local_size_rules.is_empty() {
             Vec::new()
         } else {

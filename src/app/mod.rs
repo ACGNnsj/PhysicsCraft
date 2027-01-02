@@ -410,13 +410,28 @@ pub struct ScreenshotState {
     pub last_request: Option<u64>,
 }
 
+#[derive(Clone, Debug)]
+pub struct FrameExportRestoreState {
+    pub active_case: usize,
+    pub legacy_case: usize,
+    pub deform_enabled: bool,
+    pub deform_anim_active: bool,
+    pub deform_anim_playing: bool,
+    pub deform_anim_phase: f32,
+    pub deform_anim_case_ptr: usize,
+    pub transient_playing: bool,
+}
+
 pub struct FrameExportState {
-    pub dir: PathBuf,
+    pub config: crate::model::AnimationExportConfig,
+    pub source: crate::model::AnimationFrameSource,
+    pub output_path: PathBuf,
+    pub writer: Option<crate::results::AnimationWriter>,
     pub total_frames: usize,
     pub current_frame: usize,
-    pub phase_mode: bool,
     pub wait_frames: u32,
     pub requested: bool,
+    pub restore: FrameExportRestoreState,
 }
 
 #[derive(Clone, Debug)]
@@ -581,6 +596,7 @@ pub struct WorkbenchApp {
     pub transient_speed: f32,
     pub transient_last_tick: Instant,
     pub frame_export: Option<FrameExportState>,
+    pub last_viewport_rect: Option<egui::Rect>,
     pub plot_series_id: Option<String>,
     pub frf_db_scale: bool,
     pub frf_show_phase: bool,
@@ -784,6 +800,7 @@ impl WorkbenchApp {
             transient_speed: 1.0,
             transient_last_tick: Instant::now(),
             frame_export: None,
+            last_viewport_rect: None,
             plot_series_id: None,
             frf_db_scale: false,
             frf_show_phase: false,

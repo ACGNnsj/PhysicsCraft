@@ -819,7 +819,7 @@ impl WorkbenchApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(has_mesh && has_of && valid_project && !solving && !self.gmsh_running, egui::Button::new("用 OpenFOAM 求解"))
+                        .add_enabled(has_mesh && has_of && valid_project && !solving && !self.gmsh_running && self.frame_export.is_none(), egui::Button::new("用 OpenFOAM 求解"))
                         .clicked()
                     {
                         solve_clicked = true;
@@ -828,7 +828,7 @@ impl WorkbenchApp {
                         cancel_clicked = true;
                     }
                     if ui
-                        .add_enabled(has_mesh && valid_project && !solving && !self.gmsh_running, egui::Button::new("仅导出算例"))
+                        .add_enabled(has_mesh && valid_project && !solving && !self.gmsh_running && self.frame_export.is_none(), egui::Button::new("仅导出算例"))
                         .clicked()
                     {
                         export_clicked = true;
@@ -1014,7 +1014,7 @@ impl WorkbenchApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(has_gmsh && !solving && !gmsh_running, egui::Button::new("用 Gmsh 划分并加载"))
+                        .add_enabled(has_gmsh && !solving && !gmsh_running && self.frame_export.is_none(), egui::Button::new("用 Gmsh 划分并加载"))
                         .clicked()
                     {
                         mesh_clicked = true;
@@ -1116,7 +1116,7 @@ impl WorkbenchApp {
             self.gmsh_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             self.gmsh_log.push("正在取消 Gmsh 网格划分...".to_owned());
         }
-        if mesh_clicked && !self.gmsh_running {
+        if mesh_clicked && !self.gmsh_running && self.frame_export.is_none() {
             let dir = self.gmsh_dir.trim().to_owned();
             let out_dir = std::path::PathBuf::from(if dir.is_empty() { "physiccraft_gmsh" } else { &dir });
             match build_opts(self) {
