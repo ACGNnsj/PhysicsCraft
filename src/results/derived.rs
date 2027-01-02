@@ -1122,7 +1122,24 @@ pub fn evaluate_derived_values(
                 | DerivedValueKind::VolumeIntegral
                 | DerivedValueKind::VolumeMax
                 | DerivedValueKind::VolumeMin => {
-                    match super::evaluate_nodal_expression(case, project, params, expr_str) {
+                    let mut mask = vec![false; mesh.nodes.len()];
+                    for (ti, &tet) in mesh.tets.iter().enumerate() {
+                        let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
+                        if def.domain.is_none_or(|target| dom == target) {
+                            for ni in tet {
+                                if let Some(slot) = mask.get_mut(ni as usize) {
+                                    *slot = true;
+                                }
+                            }
+                        }
+                    }
+                    match super::evaluate_nodal_expression_subset(
+                        case,
+                        project,
+                        params,
+                        expr_str,
+                        Some(&mask),
+                    ) {
                         Ok(expr_vals) => eval_derived_volume(
                             def,
                             mesh,
@@ -1137,7 +1154,33 @@ pub fn evaluate_derived_values(
                 | DerivedValueKind::SurfaceIntegral
                 | DerivedValueKind::SurfaceMax
                 | DerivedValueKind::SurfaceMin => {
-                    match super::evaluate_nodal_expression(case, project, params, expr_str) {
+                    let mut mask = vec![false; mesh.nodes.len()];
+                    for (fi, face) in mesh.boundary_faces.iter().enumerate() {
+                        if def.boundary.is_some_and(|target| face.boundary_id != target) {
+                            continue;
+                        }
+                        if axisymmetric
+                            && face_normals
+                                .get(fi)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|n| n.y.abs() > 0.5)
+                        {
+                            continue;
+                        }
+                        for ni in face.tri {
+                            if let Some(slot) = mask.get_mut(ni as usize) {
+                                *slot = true;
+                            }
+                        }
+                    }
+                    match super::evaluate_nodal_expression_subset(
+                        case,
+                        project,
+                        params,
+                        expr_str,
+                        Some(&mask),
+                    ) {
                         Ok(expr_vals) => eval_derived_surface(
                             def,
                             mesh,

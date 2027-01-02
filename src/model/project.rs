@@ -1034,7 +1034,13 @@ impl Project {
         };
         self.results.axisym_revolve_segments = self.results.axisym_revolve_segments.clamp(8, 128);
         self.results.cut_line.samples = self.results.cut_line.samples.clamp(2, 1000);
-        let cap_str = |s: &mut String, max_chars: usize| {
+        let trim_in_place = |s: &mut String| {
+            let trimmed = s.trim();
+            if trimmed.len() != s.len() {
+                *s = trimmed.to_owned();
+            }
+        };
+        let cap_display = |s: &mut String, max_chars: usize| {
             let trimmed = s.trim();
             if trimmed.chars().count() > max_chars {
                 *s = trimmed.chars().take(max_chars).collect();
@@ -1042,18 +1048,20 @@ impl Project {
                 *s = trimmed.to_owned();
             }
         };
-        cap_str(&mut self.results.custom_expr, 512);
-        cap_str(&mut self.results.custom_expr_unit, 32);
+        // Never silently truncate executable formulas (which can alter their meaning);
+        // evaluators reject oversized expressions fail-closed.
+        trim_in_place(&mut self.results.custom_expr);
+        cap_display(&mut self.results.custom_expr_unit, 32);
         for c in &mut self.results.clip_arbitrary.point {
-            cap_str(c, 128);
+            trim_in_place(c);
         }
         for c in &mut self.results.clip_arbitrary.normal {
-            cap_str(c, 128);
+            trim_in_place(c);
         }
         for dv in &mut self.results.derived_values {
-            cap_str(&mut dv.custom_unit, 32);
+            cap_display(&mut dv.custom_unit, 32);
             if let Some(expr) = &mut dv.expression {
-                cap_str(expr, 512);
+                trim_in_place(expr);
                 if expr.is_empty() {
                     dv.expression = None;
                 }
@@ -1064,10 +1072,10 @@ impl Project {
                 DatasetKind::CutPlane { offset, arbitrary, .. } => {
                     *offset = if offset.is_finite() { offset.clamp(-1.0, 1.0) } else { 0.0 };
                     for c in &mut arbitrary.point {
-                        cap_str(c, 128);
+                        trim_in_place(c);
                     }
                     for c in &mut arbitrary.normal {
-                        cap_str(c, 128);
+                        trim_in_place(c);
                     }
                 }
                 DatasetKind::CutLine3D { cut_line, .. } => {
@@ -2539,9 +2547,15 @@ $EndElements
         });
         let json = proj.to_json().unwrap();
         let loaded = Project::from_json(&json).unwrap();
-        assert_eq!(loaded.results.custom_expr.len(), 512);
+        // Executable formulas are trimmed but never silently truncated; evaluators reject oversized ones.
+        assert_eq!(loaded.results.custom_expr.len(), 600);
         assert_eq!(loaded.results.custom_expr_unit.len(), 32);
-        assert_eq!(loaded.results.clip_arbitrary.normal[0].len(), 128);
+        assert_eq!(loaded.results.clip_arbitrary.normal[0].len(), 200);
+        assert!(crate::results::ResolvedClipPlane::from_arbitrary(
+            &loaded.results.clip_arbitrary,
+            &loaded.param_map(),
+        )
+        .is_err());
         let last_dv = loaded.results.derived_values.last().unwrap();
         assert_eq!(last_dv.expression, None);
         assert_eq!(last_dv.custom_unit.len(), 32);

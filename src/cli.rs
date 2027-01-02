@@ -1370,9 +1370,7 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     }
     let selection_warnings = collect_selection_warnings(&project);
 
-    validate_postproc_expressions(&project, &params, &cases, active_case)?;
-
-    run_exports(args, &project, &params, &cases, active_case, &mut exports)?;
+    validate_postproc_expressions(&project, &params, &cases)?;
 
     let case_summaries: Vec<CaseSummaryJson> = cases
         .iter()
@@ -1395,6 +1393,8 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
             }
         }
     }
+
+    run_exports(args, &project, &params, &cases, active_case, &mut exports)?;
     let all_converged = case_summaries.iter().all(|c| c.converged);
 
     let mesh_quality = crate::mesh_quality::evaluate_mesh(&active_case.mesh).to_summary_json();
@@ -1428,38 +1428,72 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
 }
 
 
+fn resolve_dataset_case_index(
+    datasets: &[crate::model::DatasetDef],
+    start_id: &str,
+) -> Option<usize> {
+    let mut cur = start_id;
+    for _ in 0..datasets.len().min(16) {
+        let ds = datasets.iter().find(|d| d.id == cur)?;
+        match &ds.kind {
+            crate::model::DatasetKind::Solution { case_index } => return Some(*case_index),
+            crate::model::DatasetKind::CutPlane { source, .. } => cur = source.as_str(),
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn validate_postproc_expressions(
     project: &Project,
     params: &HashMap<String, f64>,
     cases: &[Arc<CaseSolution>],
-    active_case: &CaseSolution,
 ) -> Result<(), String> {
-    let active_params = build_case_params(project, params, active_case);
-    if project.results.plot_quantity == crate::model::PlotQuantity::CustomExpression {
-        results::compute_plot_nodal_values(
-            active_case,
-            project,
-            &active_params,
-            crate::model::PlotQuantity::CustomExpression,
-        )?;
-    }
-    if project.results.clip_enabled
-        && project.results.clip_mode == crate::model::CutPlaneMode::Arbitrary
-    {
-        results::ResolvedClipPlane::from_arbitrary(&project.results.clip_arbitrary, &active_params)?;
+    for case in cases {
+        let case_params = build_case_params(project, params, case);
+        if project.results.plot_quantity == crate::model::PlotQuantity::CustomExpression {
+            results::compute_plot_nodal_values(
+                case,
+                project,
+                &case_params,
+                crate::model::PlotQuantity::CustomExpression,
+            )
+            .map_err(|e| format!("自定义表达式求值失败 (工况 {}): {e}", case.case_label))?;
+        }
+        if project.results.clip_enabled
+            && project.results.clip_mode == crate::model::CutPlaneMode::Arbitrary
+        {
+            results::ResolvedClipPlane::from_arbitrary(&project.results.clip_arbitrary, &case_params)
+                .map_err(|e| format!("斜切面参数校验失败 (工况 {}): {e}", case.case_label))?;
+        }
     }
     for ds in &project.results.datasets {
         if let crate::model::DatasetKind::CutPlane {
+            source,
             mode: crate::model::CutPlaneMode::Arbitrary,
             arbitrary,
             ..
         } = &ds.kind
         {
-            results::ResolvedClipPlane::from_arbitrary(arbitrary, &active_params)
-                .map_err(|e| format!("截平面数据集「{}」({}): {e}", ds.name, ds.id))?;
+            if let Some(ci) = resolve_dataset_case_index(&project.results.datasets, source) {
+                let target = cases.get(ci).ok_or_else(|| {
+                    format!(
+                        "截平面数据集「{}」({}) 绑定的工况 #{ci} 不存在",
+                        ds.name, ds.id
+                    )
+                })?;
+                let bound_params = build_case_params(project, params, target);
+                results::ResolvedClipPlane::from_arbitrary(arbitrary, &bound_params)
+                    .map_err(|e| format!("截平面数据集「{}」({}): {e}", ds.name, ds.id))?;
+            } else {
+                for case in cases {
+                    let case_params = build_case_params(project, params, case);
+                    results::ResolvedClipPlane::from_arbitrary(arbitrary, &case_params)
+                        .map_err(|e| format!("截平面数据集「{}」({}): {e}", ds.name, ds.id))?;
+                }
+            }
         }
     }
-    let _ = cases;
     Ok(())
 }
 
@@ -1538,12 +1572,71 @@ fn summarize_case(
     case: &CaseSolution,
 ) -> CaseSummaryJson {
     let case_params = build_case_params(project, params, case);
-    let probes = results::evaluate_probes(
-        &project.results.probes,
-        &case_params,
-        Some(&case.mesh),
-        Some(&case.result.values),
-    )
+    let probes_raw = if project.results.plot_quantity == crate::model::PlotQuantity::CustomExpression {
+        match results::evaluate_probes_expression(
+            &project.results.probes,
+            case,
+            project,
+            &case_params,
+            project.results.custom_expr.trim(),
+        ) {
+            Ok(v) => v,
+            Err(e) => project
+                .results
+                .probes
+                .iter()
+                .enumerate()
+                .map(|(i, pr)| results::ProbeEval {
+                    name: if pr.name.trim().is_empty() {
+                        format!("探针 {}", i + 1)
+                    } else {
+                        pr.name.trim().to_owned()
+                    },
+                    point: None,
+                    value: None,
+                    message: Some(e.clone()),
+                })
+                .collect(),
+        }
+    } else if project.results.plot_quantity != crate::model::PlotQuantity::Primary {
+        if let Ok((vals, ..)) = results::compute_plot_nodal_values(
+            case,
+            project,
+            &case_params,
+            project.results.plot_quantity,
+        ) {
+            if vals.len() == case.mesh.nodes.len() {
+                results::evaluate_probes(
+                    &project.results.probes,
+                    &case_params,
+                    Some(&case.mesh),
+                    Some(&vals),
+                )
+            } else {
+                results::evaluate_probes(
+                    &project.results.probes,
+                    &case_params,
+                    Some(&case.mesh),
+                    Some(&case.result.values),
+                )
+            }
+        } else {
+            results::evaluate_probes(
+                &project.results.probes,
+                &case_params,
+                Some(&case.mesh),
+                Some(&case.result.values),
+            )
+        }
+    } else {
+        results::evaluate_probes(
+            &project.results.probes,
+            &case_params,
+            Some(&case.mesh),
+            Some(&case.result.values),
+        )
+    };
+    let probes = probes_raw
     .into_iter()
     .map(|p| ProbeSummaryJson {
         name: p.name,

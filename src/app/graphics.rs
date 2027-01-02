@@ -1019,7 +1019,11 @@ impl WorkbenchApp {
             return;
         }
         let pal = self.pal;
-        let field_unit = self.active_case().map(|c| c.result.unit.as_str()).unwrap_or("");
+        let field_unit = if self.project.results.plot_quantity != crate::model::PlotQuantity::Primary {
+            self.probes_unit.as_str()
+        } else {
+            self.active_case().map_or("", |c| c.result.unit.as_str())
+        };
         for ev in &self.probes {
             let (Some(p), Some(v)) = (ev.point, ev.value) else { continue };
             let w = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
@@ -1033,7 +1037,11 @@ impl WorkbenchApp {
             painter.circle_filled(sp, 6.0, Color32::from_black_alpha(140));
             painter.circle_stroke(sp, 5.0, Stroke::new(2.0, pal.highlight));
             painter.circle_filled(sp, 1.8, Color32::WHITE);
-            let text = format!("{}: {} {}", ev.name, fmt_smart(v), field_unit);
+            let text = if field_unit.is_empty() {
+                format!("{}: {}", ev.name, fmt_smart(v))
+            } else {
+                format!("{}: {} {}", ev.name, fmt_smart(v), field_unit)
+            };
             let g = painter.layout_no_wrap(text, FontId::proportional(11.0), pal.text);
             let lx = if sp.x + 10.0 + g.size().x + 12.0 > rect.right() - 8.0 { sp.x - g.size().x - 14.0 } else { sp.x + 10.0 };
             let ly = if sp.y - 24.0 < rect.top() + 6.0 { sp.y + 8.0 } else { sp.y - 24.0 };

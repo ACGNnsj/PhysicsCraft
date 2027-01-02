@@ -164,9 +164,19 @@ impl ResolvedClipPlane {
         let mut pt = [0.0f64; 3];
         let mut nrm = [0.0f64; 3];
         for k in 0..3 {
-            pt[k] = expr::eval(&def.point[k], params)
+            let p_str = def.point[k].trim();
+            let n_str = def.normal[k].trim();
+            if p_str.chars().count() > expr::MAX_COORD_EXPR_CHARS
+                || n_str.chars().count() > expr::MAX_COORD_EXPR_CHARS
+            {
+                return Err(format!(
+                    "斜切面坐标或法向表达式长度超过 {} 字符上限",
+                    expr::MAX_COORD_EXPR_CHARS
+                ));
+            }
+            pt[k] = expr::eval(p_str, params)
                 .map_err(|e| format!("斜切面基准点 {}: {e}", labels[k]))?;
-            nrm[k] = expr::eval(&def.normal[k], params)
+            nrm[k] = expr::eval(n_str, params)
                 .map_err(|e| format!("斜切面法向 {}: {e}", labels[k]))?;
             if !pt[k].is_finite() || !nrm[k].is_finite() {
                 return Err("斜切面基准点或法向包含非有限数值".to_owned());
@@ -174,12 +184,18 @@ impl ResolvedClipPlane {
         }
         let n_raw = DVec3::new(nrm[0], nrm[1], nrm[2]);
         let len = n_raw.length();
+        if len.is_infinite() {
+            return Err("斜切面法向量长度溢出".to_owned());
+        }
         if !len.is_finite() || len <= 1e-12 {
             return Err("斜切面法向量不能为零向量".to_owned());
         }
         let normal = n_raw / len;
         let point = DVec3::new(pt[0], pt[1], pt[2]);
         let d = point.dot(normal);
+        if !d.is_finite() || !normal.is_finite() {
+            return Err("斜切面平面方程参数不是有限数值".to_owned());
+        }
         Ok(Self { normal, d, point })
     }
 
@@ -489,7 +505,12 @@ pub fn export_cutline_csv(path: &Path, cut: &CutLineResult, unit: &str) -> Resul
     ensure_parent(path)?;
     let mut file = std::fs::File::create(path).map_err(|e| format!("无法创建 CSV 文件: {e}"))?;
     writeln!(file, "# 1D cut line profile").map_err(io_err)?;
-    writeln!(file, "arc_length_m,value_{unit}").map_err(io_err)?;
+    let val_col = if unit.trim().is_empty() {
+        "value".to_owned()
+    } else {
+        csv_escape(&format!("value_{}", unit.trim()))
+    };
+    writeln!(file, "arc_length_m,{val_col}").map_err(io_err)?;
     for [s, v] in &cut.points {
         writeln!(file, "{s:.9e},{v:.9e}").map_err(io_err)?;
     }
@@ -683,8 +704,11 @@ pub struct DatasetSource<'a> {
     /// Optional 2D axisymmetric 3D revolution settings `(angle_deg, segments)` so
     /// `DatasetKind::CutPlane` plots and CSV exports share the exact revolved cross-section.
     pub axisym_revolve: Option<(f32, usize)>,
-    /// Optional custom nodal field override `(values, label, unit)` (e.g. from `CustomExpression`).
+    /// Optional custom nodal field override `(values, label, unit)` (e.g. for direct test injection).
     pub custom_field: Option<(&'a [f64], &'a str, &'a str)>,
+    /// Optional project & active plot quantity so derived/custom expressions are evaluated
+    /// against each dataset's bound `case_index` and effective case parameters.
+    pub plot_quantity_ctx: Option<(&'a Project, PlotQuantity)>,
 }
 
 /// Concrete evaluated payload produced by a [`DatasetDef`].
@@ -777,6 +801,47 @@ fn evaluate_dataset_inner<'a>(
     out
 }
 
+fn resolve_nodal_override_for_case(
+    case: &CaseSolution,
+    mesh: &MeshData,
+    result: &FieldResult,
+    source: &DatasetSource<'_>,
+    eff_params: &HashMap<String, f64>,
+) -> Result<Option<(Vec<f64>, String, String)>, EvalError> {
+    if let Some((cv, cl, cu)) = source.custom_field {
+        if cv.len() != mesh.nodes.len() {
+            return Err(EvalError::Other("自定义场节点数与目标工况网格不匹配".to_owned()));
+        }
+        return Ok(Some((cv.to_vec(), cl.to_owned(), cu.to_owned())));
+    }
+    if let Some((project, qty)) = source.plot_quantity_ctx {
+        if qty != PlotQuantity::Primary {
+            match compute_plot_nodal_values(case, project, eff_params, qty) {
+                Ok((vals, lbl, unit)) if vals.len() == mesh.nodes.len() => {
+                    return Ok(Some((vals, lbl, unit)));
+                }
+                Ok(_) => {
+                    return Err(EvalError::Other("自定义表达式节点数与网格不匹配".to_owned()));
+                }
+                Err(e) if qty == PlotQuantity::CustomExpression => {
+                    return Err(EvalError::Other(e));
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    let _ = result;
+    Ok(None)
+}
+
+fn format_field_label(label: &str, unit: &str) -> String {
+    if unit.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label} [{unit}]")
+    }
+}
+
 fn evaluate_dataset_body<'a>(
     dataset_id: &'a str,
     datasets: &'a [DatasetDef],
@@ -820,7 +885,7 @@ fn evaluate_dataset_body<'a>(
         }
         DatasetKind::CutPlane { source: src_id, axis, offset, mode, arbitrary } => {
             let upstream = evaluate_dataset_inner(src_id, datasets, source, params, visiting)?;
-            let (case, mesh, features, result, case_params) = match upstream.resolved {
+            let (case, mesh, features, mut result, case_params) = match upstream.resolved {
                 ResolvedDataset::Volume { case, mesh, features, result, case_params }
                 | ResolvedDataset::Slice { case, mesh, features, result, case_params, .. } => {
                     (case, mesh, features, result, case_params)
@@ -833,11 +898,18 @@ fn evaluate_dataset_body<'a>(
                 }
             };
             let eff_params = case_params.as_ref().unwrap_or(params);
-            let active_vals = source
-                .custom_field
-                .filter(|(v, _, _)| v.len() == mesh.nodes.len())
-                .map(|(v, _, _)| v)
-                .unwrap_or(&result.values);
+            let active_vals_owned =
+                if let Some((vals, lbl, unit)) =
+                    resolve_nodal_override_for_case(&case, &mesh, &result, source, eff_params)?
+                {
+                    result.field_name.clone_from(&lbl);
+                    result.field = lbl;
+                    result.unit = unit;
+                    Some(vals)
+                } else {
+                    None
+                };
+            let active_vals = active_vals_owned.as_deref().unwrap_or(&result.values);
             let (plane, tris) = if let Some((angle_deg, segments)) = source.axisym_revolve {
                 let (_, rev_bbox) = build_axisymmetric_revolved_tris(
                     &mesh,
@@ -901,23 +973,43 @@ fn evaluate_dataset_body<'a>(
             match evaluate_dataset_inner(src_id, datasets, source, params, visiting) {
                 Ok(EvalOutput {
                     resolved:
-                        ResolvedDataset::Volume { mesh, result, .. }
-                        | ResolvedDataset::Slice { mesh, result, .. },
+                        ResolvedDataset::Volume { case, mesh, result, .. }
+                        | ResolvedDataset::Slice { case, mesh, result, .. },
                     case_params,
                 }) => {
                     let eff_params = case_params.as_ref().unwrap_or(params);
-                    let (vals, unit, field_label) = match source.custom_field {
-                        Some((cv, cl, cu)) if cv.len() == mesh.nodes.len() => {
-                            let lbl = if cu.is_empty() {
-                                cl.to_owned()
-                            } else {
-                                format!("{cl} [{cu}]")
-                            };
-                            (cv, cu.to_owned(), lbl)
+                    let (cut, unit, field_label) = if source.custom_field.is_none() {
+                        if let Some((project, PlotQuantity::CustomExpression)) = source.plot_quantity_ctx {
+                            let expr_src = project.results.custom_expr.trim();
+                            let cu = project.results.custom_expr_unit.trim().to_owned();
+                            let lbl = format_field_label(expr_src, &cu);
+                            let cut = compute_cut_line_expression(cut_line, &case, project, eff_params, expr_src)
+                                .map_err(EvalError::Other)?;
+                            (cut, cu, lbl)
+                        } else if let Some((vals, cl, cu)) =
+                            resolve_nodal_override_for_case(&case, &mesh, &result, source, eff_params)?
+                        {
+                            let lbl = format_field_label(&cl, &cu);
+                            (compute_cut_line(cut_line, eff_params, Some(&mesh), Some(&vals)), cu, lbl)
+                        } else {
+                            (
+                                compute_cut_line(cut_line, eff_params, Some(&mesh), Some(&result.values)),
+                                result.unit.clone(),
+                                result.label_with_unit(),
+                            )
                         }
-                        _ => (result.values.as_slice(), result.unit.clone(), result.label_with_unit()),
+                    } else if let Some((vals, cl, cu)) =
+                        resolve_nodal_override_for_case(&case, &mesh, &result, source, eff_params)?
+                    {
+                        let lbl = format_field_label(&cl, &cu);
+                        (compute_cut_line(cut_line, eff_params, Some(&mesh), Some(&vals)), cu, lbl)
+                    } else {
+                        (
+                            compute_cut_line(cut_line, eff_params, Some(&mesh), Some(&result.values)),
+                            result.unit.clone(),
+                            result.label_with_unit(),
+                        )
                     };
-                    let cut = compute_cut_line(cut_line, eff_params, Some(&mesh), Some(vals));
                     Ok(EvalOutput {
                         resolved: ResolvedDataset::CutLine {
                             cut,
@@ -946,23 +1038,43 @@ fn evaluate_dataset_body<'a>(
             match evaluate_dataset_inner(src_id, datasets, source, params, visiting) {
                 Ok(EvalOutput {
                     resolved:
-                        ResolvedDataset::Volume { mesh, result, .. }
-                        | ResolvedDataset::Slice { mesh, result, .. },
+                        ResolvedDataset::Volume { case, mesh, result, .. }
+                        | ResolvedDataset::Slice { case, mesh, result, .. },
                     case_params,
                 }) => {
                     let eff_params = case_params.as_ref().unwrap_or(params);
-                    let (vals, unit, field_label) = match source.custom_field {
-                        Some((cv, cl, cu)) if cv.len() == mesh.nodes.len() => {
-                            let lbl = if cu.is_empty() {
-                                cl.to_owned()
-                            } else {
-                                format!("{cl} [{cu}]")
-                            };
-                            (cv, cu.to_owned(), lbl)
+                    let (evals, unit, field_label) = if source.custom_field.is_none() {
+                        if let Some((project, PlotQuantity::CustomExpression)) = source.plot_quantity_ctx {
+                            let expr_src = project.results.custom_expr.trim();
+                            let cu = project.results.custom_expr_unit.trim().to_owned();
+                            let lbl = format_field_label(expr_src, &cu);
+                            let evals = evaluate_probes_expression(probes, &case, project, eff_params, expr_src)
+                                .map_err(EvalError::Other)?;
+                            (evals, cu, lbl)
+                        } else if let Some((vals, cl, cu)) =
+                            resolve_nodal_override_for_case(&case, &mesh, &result, source, eff_params)?
+                        {
+                            let lbl = format_field_label(&cl, &cu);
+                            (evaluate_probes(probes, eff_params, Some(&mesh), Some(&vals)), cu, lbl)
+                        } else {
+                            (
+                                evaluate_probes(probes, eff_params, Some(&mesh), Some(&result.values)),
+                                result.unit.clone(),
+                                result.label_with_unit(),
+                            )
                         }
-                        _ => (result.values.as_slice(), result.unit.clone(), result.label_with_unit()),
+                    } else if let Some((vals, cl, cu)) =
+                        resolve_nodal_override_for_case(&case, &mesh, &result, source, eff_params)?
+                    {
+                        let lbl = format_field_label(&cl, &cu);
+                        (evaluate_probes(probes, eff_params, Some(&mesh), Some(&vals)), cu, lbl)
+                    } else {
+                        (
+                            evaluate_probes(probes, eff_params, Some(&mesh), Some(&result.values)),
+                            result.unit.clone(),
+                            result.label_with_unit(),
+                        )
                     };
-                    let evals = evaluate_probes(probes, eff_params, Some(&mesh), Some(vals));
                     Ok(EvalOutput {
                         resolved: ResolvedDataset::Probes {
                             evals,
@@ -1051,7 +1163,12 @@ pub fn export_resolved_dataset_csv(path: &Path, resolved: &ResolvedDataset) -> R
             ensure_parent(path)?;
             let mut file =
                 std::fs::File::create(path).map_err(|e| format!("无法创建 CSV 文件: {e}"))?;
-            writeln!(file, "x,y,z,{}_{}", result.field_name, result.unit).map_err(io_err)?;
+            let col = if result.unit.trim().is_empty() {
+                csv_escape(&result.field_name)
+            } else {
+                csv_escape(&format!("{}_{}", result.field_name, result.unit.trim()))
+            };
+            writeln!(file, "x,y,z,{col}").map_err(io_err)?;
             let mut seen: HashSet<[u32; 3]> = HashSet::new();
             for tri in tris {
                 for i in 0..3 {
@@ -1074,7 +1191,12 @@ pub fn export_resolved_dataset_csv(path: &Path, resolved: &ResolvedDataset) -> R
             ensure_parent(path)?;
             let mut file =
                 std::fs::File::create(path).map_err(|e| format!("无法创建 CSV 文件: {e}"))?;
-            writeln!(file, "name,x,y,z,value_{unit}").map_err(io_err)?;
+            let col = if unit.trim().is_empty() {
+                "value".to_owned()
+            } else {
+                csv_escape(&format!("value_{}", unit.trim()))
+            };
+            writeln!(file, "name,x,y,z,{col}").map_err(io_err)?;
             for ev in evals {
                 let (x, y, z) = ev
                     .point
@@ -1112,8 +1234,9 @@ pub use fields::{
     build_deformed_slice_tris, build_deformed_slice_tris_plane, build_deformed_surface_tris,
     build_deformed_wire_segments, build_isosurface_tris, build_streamline_segments,
     build_vector_arrows, compute_auto_deform_scale, compute_auto_iso_levels,
-    compute_nodal_vector_field, compute_plot_nodal_values, deformed_bbox,
-    evaluate_nodal_expression, evaluate_point_expression, resolve_deform_scale,
+    compute_cut_line_expression, compute_nodal_vector_field, compute_plot_nodal_values,
+    deformed_bbox, evaluate_nodal_expression, evaluate_point_expression,
+    evaluate_probes_expression, resolve_deform_scale,
 };
 #[allow(unused_imports)]
 use derived::*;

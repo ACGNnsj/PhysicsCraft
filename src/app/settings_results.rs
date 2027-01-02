@@ -196,6 +196,7 @@ impl WorkbenchApp {
         let case_count = self.solution.as_ref().map(|s| s.cases.len()).unwrap_or(1).max(1);
 
         let can_delete = self.project.results.datasets.len() > 1;
+        let ds_snapshot = self.project.results.datasets.clone();
         let mut changed = false;
         let mut delete_clicked = false;
         card(ui, pal, |ui| {
@@ -263,7 +264,34 @@ impl WorkbenchApp {
                                     changed |= expr_edit(ui, pal, ("ds_cpl_n", idx, *k), v, 56.0).changed();
                                 }
                             });
-                            match ResolvedClipPlane::from_arbitrary(arbitrary, &self.params) {
+                            let bound_params = {
+                                let mut cur = source.as_str();
+                                let mut case_idx = None;
+                                for _ in 0..8 {
+                                    let Some(d) = ds_snapshot.iter().find(|d| d.id == cur) else { break };
+                                    match &d.kind {
+                                        DatasetKind::Solution { case_index } => {
+                                            case_idx = Some(*case_index);
+                                            break;
+                                        }
+                                        DatasetKind::CutPlane { source: s, .. } => cur = s.as_str(),
+                                        _ => break,
+                                    }
+                                }
+                                let mut p = self.params.clone();
+                                if let (Some(sol), Some(ci)) = (&self.solution, case_idx) {
+                                    if let (Some(sw), Some(pval)) = (
+                                        sol.sweep_parameter.as_deref(),
+                                        sol.cases.get(ci).and_then(|c| c.param_value),
+                                    ) {
+                                        if !sw.is_empty() {
+                                            p.insert(sw.to_owned(), pval);
+                                        }
+                                    }
+                                }
+                                p
+                            };
+                            match ResolvedClipPlane::from_arbitrary(arbitrary, &bound_params) {
                                 Ok(pl) => {
                                     ui.label(
                                         RichText::new(format!(
@@ -997,7 +1025,11 @@ impl WorkbenchApp {
                     self.project.results.set_active_clip_arbitrary(arb.clone());
                     self.invalidate_results();
                 }
-                match ResolvedClipPlane::from_arbitrary(&arb, &self.params) {
+                let eff_params = self
+                    .active_case()
+                    .map(|c| self.effective_case_params(c))
+                    .unwrap_or_else(|| self.params.clone());
+                match ResolvedClipPlane::from_arbitrary(&arb, &eff_params) {
                     Ok(pl) => {
                         ui.label(
                             RichText::new(format!(
@@ -1032,10 +1064,15 @@ impl WorkbenchApp {
         ui.add_space(4.0);
         section_title(ui, pal, "点探针");
         let evals = self.probes.clone();
-        let (unit, field_name) = self
-            .active_case()
-            .map(|c| (c.result.unit.clone(), c.result.field_name.clone()))
-            .unwrap_or_else(|| (self.project.physics.kind.unit().to_owned(), self.project.physics.kind.field_name().to_owned()));
+        let (unit, field_name) = if self.project.results.plot_quantity != PlotQuantity::Primary
+            && !self.probes_label.is_empty()
+        {
+            (self.probes_unit.clone(), self.probes_label.clone())
+        } else {
+            self.active_case()
+                .map(|c| (c.result.unit.clone(), c.result.field_name.clone()))
+                .unwrap_or_else(|| (self.project.physics.kind.unit().to_owned(), self.project.physics.kind.field_name().to_owned()))
+        };
         let mut changed = false;
         let mut remove_idx: Option<usize> = None;
         let mut add_clicked = false;
@@ -1132,7 +1169,11 @@ impl WorkbenchApp {
             self.refresh_result_cache();
         }
         let cut = self.cut_line.clone();
-        let unit = self.active_case().map(|c| c.result.unit.clone()).unwrap_or_else(|| self.project.physics.kind.unit().to_owned());
+        let unit = if self.project.results.plot_quantity != PlotQuantity::Primary {
+            self.cut_line_unit.clone()
+        } else {
+            self.active_case().map(|c| c.result.unit.clone()).unwrap_or_else(|| self.project.physics.kind.unit().to_owned())
+        };
         card(ui, pal, |ui| {
             if let Some(msg) = &cut.message {
                 ui.label(RichText::new(msg).size(12.0).color(pal.text_muted));
@@ -1340,7 +1381,11 @@ impl WorkbenchApp {
                         .width(150.0)
                         .show_ui(ui, |ui| {
                             for k in DerivedValueKind::ALL {
-                                ui.selectable_value(&mut def.kind, k, k.label());
+                                if ui.selectable_value(&mut def.kind, k, k.label()).changed()
+                                    && def.kind == DerivedValueKind::SurfaceFluxIntegral
+                                {
+                                    def.expression = None;
+                                }
                             }
                         });
                 });
@@ -1393,7 +1438,20 @@ impl WorkbenchApp {
                         }
                     });
                 }
-                if def.kind != DerivedValueKind::SurfaceFluxIntegral {
+                if def.kind == DerivedValueKind::SurfaceFluxIntegral {
+                    if def.expression.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("通量积分不支持自定义表达式")
+                                    .size(11.0)
+                                    .color(pal.warning),
+                            );
+                            if ui.small_button("清除表达式").clicked() {
+                                def.expression = None;
+                            }
+                        });
+                    }
+                } else {
                     let mut expr_buf = def.expression.clone().unwrap_or_default();
                     let mut expr_edited = false;
                     ui.horizontal(|ui| {
@@ -1403,6 +1461,7 @@ impl WorkbenchApp {
                                 egui::TextEdit::singleline(&mut expr_buf)
                                     .id_salt(("dv_expr", i))
                                     .desired_width(145.0)
+                                    .char_limit(crate::expr::MAX_EXPR_CHARS)
                                     .hint_text("留空=主物理量"),
                             )
                             .changed();
@@ -1481,7 +1540,11 @@ impl WorkbenchApp {
     }
 
     pub(super) fn action_export_cutline_csv(&mut self) {
-        let unit = self.active_case().map(|c| c.result.unit.clone()).unwrap_or_else(|| self.project.physics.kind.unit().to_owned());
+        let unit = if self.project.results.plot_quantity != PlotQuantity::Primary {
+            self.cut_line_unit.clone()
+        } else {
+            self.active_case().map(|c| c.result.unit.clone()).unwrap_or_else(|| self.project.physics.kind.unit().to_owned())
+        };
         if self.cut_line.points.is_empty() {
             self.push_log(LogLevel::Error, "导出剖线 CSV 失败：当前没有可用的剖线数据，请先完成求解并检查剖线位置");
             return;

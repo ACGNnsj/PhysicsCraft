@@ -40,7 +40,8 @@ use crate::results::{
     build_axisymmetric_revolved_vector_arrows, build_deformed_slice_tris_plane,
     build_deformed_surface_tris, build_deformed_wire_segments, build_isosurface_tris,
     build_slice_tris_plane, build_streamline_segments, build_vector_arrows,
-    compute_auto_iso_levels, compute_cut_line, compute_plot_nodal_values, deformed_bbox,
+    compute_auto_iso_levels, compute_cut_line, compute_cut_line_expression,
+    compute_plot_nodal_values, deformed_bbox, evaluate_probes_expression,
     evaluate_plot_group, evaluate_probes, resolve_deform_scale, CutLineResult, DatasetSource,
     DerivedSweepRow, ProbeEval, ResolvedClipPlane, ResolvedDataset,
 };
@@ -519,7 +520,11 @@ pub struct WorkbenchApp {
     pub result_cache_rev: u64,
     pub scene_cache: SceneCache,
     pub probes: Vec<ProbeEval>,
+    pub probes_label: String,
+    pub probes_unit: String,
     pub cut_line: CutLineResult,
+    pub cut_line_label: String,
+    pub cut_line_unit: String,
     pub active_cut_line_def: Option<crate::model::CutLineDef>,
     pub sweep_plot: Vec<(f64, f64)>,
     pub dataset_eval_cache: Option<(u64, String, Result<Arc<ResolvedDataset>, String>)>,
@@ -713,7 +718,11 @@ impl WorkbenchApp {
             result_cache_rev: 0,
             scene_cache: SceneCache::default(),
             probes: Vec::new(),
+            probes_label: String::new(),
+            probes_unit: String::new(),
             cut_line: CutLineResult::default(),
+            cut_line_label: String::new(),
+            cut_line_unit: String::new(),
             active_cut_line_def: None,
             sweep_plot: Vec::new(),
             dataset_eval_cache: None,
@@ -1392,18 +1401,10 @@ impl WorkbenchApp {
     }
 
     pub(super) fn dataset_source(&self) -> DatasetSource<'_> {
-        self.dataset_source_with_custom(None)
-    }
-
-    pub(super) fn dataset_source_with_custom<'a>(
-        &'a self,
-        custom_field: Option<(&'a [f64], &'a str, &'a str)>,
-    ) -> DatasetSource<'a> {
         let cases = self
             .solution
             .as_ref()
-            .map(|s| s.cases.as_slice())
-            .unwrap_or(&[]);
+            .map_or(&[][..], |s| s.cases.as_slice());
         let sweep_parameter = self
             .solution
             .as_ref()
@@ -1423,7 +1424,8 @@ impl WorkbenchApp {
             fallback_mesh: self.mesh.as_deref(),
             sweep_parameter,
             axisym_revolve,
-            custom_field,
+            custom_field: None,
+            plot_quantity_ctx: Some((&self.project, self.project.results.plot_quantity)),
         }
     }
 
@@ -1439,57 +1441,146 @@ impl WorkbenchApp {
 
     pub fn refresh_result_cache(&mut self) {
         let params = self.params.clone();
-        let mut legacy_params = params.clone();
-        if self.solution_active() {
-            if let (Some(name), Some(val)) = (
-                self.solution.as_ref().and_then(|s| s.sweep_parameter.as_deref()),
-                self.active_case().and_then(|c| c.param_value),
-            ) {
-                legacy_params.insert(name.to_owned(), val);
-            }
-        }
-        let custom_field_owned: Option<(Vec<f64>, String, String)> =
-            if self.solution_active() && self.project.results.plot_quantity != PlotQuantity::Primary {
-                self.active_case().and_then(|case| {
-                    compute_plot_nodal_values(
+        let has_solution = self.solution.is_some();
+        let active_case_arc = self.active_case().cloned();
+        let legacy_params = active_case_arc
+            .as_ref()
+            .map(|c| self.effective_case_params(c))
+            .unwrap_or_else(|| params.clone());
+        let default_label = active_case_arc
+            .as_ref()
+            .map(|c| c.result.field_name.clone())
+            .unwrap_or_else(|| self.project.physics.kind.field_name().to_owned());
+        let default_unit = active_case_arc
+            .as_ref()
+            .map(|c| c.result.unit.clone())
+            .unwrap_or_else(|| self.project.physics.kind.unit().to_owned());
+
+        let probes_def = self.project.results.probes.clone();
+        let cut_def = self.project.results.cut_line.clone();
+        let qty = self.project.results.plot_quantity;
+
+        let mut probes_label = default_label.clone();
+        let mut probes_unit = default_unit.clone();
+        let mut cut_label = default_label;
+        let mut cut_unit = default_unit;
+
+        let (mut probes, mut cut) = if has_solution {
+            if let Some(case) = active_case_arc.as_ref() {
+                if qty == PlotQuantity::CustomExpression {
+                    let expr_src = self.project.results.custom_expr.trim().to_owned();
+                    let cu = self.project.results.custom_expr_unit.trim().to_owned();
+                    probes_label.clone_from(&expr_src);
+                    probes_unit.clone_from(&cu);
+                    cut_label.clone_from(&expr_src);
+                    cut_unit.clone_from(&cu);
+                    let p_res = evaluate_probes_expression(
+                        &probes_def,
                         case,
                         &self.project,
                         &legacy_params,
-                        self.project.results.plot_quantity,
+                        &expr_src,
+                    );
+                    let c_res = compute_cut_line_expression(
+                        &cut_def,
+                        case,
+                        &self.project,
+                        &legacy_params,
+                        &expr_src,
+                    );
+                    match (p_res, c_res) {
+                        (Ok(p), Ok(c)) => {
+                            self.plot_eval_error = None;
+                            (p, c)
+                        }
+                        (Err(e), _) | (_, Err(e)) => {
+                            self.plot_eval_error = Some(e.clone());
+                            let err_probes = probes_def
+                                .iter()
+                                .enumerate()
+                                .map(|(i, pr)| ProbeEval {
+                                    name: if pr.name.trim().is_empty() {
+                                        format!("探针 {}", i + 1)
+                                    } else {
+                                        pr.name.trim().to_owned()
+                                    },
+                                    point: None,
+                                    value: None,
+                                    message: Some(e.clone()),
+                                })
+                                .collect();
+                            let err_cut = CutLineResult {
+                                message: Some(e),
+                                ..CutLineResult::default()
+                            };
+                            (err_probes, err_cut)
+                        }
+                    }
+                } else if qty != PlotQuantity::Primary {
+                    match compute_plot_nodal_values(case, &self.project, &legacy_params, qty) {
+                        Ok((vals, lbl, u)) if vals.len() == case.mesh.nodes.len() => {
+                            probes_label.clone_from(&lbl);
+                            probes_unit.clone_from(&u);
+                            cut_label = lbl;
+                            cut_unit = u;
+                            let p = evaluate_probes(
+                                &probes_def,
+                                &legacy_params,
+                                Some(case.mesh.as_ref()),
+                                Some(&vals),
+                            );
+                            let c = compute_cut_line(
+                                &cut_def,
+                                &legacy_params,
+                                Some(case.mesh.as_ref()),
+                                Some(&vals),
+                            );
+                            (p, c)
+                        }
+                        _ => (
+                            evaluate_probes(
+                                &probes_def,
+                                &legacy_params,
+                                Some(case.mesh.as_ref()),
+                                Some(&case.result.values),
+                            ),
+                            compute_cut_line(
+                                &cut_def,
+                                &legacy_params,
+                                Some(case.mesh.as_ref()),
+                                Some(&case.result.values),
+                            ),
+                        ),
+                    }
+                } else {
+                    (
+                        evaluate_probes(
+                            &probes_def,
+                            &legacy_params,
+                            Some(case.mesh.as_ref()),
+                            Some(&case.result.values),
+                        ),
+                        compute_cut_line(
+                            &cut_def,
+                            &legacy_params,
+                            Some(case.mesh.as_ref()),
+                            Some(&case.result.values),
+                        ),
                     )
-                    .ok()
-                    .filter(|(vals, _, _)| vals.len() == case.mesh.nodes.len())
-                })
-            } else {
-                None
-            };
-        let custom_field_failed = self.solution_active()
-            && self.project.results.plot_quantity == PlotQuantity::CustomExpression
-            && custom_field_owned.is_none();
-        let probes_def = self.project.results.probes.clone();
-        let cut_def = self.project.results.cut_line.clone();
-        let (mut probes, mut cut) = {
-            let mesh: Option<&MeshData> = if self.solution_active() {
-                self.active_case().map(|c| c.mesh.as_ref())
-            } else {
-                self.mesh.as_deref()
-            };
-            let values: Option<&[f64]> = if !self.solution_active() || custom_field_failed {
-                None
-            } else if let Some((vals, _, _)) = custom_field_owned.as_ref() {
-                Some(vals.as_slice())
-            } else {
-                self.active_case().map(|c| c.result.values.as_slice())
-            };
-            let probes = evaluate_probes(&probes_def, &legacy_params, mesh, values);
-            let mut cut = compute_cut_line(&cut_def, &legacy_params, mesh, values);
-            if custom_field_failed {
-                if let Some(err) = self.plot_eval_error.clone() {
-                    cut.message = Some(err);
                 }
+            } else {
+                (
+                    evaluate_probes(&probes_def, &legacy_params, self.mesh.as_deref(), None),
+                    compute_cut_line(&cut_def, &legacy_params, self.mesh.as_deref(), None),
+                )
             }
-            (probes, cut)
+        } else {
+            (
+                evaluate_probes(&probes_def, &legacy_params, self.mesh.as_deref(), None),
+                compute_cut_line(&cut_def, &legacy_params, self.mesh.as_deref(), None),
+            )
         };
+
         let mut active_cut_def = self.project.results.cut_line.clone();
         let in_legacy_sampling = matches!(
             self.selection,
@@ -1497,71 +1588,77 @@ impl WorkbenchApp {
         );
         if !in_legacy_sampling {
             if let Some(pg_id) = self.project.results.active_plot_group.clone() {
-            let pg_kind = self
-                .project
-                .results
-                .plot_groups
-                .iter()
-                .find(|p| p.id == pg_id)
-                .map(|p| p.kind.clone());
-            if matches!(pg_kind, Some(PlotGroupKind::LineGraph1D | PlotGroupKind::PointEval)) {
-                let res = if custom_field_failed {
-                    Err(self
-                        .plot_eval_error
-                        .clone()
-                        .unwrap_or_else(|| "自定义表达式求值失败".to_owned()))
-                } else {
-                    let cf = custom_field_owned
-                        .as_ref()
-                        .map(|(v, s, u)| (v.as_slice(), s.as_str(), u.as_str()));
-                    let src = self.dataset_source_with_custom(cf);
-                    evaluate_plot_group(&pg_id, &self.project.results, &src, &params)
-                };
-                match res {
-                    Ok(out) => {
-                        self.plot_eval_error = None;
-                        match out.dataset {
-                            ResolvedDataset::CutLine { cut: ds_cut, .. } => {
-                                cut = ds_cut;
-                                if let Some(ds_cut_def) = self
-                                    .project
-                                    .results
-                                    .plot_groups
-                                    .iter()
-                                    .find(|p| p.id == pg_id)
-                                    .and_then(|p| {
-                                        self.project
-                                            .results
-                                            .datasets
-                                            .iter()
-                                            .find(|ds| ds.id == p.dataset_id)
-                                    })
-                                    .and_then(|ds| match &ds.kind {
-                                        crate::model::DatasetKind::CutLine3D { cut_line, .. } => Some(cut_line.clone()),
-                                        _ => None,
-                                    })
-                                {
-                                    active_cut_def = ds_cut_def;
+                let pg_kind = self
+                    .project
+                    .results
+                    .plot_groups
+                    .iter()
+                    .find(|p| p.id == pg_id)
+                    .map(|p| p.kind.clone());
+                if matches!(pg_kind, Some(PlotGroupKind::LineGraph1D | PlotGroupKind::PointEval)) {
+                    let res = {
+                        let src = self.dataset_source();
+                        evaluate_plot_group(&pg_id, &self.project.results, &src, &params)
+                    };
+                    match res {
+                        Ok(out) => {
+                            self.plot_eval_error = None;
+                            match out.dataset {
+                                ResolvedDataset::CutLine { cut: ds_cut, unit, field_label } => {
+                                    cut = ds_cut;
+                                    if !field_label.is_empty() {
+                                        cut_label = field_label;
+                                        cut_unit = unit;
+                                    }
+                                    if let Some(ds_cut_def) = self
+                                        .project
+                                        .results
+                                        .plot_groups
+                                        .iter()
+                                        .find(|p| p.id == pg_id)
+                                        .and_then(|p| {
+                                            self.project
+                                                .results
+                                                .datasets
+                                                .iter()
+                                                .find(|ds| ds.id == p.dataset_id)
+                                        })
+                                        .and_then(|ds| match &ds.kind {
+                                            crate::model::DatasetKind::CutLine3D { cut_line, .. } => Some(cut_line.clone()),
+                                            _ => None,
+                                        })
+                                    {
+                                        active_cut_def = ds_cut_def;
+                                    }
                                 }
+                                ResolvedDataset::Probes { evals, unit, field_label } => {
+                                    probes = evals;
+                                    if !field_label.is_empty() {
+                                        probes_label = field_label;
+                                        probes_unit = unit;
+                                    }
+                                }
+                                _ => {}
                             }
-                            ResolvedDataset::Probes { evals, .. } => probes = evals,
-                            _ => {}
                         }
-                    }
-                    Err(e) => {
-                        self.plot_eval_error = Some(e.clone());
-                        if matches!(pg_kind, Some(PlotGroupKind::LineGraph1D)) {
-                            cut = CutLineResult { message: Some(e), ..CutLineResult::default() };
-                        } else {
-                            probes.clear();
+                        Err(e) => {
+                            self.plot_eval_error = Some(e.clone());
+                            if matches!(pg_kind, Some(PlotGroupKind::LineGraph1D)) {
+                                cut = CutLineResult { message: Some(e), ..CutLineResult::default() };
+                            } else {
+                                probes.clear();
+                            }
                         }
                     }
                 }
             }
-            }
         }
         self.probes = probes;
+        self.probes_label = probes_label;
+        self.probes_unit = probes_unit;
         self.cut_line = cut;
+        self.cut_line_label = cut_label;
+        self.cut_line_unit = cut_unit;
         self.active_cut_line_def = Some(active_cut_def);
         self.sweep_plot.clear();
         if let Some(sol) = &self.solution {
@@ -1788,7 +1885,33 @@ impl WorkbenchApp {
                 } else {
                     None
                 };
-                if results.isosurface_enabled && revolve_3d_active {
+                let mut resolve_active_clip = |bbox: Bounds| -> Option<ResolvedClipPlane> {
+                    if !(results.clip_enabled || mode == DisplayMode::SliceContour) {
+                        return None;
+                    }
+                    match ResolvedClipPlane::resolve(
+                        bbox,
+                        results.clip_mode,
+                        results.clip_axis,
+                        results.clip_offset,
+                        &results.clip_arbitrary,
+                        &eff_params,
+                    ) {
+                        Ok(pl) => {
+                            clip_active = true;
+                            clip_plane = Some((pl, bbox));
+                            clip_plane_ortho = (results.clip_mode == CutPlaneMode::Orthogonal)
+                                .then_some((results.clip_axis, results.clip_offset));
+                            Some(pl)
+                        }
+                        Err(e) => {
+                            self.plot_eval_error = Some(e);
+                            None
+                        }
+                    }
+                };
+                let iso_active = results.isosurface_enabled && contour;
+                if iso_active && revolve_3d_active {
                     let levels = compute_auto_iso_levels(&active_values, results.isosurface_levels);
                     let (iso_tris, rev_bbox) = build_axisymmetric_revolved_isosurface_tris(
                         mesh,
@@ -1816,28 +1939,8 @@ impl WorkbenchApp {
                     }
                     tris = iso_tris;
                     display_bbox = Some(rev_bbox);
-                    let want_clip = results.clip_enabled || mode == DisplayMode::SliceContour;
-                    if want_clip {
-                        match ResolvedClipPlane::resolve(
-                            rev_bbox,
-                            results.clip_mode,
-                            results.clip_axis,
-                            results.clip_offset,
-                            &results.clip_arbitrary,
-                            &eff_params,
-                        ) {
-                            Ok(pl) => {
-                                clip_active = true;
-                                clip_plane = Some((pl, rev_bbox));
-                                clip_plane_ortho = (results.clip_mode == CutPlaneMode::Orthogonal)
-                                    .then_some((results.clip_axis, results.clip_offset));
-                            }
-                            Err(e) => {
-                                self.plot_eval_error = Some(e);
-                            }
-                        }
-                    }
-                } else if results.isosurface_enabled {
+                    let _ = resolve_active_clip(rev_bbox);
+                } else if iso_active {
                     let levels = compute_auto_iso_levels(&active_values, results.isosurface_levels);
                     tris = build_isosurface_tris(mesh, &active_values, &levels, disp_pair);
                     wire = if deform_active {
@@ -1850,27 +1953,7 @@ impl WorkbenchApp {
                     } else {
                         mesh.bbox
                     };
-                    let want_clip = results.clip_enabled || mode == DisplayMode::SliceContour;
-                    if want_clip {
-                        match ResolvedClipPlane::resolve(
-                            active_bbox,
-                            results.clip_mode,
-                            results.clip_axis,
-                            results.clip_offset,
-                            &results.clip_arbitrary,
-                            &eff_params,
-                        ) {
-                            Ok(pl) => {
-                                clip_active = true;
-                                clip_plane = Some((pl, active_bbox));
-                                clip_plane_ortho = (results.clip_mode == CutPlaneMode::Orthogonal)
-                                    .then_some((results.clip_axis, results.clip_offset));
-                            }
-                            Err(e) => {
-                                self.plot_eval_error = Some(e);
-                            }
-                        }
-                    }
+                    let _ = resolve_active_clip(active_bbox);
                 } else if revolve_3d_active {
                     let (rev_tris, rev_bbox) = build_axisymmetric_revolved_tris(
                         mesh,
@@ -1901,39 +1984,23 @@ impl WorkbenchApp {
                         )
                     };
                     if let Some((s_mode, s_axis, s_offset, s_plane, slice_tris)) = precomputed_slice {
+                        let eff_plane = if deform_active && s_mode == CutPlaneMode::Orthogonal {
+                            ResolvedClipPlane::from_axis_offset(rev_bbox, s_axis, s_offset)
+                        } else {
+                            s_plane
+                        };
                         clip_active = true;
-                        clip_plane = Some((s_plane, rev_bbox));
+                        clip_plane = Some((eff_plane, rev_bbox));
                         clip_plane_ortho = (s_mode == CutPlaneMode::Orthogonal)
                             .then_some((s_axis, s_offset));
                         if custom_qty_applied || deform_active {
-                            tris.extend(make_rev_slice(s_plane));
+                            tris.extend(make_rev_slice(eff_plane));
                         } else {
                             tris.extend(slice_tris);
                         }
-                    } else {
-                        let want_clip = results.clip_enabled || mode == DisplayMode::SliceContour;
-                        if want_clip {
-                            match ResolvedClipPlane::resolve(
-                                rev_bbox,
-                                results.clip_mode,
-                                results.clip_axis,
-                                results.clip_offset,
-                                &results.clip_arbitrary,
-                                &eff_params,
-                            ) {
-                                Ok(pl) => {
-                                    clip_active = true;
-                                    clip_plane = Some((pl, rev_bbox));
-                                    clip_plane_ortho = (results.clip_mode == CutPlaneMode::Orthogonal)
-                                        .then_some((results.clip_axis, results.clip_offset));
-                                    if results.clip_show_slice || mode == DisplayMode::SliceContour {
-                                        tris.extend(make_rev_slice(pl));
-                                    }
-                                }
-                                Err(e) => {
-                                    self.plot_eval_error = Some(e);
-                                }
-                            }
+                    } else if let Some(pl) = resolve_active_clip(rev_bbox) {
+                        if results.clip_show_slice || mode == DisplayMode::SliceContour {
+                            tris.extend(make_rev_slice(pl));
                         }
                     }
                 } else {
@@ -1984,39 +2051,23 @@ impl WorkbenchApp {
                         }
                     };
                     if let Some((s_mode, s_axis, s_offset, s_plane, slice_tris)) = precomputed_slice {
+                        let eff_plane = if deform_active && s_mode == CutPlaneMode::Orthogonal {
+                            ResolvedClipPlane::from_axis_offset(active_bbox, s_axis, s_offset)
+                        } else {
+                            s_plane
+                        };
                         clip_active = true;
-                        clip_plane = Some((s_plane, active_bbox));
+                        clip_plane = Some((eff_plane, active_bbox));
                         clip_plane_ortho = (s_mode == CutPlaneMode::Orthogonal)
                             .then_some((s_axis, s_offset));
                         if custom_qty_applied || deform_active {
-                            tris.extend(make_slice(s_plane));
+                            tris.extend(make_slice(eff_plane));
                         } else {
                             tris.extend(slice_tris);
                         }
-                    } else {
-                        let want_clip = results.clip_enabled || mode == DisplayMode::SliceContour;
-                        if want_clip {
-                            match ResolvedClipPlane::resolve(
-                                active_bbox,
-                                results.clip_mode,
-                                results.clip_axis,
-                                results.clip_offset,
-                                &results.clip_arbitrary,
-                                &eff_params,
-                            ) {
-                                Ok(pl) => {
-                                    clip_active = true;
-                                    clip_plane = Some((pl, active_bbox));
-                                    clip_plane_ortho = (results.clip_mode == CutPlaneMode::Orthogonal)
-                                        .then_some((results.clip_axis, results.clip_offset));
-                                    if results.clip_show_slice || mode == DisplayMode::SliceContour {
-                                        tris.extend(make_slice(pl));
-                                    }
-                                }
-                                Err(e) => {
-                                    self.plot_eval_error = Some(e);
-                                }
-                            }
+                    } else if let Some(pl) = resolve_active_clip(active_bbox) {
+                        if results.clip_show_slice || mode == DisplayMode::SliceContour {
+                            tris.extend(make_slice(pl));
                         }
                     }
                 }

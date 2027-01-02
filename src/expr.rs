@@ -111,35 +111,70 @@ pub enum BinOp {
     Or,
 }
 
+/// Maximum character length for user-provided post-processing expressions.
+pub const MAX_EXPR_CHARS: usize = 512;
+/// Maximum character length for plane/coordinate expressions.
+pub const MAX_COORD_EXPR_CHARS: usize = 128;
+/// Maximum AST nesting depth allowed during parsing, evaluation, and LaTeX formatting.
+const MAX_AST_DEPTH: usize = 128;
+
 /// Collect all variable identifiers referenced in an AST (excluding function call names).
 pub fn collect_vars(ast: &Expr, out: &mut std::collections::HashSet<String>) {
-    match ast {
-        Expr::Num(_) => {}
-        Expr::Var(name) => {
-            out.insert(name.clone());
-        }
-        Expr::Neg(inner) | Expr::Not(inner) => collect_vars(inner, out),
-        Expr::Bin(_, a, b) => {
-            collect_vars(a, out);
-            collect_vars(b, out);
-        }
-        Expr::Call(_, args) => {
-            for arg in args {
-                collect_vars(arg, out);
+    let mut stack = vec![ast];
+    while let Some(node) = stack.pop() {
+        match node {
+            Expr::Num(_) => {}
+            Expr::Var(name) => {
+                out.insert(name.clone());
+            }
+            Expr::Neg(inner) | Expr::Not(inner) => stack.push(inner),
+            Expr::Bin(_, a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            Expr::Call(_, args) => {
+                for arg in args.iter().rev() {
+                    stack.push(arg);
+                }
             }
         }
     }
+}
+
+fn binop_prec(op: BinOp) -> u8 {
+    match op {
+        BinOp::Or => 1,
+        BinOp::And => 2,
+        BinOp::Eq | BinOp::Ne => 3,
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 4,
+        BinOp::Add | BinOp::Sub => 5,
+        BinOp::Mul | BinOp::Div | BinOp::Rem => 6,
+        BinOp::Pow => 7,
+    }
+}
+
+fn child_lower_prec(expr: &Expr, threshold: u8) -> bool {
+    matches!(expr, Expr::Bin(op, _, _) if binop_prec(*op) < threshold)
+}
+
+fn child_le_prec(expr: &Expr, threshold: u8) -> bool {
+    matches!(expr, Expr::Bin(op, _, _) if binop_prec(*op) <= threshold)
 }
 
 /// Render an expression AST as LaTeX (used for the live formula preview in the
 /// function / variable / source editors).
 pub fn to_latex(ast: &Expr) -> String {
     let mut out = String::new();
-    write_latex(ast, &mut out);
+    write_latex(ast, &mut out, 0);
     out
 }
 
-fn write_latex(ast: &Expr, out: &mut String) {
+fn write_latex(ast: &Expr, out: &mut String, depth: usize) {
+    if depth >= MAX_AST_DEPTH {
+        out.push_str(r"\dots");
+        return;
+    }
+    let next = depth + 1;
     match ast {
         Expr::Num(v) => {
             if v.fract() == 0.0 && v.abs() < 1e15 {
@@ -154,134 +189,113 @@ fn write_latex(ast: &Expr, out: &mut String) {
         }
         Expr::Neg(inner) => {
             out.push('-');
-            let need_parens = matches!(
-                inner.as_ref(),
-                Expr::Bin(
-                    BinOp::Add
-                        | BinOp::Sub
-                        | BinOp::Lt
-                        | BinOp::Le
-                        | BinOp::Gt
-                        | BinOp::Ge
-                        | BinOp::Eq
-                        | BinOp::Ne
-                        | BinOp::And
-                        | BinOp::Or,
-                    _,
-                    _
-                ) | Expr::Neg(_)
-                    | Expr::Not(_)
-            );
-            write_wrapped(inner, need_parens, out);
+            let need_parens = child_le_prec(inner, 5)
+                || matches!(inner.as_ref(), Expr::Neg(_) | Expr::Not(_));
+            write_wrapped(inner, need_parens, out, next);
         }
         Expr::Not(inner) => {
-            out.push_str(r"
-eg ");
+            out.push_str(r"\neg ");
             let need_parens = matches!(inner.as_ref(), Expr::Bin(_, _, _));
-            write_wrapped(inner, need_parens, out);
+            write_wrapped(inner, need_parens, out, next);
         }
         Expr::Bin(op, a, b) => match op {
             BinOp::Add => {
-                write_latex(a, out);
+                write_wrapped(a, child_lower_prec(a, 5), out, next);
                 out.push_str(" + ");
-                write_wrapped(b, matches!(b.as_ref(), Expr::Neg(_)), out);
+                let rhs_p = child_lower_prec(b, 5) || matches!(b.as_ref(), Expr::Neg(_));
+                write_wrapped(b, rhs_p, out, next);
             }
             BinOp::Sub => {
-                write_latex(a, out);
+                write_wrapped(a, child_lower_prec(a, 5), out, next);
                 out.push_str(" - ");
-                let rhs_parens = matches!(
-                    b.as_ref(),
-                    Expr::Bin(BinOp::Add | BinOp::Sub, _, _) | Expr::Neg(_)
-                );
-                write_wrapped(b, rhs_parens, out);
+                let rhs_p = child_le_prec(b, 5) || matches!(b.as_ref(), Expr::Neg(_));
+                write_wrapped(b, rhs_p, out, next);
             }
             BinOp::Mul => {
-                let lhs_parens = matches!(a.as_ref(), Expr::Bin(BinOp::Add | BinOp::Sub, _, _));
-                let rhs_parens = matches!(
-                    b.as_ref(),
-                    Expr::Bin(BinOp::Add | BinOp::Sub | BinOp::Rem, _, _) | Expr::Neg(_)
-                );
-                write_wrapped(a, lhs_parens, out);
-                out.push_str(" \\cdot ");
-                write_wrapped(b, rhs_parens, out);
+                let lhs_p = child_lower_prec(a, 6);
+                let rhs_p = child_lower_prec(b, 6)
+                    || matches!(b.as_ref(), Expr::Bin(BinOp::Rem, _, _) | Expr::Neg(_));
+                write_wrapped(a, lhs_p, out, next);
+                out.push_str(r" \cdot ");
+                write_wrapped(b, rhs_p, out, next);
             }
             BinOp::Div => {
-                out.push_str("\\frac{");
-                write_latex(a, out);
+                out.push_str(r"\frac{");
+                write_latex(a, out, next);
                 out.push_str("}{");
-                write_latex(b, out);
+                write_latex(b, out, next);
                 out.push('}');
             }
             BinOp::Rem => {
-                let lhs_parens = matches!(a.as_ref(), Expr::Bin(BinOp::Add | BinOp::Sub, _, _));
-                let rhs_parens = matches!(
-                    b.as_ref(),
-                    Expr::Bin(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Rem, _, _)
-                        | Expr::Neg(_)
-                );
-                write_wrapped(a, lhs_parens, out);
+                let lhs_p = child_lower_prec(a, 6);
+                let rhs_p = child_lower_prec(b, 6)
+                    || matches!(
+                        b.as_ref(),
+                        Expr::Bin(BinOp::Mul | BinOp::Rem, _, _) | Expr::Neg(_)
+                    );
+                write_wrapped(a, lhs_p, out, next);
                 out.push_str(r"\,\mathrm{mod}\,");
-                write_wrapped(b, rhs_parens, out);
+                write_wrapped(b, rhs_p, out, next);
             }
             BinOp::Pow => {
                 let base_parens =
                     matches!(a.as_ref(), Expr::Bin(_, _, _) | Expr::Neg(_) | Expr::Not(_));
                 out.push('{');
-                write_wrapped(a, base_parens, out);
+                write_wrapped(a, base_parens, out, next);
                 out.push_str("}^{");
-                write_latex(b, out);
+                write_latex(b, out, next);
                 out.push('}');
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne => {
+                let p = binop_prec(*op);
                 let sym = match op {
                     BinOp::Lt => " < ",
                     BinOp::Le => r" \le ",
                     BinOp::Gt => " > ",
                     BinOp::Ge => r" \ge ",
                     BinOp::Eq => " = ",
-                    BinOp::Ne => r" 
-e ",
+                    BinOp::Ne => r" \ne ",
                     _ => unreachable!(),
                 };
-                write_latex(a, out);
+                write_wrapped(a, child_le_prec(a, p), out, next);
                 out.push_str(sym);
-                write_latex(b, out);
+                write_wrapped(b, child_le_prec(b, p), out, next);
             }
             BinOp::And => {
                 let lp = matches!(a.as_ref(), Expr::Bin(BinOp::Or, _, _));
                 let rp = matches!(b.as_ref(), Expr::Bin(BinOp::Or, _, _));
-                write_wrapped(a, lp, out);
+                write_wrapped(a, lp, out, next);
                 out.push_str(r" \land ");
-                write_wrapped(b, rp, out);
+                write_wrapped(b, rp, out, next);
             }
             BinOp::Or => {
-                write_latex(a, out);
+                write_latex(a, out, next);
                 out.push_str(r" \lor ");
-                write_latex(b, out);
+                write_latex(b, out, next);
             }
         },
         Expr::Call(name, args) => {
             if has_user_function(name, args.len()) {
                 out.push_str(&format_ident_latex(name));
                 out.push('(');
-                write_arg_list(args, out);
+                write_arg_list(args, out, next);
                 out.push(')');
                 return;
             }
             match name.as_str() {
                 "sqrt" => {
                     out.push_str(r"\sqrt{");
-                    write_arg_list(args, out);
+                    write_arg_list(args, out, next);
                     out.push('}');
                 }
                 "abs" if args.len() == 1 => {
                     out.push_str(r"\left|");
-                    write_latex(&args[0], out);
+                    write_latex(&args[0], out, next);
                     out.push_str(r"\right|");
                 }
                 "log10" => {
                     out.push_str(r"\log_{10}(");
-                    write_arg_list(args, out);
+                    write_arg_list(args, out, next);
                     out.push(')');
                 }
                 "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh"
@@ -305,13 +319,13 @@ e ",
                     };
                     out.push_str(cmd);
                     out.push('(');
-                    write_arg_list(args, out);
+                    write_arg_list(args, out, next);
                     out.push(')');
                 }
                 _ => {
                     out.push_str(&format_ident_latex(name));
                     out.push('(');
-                    write_arg_list(args, out);
+                    write_arg_list(args, out, next);
                     out.push(')');
                 }
             }
@@ -319,22 +333,22 @@ e ",
     }
 }
 
-fn write_wrapped(expr: &Expr, parens: bool, out: &mut String) {
+fn write_wrapped(expr: &Expr, parens: bool, out: &mut String, depth: usize) {
     if parens {
         out.push('(');
-        write_latex(expr, out);
+        write_latex(expr, out, depth);
         out.push(')');
     } else {
-        write_latex(expr, out);
+        write_latex(expr, out, depth);
     }
 }
 
-fn write_arg_list(args: &[Expr], out: &mut String) {
+fn write_arg_list(args: &[Expr], out: &mut String, depth: usize) {
     for (i, a) in args.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        write_latex(a, out);
+        write_latex(a, out, depth);
     }
 }
 
@@ -482,7 +496,7 @@ enum Tok {
 /// Parse an expression into an AST.
 pub fn parse(source: &str) -> Result<Expr, String> {
     let tokens = tokenize(source)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser { tokens, pos: 0, depth: 0 };
     let expr = parser.parse_expr()?;
     match parser.peek() {
         Tok::End => Ok(expr),
@@ -496,47 +510,59 @@ pub fn check_syntax(source: &str) -> Result<(), String> {
 }
 
 /// Evaluate an expression using a plain variable map.
+/// User-supplied variables take precedence over built-in constants (e.g. Young's modulus `E`).
 pub fn eval(source: &str, vars: &HashMap<String, f64>) -> Result<f64, String> {
     let ast = parse(source)?;
     eval_ast(&ast, &mut |name| {
-        builtin_constant(name).or_else(|| vars.get(name).copied())
+        vars.get(name).copied().or_else(|| builtin_constant(name))
     })
 }
 
 /// Evaluate an already parsed AST with a custom lookup function.
 pub fn eval_ast(ast: &Expr, lookup: &mut dyn FnMut(&str) -> Option<f64>) -> Result<f64, String> {
+    eval_ast_inner(ast, lookup, 0)
+}
+
+fn eval_ast_inner(
+    ast: &Expr,
+    lookup: &mut dyn FnMut(&str) -> Option<f64>,
+    depth: usize,
+) -> Result<f64, String> {
+    if depth >= MAX_AST_DEPTH {
+        return Err("表达式求值嵌套层级过深".to_owned());
+    }
+    let next = depth + 1;
     match ast {
-        Expr::Num(v) => Ok(*v),
-        Expr::Var(name) => lookup(name).ok_or_else(|| format!("未知变量或参数: {name}")),
-        Expr::Neg(inner) => finite(-eval_ast(inner, lookup)?),
+        Expr::Num(v) => finite(*v),
+        Expr::Var(name) => lookup(name)
+            .ok_or_else(|| format!("未知变量或参数: {name}"))
+            .and_then(finite),
+        Expr::Neg(inner) => finite(-eval_ast_inner(inner, lookup, next)?),
         Expr::Not(inner) => {
-            let v = eval_ast(inner, lookup)?;
-            Ok(if v.is_finite() && v != 0.0 { 0.0 } else { 1.0 })
+            let v = finite(eval_ast_inner(inner, lookup, next)?)?;
+            Ok(if v != 0.0 { 0.0 } else { 1.0 })
         }
         Expr::Bin(BinOp::And, a, b) => {
-            let av = eval_ast(a, lookup)?;
-            if !(av.is_finite() && av != 0.0) {
+            let av = finite(eval_ast_inner(a, lookup, next)?)?;
+            if av == 0.0 {
                 return Ok(0.0);
             }
-            let bv = eval_ast(b, lookup)?;
-            Ok(if bv.is_finite() && bv != 0.0 { 1.0 } else { 0.0 })
+            let bv = finite(eval_ast_inner(b, lookup, next)?)?;
+            Ok(if bv != 0.0 { 1.0 } else { 0.0 })
         }
         Expr::Bin(BinOp::Or, a, b) => {
-            let av = eval_ast(a, lookup)?;
-            if av.is_finite() && av != 0.0 {
+            let av = finite(eval_ast_inner(a, lookup, next)?)?;
+            if av != 0.0 {
                 return Ok(1.0);
             }
-            let bv = eval_ast(b, lookup)?;
-            Ok(if bv.is_finite() && bv != 0.0 { 1.0 } else { 0.0 })
+            let bv = finite(eval_ast_inner(b, lookup, next)?)?;
+            Ok(if bv != 0.0 { 1.0 } else { 0.0 })
         }
         Expr::Bin(op, a, b) => {
-            let a = eval_ast(a, lookup)?;
-            let b = eval_ast(b, lookup)?;
+            let a = finite(eval_ast_inner(a, lookup, next)?)?;
+            let b = finite(eval_ast_inner(b, lookup, next)?)?;
             match op {
                 BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne => {
-                    if a.is_nan() || b.is_nan() {
-                        return Ok(0.0);
-                    }
                     let cond = match op {
                         BinOp::Lt => a < b,
                         BinOp::Le => a <= b,
@@ -586,19 +612,16 @@ pub fn eval_ast(ast: &Expr, lookup: &mut dyn FnMut(&str) -> Option<f64>) -> Resu
                         args.len()
                     ));
                 }
-                let cond = eval_ast(&args[0], lookup)?;
-                return if cond.is_finite() && cond != 0.0 {
-                    eval_ast(&args[1], lookup)
-                } else {
-                    eval_ast(&args[2], lookup)
-                };
+                let cond = finite(eval_ast_inner(&args[0], lookup, next)?)?;
+                let branch = if cond != 0.0 { &args[1] } else { &args[2] };
+                return finite(eval_ast_inner(branch, lookup, next)?);
             }
             let mut vals = Vec::with_capacity(args.len());
             for arg in args {
-                vals.push(eval_ast(arg, lookup)?);
+                vals.push(finite(eval_ast_inner(arg, lookup, next)?)?);
             }
             if let Some(user) = call_user_function(name, &vals) {
-                return user;
+                return user.and_then(finite);
             }
             call_function(name, &vals)
         }
@@ -711,7 +734,8 @@ fn call_function(name: &str, a: &[f64]) -> Result<f64, String> {
         }
         "step" => {
             need(1)?;
-            Ok(if a[0] >= 0.0 { 1.0 } else { 0.0 })
+            let v = finite(a[0])?;
+            Ok(if v >= 0.0 { 1.0 } else { 0.0 })
         }
         "gauss" => {
             // gauss(x, sigma) = exp(-x^2 / (2 sigma^2))
@@ -740,8 +764,12 @@ pub fn is_valid_identifier(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     !matches!(
         lower.as_str(),
-        "pi" | "e" | "tau" | "x" | "y" | "z" | "sin" | "cos" | "tan" | "exp" | "sqrt" | "ln"
-            | "log" | "log10" | "abs" | "min" | "max" | "pow" | "atan2" | "gauss" | "step"
+        "pi" | "e" | "tau" | "x" | "y" | "z"
+            | "sin" | "cos" | "tan" | "asin" | "acos" | "atan"
+            | "sinh" | "cosh" | "tanh" | "exp" | "exp2" | "sqrt"
+            | "ln" | "log" | "log10" | "log2" | "abs" | "floor"
+            | "ceil" | "round" | "sign" | "min" | "max" | "pow"
+            | "atan2" | "hypot" | "clamp" | "gauss" | "step" | "if"
     )
 }
 
@@ -856,9 +884,22 @@ fn tokenize(source: &str) -> Result<Vec<Tok>, String> {
 struct Parser {
     tokens: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn enter_depth(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_AST_DEPTH {
+            return Err("表达式嵌套层级过深".to_owned());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
     fn peek(&self) -> &Tok {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
     }
@@ -872,7 +913,10 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_or()
+        self.enter_depth()?;
+        let res = self.parse_or();
+        self.leave_depth();
+        res
     }
 
     fn parse_or(&mut self) -> Result<Expr, String> {
@@ -964,7 +1008,8 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
-        match self.peek() {
+        self.enter_depth()?;
+        let res = match self.peek() {
             Tok::Minus => {
                 self.bump();
                 Ok(Expr::Neg(Box::new(self.parse_unary()?)))
@@ -978,7 +1023,9 @@ impl Parser {
                 Ok(Expr::Not(Box::new(self.parse_unary()?)))
             }
             _ => self.parse_power(),
-        }
+        };
+        self.leave_depth();
+        res
     }
 
     fn parse_power(&mut self) -> Result<Expr, String> {
@@ -1179,12 +1226,30 @@ mod tests {
         assert_eq!(eval("x != 0 && 1 / x > 2", &vars).unwrap(), 0.0);
         assert_eq!(eval("x == 0 || 1 / x > 2", &vars).unwrap(), 1.0);
 
-        // NaN comparisons always evaluate to false (0.0), never leaking true.
-        assert_eq!(eval("nan_v > 0", &vars).unwrap(), 0.0);
-        assert_eq!(eval("nan_v < 0", &vars).unwrap(), 0.0);
-        assert_eq!(eval("nan_v == nan_v", &vars).unwrap(), 0.0);
-        assert_eq!(eval("nan_v != 0", &vars).unwrap(), 0.0);
-        assert_eq!(eval("nan_v != nan_v", &vars).unwrap(), 0.0);
+        // Non-finite inputs fail closed in comparisons, logical ops, and if().
+        assert!(eval("nan_v > 0", &vars).is_err());
+        assert!(eval("nan_v < 0", &vars).is_err());
+        assert!(eval("nan_v == nan_v", &vars).is_err());
+        assert!(eval("nan_v != 0", &vars).is_err());
+        assert!(eval("!nan_v", &vars).is_err());
+        assert!(eval("nan_v && 1", &vars).is_err());
+        assert!(eval("nan_v || 1", &vars).is_err());
+        assert!(eval("if(nan_v, 10, 20)", &vars).is_err());
+        vars.insert("inf_v".into(), f64::INFINITY);
+        assert!(eval("inf_v > 0", &vars).is_err());
+        assert!(eval("if(inf_v, 10, 20)", &vars).is_err());
+
+        // User parameter E (e.g. Young's modulus) takes precedence over Euler's constant.
+        vars.insert("E".into(), 210e9);
+        assert_eq!(eval("E", &vars).unwrap(), 210e9);
+        assert!(!is_valid_identifier("if"));
+        assert!(!is_valid_identifier("clamp"));
+
+        // Deep nesting is rejected cleanly without stack overflow.
+        let deep_parens = format!("{}1{}", "(".repeat(200), ")".repeat(200));
+        assert!(parse(&deep_parens).is_err());
+        let deep_not = format!("{}1", "!".repeat(200));
+        assert!(parse(&deep_not).is_err());
 
         // Single =, &, | fail closed.
         assert!(parse("T = 300").is_err());
@@ -1198,9 +1263,13 @@ mod tests {
         assert!(used.contains("T") && used.contains("vm") && used.contains("sigma_y") && used.contains("x"));
         assert!(!used.contains("sin"));
 
-        // LaTeX formatting succeeds for relational/logical expressions.
-        let latex = to_latex_opt("T > 350 && !(x == 0)").unwrap();
-        assert!(latex.contains(r"\land") && latex.contains(r"
-eg"));
+        // LaTeX formatting emits proper \neg, \ne, and arithmetic grouping parentheses.
+        let latex = to_latex_opt("T > 350 && !(x != 0)").unwrap();
+        assert!(latex.contains(r"\land"));
+        assert!(latex.contains(r"\neg "));
+        assert!(latex.contains(r" \ne "));
+        assert!(!latex.contains('\n'));
+        let grouped = to_latex_opt("2 + 3 * (T > 350)").unwrap();
+        assert_eq!(grouped, r"2 + 3 \cdot (T > 350)");
     }
 }

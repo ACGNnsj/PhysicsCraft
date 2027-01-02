@@ -90,6 +90,15 @@ fn spatial_expr_translates_to_matc() {
         expr_to_matc(&step_ast, &params).unwrap(),
         "(if (tx(0) >= 0) 1; else 0;)"
     );
+
+    // Relational/logical/if post-processing operators are rejected cleanly by MATC translator.
+    for expr_s in ["x > 0", "x == 0 && y > 0", "!x", "if(x > 0, 1, 0)"] {
+        let ast = crate::expr::parse(expr_s).unwrap();
+        assert!(
+            expr_to_matc(&ast, &params).is_err(),
+            "expected MATC translator to reject '{expr_s}'"
+        );
+    }
 }
 
 #[test]

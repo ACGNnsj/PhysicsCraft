@@ -96,6 +96,7 @@ fn dataset_and_plot_group_decoupling_works() {
         sweep_parameter: None,
         axisym_revolve: None,
         custom_field: None,
+        plot_quantity_ctx: None,
     };
 
     // Add an independent Y-axis cut plane dataset and bind a new slice plot group to it.
@@ -156,6 +157,7 @@ fn dataset_and_plot_group_decoupling_works() {
         sweep_parameter: None,
         axisym_revolve: None,
         custom_field: None,
+        plot_quantity_ctx: None,
     };
     let cyclic_line = vec![
         DatasetDef {
@@ -1054,6 +1056,7 @@ fn cutplane_dataset_matches_revolved_axisymmetric_bounds_and_csv_export() {
         sweep_parameter: None,
         axisym_revolve: Some((360.0, 24)),
         custom_field: None,
+        plot_quantity_ctx: None,
     };
     let rev_ds = evaluate_dataset("cpl1", &datasets, &rev_source, &params).unwrap();
     match &rev_ds {
@@ -1074,6 +1077,7 @@ fn cutplane_dataset_matches_revolved_axisymmetric_bounds_and_csv_export() {
         sweep_parameter: None,
         axisym_revolve: None,
         custom_field: None,
+        plot_quantity_ctx: None,
     };
     let slab_ds = evaluate_dataset("cpl1", &datasets, &slab_source, &params).unwrap();
     match &slab_ds {
@@ -1741,13 +1745,34 @@ fn custom_expression_nodal_cutline_point_probe_and_derived_values() {
         );
     }
 
-    // grad_mag & flux_mag lazy evaluation on linear T = 300 + 100*x => |grad T| = 100
-    project.results.custom_expr = "grad_mag + 0 * flux_mag".into();
-    let (gvals, _, _) =
+    // grad_mag & flux_mag lazy evaluation on linear T = 300 + 100*x => |grad T| = 100, |q| = k * 100
+    project.results.custom_expr = "grad_mag".into();
+    let (gvals, ..) =
         compute_plot_nodal_values(&case, &project, &params, PlotQuantity::CustomExpression)
             .unwrap();
     let avg_g: f64 = gvals.iter().sum::<f64>() / gvals.len() as f64;
     assert!((avg_g - 100.0).abs() < 1e-3, "expected |grad T| ~= 100, got {avg_g}");
+
+    let k_mat = crate::expr::eval(&project.materials[0].k, &params).unwrap();
+    project.results.custom_expr = "flux_mag".into();
+    let (fvals, ..) =
+        compute_plot_nodal_values(&case, &project, &params, PlotQuantity::CustomExpression)
+            .unwrap();
+    let avg_f: f64 = fvals.iter().sum::<f64>() / fvals.len() as f64;
+    assert!(
+        (avg_f - k_mat * 100.0).abs() / (k_mat * 100.0) < 1e-3,
+        "expected |q| ~= {}, got {avg_f}",
+        k_mat * 100.0
+    );
+
+    // Short-circuit if(0, flux_mag, 42) must NOT evaluate flux_mag even on invalid material k.
+    let mut bad_proj = project.clone();
+    bad_proj.materials[0].k = "1 / 0".into();
+    bad_proj.results.custom_expr = "if(0, flux_mag, 42)".into();
+    let (sc_vals, ..) =
+        compute_plot_nodal_values(&case, &bad_proj, &params, PlotQuantity::CustomExpression)
+            .unwrap();
+    assert!(sc_vals.iter().all(|&v| (v - 42.0).abs() < 1e-12));
 
     // 2. CutLine3D & CutPoint3D datasets using custom_field
     project.results.custom_expr = "T - T_ref".into();
@@ -1792,6 +1817,7 @@ fn custom_expression_nodal_cutline_point_probe_and_derived_values() {
         sweep_parameter: None,
         axisym_revolve: None,
         custom_field: Some((&cvals, &csym, &cunit)),
+        plot_quantity_ctx: None,
     };
     match evaluate_dataset("cln1", &datasets, &src, &params).unwrap() {
         ResolvedDataset::CutLine { cut, .. } => {
@@ -2086,6 +2112,7 @@ fn arbitrary_cut_plane_45_degree_area_interpolation_deformed_and_axisym() {
         sweep_parameter: None,
         axisym_revolve: None,
         custom_field: None,
+        plot_quantity_ctx: None,
     };
     match evaluate_dataset("cpl_arb", &datasets, &src, &params).unwrap() {
         ResolvedDataset::Slice { mode, tris: ds_tris, .. } => {
@@ -2134,4 +2161,192 @@ fn arbitrary_cut_plane_45_degree_area_interpolation_deformed_and_axisym() {
         let p = DVec3::new(pt[0] as f64, pt[1] as f64, pt[2] as f64);
         (p.dot(axi_plane.normal) - axi_plane.d).abs() < 1e-4
     })));
+}
+
+
+#[test]
+fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
+    use crate::model::{GeometryFeature, GeometryKind};
+    let mut project = Project::demo();
+    project.geometry = vec![GeometryFeature {
+        name: "Box".into(),
+        kind: GeometryKind::Box {
+            width: "1".into(),
+            depth: "1".into(),
+            height: "1".into(),
+        },
+        position: ["0.5".into(), "0.5".into(), "0.5".into()],
+        material: 0,
+    }];
+    project.mesh.preset = MeshPreset::Coarser;
+    let params = project.param_map();
+    let mesh = generate_mesh(&project, &params).unwrap();
+    let values: Vec<f64> = mesh.nodes.iter().map(|n| 10.0 + 20.0 * n[0]).collect();
+    let res = FieldResult::from_values(values, PhysicsKind::HeatTransfer).unwrap();
+    let case = Arc::new(CaseSolution {
+        mesh: mesh.clone(),
+        features: Arc::new(crate::geometry::resolve_features(&project, &params).unwrap()),
+        result: res,
+        stats: crate::fem::SolveStats {
+            iterations: 1,
+            final_rel_residual: 0.0,
+            initial_residual: 1.0,
+            time_ms: 1.0,
+            dof: mesh.nodes.len(),
+            nnz: mesh.nodes.len(),
+            dirichlet_nodes: 0,
+            converged: true,
+            max_iterations: 100,
+            external: false,
+        },
+        convergence: Vec::new(),
+        param_value: None,
+        physics: PhysicsKind::HeatTransfer,
+        case_label: "稳态".into(),
+    });
+
+    // 1. CutPlane + custom_field + CSV export preserves custom label & empty unit, fails closed on mismatch
+    project.results.plot_quantity = PlotQuantity::CustomExpression;
+    project.results.custom_expr = "T^2".into();
+    project.results.custom_expr_unit = String::new();
+    let datasets = vec![
+        DatasetDef {
+            id: "dset1".into(),
+            name: "Sol".into(),
+            kind: DatasetKind::Solution { case_index: 0 },
+        },
+        DatasetDef {
+            id: "cpl1".into(),
+            name: "Diag".into(),
+            kind: DatasetKind::CutPlane {
+                source: "dset1".into(),
+                axis: ClipAxis::X,
+                offset: 0.0,
+                mode: CutPlaneMode::Arbitrary,
+                arbitrary: ArbitraryPlaneDef {
+                    point: ["0.5".into(), "0.5".into(), "0.5".into()],
+                    normal: ["1".into(), "0".into(), "0".into()],
+                },
+            },
+        },
+    ];
+    let src = DatasetSource {
+        cases: std::slice::from_ref(&case),
+        fallback_mesh: Some(&mesh),
+        sweep_parameter: None,
+        axisym_revolve: None,
+        custom_field: None,
+        plot_quantity_ctx: Some((&project, PlotQuantity::CustomExpression)),
+    };
+    let resolved = evaluate_dataset("cpl1", &datasets, &src, &params).unwrap();
+    let csv_path = std::env::temp_dir().join("physiccraft_cutplane_custom_test.csv");
+    export_resolved_dataset_csv(&csv_path, &resolved).unwrap();
+    let csv_text = std::fs::read_to_string(&csv_path).unwrap();
+    let _ = std::fs::remove_file(&csv_path);
+    assert_eq!(csv_text.lines().next().unwrap(), "x,y,z,T^2");
+
+    // Node-count mismatch on custom_field fails closed instead of falling back to primary field.
+    let bad_vals = vec![1.0; 2];
+    let bad_src = DatasetSource {
+        cases: std::slice::from_ref(&case),
+        fallback_mesh: Some(&mesh),
+        sweep_parameter: None,
+        axisym_revolve: None,
+        custom_field: Some((&bad_vals, "bad", "")),
+        plot_quantity_ctx: None,
+    };
+    assert!(evaluate_dataset("cpl1", &datasets, &bad_src, &params).is_err());
+
+    // 2. Nonlinear T^2 consistency: evaluate_probes_expression matches DerivedValueKind::PointProbe exactly
+    let probe = ProbeDef {
+        name: "p".into(),
+        x: "0.37".into(),
+        y: "0.5".into(),
+        z: "0.5".into(),
+    };
+    let p_evals = evaluate_probes_expression(
+        std::slice::from_ref(&probe),
+        &case,
+        &project,
+        &params,
+        "T^2",
+    )
+    .unwrap();
+    let dv = DerivedValueDef {
+        id: "dv_p".into(),
+        name: "P".into(),
+        kind: DerivedValueKind::PointProbe,
+        domain: None,
+        boundary: None,
+        point: ["0.37".into(), "0.5".into(), "0.5".into()],
+        expression: Some("T^2".into()),
+        custom_unit: String::new(),
+    };
+    let dv_evals = evaluate_derived_values(std::slice::from_ref(&dv), &project, &params, &case);
+    let expected = (10.0 + 20.0 * 0.37_f64).powi(2);
+    assert!((p_evals[0].value.unwrap() - expected).abs() < 1e-6);
+    assert!((p_evals[0].value.unwrap() - dv_evals[0].value.unwrap()).abs() < 1e-12);
+
+    // 3. Normal-flip invariance on coplanar plane slicing
+    let pl_pos = ResolvedClipPlane {
+        normal: DVec3::X,
+        d: 0.5,
+        point: DVec3::new(0.5, 0.5, 0.5),
+    };
+    let pl_neg = ResolvedClipPlane {
+        normal: -DVec3::X,
+        d: -0.5,
+        point: DVec3::new(0.5, 0.5, 0.5),
+    };
+    let t_pos = build_slice_tris_plane(&mesh, &case.result.values, pl_pos);
+    let t_neg = build_slice_tris_plane(&mesh, &case.result.values, pl_neg);
+    assert_eq!(t_pos.len(), t_neg.len());
+    assert!(!t_pos.is_empty());
+
+    // 4. Scoped surface derived value does not fail on out-of-boundary division by zero (x == 0)
+    let target_bid = mesh
+        .boundary_faces
+        .iter()
+        .find(|f| f.tri.iter().all(|&ni| mesh.nodes[ni as usize][0] > 0.99))
+        .unwrap()
+        .boundary_id;
+    let dv_scoped = DerivedValueDef {
+        id: "dv_sc".into(),
+        name: "Scoped".into(),
+        kind: DerivedValueKind::SurfaceAverage,
+        domain: None,
+        boundary: Some(target_bid),
+        point: ["0".into(), "0".into(), "0".into()],
+        expression: Some("T / x".into()),
+        custom_unit: "K/m".into(),
+    };
+    let sc_evals =
+        evaluate_derived_values(std::slice::from_ref(&dv_scoped), &project, &params, &case);
+    assert!(
+        sc_evals[0].value.is_some(),
+        "expected scoped surface average to succeed without evaluating x==0 nodes, got {:?}",
+        sc_evals[0].message
+    );
+    assert!((sc_evals[0].value.unwrap() - 30.0).abs() < 1e-4);
+
+    // 5. Axisymmetric 2*pi*r volume integral with custom expression referencing T
+    project.physics.heat.axisymmetric = true;
+    let dv_ax = DerivedValueDef {
+        id: "dv_ax".into(),
+        name: "AxisymT".into(),
+        kind: DerivedValueKind::VolumeIntegral,
+        domain: None,
+        boundary: None,
+        point: ["0".into(), "0".into(), "0".into()],
+        expression: Some("T".into()),
+        custom_unit: "K*m^3".into(),
+    };
+    let ax_evals = evaluate_derived_values(std::slice::from_ref(&dv_ax), &project, &params, &case);
+    // Integral of (10 + 20*r) * 2*pi*r dr dz over r in [0,1], z in [0,1] = 2*pi*(10/2 + 20/3) = 2*pi*(35/3)
+    let expected_ax = 2.0 * std::f64::consts::PI * (35.0 / 3.0);
+    let got_ax = ax_evals[0].value.unwrap();
+    assert!(
+        (got_ax - expected_ax).abs() / expected_ax < 0.03,
+        "axisymmetric integral of T: got {got_ax}, expected {expected_ax}"
+    );
 }

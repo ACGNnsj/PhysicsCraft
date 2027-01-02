@@ -396,6 +396,7 @@ impl WorkbenchApp {
         let multi_cases = self.solution.as_ref().map(|s| s.cases.len() > 1).unwrap_or(false);
         let active_cut_def = self.active_cut_line_def.clone().unwrap_or_else(|| self.project.results.cut_line.clone());
 
+        let qty = self.project.results.plot_quantity;
         let mut overlay_series: Vec<(String, Vec<[f64; 2]>)> = Vec::new();
         if self.cutline_overlay_multi && multi_cases && self.plot_eval_error.is_none() {
             if let Some(sol) = &self.solution {
@@ -406,12 +407,45 @@ impl WorkbenchApp {
                         if let (Some(sw_name), Some(val)) = (sol.sweep_parameter.as_deref(), case.param_value) {
                             case_params.insert(sw_name.to_owned(), val);
                         }
-                        let c = crate::results::compute_cut_line(
-                            &active_cut_def,
-                            &case_params,
-                            Some(case.mesh.as_ref()),
-                            Some(&case.result.values),
-                        );
+                        let c = if qty == crate::model::PlotQuantity::CustomExpression {
+                            match crate::results::compute_cut_line_expression(
+                                &active_cut_def,
+                                case,
+                                &self.project,
+                                &case_params,
+                                self.project.results.custom_expr.trim(),
+                            ) {
+                                Ok(res) => res,
+                                Err(_) => continue,
+                            }
+                        } else if qty != crate::model::PlotQuantity::Primary {
+                            if let Ok((vals, ..)) = crate::results::compute_plot_nodal_values(
+                                case,
+                                &self.project,
+                                &case_params,
+                                qty,
+                            ) {
+                                if vals.len() == case.mesh.nodes.len() {
+                                    crate::results::compute_cut_line(
+                                        &active_cut_def,
+                                        &case_params,
+                                        Some(case.mesh.as_ref()),
+                                        Some(&vals),
+                                    )
+                                } else {
+                                    continue;
+                                }
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            crate::results::compute_cut_line(
+                                &active_cut_def,
+                                &case_params,
+                                Some(case.mesh.as_ref()),
+                                Some(&case.result.values),
+                            )
+                        };
                         if !c.points.is_empty() {
                             overlay_series.push((case.case_label.clone(), c.points));
                         }
@@ -423,10 +457,23 @@ impl WorkbenchApp {
             overlay_series.push((format!("剖线 {field_symbol}"), cut.points.clone()));
         }
 
+        let y_axis_label = if unit.is_empty() {
+            field_symbol.to_owned()
+        } else {
+            format!("{field_symbol} [{unit}]")
+        };
+        let badge_text = if field_name == field_symbol {
+            y_axis_label.clone()
+        } else if unit.is_empty() {
+            format!("{field_name} {field_symbol}")
+        } else {
+            format!("{field_name} {field_symbol} [{unit}]")
+        };
+
         let mut export_svg_clicked = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new("1D 剖线图").size(12.5).strong().color(pal.text));
-            badge(ui, pal, &format!("{field_name} {field_symbol} [{unit}]"), pal.accent);
+            badge(ui, pal, &badge_text, pal.accent);
             if multi_cases {
                 ui.checkbox(&mut self.cutline_overlay_multi, "多工况叠加");
             }
@@ -449,7 +496,7 @@ impl WorkbenchApp {
             return;
         }
         if export_svg_clicked {
-            self.action_export_cutline_svg(&overlay_series, "弧长 s [m]", &format!("{field_symbol} [{unit}]"));
+            self.action_export_cutline_svg(&overlay_series, "弧长 s [m]", &y_axis_label);
         }
         let peak_pt = cut
             .points
@@ -469,7 +516,7 @@ impl WorkbenchApp {
             plot_h,
             pal.stroke,
             "弧长 s [m]".to_owned(),
-            format!("{field_symbol} [{unit}]"),
+            y_axis_label,
         )
         .show(ui, |plot_ui| {
             for (si, (name, pts)) in overlay_series.iter().enumerate() {
@@ -622,16 +669,23 @@ impl WorkbenchApp {
     pub(super) fn ui_plots(&mut self, ui: &mut egui::Ui) {
         let pal = self.pal;
         let cut = self.cut_line.clone();
-        let (unit, field_name) = self
+        let (base_unit, base_name) = self
             .active_case()
             .map(|c| (c.result.unit.clone(), c.result.field_name.clone()))
             .unwrap_or_else(|| (self.project.physics.kind.unit().to_owned(), self.project.physics.kind.field_name().to_owned()));
-        let field_symbol = self
+        let base_symbol = self
             .active_case()
             .map(|c| c.result.field.clone())
             .unwrap_or_else(|| self.project.physics.kind.field_symbol().to_owned());
-        let is_transient = self.solution.as_ref().map(|s| s.is_transient).unwrap_or(false);
-        let (series_pts, series_name, series_unit) = self.resolve_sweep_series(&unit, &field_symbol);
+        let (cut_name, cut_symbol, cut_unit) = if self.project.results.plot_quantity != crate::model::PlotQuantity::Primary
+            && !self.cut_line_label.is_empty()
+        {
+            (self.cut_line_label.clone(), self.cut_line_label.clone(), self.cut_line_unit.clone())
+        } else {
+            (base_name, base_symbol.clone(), base_unit.clone())
+        };
+        let is_transient = self.solution.as_ref().is_some_and(|s| s.is_transient);
+        let (series_pts, series_name, series_unit) = self.resolve_sweep_series(&base_unit, &base_symbol);
 
         egui::Frame::new()
             .fill(pal.panel_bg)
@@ -639,7 +693,7 @@ impl WorkbenchApp {
             .show(ui, |ui| {
                 let plot_h = (ui.available_height() - 50.0).max(80.0);
                 ui.columns(2, |cols| {
-                    self.ui_cutline_column(&mut cols[0], &pal, &cut, &field_name, &field_symbol, &unit, plot_h);
+                    self.ui_cutline_column(&mut cols[0], &pal, &cut, &cut_name, &cut_symbol, &cut_unit, plot_h);
                     self.ui_sweep_column(&mut cols[1], &pal, is_transient, series_pts, &series_name, &series_unit, plot_h);
                 });
             });
