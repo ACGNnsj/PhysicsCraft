@@ -617,7 +617,7 @@ impl WorkbenchApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(has_mesh && has_ccx && valid_project && !solving, egui::Button::new("用 CalculiX 求解"))
+                        .add_enabled(has_mesh && has_ccx && valid_project && !self.history_locked(), egui::Button::new("用 CalculiX 求解"))
                         .clicked()
                     {
                         solve_clicked = true;
@@ -626,7 +626,7 @@ impl WorkbenchApp {
                         cancel_clicked = true;
                     }
                     if ui
-                        .add_enabled(has_mesh && valid_project, egui::Button::new("仅导出 .inp"))
+                        .add_enabled(has_mesh && valid_project && !self.history_locked(), egui::Button::new("仅导出 .inp"))
                         .clicked()
                     {
                         export_clicked = true;

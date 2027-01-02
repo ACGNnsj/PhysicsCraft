@@ -2757,7 +2757,7 @@ impl WorkbenchApp {
 
         ui.add_space(2.0);
         ui.horizontal(|ui| {
-            let solve_clicked = ui.add_enabled(!self.solving, egui::Button::new(RichText::new("▶ 计算").strong())).clicked();
+            let solve_clicked = ui.add_enabled(!self.history_locked(), egui::Button::new(RichText::new("▶ 计算").strong())).clicked();
             let stop_clicked = ui.add_enabled(self.solving, egui::Button::new("■ 停止")).clicked();
             if solve_clicked {
                 self.start_internal_solve(&ctx);
@@ -2852,7 +2852,7 @@ impl WorkbenchApp {
                 if ui.button("导出 job.json").clicked() {
                     self.action_export_job();
                 }
-                if ui.add_enabled(!self.solving, egui::Button::new("运行外部求解器")).clicked() {
+                if ui.add_enabled(!self.history_locked(), egui::Button::new("运行外部求解器")).clicked() {
                     self.start_external_solve(&ctx);
                 }
             });

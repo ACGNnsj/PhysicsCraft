@@ -294,7 +294,7 @@ fn gif_frame_delay_for_index(fps: u16, frame_idx: usize) -> Delay {
     let i = frame_idx as u64;
     let t0_cs = (i * 100 + fps_u64 / 2) / fps_u64;
     let t1_cs = ((i + 1) * 100 + fps_u64 / 2) / fps_u64;
-    let delay_cs = t1_cs.saturating_sub(t0_cs).max(2).min(u16::MAX as u64);
+    let delay_cs = t1_cs.saturating_sub(t0_cs).clamp(2, u16::MAX as u64);
     Delay::from_numer_denom_ms((delay_cs * 10) as u32, 1)
 }
 
@@ -494,7 +494,7 @@ enum WriterBackend {
         temp_path: PathBuf,
         encoder: Option<GifEncoder<BufWriter<ErrFlagWriter<File>>>>,
         err_state: WriteErrorState,
-        sync_handle: File,
+        sync_handle: Option<File>,
         fps: u16,
     },
     PngSequence {
@@ -558,6 +558,7 @@ impl AnimationWriter {
         let mut encoder = GifEncoder::new_with_speed(BufWriter::new(tracked), 10);
         if let Err(e) = encoder.set_repeat(gif_repeat(loop_count)) {
             drop(encoder);
+            drop(sync_handle);
             let _ = fs::remove_file(&temp_path);
             return Err(format!("设置 GIF 循环头失败: {e}"));
         }
@@ -567,7 +568,7 @@ impl AnimationWriter {
                 temp_path,
                 encoder: Some(encoder),
                 err_state,
-                sync_handle,
+                sync_handle: Some(sync_handle),
                 fps,
             },
             resolution_scale,
@@ -642,7 +643,7 @@ impl AnimationWriter {
                 ..
             } => {
                 let png_bytes = encode_png_bytes(&prepared)?;
-                let target_file = target_dir.join(format!("frame_{frame_idx:03}.png"));
+                let target_file = target_dir.join(format!("frame_{frame_idx:04}.png"));
                 let tmp = unique_temp_path(&target_file);
                 let write_res = (|| -> Result<(), String> {
                     {
@@ -693,12 +694,17 @@ impl AnimationWriter {
                 if let Some(enc) = encoder.take() {
                     drop(enc);
                 }
+                let sync_res = sync_handle.take().map(|h| {
+                    let res = h.sync_all();
+                    drop(h);
+                    res
+                });
                 if let Some(io_err) = err_state.take_error() {
                     let _ = fs::remove_file(&*temp_path);
                     self.finalized = true;
                     return Err(format!("GIF 尾字节或刷盘写入失败: {io_err}"));
                 }
-                if let Err(e) = sync_handle.sync_all() {
+                if let Some(Err(e)) = sync_res {
                     let _ = fs::remove_file(&*temp_path);
                     self.finalized = true;
                     return Err(format!("GIF 落盘同步失败: {e}"));
@@ -741,9 +747,13 @@ impl AnimationWriter {
     fn cleanup_partial(&mut self) {
         match &mut self.backend {
             WriterBackend::Gif {
-                temp_path, encoder, ..
+                temp_path,
+                encoder,
+                sync_handle,
+                ..
             } => {
                 let _ = encoder.take();
+                let _ = sync_handle.take();
                 let _ = fs::remove_file(&*temp_path);
             }
             WriterBackend::PngSequence {
@@ -908,13 +918,13 @@ mod tests {
         pw.push_frame(&f2).unwrap();
         let ps = pw.finish().unwrap();
         assert_eq!(ps.frames_written, 2);
-        assert!(png_dir.join("frame_000.png").exists());
-        assert!(png_dir.join("frame_001.png").exists());
+        assert!(png_dir.join("frame_0000.png").exists());
+        assert!(png_dir.join("frame_0001.png").exists());
 
         let png_abort_dir = base.join("png_aborted");
         let mut pa = AnimationWriter::new_png_sequence(png_abort_dir.clone(), 1.0).unwrap();
         pa.push_frame(&f1).unwrap();
-        assert!(png_abort_dir.join("frame_000.png").exists());
+        assert!(png_abort_dir.join("frame_0000.png").exists());
         pa.abort();
         assert!(!png_abort_dir.exists(), "aborted PNG dir should be removed");
 
@@ -1014,9 +1024,9 @@ mod tests {
 
         let occupied = base.join("occupied_png");
         fs::create_dir_all(&occupied).expect("create occupied dir");
-        fs::write(occupied.join("frame_000.png"), b"OLD_FRAME").expect("seed frame");
+        fs::write(occupied.join("frame_0000.png"), b"OLD_FRAME").expect("seed frame");
         assert!(AnimationWriter::new_png_sequence(occupied.clone(), 1.0).is_err());
-        assert_eq!(fs::read(occupied.join("frame_000.png")).unwrap(), b"OLD_FRAME");
+        assert_eq!(fs::read(occupied.join("frame_0000.png")).unwrap(), b"OLD_FRAME");
 
         let _ = fs::remove_dir_all(&base);
     }

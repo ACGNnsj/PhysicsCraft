@@ -822,8 +822,12 @@ impl WorkbenchApp {
             let mut vec_changed = false;
             if has_disp || physics.is_structural() {
                 ui.add_space(3.0);
+                let exporting_deform = self.frame_export.is_some();
                 vec_changed |= ui
-                    .checkbox(&mut self.project.results.deform_enabled, "3D 变形云图 (x + s·u)")
+                    .add_enabled(
+                        !exporting_deform,
+                        egui::Checkbox::new(&mut self.project.results.deform_enabled, "3D 变形云图 (x + s·u)"),
+                    )
                     .changed();
                 if self.project.results.deform_enabled {
                     ui.horizontal(|ui| {

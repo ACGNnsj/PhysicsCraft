@@ -1766,6 +1766,13 @@ impl WorkbenchApp {
     }
 
     pub(super) fn activate_plot_group(&mut self, pg_id: &str) {
+        if self.frame_export.is_some() {
+            self.push_log(
+                LogLevel::Warn,
+                "正在导出动画，请等待完成或先取消后再切换绘图组",
+            );
+            return;
+        }
         let prev_case = self.solution.as_ref().map(|s| s.active_case);
         self.project.results.apply_plot_group(pg_id);
         if let Some(sol) = &mut self.solution {
