@@ -551,6 +551,7 @@ pub struct WorkbenchApp {
     pub dataset_eval_cache: Option<(u64, String, Result<Arc<ResolvedDataset>, String>)>,
     pub derived_eval_cache: Option<(u64, u64, Vec<DerivedSweepRow>)>,
     pub plot_eval_error: Option<String>,
+    pub filter_eval_error: Option<String>,
     pub sample_eval_error: Option<String>,
     pub result_click_eval_mode: bool,
     pub active_click_eval: Option<ClickEvalRecord>,
@@ -753,6 +754,7 @@ impl WorkbenchApp {
             dataset_eval_cache: None,
             derived_eval_cache: None,
             plot_eval_error: None,
+            filter_eval_error: None,
             sample_eval_error: None,
             result_click_eval_mode: true,
             active_click_eval: None,
@@ -1203,7 +1205,9 @@ impl WorkbenchApp {
         self.dataset_eval_cache = None;
         self.derived_eval_cache = None;
         self.plot_eval_error = None;
+        self.filter_eval_error = None;
         self.sample_eval_error = None;
+        self.active_click_eval = None;
 
         if visual_only {
             // Display-only change (colormap, wireframe, clip, probe, cut line,
@@ -1228,6 +1232,7 @@ impl WorkbenchApp {
         }
 
         self.solution = None;
+        self.clear_click_eval_history();
         self.picked_entities.clear();
         self.hovered_entity = None;
         self.live_convergence.clear();
@@ -1281,6 +1286,77 @@ impl WorkbenchApp {
         self.click_eval_history.clear();
     }
 
+    /// Resolve the active displacement field (accounting for deformation animation phase
+    /// and harmonic complex displacement `Re·cos(φ) - Im·sin(φ)`) and effective scale.
+    /// Shared by both `rebuild_scene_cpu` and `evaluate_result_click_hit`.
+    fn resolve_active_displacement(
+        &self,
+        case: &Arc<CaseSolution>,
+        results: &crate::model::ResultsConfig,
+    ) -> (bool, Option<Vec<[f64; 3]>>, f32) {
+        let mesh = case.mesh.as_ref();
+        let result = &case.result;
+        let cur_case_ptr = Arc::as_ptr(case) as usize;
+        let anim_for_case = self.deform_anim_case_ptr == cur_case_ptr
+            && (self.deform_anim_playing || self.deform_anim_active);
+        let harmonic_disp_owned: Option<Vec<[f64; 3]>> = if anim_for_case {
+            match (result.displacement.as_deref(), result.displacement_imag.as_deref()) {
+                (Some(re), Some(im)) if re.len() == mesh.nodes.len() && im.len() == mesh.nodes.len() => {
+                    let c = (self.deform_anim_phase as f64).cos();
+                    let s = (self.deform_anim_phase as f64).sin();
+                    Some(
+                        re.iter()
+                            .zip(im.iter())
+                            .map(|(r, q)| [r[0] * c - q[0] * s, r[1] * c - q[1] * s, r[2] * c - q[2] * s])
+                            .collect(),
+                    )
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let disp_ref: Option<&[[f64; 3]]> = harmonic_disp_owned
+            .as_deref()
+            .or_else(|| result.displacement.as_deref().map(|v| v.as_slice()));
+        let deform_active =
+            results.deform_enabled && disp_ref.is_some_and(|d| d.len() == mesh.nodes.len());
+        let eff_deform_scale = if deform_active {
+            let complex_amp_owned: Option<Vec<[f64; 3]>> = match (
+                result.displacement.as_deref(),
+                result.displacement_imag.as_deref(),
+            ) {
+                (Some(re), Some(im)) if re.len() == im.len() => Some(
+                    re.iter()
+                        .zip(im.iter())
+                        .map(|(r, q)| [r[0].hypot(q[0]), r[1].hypot(q[1]), r[2].hypot(q[2])])
+                        .collect(),
+                ),
+                _ => None,
+            };
+            let scale_ref: &[[f64; 3]] = complex_amp_owned
+                .as_deref()
+                .or_else(|| result.displacement.as_deref().map(|v| v.as_slice()))
+                .unwrap_or_else(|| disp_ref.unwrap());
+            let base = resolve_deform_scale(mesh, scale_ref, results.deform_scale);
+            if anim_for_case && harmonic_disp_owned.is_none() {
+                let factor = if result.eigenfrequency_hz.is_some()
+                    || result.buckling_factor.is_some()
+                {
+                    self.deform_anim_phase.cos()
+                } else {
+                    0.5 * (1.0 - self.deform_anim_phase.cos())
+                };
+                base * factor
+            } else {
+                base
+            }
+        } else {
+            0.0
+        };
+        (deform_active, harmonic_disp_owned, eff_deform_scale)
+    }
+
     /// Evaluate the primary field and active plot quantity / custom expression at a
     /// picked 3D surface or slice hit point, storing the result in `click_eval_history`.
     pub fn evaluate_result_click_hit(
@@ -1295,27 +1371,49 @@ impl WorkbenchApp {
 
         let revolve_3d_active = self.project.physics.is_axisymmetric_active()
             && results.axisym_revolve_3d;
-        let disp_ref = result.displacement.as_deref();
-        let deform_active = results.deform_enabled
-            && disp_ref.is_some_and(|d| d.len() == mesh.nodes.len());
+        let (deform_active, harmonic_disp_owned, eff_scale) =
+            self.resolve_active_displacement(&case, &results);
+        let disp_ref: Option<&[[f64; 3]]> = harmonic_disp_owned
+            .as_deref()
+            .or_else(|| result.displacement.as_deref().map(|v| v.as_slice()));
 
         let mut p_mat = DVec3::new(
             hit.world_pos.x as f64,
             hit.world_pos.y as f64,
             hit.world_pos.z as f64,
         );
+        let y_mid = 0.5 * (mesh.bbox.min.y + mesh.bbox.max.y);
         if revolve_3d_active {
-            let y_mid = 0.5 * (mesh.bbox.min.y + mesh.bbox.max.y);
-            let r = p_mat.x.hypot(p_mat.y).clamp(mesh.bbox.min.x, mesh.bbox.max.x);
-            let z = p_mat.z.clamp(mesh.bbox.min.z, mesh.bbox.max.z);
-            p_mat = DVec3::new(r, y_mid, z);
+            // Map to raw displaced (r, y_mid, z) BEFORE inverse deformation so outward
+            // radial/axial displacements are not truncated by the undeformed bbox.
+            let r = p_mat.x.hypot(p_mat.y);
+            p_mat = DVec3::new(r, y_mid, p_mat.z);
         }
         if deform_active {
             if let Some(disp) = disp_ref {
-                let eff_scale = resolve_deform_scale(mesh, disp, results.deform_scale);
                 if let Some(u) = map_deformed_point_to_undeformed(mesh, disp, eff_scale, p_mat) {
                     p_mat = u;
                 }
+            }
+        }
+        // Project slightly-outside f32/curved/revolved hits onto the nearest containing tet
+        // within a scale-aware tolerance so both field evaluation and pinned probes succeed.
+        let diag = (mesh.bbox.max - mesh.bbox.min).length();
+        let snap_tol = if diag.is_finite() && diag > 0.0 {
+            diag * 1e-4
+        } else {
+            1e-7
+        };
+        if let Some((_, _, proj)) = mesh.locate_nearest_within(p_mat, snap_tol) {
+            p_mat = proj;
+        } else if revolve_3d_active {
+            let qc = DVec3::new(
+                p_mat.x.clamp(mesh.bbox.min.x, mesh.bbox.max.x),
+                y_mid,
+                p_mat.z.clamp(mesh.bbox.min.z, mesh.bbox.max.z),
+            );
+            if let Some((_, _, proj)) = mesh.locate_nearest_within(qc, snap_tol) {
+                p_mat = proj;
             }
         }
 
@@ -1384,7 +1482,11 @@ impl WorkbenchApp {
         let val_str = if let Some(err) = &rec.active_error {
             format!("错误: {err}")
         } else if let Some(v) = rec.active_value {
-            format!("{} = {} {}", rec.active_label, fmt_smart(v), rec.active_unit)
+            if rec.active_unit.trim().is_empty() {
+                format!("{} = {}", rec.active_label, fmt_smart(v))
+            } else {
+                format!("{} = {} {}", rec.active_label, fmt_smart(v), rec.active_unit)
+            }
         } else {
             "无值".to_owned()
         };
@@ -1404,9 +1506,9 @@ impl WorkbenchApp {
         let name = format!("拾取探针 {}", self.project.results.probes.len() + 1);
         let probe = crate::model::ProbeDef {
             name: name.clone(),
-            x: format!("{:.6}", rec.probe_pos[0]),
-            y: format!("{:.6}", rec.probe_pos[1]),
-            z: format!("{:.6}", rec.probe_pos[2]),
+            x: rec.probe_pos[0].to_string(),
+            y: rec.probe_pos[1].to_string(),
+            z: rec.probe_pos[2].to_string(),
         };
         self.project.results.probes.push(probe.clone());
         for ds in &mut self.project.results.datasets {
@@ -1958,64 +2060,11 @@ impl WorkbenchApp {
                     vmin -= 0.5;
                     vmax += 0.5;
                 }
-                let cur_case_ptr = Arc::as_ptr(&case) as usize;
-                let anim_for_case = self.deform_anim_case_ptr == cur_case_ptr
-                    && (self.deform_anim_playing || self.deform_anim_active);
-                let harmonic_disp_owned: Option<Vec<[f64; 3]>> = if anim_for_case {
-                    match (result.displacement.as_deref(), result.displacement_imag.as_deref()) {
-                        (Some(re), Some(im)) if re.len() == mesh.nodes.len() && im.len() == mesh.nodes.len() => {
-                            let c = (self.deform_anim_phase as f64).cos();
-                            let s = (self.deform_anim_phase as f64).sin();
-                            Some(
-                                re.iter()
-                                    .zip(im.iter())
-                                    .map(|(r, q)| [r[0] * c - q[0] * s, r[1] * c - q[1] * s, r[2] * c - q[2] * s])
-                                    .collect(),
-                            )
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+                let (deform_active, harmonic_disp_owned, eff_deform_scale) =
+                    self.resolve_active_displacement(&case, &results);
                 let disp_ref: Option<&[[f64; 3]]> = harmonic_disp_owned
                     .as_deref()
                     .or_else(|| result.displacement.as_deref().map(|v| v.as_slice()));
-                let deform_active = results.deform_enabled
-                    && disp_ref.is_some_and(|d| d.len() == mesh.nodes.len());
-                let eff_deform_scale = if deform_active {
-                    let complex_amp_owned: Option<Vec<[f64; 3]>> = match (
-                        result.displacement.as_deref(),
-                        result.displacement_imag.as_deref(),
-                    ) {
-                        (Some(re), Some(im)) if re.len() == im.len() => Some(
-                            re.iter()
-                                .zip(im.iter())
-                                .map(|(r, q)| [r[0].hypot(q[0]), r[1].hypot(q[1]), r[2].hypot(q[2])])
-                                .collect(),
-                        ),
-                        _ => None,
-                    };
-                    let scale_ref: &[[f64; 3]] = complex_amp_owned
-                        .as_deref()
-                        .or_else(|| result.displacement.as_deref().map(|v| v.as_slice()))
-                        .unwrap_or_else(|| disp_ref.unwrap());
-                    let base = resolve_deform_scale(mesh, scale_ref, results.deform_scale);
-                    if anim_for_case && harmonic_disp_owned.is_none() {
-                        let factor = if result.eigenfrequency_hz.is_some()
-                            || result.buckling_factor.is_some()
-                        {
-                            self.deform_anim_phase.cos()
-                        } else {
-                            0.5 * (1.0 - self.deform_anim_phase.cos())
-                        };
-                        base * factor
-                    } else {
-                        base
-                    }
-                } else {
-                    0.0
-                };
                 let revolve_3d_active = self.project.physics.is_axisymmetric_active()
                     && results.axisym_revolve_3d;
                 raw_topology_transformed = deform_active || revolve_3d_active;
@@ -2211,6 +2260,18 @@ impl WorkbenchApp {
                     }
                 }
                 if results.filter_enabled && contour {
+                    if clip_active {
+                        if let Some((pl, _)) = clip_plane {
+                            let cn = Vec3::new(pl.normal.x as f32, pl.normal.y as f32, pl.normal.z as f32);
+                            let cd = pl.d as f32;
+                            tris.retain(|t| {
+                                t.boundary_id == 0
+                                    || Vec3::from_array(t.p[0]).dot(cn) <= cd
+                                    || Vec3::from_array(t.p[1]).dot(cn) <= cd
+                                    || Vec3::from_array(t.p[2]).dot(cn) <= cd
+                            });
+                        }
+                    }
                     match filter_tris_by_expression(
                         &tris,
                         &case,
@@ -2221,6 +2282,7 @@ impl WorkbenchApp {
                         disp_pair,
                     ) {
                         Ok((kept_tris, stats)) => {
+                            self.filter_eval_error = None;
                             tris = kept_tris;
                             filter_stats = Some(stats);
                             if results.filter_rescale_colorbar {
@@ -2235,12 +2297,14 @@ impl WorkbenchApp {
                             }
                         }
                         Err(e) => {
-                            self.plot_eval_error = Some(e);
+                            self.filter_eval_error = Some(e);
                             contour = false;
                             tris.clear();
                             filter_stats = None;
                         }
                     }
+                } else {
+                    self.filter_eval_error = None;
                 }
                 let refresh_revolved_deformed = anim_only && deform_active && revolve_3d_active;
                 if !anim_only || refresh_revolved_deformed {
@@ -2306,6 +2370,10 @@ impl WorkbenchApp {
             }
         } else {
             self.plot_eval_error = None;
+            self.filter_eval_error = None;
+            if self.solution.is_none() {
+                self.clear_click_eval_history();
+            }
         }
         if !used_solution {
             if let Some(mesh) = self.mesh.clone() {

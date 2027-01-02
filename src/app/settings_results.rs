@@ -74,6 +74,7 @@ impl WorkbenchApp {
                 sol.active_case = i;
             }
             self.project.results.set_legacy_case(i);
+            self.active_click_eval = None;
             self.invalidate_results();
         }
 
@@ -808,10 +809,8 @@ impl WorkbenchApp {
                         .color(col),
                     );
                 }
-                if self.project.results.plot_quantity != PlotQuantity::CustomExpression {
-                    if let Some(err) = self.plot_eval_error.as_deref() {
-                        ui.label(RichText::new(err).size(11.5).color(pal.error));
-                    }
+                if let Some(err) = self.filter_eval_error.as_deref() {
+                    ui.label(RichText::new(err).size(11.5).color(pal.error));
                 }
             }
             if filter_changed {
@@ -965,6 +964,7 @@ impl WorkbenchApp {
                 });
             }
             if qty_changed || vec_changed {
+                self.active_click_eval = None;
                 self.invalidate_results();
             }
         });
@@ -1030,7 +1030,13 @@ impl WorkbenchApp {
                             .color(pal.text_muted),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("钉选为探针").clicked() {
+                            if ui
+                                .add_enabled(
+                                    !self.history_locked(),
+                                    egui::Button::new("钉选为探针").small(),
+                                )
+                                .clicked()
+                            {
                                 pin_idx = Some(idx);
                             }
                             if ui.small_button("定位").clicked() {
@@ -1042,7 +1048,7 @@ impl WorkbenchApp {
                         ui.label(RichText::new(format!("表达式错误: {err}")).size(11.0).color(pal.error));
                     } else if let Some(v) = rec.active_value {
                         let unit_suffix = if rec.active_unit.trim().is_empty() {
-                            String::new()
+                            String::default()
                         } else {
                             format!(" {}", rec.active_unit)
                         };
@@ -1055,13 +1061,18 @@ impl WorkbenchApp {
                     }
                     if rec.active_label != rec.primary_label {
                         if let Some(pv) = rec.primary_value {
-                            ui.label(
-                                RichText::new(format!(
+                            let prim_text = if rec.primary_unit.trim().is_empty() {
+                                format!("主场 {} = {}", rec.primary_label, fmt_smart(pv))
+                            } else {
+                                format!(
                                     "主场 {} = {} {}",
                                     rec.primary_label,
                                     fmt_smart(pv),
                                     rec.primary_unit
-                                ))
+                                )
+                            };
+                            ui.label(
+                                RichText::new(prim_text)
                                 .size(10.5)
                                 .color(pal.text_faint),
                             );

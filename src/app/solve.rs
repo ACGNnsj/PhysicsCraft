@@ -754,6 +754,7 @@ impl WorkbenchApp {
                 }
                 sol.cases[index] = solution.clone();
                 sol.active_case = index;
+                self.active_click_eval = None;
                 sol.physics = solution.physics;
                 sol.external = external;
                 let case_count = sol.cases.len();
@@ -941,6 +942,7 @@ impl WorkbenchApp {
             self.scene_rev = self.scene_rev.wrapping_add(1);
         } else if let Some(s) = &mut self.solution {
             s.active_case = 0;
+                self.active_click_eval = None;
             self.history.apply_system_mutation(&mut self.project, |p| {
                 p.results.set_legacy_case(0);
             });
@@ -1012,6 +1014,7 @@ impl WorkbenchApp {
             } else if let Some(sol) = &mut self.solution {
                 let target_case = idx.min(sol.cases.len().saturating_sub(1));
                 sol.active_case = target_case;
+                self.active_click_eval = None;
                 self.history.apply_system_mutation(&mut self.project, |p| {
                     p.results.set_legacy_case(target_case);
                 });

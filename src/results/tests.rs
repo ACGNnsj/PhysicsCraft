@@ -257,7 +257,7 @@ fn derived_values_volume_surface_flux_and_csv_match_analytical() {
             expression: None,
             custom_unit: String::new(),
             filter_enabled: false,
-            filter_expr: String::new(),
+            filter_expr: String::default(),
         },
         DerivedValueDef {
             id: "dv2".into(),
@@ -269,7 +269,7 @@ fn derived_values_volume_surface_flux_and_csv_match_analytical() {
             expression: None,
             custom_unit: String::new(),
             filter_enabled: false,
-            filter_expr: String::new(),
+            filter_expr: String::default(),
         },
         DerivedValueDef {
             id: "dv3".into(),
@@ -281,7 +281,7 @@ fn derived_values_volume_surface_flux_and_csv_match_analytical() {
             expression: None,
             custom_unit: String::new(),
             filter_enabled: false,
-            filter_expr: String::new(),
+            filter_expr: String::default(),
         },
         DerivedValueDef {
             id: "dv4".into(),
@@ -293,7 +293,7 @@ fn derived_values_volume_surface_flux_and_csv_match_analytical() {
             expression: None,
             custom_unit: String::new(),
             filter_enabled: false,
-            filter_expr: String::new(),
+            filter_expr: String::default(),
         },
         DerivedValueDef {
             id: "dv5".into(),
@@ -305,7 +305,7 @@ fn derived_values_volume_surface_flux_and_csv_match_analytical() {
             expression: None,
             custom_unit: String::new(),
             filter_enabled: false,
-            filter_expr: String::new(),
+            filter_expr: String::default(),
         },
     ];
 
@@ -429,7 +429,7 @@ fn derived_values_form_assembly_excludes_internal_contact_faces() {
         expression: None,
         custom_unit: String::new(),
         filter_enabled: false,
-        filter_expr: String::new(),
+        filter_expr: String::default(),
     }];
     let evals = evaluate_derived_values(&defs, &p, &params, &case);
     let area = evals[0].measure.unwrap();
@@ -689,7 +689,7 @@ fn deformed_mesh_solid_quantities_and_surface_traction_work() {
         expression: None,
         custom_unit: String::new(),
         filter_enabled: false,
-        filter_expr: String::new(),
+        filter_expr: String::default(),
     }];
     let evals = evaluate_derived_values(&dv, &p, &params, &case);
     let f_n = evals[0].value.unwrap();
@@ -1864,7 +1864,7 @@ fn custom_expression_nodal_cutline_point_probe_and_derived_values() {
             expression: Some("T - T_ref".into()),
             custom_unit: "°C·m³".into(),
             filter_enabled: false,
-            filter_expr: String::new(),
+            filter_expr: String::default(),
         },
         DerivedValueDef {
             id: "dv_pt".into(),
@@ -1876,7 +1876,7 @@ fn custom_expression_nodal_cutline_point_probe_and_derived_values() {
             expression: Some("T * T".into()),
             custom_unit: "K²".into(),
             filter_enabled: false,
-            filter_expr: String::new(),
+            filter_expr: String::default(),
         },
         DerivedValueDef {
             id: "dv_flux".into(),
@@ -1888,7 +1888,7 @@ fn custom_expression_nodal_cutline_point_probe_and_derived_values() {
             expression: Some("T".into()),
             custom_unit: String::new(),
             filter_enabled: false,
-            filter_expr: String::new(),
+            filter_expr: String::default(),
         },
     ];
     let evals = evaluate_derived_values(&defs, &project, &params, &case);
@@ -1968,7 +1968,7 @@ fn custom_expression_axisymmetric_2pi_r_integral() {
         expression: Some("2 * r + 1".into()),
         custom_unit: "m³".into(),
         filter_enabled: false,
-        filter_expr: String::new(),
+        filter_expr: String::default(),
     }];
     let evals = evaluate_derived_values(&defs, &project, &params, &case);
     // Exact: H * 2*pi * int_{0.1}^{0.3} (2r^2 + r) dr
@@ -2343,7 +2343,7 @@ fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
         expression: Some("T^2".into()),
         custom_unit: String::default(),
         filter_enabled: false,
-        filter_expr: String::new(),
+        filter_expr: String::default(),
     };
     let dv_evals = evaluate_derived_values(std::slice::from_ref(&dv), &project, &params, &case);
     let expected = (10.0 + 20.0 * 0.37_f64).powi(2);
@@ -2441,7 +2441,7 @@ fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
             expression: None,
             custom_unit: String::default(),
             filter_enabled: false,
-            filter_expr: String::new(),
+            filter_expr: String::default(),
         };
         let evs = evaluate_derived_values(std::slice::from_ref(&dv_nan), &project, &params, &nan_case);
         assert!(evs[0].value.is_none(), "{kind:?} should fail closed on partial NaN");
@@ -2465,7 +2465,7 @@ fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
         expression: Some("T / x".into()),
         custom_unit: "K/m".into(),
         filter_enabled: false,
-        filter_expr: String::new(),
+        filter_expr: String::default(),
     };
     let sc_evals =
         evaluate_derived_values(std::slice::from_ref(&dv_scoped), &project, &params, &case);
@@ -2488,7 +2488,7 @@ fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
         expression: Some("T".into()),
         custom_unit: "K*m^3".into(),
         filter_enabled: false,
-        filter_expr: String::new(),
+        filter_expr: String::default(),
     };
     let ax_evals = evaluate_derived_values(std::slice::from_ref(&dv_ax), &project, &params, &case);
     // Integral of (10 + 20*r) * 2*pi*r dr dz over r in [0,1], z in [0,1] = 2*pi*(10/2 + 20/3) = 2*pi*(35/3)
@@ -2789,6 +2789,10 @@ fn conditional_filter_derived_values_analytical_axisym_scoped_singularity_and_em
     .unwrap();
     assert!(rev_stats.kept > 0 && rev_stats.kept < rev_stats.total);
     assert_eq!(rev_kept.len(), rev_stats.kept);
+    for tri in &rev_kept {
+        let cz = (tri.p[0][2] + tri.p[1][2] + tri.p[2][2]) as f64 / 3.0;
+        assert!(cz > 0.5 - 1e-4, "kept revolved tri centroid z={cz} must satisfy z > 0.5");
+    }
 
     let full_vol = std::f64::consts::PI * (0.3_f64.powi(2) - 0.1_f64.powi(2)) * 1.0;
     let defs = vec![
@@ -2800,7 +2804,7 @@ fn conditional_filter_derived_values_analytical_axisym_scoped_singularity_and_em
             boundary: None,
             point: ["0".into(), "0".into(), "0".into()],
             expression: None,
-            custom_unit: String::new(),
+            custom_unit: String::default(),
             filter_enabled: true,
             filter_expr: "z > 0.5".into(),
         },
@@ -2824,7 +2828,7 @@ fn conditional_filter_derived_values_analytical_axisym_scoped_singularity_and_em
             boundary: None,
             point: ["0".into(), "0".into(), "0".into()],
             expression: None,
-            custom_unit: String::new(),
+            custom_unit: String::default(),
             filter_enabled: true,
             filter_expr: "T > 99999".into(),
         },
@@ -2836,7 +2840,7 @@ fn conditional_filter_derived_values_analytical_axisym_scoped_singularity_and_em
             boundary: None,
             point: ["0.2".into(), "0.025".into(), "0.2".into()],
             expression: None,
-            custom_unit: String::new(),
+            custom_unit: String::default(),
             filter_enabled: true,
             filter_expr: "z > 0.5".into(),
         },
@@ -2865,12 +2869,195 @@ fn conditional_filter_derived_values_analytical_axisym_scoped_singularity_and_em
         .unwrap_or("")
         .starts_with(EMPTY_FILTER_HIT_PREFIX));
 
-    // 4. PointProbe failing filter returns explicit empty diagnostic
+    // 4. PointProbe failing filter returns explicit empty diagnostic (measure=None for 0D probe)
     assert!(evals[3].value.is_none());
-    assert_eq!(evals[3].measure, Some(0.0));
+    assert_eq!(evals[3].measure, None);
     assert!(evals[3]
         .message
         .as_deref()
         .unwrap_or("")
         .starts_with(EMPTY_FILTER_HIT_PREFIX));
+}
+
+#[test]
+fn conditional_filter_round2_deformed_multi_tet_non_dyadic_nan_and_fail_closed_scopes() {
+    use crate::fem::{CaseSolution, FieldResult, SolveStats};
+    use crate::geometry::resolve_features;
+    use crate::mesh::generate_mesh;
+    use crate::model::{
+        DerivedValueDef, DerivedValueKind, GeometryFeature, GeometryKind, MeshPreset, PhysicsKind,
+        Project,
+    };
+    use std::sync::Arc;
+
+    // Non-dyadic box [0, 0.6] x [0, 0.4] x [0, 0.3] to exercise f32 -> f64 boundary rounding
+    let mut proj = Project::blank();
+    proj.mesh.preset = MeshPreset::Normal;
+    proj.physics.kind = PhysicsKind::HeatTransfer;
+    proj.geometry = vec![GeometryFeature {
+        name: "Block".into(),
+        kind: GeometryKind::Box {
+            width: "0.6".into(),
+            depth: "0.4".into(),
+            height: "0.3".into(),
+        },
+        position: ["0.3".into(), "0.2".into(), "0.15".into()],
+        material: 0,
+    }];
+    let params = crate::model::evaluate_project_parameters(&proj).0;
+    let feats = resolve_features(&proj, &params).unwrap();
+    let mesh = generate_mesh(&proj, &params).unwrap();
+    assert!(mesh.tets.len() > 20, "expected multi-tet mesh");
+
+    // T(x) = 300 + 200 * x
+    let values: Vec<f64> = mesh.nodes.iter().map(|p| 300.0 + 200.0 * p[0]).collect();
+    let mut res = FieldResult::from_values(values.clone(), PhysicsKind::HeatTransfer).unwrap();
+    // Uniform translation displacement u = (0.5, 0.25, -0.1) so deformed mesh is completely shifted
+    let disp: Vec<[f64; 3]> = vec![[0.5, 0.25, -0.1]; mesh.nodes.len()];
+    res.displacement = Some(Arc::new(disp.clone()));
+    let case = CaseSolution {
+        case_label: "r2".into(),
+        param_value: None,
+        physics: PhysicsKind::HeatTransfer,
+        mesh: mesh.clone(),
+        features: Arc::new(feats.clone()),
+        result: res,
+        stats: SolveStats {
+            iterations: 1,
+            initial_residual: 0.0,
+            final_rel_residual: 0.0,
+            time_ms: 1.0,
+            dof: mesh.nodes.len(),
+            nnz: mesh.nodes.len(),
+            dirichlet_nodes: 0,
+            converged: true,
+            max_iterations: 100,
+            external: false,
+        },
+        convergence: Vec::new(),
+    };
+
+    // 1. Non-dyadic boundary f32 rounding: filter "1" must retain 100% of surface triangles
+    let surf_tris = mesh.surface_tris(&feats, Some(&values));
+    let (all_kept, all_stats) =
+        filter_tris_by_expression(&surf_tris, &case, &proj, &params, "1", false, None).unwrap();
+    assert_eq!(all_stats.kept, surf_tris.len());
+    assert_eq!(all_kept.len(), surf_tris.len());
+
+    // 2. Multi-tet deformed inverse mapping must retain the exact same subset count as undeformed
+    let (undef_kept, _) =
+        filter_tris_by_expression(&surf_tris, &case, &proj, &params, "x < 0.3", false, None)
+            .unwrap();
+    let def_tris = build_deformed_surface_tris(&mesh, &feats, &values, &disp, 1.0);
+    let (def_kept, _) = filter_tris_by_expression(
+        &def_tris,
+        &case,
+        &proj,
+        &params,
+        "x < 0.3",
+        false,
+        Some((&disp, 1.0)),
+    )
+    .unwrap();
+    assert_eq!(
+        def_kept.len(),
+        undef_kept.len(),
+        "deformed multi-tet filter must retain the complete undeformed subset ({} vs {})",
+        def_kept.len(),
+        undef_kept.len()
+    );
+    for tri in &def_kept {
+        let cx_def = (tri.p[0][0] + tri.p[1][0] + tri.p[2][0]) as f64 / 3.0;
+        assert!(cx_def < 0.8 + 1e-3, "deformed cx={cx_def} should come from x < 0.3");
+    }
+
+    // 3. NaN / Inf filter expressions must fail closed
+    assert!(filter_tris_by_expression(&surf_tris, &case, &proj, &params, "0 / 0", false, None).is_err());
+    assert!(filter_tris_by_expression(&surf_tris, &case, &proj, &params, "1 / (x - x)", false, None).is_err());
+    assert!(validate_filter_expression(&case, &proj, &params, "0 / 0").is_err());
+
+    // 4. Invalid domain / boundary with filter_enabled must NOT return EMPTY_FILTER_HIT_PREFIX
+    let defs = vec![
+        DerivedValueDef {
+            id: "bad_dom".into(),
+            name: "BadDom".into(),
+            kind: DerivedValueKind::VolumeAverage,
+            domain: Some(99),
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::default(),
+            filter_enabled: true,
+            filter_expr: "T > 0".into(),
+        },
+        DerivedValueDef {
+            id: "bad_bnd".into(),
+            name: "BadBnd".into(),
+            kind: DerivedValueKind::SurfaceAverage,
+            domain: None,
+            boundary: Some(999),
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::default(),
+            filter_enabled: true,
+            filter_expr: "T > 0".into(),
+        },
+        DerivedValueDef {
+            id: "bad_bnd_var".into(),
+            name: "BadBndVar".into(),
+            kind: DerivedValueKind::SurfaceAverage,
+            domain: None,
+            boundary: Some(999),
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::default(),
+            filter_enabled: true,
+            filter_expr: "missing_var > 0".into(),
+        },
+        DerivedValueDef {
+            id: "surf_ok".into(),
+            name: "SurfHalf".into(),
+            kind: DerivedValueKind::SurfaceAverage,
+            domain: None,
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::default(),
+            filter_enabled: true,
+            filter_expr: "x > 0.3".into(),
+        },
+    ];
+    let evals = evaluate_derived_values(&defs, &proj, &params, &case);
+    for idx in 0..3 {
+        assert!(evals[idx].value.is_none());
+        let msg = evals[idx].message.as_deref().unwrap_or("");
+        assert!(
+            !msg.starts_with(EMPTY_FILTER_HIT_PREFIX),
+            "def {} must preserve domain/boundary/var error, got: {msg}",
+            defs[idx].id
+        );
+    }
+    assert!(
+        evals[2].message.as_deref().unwrap_or("").contains("条件过滤表达式错误"),
+        "zero-candidate scope must still validate unknown variables, got: {:?}",
+        evals[2].message
+    );
+    let surf_val = evals[3].value.expect("surface conditional filter should succeed");
+    assert!(surf_val > 360.0 && surf_val <= 420.0 + 1e-6, "surf_val={surf_val}");
+
+    // 5. Curved/oblique boundary slight outside hit projects inside via locate_nearest_within
+    //    and lossless f64::to_string round-trips cleanly back into mesh.interpolate.
+    let outside_eps = glam::DVec3::new(0.60000005, 0.2, 0.15);
+    let (_, _, proj_pt) = mesh
+        .locate_nearest_within(outside_eps, 1e-4)
+        .expect("slightly outside boundary hit should snap onto nearest tet");
+    let rt = glam::DVec3::new(
+        proj_pt.x.to_string().parse::<f64>().unwrap(),
+        proj_pt.y.to_string().parse::<f64>().unwrap(),
+        proj_pt.z.to_string().parse::<f64>().unwrap(),
+    );
+    let interp = mesh
+        .interpolate(&values, rt)
+        .expect("lossless round-tripped projected probe must locate inside mesh");
+    assert!((interp - 420.0).abs() < 1e-3, "interp={interp}");
 }

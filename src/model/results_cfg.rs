@@ -580,7 +580,7 @@ impl Default for ResultsConfig {
             custom_expr: String::new(),
             custom_expr_unit: String::new(),
             filter_enabled: false,
-            filter_expr: String::new(),
+            filter_expr: String::default(),
             filter_rescale_colorbar: true,
         }
     }
@@ -692,7 +692,7 @@ impl ResultsConfig {
                     expression: None,
                     custom_unit: String::new(),
                     filter_enabled: false,
-                    filter_expr: String::new(),
+                    filter_expr: String::default(),
                 },
                 DerivedValueDef {
                     id: "dv2".into(),
@@ -704,7 +704,7 @@ impl ResultsConfig {
                     expression: None,
                     custom_unit: String::new(),
                     filter_enabled: false,
-                    filter_expr: String::new(),
+                    filter_expr: String::default(),
                 },
                 DerivedValueDef {
                     id: "dv3".into(),
@@ -716,7 +716,7 @@ impl ResultsConfig {
                     expression: None,
                     custom_unit: String::new(),
                     filter_enabled: false,
-                    filter_expr: String::new(),
+                    filter_expr: String::default(),
                 },
             ];
         }
@@ -747,7 +747,7 @@ impl ResultsConfig {
                     expression: None,
                     custom_unit: String::new(),
                     filter_enabled: false,
-                    filter_expr: String::new(),
+                    filter_expr: String::default(),
                 });
                 return cand;
             }

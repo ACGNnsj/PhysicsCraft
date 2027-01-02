@@ -31,6 +31,7 @@ impl WorkbenchApp {
         self.dataset_eval_cache = None;
         self.derived_eval_cache = None;
         self.plot_eval_error = None;
+        self.filter_eval_error = None;
         self.sample_eval_error = None;
         self.clear_click_eval_history();
         self.active_solve_sweep_param = None;

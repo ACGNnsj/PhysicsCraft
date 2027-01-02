@@ -132,7 +132,9 @@ pub fn pick_surface_point(
         let p2 = Vec3::from_array(tri.p[2]);
         if let Some((t, bary)) = ray_triangle_bary(origin, dir, p0, p1, p2) {
             let hit_p = origin + dir * t;
-            if point_clipped(hit_p, clip_plane) {
+            // Synthetic slice/isosurface triangles (boundary_id == 0) are never clipped
+            // by the viewport shader (viewport.wgsl:193-198); avoid f32 plane-rounding drops.
+            if tri.boundary_id != 0 && point_clipped(hit_p, clip_plane) {
                 continue;
             }
             if best.is_none_or(|b| t < b.t) {
@@ -784,5 +786,35 @@ mod tests {
         // Ray hitting only a clipped-away face must return None
         let only_clipped = vec![make_yz_tri(0.8, 1, 500.0)];
         assert!(pick_surface_point(origin, dir, &only_clipped, clip).is_none());
+    }
+
+    #[test]
+    fn pick_surface_point_synthetic_oblique_slice_not_clipped_by_f32_rounding() {
+        // Non-dyadic oblique plane: n = (1, 1, 1).normalize(), d = 0.3
+        let n = Vec3::new(1.0, 1.0, 1.0).normalize();
+        let d = 0.3_f32;
+        // Construct a synthetic slice triangle (boundary_id == 0) slightly on the +eps side
+        // of the clip plane due to f32 rounding (p.dot(n) = d + 2e-6 > d).
+        let center = n * (d + 2e-6);
+        let u = Vec3::new(1.0, -1.0, 0.0).normalize();
+        let v = n.cross(u);
+        let slice_tri = SurfaceTri {
+            p: [
+                (center - u - v).to_array(),
+                (center + u - v).to_array(),
+                (center + v).to_array(),
+            ],
+            n: [n.to_array(); 3],
+            boundary_id: 0,
+            domain: 0,
+            color: [0.8, 0.8, 0.8],
+            scalar: [320.0, 340.0, 360.0],
+        };
+        let origin = center + n * 2.0;
+        let dir = (-n + Vec3::new(0.15, -0.1, 0.05)).normalize();
+        let hit = pick_surface_point(origin, dir, &[slice_tri], Some((n, d)))
+            .expect("synthetic slice triangle (boundary_id == 0) must not be dropped by f32 clip rounding");
+        assert_eq!(hit.boundary_id, 0);
+        assert!(hit.scalar >= 320.0 && hit.scalar <= 360.0);
     }
 }

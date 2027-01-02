@@ -600,13 +600,42 @@ impl<'a> PointExpressionEvaluator<'a> {
         Ok(Self { ast, used, refs })
     }
 
-    pub fn eval_at(&mut self, point: DVec3) -> Result<Option<f64>, String> {
-        let mesh = self.refs.case.mesh.as_ref();
-        let Some(phi) = mesh.interpolate(self.refs.primary, point) else {
-            return Ok(None);
+    fn weighted_scalar(vals: &[f64], nodes: &[u32], weights: &[f64]) -> Option<f64> {
+        let mut sum = 0.0;
+        for (&ni, &w) in nodes.iter().zip(weights.iter()) {
+            sum += w * (*vals.get(ni as usize)?);
+        }
+        Some(sum)
+    }
+
+    fn weighted_vec3(vals: &[[f64; 3]], nodes: &[u32], weights: &[f64]) -> Option<[f64; 3]> {
+        let mut out = [0.0f64; 3];
+        for (&ni, &w) in nodes.iter().zip(weights.iter()) {
+            let v = *vals.get(ni as usize)?;
+            out[0] += w * v[0];
+            out[1] += w * v[1];
+            out[2] += w * v[2];
+        }
+        Some(out)
+    }
+
+    /// Evaluate directly from explicit mesh node indices and weights (e.g. a tet's
+    /// barycentric weights or a boundary face's 3 nodes). Guarantees side isolation on
+    /// `FormAssembly` touching interfaces and avoids redundant spatial lookups.
+    pub fn eval_at_weighted(
+        &mut self,
+        point: DVec3,
+        nodes: &[u32],
+        weights: &[f64],
+    ) -> Result<f64, String> {
+        let Some(phi) = Self::weighted_scalar(self.refs.primary, nodes, weights) else {
+            return Err("结果数组长度与网格节点数不匹配".to_owned());
         };
         let interp_if = |key: &str, opt: Option<&[f64]>| -> Option<f64> {
-            self.used.contains(key).then(|| opt.and_then(|s| mesh.interpolate(s, point))).flatten()
+            self.used
+                .contains(key)
+                .then(|| opt.and_then(|s| Self::weighted_scalar(s, nodes, weights)))
+                .flatten()
         };
         let need_disp = self.used.contains("ux")
             || self.used.contains("uy")
@@ -624,8 +653,20 @@ impl<'a> PointExpressionEvaluator<'a> {
             temp: interp_if("T", self.refs.temperature),
             pot: interp_if("V", self.refs.potential),
             pres: interp_if("p", self.refs.pressure),
-            disp: if need_disp { interp_vec3_at(mesh, self.refs.displacement, point) } else { None },
-            vel: if need_vel { interp_vec3_at(mesh, self.refs.velocity, point) } else { None },
+            disp: if need_disp {
+                self.refs
+                    .displacement
+                    .and_then(|d| Self::weighted_vec3(d, nodes, weights))
+            } else {
+                None
+            },
+            vel: if need_vel {
+                self.refs
+                    .velocity
+                    .and_then(|v| Self::weighted_vec3(v, nodes, weights))
+            } else {
+                None
+            },
             vm: interp_if("vm", self.refs.von_mises),
             ep: interp_if("ep", self.refs.plastic_strain),
             rho: interp_if("rho", self.refs.topology_density),
@@ -634,8 +675,14 @@ impl<'a> PointExpressionEvaluator<'a> {
         };
         self.refs.last_err = None;
         let eval_res = expr::eval_ast(&self.ast, &mut |name| match name {
-            "grad_mag" => self.refs.ensure_derived(false).and_then(|s| mesh.interpolate(s, point)),
-            "flux_mag" => self.refs.ensure_derived(true).and_then(|s| mesh.interpolate(s, point)),
+            "grad_mag" => self
+                .refs
+                .ensure_derived(false)
+                .and_then(|s| Self::weighted_scalar(s, nodes, weights)),
+            "flux_mag" => self
+                .refs
+                .ensure_derived(true)
+                .and_then(|s| Self::weighted_scalar(s, nodes, weights)),
             _ => lookup_sample_var(&sample, name, self.refs.params),
         });
         if let Some(err) = self.refs.last_err.take() {
@@ -645,7 +692,46 @@ impl<'a> PointExpressionEvaluator<'a> {
         if !val.is_finite() {
             return Err("表达式产生非有限值".to_owned());
         }
-        Ok(Some(val))
+        Ok(val)
+    }
+
+    pub fn eval_at(&mut self, point: DVec3) -> Result<Option<f64>, String> {
+        let mesh = self.refs.case.mesh.as_ref();
+        let Some((ti, b)) = mesh.locate(point) else {
+            return Ok(None);
+        };
+        let tet = mesh.tets[ti];
+        self.eval_at_weighted(point, &tet, &b).map(Some)
+    }
+
+    pub fn eval_at_with_fallback(
+        &mut self,
+        point: DVec3,
+        max_dist: f64,
+    ) -> Result<Option<f64>, String> {
+        let mesh = self.refs.case.mesh.as_ref();
+        let Some((ti, b, proj)) = mesh.locate_nearest_within(point, max_dist) else {
+            return Ok(None);
+        };
+        let tet = mesh.tets[ti];
+        self.eval_at_weighted(proj, &tet, &b).map(Some)
+    }
+
+    /// Evaluate on a single representative mesh point to fail-closed on unknown or
+    /// unavailable field variables even when a scoped derived value has 0 candidates.
+    pub fn validate_on_representative_point(&mut self) -> Result<(), String> {
+        let mesh = self.refs.case.mesh.as_ref();
+        if let Some(&tet) = mesh.tets.first() {
+            let c = (mesh.node_vec(tet[0])
+                + mesh.node_vec(tet[1])
+                + mesh.node_vec(tet[2])
+                + mesh.node_vec(tet[3]))
+                * 0.25;
+            let _ = self.eval_at_weighted(c, &tet, &[0.25; 4])?;
+        } else if let Some(&p0) = mesh.nodes.first() {
+            let _ = self.eval_at_weighted(DVec3::from_array(p0), &[0], &[1.0])?;
+        }
+        Ok(())
     }
 }
 
@@ -2876,7 +2962,9 @@ impl DeformedPointMapper {
             let q3 = DVec3::from_array(def_nodes[tet[3] as usize]);
             let tmin = q0.min(q1).min(q2).min(q3);
             let tmax = q0.max(q1).max(q2).max(q3);
-            grid.insert(tmin, tmax, ti);
+            if tmin.is_finite() && tmax.is_finite() {
+                grid.insert(tmin, tmax, ti);
+            }
         }
         Self {
             def_nodes,
@@ -2888,7 +2976,12 @@ impl DeformedPointMapper {
 
     fn to_undeformed(&mut self, mesh: &MeshData, p_def: DVec3) -> Option<DVec3> {
         let mut found = None;
-        let pad = DVec3::splat(1e-7);
+        let diag = (mesh.bbox.max - mesh.bbox.min).length();
+        let pad = DVec3::splat(if diag.is_finite() && diag > 0.0 {
+            diag * 1e-5
+        } else {
+            1e-7
+        });
         self.grid.query_unique(
             p_def - pad,
             p_def + pad,
@@ -2903,7 +2996,7 @@ impl DeformedPointMapper {
                 let j = glam::DMat3::from_cols(q1 - q0, q2 - q0, q3 - q0);
                 let det = j.determinant();
                 if det.abs() < 1e-28 || !det.is_finite() {
-                    return true;
+                    return false;
                 }
                 let l = j.inverse() * (p_def - q0);
                 let l0 = 1.0 - l.x - l.y - l.z;
@@ -2919,10 +3012,10 @@ impl DeformedPointMapper {
                                 + mesh.node_vec(tet[2]) * (b[2] * inv)
                                 + mesh.node_vec(tet[3]) * (b[3] * inv),
                         );
-                        return false;
+                        return true;
                     }
                 }
-                true
+                false
             },
         );
         found
@@ -2944,7 +3037,7 @@ pub fn map_deformed_point_to_undeformed(
 }
 
 /// Validate a conditional filter expression fail-closed against `case` (syntax,
-/// variable availability, and evaluation on mesh centroids).
+/// variable availability, and evaluation on tet centroids, boundary faces, and active cut planes).
 pub fn validate_filter_expression(
     case: &CaseSolution,
     project: &Project,
@@ -2966,10 +3059,52 @@ pub fn validate_filter_expression(
                 + mesh.node_vec(tet[2])
                 + mesh.node_vec(tet[3]))
                 * 0.25;
-            let _ = evaluator.eval_at(c)?;
+            let _ = evaluator.eval_at_weighted(c, tet, &[0.25; 4])?;
         }
     } else if let Some(&p0) = mesh.nodes.first() {
-        let _ = evaluator.eval_at(DVec3::from_array(p0))?;
+        let _ = evaluator.eval_at_weighted(DVec3::from_array(p0), &[0], &[1.0])?;
+    }
+    // Also evaluate on non-degenerate boundary face centroids so singularities on the
+    // boundary (e.g., 1/x at x=0) fail closed just like the 3D viewport plot filter.
+    for face in &mesh.boundary_faces {
+        let p0 = mesh.node_vec(face.tri[0]);
+        let p1 = mesh.node_vec(face.tri[1]);
+        let p2 = mesh.node_vec(face.tri[2]);
+        let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+        if area < 1e-26 || !area.is_finite() {
+            continue;
+        }
+        let c = (p0 + p1 + p2) / 3.0;
+        let _ = evaluator.eval_at_weighted(c, &face.tri, &[1.0 / 3.0; 3])?;
+    }
+    // Validate active cut-plane slice centroids when slice rendering is enabled.
+    let res_cfg = &project.results;
+    if (res_cfg.clip_enabled && res_cfg.clip_show_slice)
+        || res_cfg.mode == crate::model::DisplayMode::SliceContour
+    {
+        if let Ok(plane) = super::ResolvedClipPlane::resolve(
+            mesh.bbox,
+            res_cfg.clip_mode,
+            res_cfg.clip_axis,
+            res_cfg.clip_offset,
+            &res_cfg.clip_arbitrary,
+            params,
+        ) {
+            let slice_tris = super::build_slice_tris_plane(mesh, &case.result.values, plane);
+            let diag = (mesh.bbox.max - mesh.bbox.min).length();
+            let snap_tol = if diag.is_finite() && diag > 0.0 {
+                diag * 1e-4
+            } else {
+                1e-7
+            };
+            for tri in &slice_tris {
+                let p0 = DVec3::new(tri.p[0][0] as f64, tri.p[0][1] as f64, tri.p[0][2] as f64);
+                let p1 = DVec3::new(tri.p[1][0] as f64, tri.p[1][1] as f64, tri.p[1][2] as f64);
+                let p2 = DVec3::new(tri.p[2][0] as f64, tri.p[2][1] as f64, tri.p[2][2] as f64);
+                let c = (p0 + p1 + p2) / 3.0;
+                let _ = evaluator.eval_at_with_fallback(c, snap_tol)?;
+            }
+        }
     }
     Ok(())
 }
@@ -2995,20 +3130,19 @@ pub fn filter_tris_by_expression(
     let mesh = case.mesh.as_ref();
     if tris.is_empty() {
         // Still verify variables/evaluation fail-closed on a representative point.
-        if let Some(tet) = mesh.tets.first() {
-            let c = (mesh.node_vec(tet[0])
-                + mesh.node_vec(tet[1])
-                + mesh.node_vec(tet[2])
-                + mesh.node_vec(tet[3]))
-                * 0.25;
-            let _ = evaluator.eval_at(c)?;
-        }
+        evaluator.validate_on_representative_point()?;
         return Ok((Vec::new(), FilterStats { kept: 0, total: 0 }));
     }
     let mut deformed_mapper = disp_pair.and_then(|(disp, scale)| {
         (disp.len() == mesh.nodes.len() && scale.is_finite() && scale.abs() > 1e-18)
             .then(|| DeformedPointMapper::new(mesh, disp, scale))
     });
+    let diag = (mesh.bbox.max - mesh.bbox.min).length();
+    let snap_tol = if diag.is_finite() && diag > 0.0 {
+        diag * 1e-4
+    } else {
+        1e-7
+    };
     let y_mid = 0.5 * (mesh.bbox.min.y + mesh.bbox.max.y);
     let mut kept = Vec::with_capacity(tris.len());
     for tri in tris {
@@ -3028,7 +3162,7 @@ pub fn filter_tris_by_expression(
                 q = u;
             }
         }
-        let val_opt = match evaluator.eval_at(q)? {
+        let val_opt = match evaluator.eval_at_with_fallback(q, snap_tol)? {
             Some(v) => Some(v),
             None if revolved_axisym => {
                 // Clamp tiny f32/revolution boundary rounding back onto mesh bbox.
@@ -3037,7 +3171,7 @@ pub fn filter_tris_by_expression(
                     y_mid,
                     q.z.clamp(mesh.bbox.min.z, mesh.bbox.max.z),
                 );
-                evaluator.eval_at(qc)?
+                evaluator.eval_at_with_fallback(qc, snap_tol)?
             }
             None => None,
         };

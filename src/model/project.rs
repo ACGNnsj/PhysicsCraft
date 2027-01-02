@@ -2547,7 +2547,7 @@ $EndElements
             expression: Some("   ".into()),
             custom_unit: "U".repeat(50),
             filter_enabled: false,
-            filter_expr: String::new(),
+            filter_expr: String::default(),
         });
         let json = proj.to_json().unwrap();
         let loaded = Project::from_json(&json).unwrap();
@@ -2592,7 +2592,7 @@ $EndElements
             boundary: None,
             point: ["0".into(), "0".into(), "0".into()],
             expression: None,
-            custom_unit: String::new(),
+            custom_unit: String::default(),
             filter_enabled: true,
             filter_expr: "  x > 0.1  ".into(),
         });

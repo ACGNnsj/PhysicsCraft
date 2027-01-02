@@ -907,9 +907,14 @@ impl WorkbenchApp {
     fn paint_mode_and_error_pills(&self, painter: &egui::Painter, rect: Rect) {
         let pal = self.pal;
         if self.scene_cache.tris.is_empty() && !self.solving {
-            let empty_msg = if self.solution_active() && self.plot_eval_error.is_some() {
-                "后处理表达式或条件过滤求值失败（请检查左侧结果设置）"
-            } else if self.solution_active() && self.project.results.filter_enabled {
+            let empty_msg = if self.solution_active() && self.filter_eval_error.is_some() {
+                "条件过滤表达式求值失败（请检查左侧结果设置）"
+            } else if self.solution_active() && self.plot_eval_error.is_some() {
+                "后处理表达式求值失败（请检查左侧结果设置）"
+            } else if self.solution_active()
+                && self.project.results.filter_enabled
+                && self.scene_cache.filter_stats.is_some_and(|s| s.kept == 0)
+            {
                 "条件过滤命中为空（0 个面片满足当前过滤条件）"
             } else if self.mesh.is_some()
                 && !self.solution_active()
@@ -1130,7 +1135,7 @@ impl WorkbenchApp {
         let clip = uniforms
             .clip_enabled
             .then_some((Vec3::from_array(uniforms.clip_normal), uniforms.clip_d));
-        if point_clipped(w, clip) {
+        if rec.boundary_id != 0 && point_clipped(w, clip) {
             return;
         }
         let Some(sp) = self.camera.project(w, rect, aspect) else {
@@ -1429,6 +1434,7 @@ impl WorkbenchApp {
                     s.active_case = prev;
                 }
                 self.project.results.set_legacy_case(prev);
+                self.active_click_eval = None;
                 self.invalidate_results();
             }
             if child.small_button("⏭").on_hover_text("下一帧").clicked() {
@@ -1438,6 +1444,7 @@ impl WorkbenchApp {
                     s.active_case = next;
                 }
                 self.project.results.set_legacy_case(next);
+                self.active_click_eval = None;
                 self.invalidate_results();
             }
             let mut idx_val = active_idx;
@@ -1451,6 +1458,7 @@ impl WorkbenchApp {
                     s.active_case = idx_val;
                 }
                 self.project.results.set_legacy_case(idx_val);
+                self.active_click_eval = None;
                 self.invalidate_results();
             }
             child.label(

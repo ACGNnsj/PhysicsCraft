@@ -482,10 +482,8 @@ pub(super) fn eval_derived_volume(
     let mut vmin = f64::INFINITY;
     let mut vmax = f64::NEG_INFINITY;
     let mut count = 0usize;
+    let mut candidates = 0usize;
     for (ti, tet) in mesh.tets.iter().enumerate() {
-        if tet_mask.is_some_and(|m| !m.get(ti).copied().unwrap_or(false)) {
-            continue;
-        }
         let dom = mesh.tet_domain.get(ti).copied().unwrap_or(0) as usize;
         if def.domain.is_some_and(|target| dom != target) {
             continue;
@@ -496,6 +494,10 @@ pub(super) fn eval_derived_volume(
         let p3 = mesh.node_vec(tet[3]);
         let vol = (p1 - p0).dot((p2 - p0).cross(p3 - p0)).abs() / 6.0;
         if vol < 1e-26 || !vol.is_finite() {
+            continue;
+        }
+        candidates += 1;
+        if tet_mask.is_some_and(|m| !m.get(ti).copied().unwrap_or(false)) {
             continue;
         }
         let u = [
@@ -527,7 +529,7 @@ pub(super) fn eval_derived_volume(
         count += 1;
     }
     if count == 0 || vol_sum <= 0.0 {
-        if tet_mask.is_some() {
+        if tet_mask.is_some() && candidates > 0 {
             return (
                 None,
                 Some(0.0),
@@ -572,11 +574,9 @@ pub(super) fn eval_derived_surface(
     let mut smin = f64::INFINITY;
     let mut smax = f64::NEG_INFINITY;
     let mut count = 0usize;
+    let mut candidates = 0usize;
     let mut skipped_slab_faces = 0usize;
     for (fi, face) in mesh.boundary_faces.iter().enumerate() {
-        if face_mask.is_some_and(|m| !m.get(fi).copied().unwrap_or(false)) {
-            continue;
-        }
         if def.boundary.is_some_and(|target| face.boundary_id != target) {
             continue;
         }
@@ -595,6 +595,10 @@ pub(super) fn eval_derived_surface(
         let p2 = mesh.node_vec(face.tri[2]);
         let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
         if area < 1e-26 || !area.is_finite() {
+            continue;
+        }
+        candidates += 1;
+        if face_mask.is_some_and(|m| !m.get(fi).copied().unwrap_or(false)) {
             continue;
         }
         let u = [
@@ -626,7 +630,7 @@ pub(super) fn eval_derived_surface(
         count += 1;
     }
     if count == 0 || area_sum <= 0.0 {
-        if face_mask.is_some() {
+        if face_mask.is_some() && candidates > 0 {
             return (
                 None,
                 Some(0.0),
@@ -870,11 +874,9 @@ pub(super) fn eval_derived_surface_flux(
     let mut area_sum = 0.0f64;
     let mut flux_sum = 0.0f64;
     let mut count = 0usize;
+    let mut candidates = 0usize;
     let mut skipped_slab_faces = 0usize;
     for (fi, face) in mesh.boundary_faces.iter().enumerate() {
-        if face_mask.is_some_and(|m| !m.get(fi).copied().unwrap_or(false)) {
-            continue;
-        }
         if def.boundary.is_some_and(|target| face.boundary_id != target) {
             continue;
         }
@@ -895,6 +897,10 @@ pub(super) fn eval_derived_surface_flux(
         let p2 = mesh.node_vec(face.tri[2]);
         let raw_area = 0.5 * (p1 - p0).cross(p2 - p0).length();
         if raw_area < 1e-26 || !raw_area.is_finite() {
+            continue;
+        }
+        candidates += 1;
+        if face_mask.is_some_and(|m| !m.get(fi).copied().unwrap_or(false)) {
             continue;
         }
         let polys: &[Vec<DVec3>] = if def.boundary.is_none() {
@@ -1019,43 +1025,24 @@ pub(super) fn eval_derived_surface_flux(
         count += 1;
     }
     if count == 0 || area_sum <= 0.0 {
-        if face_mask.is_some() {
-            return (
+        if face_mask.is_some() && candidates > 0 {
+            (
                 None,
                 Some(0.0),
                 Some(format!("{EMPTY_FILTER_HIT_PREFIX}（0 个有效边界面满足过滤条件）")),
-            );
-        }
-        let msg = if ctx.axisymmetric && skipped_slab_faces > 0 && def.boundary.is_some() {
-            "选定边界为 2D 轴对称虚拟截面（±Y 平面），不参与 2πr 旋转边界通量/合力积分"
+            )
         } else {
-            "选定边界内没有有效面片"
-        };
-        (None, None, Some(msg.to_owned()))
+            let msg = if ctx.axisymmetric && skipped_slab_faces > 0 && def.boundary.is_some() {
+                "选定边界为 2D 轴对称虚拟截面（±Y 平面），不参与 2πr 旋转边界通量/合力积分"
+            } else {
+                "选定边界内没有有效面片"
+            };
+            (None, None, Some(msg.to_owned()))
+        }
     } else if flux_sum.is_finite() {
         (Some(flux_sum), Some(area_sum), None)
     } else {
         (None, Some(area_sum), Some("通量积分结果非有限数值".to_owned()))
-    }
-}
-
-#[allow(dead_code)]
-pub(super) fn eval_derived_point_probe(
-    def: &DerivedValueDef,
-    mesh: &MeshData,
-    values: &[f64],
-    params: &HashMap<String, f64>,
-) -> DerivedEvalTuple {
-    let mut xyz = [0.0f64; 3];
-    for (k, axis) in ["x", "y", "z"].iter().enumerate() {
-        match expr::eval(&def.point[k], params) {
-            Ok(v) => xyz[k] = v,
-            Err(e) => return (None, None, Some(format!("坐标 {axis}: {e}"))),
-        }
-    }
-    match mesh.interpolate(values, DVec3::new(xyz[0], xyz[1], xyz[2])) {
-        Some(v) => (Some(v), None, None),
-        None => (None, None, Some("探针点位于几何域之外".to_owned())),
     }
 }
 
@@ -1194,7 +1181,7 @@ pub fn evaluate_derived_values(
                                 Err(res) => res,
                                 Ok(false) => (
                                     None,
-                                    Some(0.0),
+                                    None,
                                     Some(format!("{EMPTY_FILTER_HIT_PREFIX}（探针点不满足过滤条件）")),
                                 ),
                                 Ok(true) => {
@@ -1219,8 +1206,17 @@ pub fn evaluate_derived_values(
                     | DerivedValueKind::VolumeMax
                     | DerivedValueKind::VolumeMin => {
                         let tet_mask_res: Result<Option<Vec<bool>>, DerivedEvalTuple> =
-                            if let Some(fe) = f_opt.as_mut() {
+                            if def.domain.is_some() && untagged_external_multi_domain {
+                                Err((
+                                    None,
+                                    None,
+                                    Some("外部求解器返回的替换网格未保留多域映射，无法按单个域统计（请切换为“全部域”）".to_owned()),
+                                ))
+                            } else if axisymmetric && axisymmetric_inv_ty(mesh).is_err() {
+                                Err((None, None, Some(axisymmetric_inv_ty(mesh).unwrap_err())))
+                            } else if let Some(fe) = f_opt.as_mut() {
                                 let mut tmask = vec![false; mesh.tets.len()];
+                                let mut candidates = 0usize;
                                 let mut matched = 0usize;
                                 let mut err_tuple = None;
                                 for (ti, &tet) in mesh.tets.iter().enumerate() {
@@ -1236,9 +1232,10 @@ pub fn evaluate_derived_values(
                                     if vol < 1e-26 || !vol.is_finite() {
                                         continue;
                                     }
+                                    candidates += 1;
                                     let c = (p0 + p1 + p2 + p3) * 0.25;
-                                    match fe.eval_at(c) {
-                                        Ok(Some(v)) if v != 0.0 => {
+                                    match fe.eval_at_weighted(c, &tet, &[0.25; 4]) {
+                                        Ok(v) if v != 0.0 => {
                                             tmask[ti] = true;
                                             matched += 1;
                                         }
@@ -1251,6 +1248,12 @@ pub fn evaluate_derived_values(
                                 }
                                 if let Some(err) = err_tuple {
                                     Err(err)
+                                } else if candidates == 0 {
+                                    if let Err(e) = fe.validate_on_representative_point() {
+                                        Err((None, None, Some(format!("条件过滤表达式错误: {e}"))))
+                                    } else {
+                                        Err((None, None, Some("选定域内没有有效单元".to_owned())))
+                                    }
                                 } else if matched == 0 {
                                     Err((
                                         None,
@@ -1317,8 +1320,12 @@ pub fn evaluate_derived_values(
                     | DerivedValueKind::SurfaceMin
                     | DerivedValueKind::SurfaceFluxIntegral => {
                         let face_mask_res: Result<Option<Vec<bool>>, DerivedEvalTuple> =
-                            if let Some(fe) = f_opt.as_mut() {
+                            if axisymmetric && axisymmetric_inv_ty(mesh).is_err() {
+                                Err((None, None, Some(axisymmetric_inv_ty(mesh).unwrap_err())))
+                            } else if let Some(fe) = f_opt.as_mut() {
                                 let mut fmask = vec![false; mesh.boundary_faces.len()];
+                                let mut candidates = 0usize;
+                                let mut skipped_slab_faces = 0usize;
                                 let mut matched = 0usize;
                                 let mut err_tuple = None;
                                 for (fi, face) in mesh.boundary_faces.iter().enumerate() {
@@ -1332,6 +1339,7 @@ pub fn evaluate_derived_values(
                                             .flatten()
                                             .is_some_and(|n| n.y.abs() > 0.5)
                                     {
+                                        skipped_slab_faces += 1;
                                         continue;
                                     }
                                     let p0 = mesh.node_vec(face.tri[0]);
@@ -1341,9 +1349,24 @@ pub fn evaluate_derived_values(
                                     if area < 1e-26 || !area.is_finite() {
                                         continue;
                                     }
+                                    if def.boundary.is_none() {
+                                        let polys = internal_overlaps
+                                            .get(fi)
+                                            .map(Vec::as_slice)
+                                            .unwrap_or(&[]);
+                                        if !polys.is_empty()
+                                            && exposed_subtriangles([p0, p1, p2], area, polys).is_none()
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                    candidates += 1;
                                     let c = (p0 + p1 + p2) / 3.0;
-                                    match fe.eval_at(c) {
-                                        Ok(Some(v)) if v != 0.0 => {
+                                    // Evaluate directly on the face's 3 nodes to guarantee side
+                                    // isolation on touching FormAssembly interfaces and avoid
+                                    // thin-tet spatial locate misses.
+                                    match fe.eval_at_weighted(c, &face.tri, &[1.0 / 3.0; 3]) {
+                                        Ok(v) if v != 0.0 => {
                                             fmask[fi] = true;
                                             matched += 1;
                                         }
@@ -1356,6 +1379,24 @@ pub fn evaluate_derived_values(
                                 }
                                 if let Some(err) = err_tuple {
                                     Err(err)
+                                } else if candidates == 0 {
+                                    if let Err(e) = fe.validate_on_representative_point() {
+                                        Err((None, None, Some(format!("条件过滤表达式错误: {e}"))))
+                                    } else {
+                                        let msg = if axisymmetric
+                                            && skipped_slab_faces > 0
+                                            && def.boundary.is_some()
+                                        {
+                                            if def.kind == DerivedValueKind::SurfaceFluxIntegral {
+                                                "选定边界为 2D 轴对称虚拟截面（±Y 平面），不参与 2πr 旋转边界通量/合力积分"
+                                            } else {
+                                                "选定边界为 2D 轴对称虚拟截面（±Y 平面），不参与 2πr 旋转边界积分"
+                                            }
+                                        } else {
+                                            "选定边界内没有有效面片"
+                                        };
+                                        Err((None, None, Some(msg.to_owned())))
+                                    }
                                 } else if matched == 0 {
                                     Err((
                                         None,

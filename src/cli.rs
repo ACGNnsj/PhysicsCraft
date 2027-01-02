@@ -1706,7 +1706,13 @@ fn print_solve_summary(summary: &SolveSummaryJson) {
         }
         for d in &c.derived_values {
             if let Some(v) = d.value {
-                println!("  派生值 [{}]: {} {}", d.name, results::fmt_smart(v), d.unit);
+                if d.unit.trim().is_empty() {
+                    println!("  派生值 [{}]: {}", d.name, results::fmt_smart(v));
+                } else {
+                    println!("  派生值 [{}]: {} {}", d.name, results::fmt_smart(v), d.unit);
+                }
+            } else if let Some(msg) = &d.message {
+                println!("  派生值 [{}]: N/A ({msg})", d.name);
             }
         }
     }
@@ -2404,7 +2410,7 @@ mod tests {
             expression: Some("T - 273.15".into()),
             custom_unit: "°C".into(),
             filter_enabled: false,
-            filter_expr: String::new(),
+            filter_expr: String::default(),
         });
         proj.results.plot_quantity = crate::model::PlotQuantity::CustomExpression;
         proj.results.custom_expr = "T - 273.15".into();
@@ -2448,7 +2454,7 @@ mod tests {
             expression: Some("nonexistent_var + 1".into()),
             custom_unit: String::new(),
             filter_enabled: false,
-            filter_expr: String::new(),
+            filter_expr: String::default(),
         });
         let bad_expr_path = dir.join("bad_expr.json");
         fs::write(&bad_expr_path, bad_expr_proj.to_json().unwrap()).unwrap();
@@ -2518,7 +2524,7 @@ mod tests {
             boundary: None,
             point: ["0".into(), "0".into(), "0".into()],
             expression: None,
-            custom_unit: String::new(),
+            custom_unit: String::default(),
             filter_enabled: true,
             filter_expr: "x > 0.05".into(),
         });
@@ -2584,7 +2590,7 @@ mod tests {
             boundary: None,
             point: ["0".into(), "0".into(), "0".into()],
             expression: None,
-            custom_unit: String::new(),
+            custom_unit: String::default(),
             filter_enabled: true,
             filter_expr: "unknown_var > 1".into(),
         });
@@ -2592,6 +2598,29 @@ mod tests {
         fs::write(&p_baddv, bad_dv.to_json().unwrap()).unwrap();
         assert!(execute_solve(&SolveArgs {
             project_file: Some(p_baddv),
+            quiet: true,
+            ..Default::default()
+        })
+        .is_err());
+
+        // Invalid domain with filter_enabled must fail closed (not masked as empty filter hit)
+        let mut bad_dom = (entry.build)();
+        bad_dom.results.derived_values.push(crate::model::DerivedValueDef {
+            id: "dv_baddom".into(),
+            name: "BadDomFilter".into(),
+            kind: crate::model::DerivedValueKind::VolumeAverage,
+            domain: Some(99),
+            boundary: None,
+            point: ["0".into(), "0".into(), "0".into()],
+            expression: None,
+            custom_unit: String::default(),
+            filter_enabled: true,
+            filter_expr: "T > 0".into(),
+        });
+        let p_baddom = dir.join("baddom.json");
+        fs::write(&p_baddom, bad_dom.to_json().unwrap()).unwrap();
+        assert!(execute_solve(&SolveArgs {
+            project_file: Some(p_baddom),
             quiet: true,
             ..Default::default()
         })
