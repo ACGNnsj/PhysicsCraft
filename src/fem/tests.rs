@@ -126,6 +126,7 @@ fn form_assembly_identity_pair_continuity_and_disabled_control() {
             value: "300".into(),
             h: "0".into(),
             t_inf: "300".into(),
+            named_selection_id: None,
         },
         HeatBc {
             id: 2,
@@ -135,6 +136,7 @@ fn form_assembly_identity_pair_continuity_and_disabled_control() {
             value: "400".into(),
             h: "0".into(),
             t_inf: "300".into(),
+            named_selection_id: None,
         },
     ];
     p.mesh.preset = MeshPreset::Coarser;
@@ -224,6 +226,7 @@ fn form_assembly_electrostatics_identity_pair_continuity() {
             selection: None,
             kind: ElectroBcKind::Ground,
             value: "0".into(),
+            named_selection_id: None,
         },
         ElectroBc {
             id: 2,
@@ -231,6 +234,7 @@ fn form_assembly_electrostatics_identity_pair_continuity() {
             selection: None,
             kind: ElectroBcKind::Potential,
             value: "10".into(),
+            named_selection_id: None,
         },
     ];
     p.mesh.preset = MeshPreset::Coarser;
@@ -287,6 +291,7 @@ fn electric_currents_solve_dirichlet_and_neumann() {
             selection: None,
             kind: CurrentBcKind::Ground,
             value: "0".into(),
+            named_selection_id: None,
         },
         CurrentBc {
             id: 2,
@@ -294,6 +299,7 @@ fn electric_currents_solve_dirichlet_and_neumann() {
             selection: None,
             kind: CurrentBcKind::Potential,
             value: "10".into(),
+            named_selection_id: None,
         },
     ];
     let params = p.param_map();
@@ -313,6 +319,7 @@ fn electric_currents_solve_dirichlet_and_neumann() {
         selection: None,
         kind: CurrentBcKind::NormalCurrentDensity,
         value: "5.96e7".into(),
+        named_selection_id: None,
     };
     let (res2, stats2, _) = solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
     assert!(stats2.converged, "electric currents Neumann solve failed: {stats2:?}");
@@ -346,8 +353,8 @@ fn form_assembly_electric_currents_identity_pair_continuity() {
     ];
     p.physics.current.domain_sources.clear();
     p.physics.current.boundaries = vec![
-        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
-        CurrentBc { id: 2, boundary: 8, selection: None, kind: CurrentBcKind::Potential, value: "12".into() },
+        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into(), named_selection_id: None },
+        CurrentBc { id: 2, boundary: 8, selection: None, kind: CurrentBcKind::Potential, value: "12".into(), named_selection_id: None },
     ];
     p.mesh.preset = MeshPreset::Coarser;
     let params = p.param_map();
@@ -386,8 +393,8 @@ fn electric_currents_low_sigma_convergence_and_constraint_validation() {
     }];
     p.physics.current.domain_sources.clear();
     p.physics.current.boundaries = vec![
-        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
-        CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into(), named_selection_id: None },
+        CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "10".into(), named_selection_id: None },
     ];
     let params = p.param_map();
     let features = resolve_features(&p, &params).unwrap();
@@ -409,6 +416,7 @@ fn electric_currents_low_sigma_convergence_and_constraint_validation() {
         selection: None,
         kind: CurrentBcKind::Potential,
         value: "5".into(),
+        named_selection_id: None,
     });
     assert!(solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).is_err());
 
@@ -451,12 +459,12 @@ fn joule_heating_coupled_solve_matches_analytical() {
     p.physics.heat.domain_sources.clear();
     p.physics.current.domain_sources.clear();
     p.physics.current.boundaries = vec![
-        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
-        CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "0.5".into() },
+        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into(), named_selection_id: None },
+        CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "0.5".into(), named_selection_id: None },
     ];
     p.physics.heat.boundaries = vec![
-        HeatBc { id: 3, boundary: 1, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into() },
-        HeatBc { id: 4, boundary: 2, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into() },
+        HeatBc { id: 3, boundary: 1, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), named_selection_id: None },
+        HeatBc { id: 4, boundary: 2, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), named_selection_id: None },
     ];
     let params = p.param_map();
     let features = resolve_features(&p, &params).unwrap();
@@ -580,6 +588,7 @@ fn mk_solid_bc(id: u32, boundary: u32, kind: crate::model::SolidBcKind, values: 
         kind,
         values: [values[0].into(), values[1].into(), values[2].into()],
         mask: [true; 3],
+        named_selection_id: None,
     }
 }
 
@@ -713,6 +722,7 @@ fn thermal_stress_free_expansion_and_constrained_bar_match_analytical() {
         h: "10".into(),
         t_inf: "293.15".into(),
         selection: None,
+        named_selection_id: None,
     }];
 
     // Part A: Free thermal expansion (rollers on -X, -Y, -Z -> zero stress)
@@ -803,12 +813,12 @@ fn electro_thermal_stress_three_way_coupling_works() {
     let (bx0, bx1) = (find_b("-X"), find_b("+X"));
 
     p.physics.current.boundaries = vec![
-        CurrentBc { id: 1, boundary: bx0, kind: CurrentBcKind::Ground, value: "0".into(), selection: None },
-        CurrentBc { id: 2, boundary: bx1, kind: CurrentBcKind::Potential, value: "0.2".into(), selection: None },
+        CurrentBc { id: 1, boundary: bx0, kind: CurrentBcKind::Ground, value: "0".into(), selection: None, named_selection_id: None },
+        CurrentBc { id: 2, boundary: bx1, kind: CurrentBcKind::Potential, value: "0.2".into(), selection: None, named_selection_id: None },
     ];
     p.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "10".into(), t_inf: "293.15".into(), selection: None },
-        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "10".into(), t_inf: "293.15".into(), selection: None },
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "10".into(), t_inf: "293.15".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "10".into(), t_inf: "293.15".into(), selection: None, named_selection_id: None },
     ];
     p.physics.solid.boundaries = vec![mk_solid_bc(1, bx0, SolidBcKind::FixedConstraint, ["0", "0", "0"])];
 
@@ -1056,12 +1066,12 @@ fn laminar_flow_channel_poiseuille_and_conjugate_heat_transfer() {
     let bx0 = find_b("-X");
     let bx1 = find_b("+X");
     p.physics.fluid.boundaries = vec![
-        FluidBc { id: 1, boundary: bx0, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.02".into(), "0".into(), "0".into()], pressure: "0".into() },
-        FluidBc { id: 2, boundary: bx1, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-        FluidBc { id: 3, boundary: find_b("-Y"), selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-        FluidBc { id: 4, boundary: find_b("+Y"), selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-        FluidBc { id: 5, boundary: find_b("-Z"), selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-        FluidBc { id: 6, boundary: find_b("+Z"), selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+        FluidBc { id: 1, boundary: bx0, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.02".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+        FluidBc { id: 2, boundary: bx1, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+        FluidBc { id: 3, boundary: find_b("-Y"), selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+        FluidBc { id: 4, boundary: find_b("+Y"), selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+        FluidBc { id: 5, boundary: find_b("-Z"), selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+        FluidBc { id: 6, boundary: find_b("+Z"), selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
     ];
 
     let (res_f, stats_f, _) = solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
@@ -1092,8 +1102,8 @@ fn laminar_flow_channel_poiseuille_and_conjugate_heat_transfer() {
     p.physics.kind = PhysicsKind::ConjugateHeatTransfer;
     p.physics.heat.domain_sources.clear();
     p.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bx0, selection: None, kind: HeatBcKind::Temperature, value: "350".into(), h: "10".into(), t_inf: "293.15".into() },
-        HeatBc { id: 2, boundary: bx1, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "10".into(), t_inf: "293.15".into() },
+        HeatBc { id: 1, boundary: bx0, selection: None, kind: HeatBcKind::Temperature, value: "350".into(), h: "10".into(), t_inf: "293.15".into(), named_selection_id: None },
+        HeatBc { id: 2, boundary: bx1, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "10".into(), t_inf: "293.15".into(), named_selection_id: None },
     ];
     let (res_cht, stats_cht, _) = solve_case(&p, &params, &mesh, &features, &quiet_cancel(), &mut |_, _, _| {}).unwrap();
     assert!(stats_cht.converged, "CHT did not converge: iters={} rel={:.3e}", stats_cht.iterations, stats_cht.final_rel_residual);
@@ -1271,6 +1281,7 @@ fn nonlinear_temp_dependent_k_matches_analytical_midpoint() {
         value: val.to_owned(),
         h: "0".to_owned(),
         t_inf: "293.15".to_owned(),
+        named_selection_id: None,
     };
     p.physics.heat.boundaries = vec![mk_t(1, 2, "300"), mk_t(2, 1, "400")];
     // k(T) = 100 * (1 + 0.01 * (T - 300)): doubles from x=0 to x=L.
@@ -1339,6 +1350,7 @@ fn assembly_thermal_contact_resistance_and_normal_penalty_contact() {
         value: val.to_owned(),
         h: "0".to_owned(),
         t_inf: "293.15".to_owned(),
+        named_selection_id: None,
     };
     p.physics.heat.boundaries = vec![mk_t(1, 1, "400"), mk_t(2, 8, "300")];
 
@@ -1396,6 +1408,7 @@ fn linear_buckling_cantilever_column_yields_positive_critical_factor() {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
         crate::model::SolidBc {
             id: 2,
@@ -1404,6 +1417,7 @@ fn linear_buckling_cantilever_column_yields_positive_critical_factor() {
             values: ["-1e6".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
     ];
     let params = evaluate_project_parameters(&p).0;
@@ -1460,6 +1474,7 @@ fn elastoplastic_3d_bar_yields_and_produces_plastic_strain() {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
         crate::model::SolidBc {
             id: 2,
@@ -1468,6 +1483,7 @@ fn elastoplastic_3d_bar_yields_and_produces_plastic_strain() {
             values: ["300e6".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
     ];
     let params = evaluate_project_parameters(&p).0;
@@ -1610,6 +1626,7 @@ fn direct_ldlt_solver_matches_cg_on_3d_heat_and_solid() {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
             SolidBc {
                 id: 2,
@@ -1618,6 +1635,7 @@ fn direct_ldlt_solver_matches_cg_on_3d_heat_and_solid() {
                 values: ["0".into(), "0".into(), "-1e5".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1664,6 +1682,7 @@ fn simp_topology_optimization_runs_and_satisfies_volume_fraction() {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
         SolidBc {
             id: 2,
@@ -1672,6 +1691,7 @@ fn simp_topology_optimization_runs_and_satisfies_volume_fraction() {
             values: ["0".into(), "0".into(), "-1e5".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
     ];
 
@@ -1741,8 +1761,8 @@ fn transient_thermo_elastoplastic_heating_cooling_preserves_residual_stress() {
     let (bx0, bx1) = (find_b("-X"), find_b("+X"));
 
     p.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
-        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None, named_selection_id: None },
     ];
     p.physics.solid.boundaries = vec![
         mk_solid_bc(1, bx0, SolidBcKind::FixedConstraint, ["0", "0", "0"]),
@@ -1824,8 +1844,8 @@ fn frequency_domain_coupled_thermal_and_electro_thermal_stress_matches_static_li
     let (bx0, bx1, by0, bz0) = (find_b("-X"), find_b("+X"), find_b("-Y"), find_b("-Z"));
 
     p.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "393.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
-        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "393.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "393.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "393.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None, named_selection_id: None },
     ];
     p.physics.solid.boundaries = vec![
         mk_solid_bc(1, bx0, SolidBcKind::Roller, ["0", "0", "0"]),
@@ -1892,8 +1912,8 @@ fn frequency_domain_coupled_thermal_and_electro_thermal_stress_matches_static_li
     p.physics.kind = PhysicsKind::ElectroThermalStress;
     p.physics.current.domain_sources.clear();
     p.physics.current.boundaries = vec![
-        CurrentBc { id: 1, boundary: bx0, kind: CurrentBcKind::Ground, value: "0".into(), selection: None },
-        CurrentBc { id: 2, boundary: bx1, kind: CurrentBcKind::Potential, value: "0.05".into(), selection: None },
+        CurrentBc { id: 1, boundary: bx0, kind: CurrentBcKind::Ground, value: "0".into(), selection: None, named_selection_id: None },
+        CurrentBc { id: 2, boundary: bx1, kind: CurrentBcKind::Potential, value: "0.05".into(), selection: None, named_selection_id: None },
     ];
     let (tx2, rx2) = std::sync::mpsc::channel();
     run_study(p, tx2, Arc::new(AtomicBool::new(false)));
@@ -1994,4 +2014,39 @@ fn derived_surface_flux_simp_topology_satisfies_global_force_equilibrium() {
     };
     let stripped_evals = evaluate_derived_values(&defs[..1], &p, &params, &stripped_case);
     assert!(stripped_evals[0].message.is_some());
+}
+
+#[test]
+fn topology_optimization_rejects_unresolved_named_selection_bc() {
+    let mut p = Project::demo_cantilever_frf();
+    p.mesh.preset = MeshPreset::ExtremelyCoarse;
+    p.study.kind = crate::model::StudyKind::TopologyOptimization;
+    p.study.topo_max_iter = 3;
+    p.named_selections.push(crate::model::NamedSelection {
+        id: "ns_topo_missing".into(),
+        name: "MissingTopoFace".into(),
+        dim: crate::topology::EntityDim::Face,
+        rule: crate::model::SelectionRule::BoundingBox {
+            min: ["100".into(), "100".into(), "100".into()],
+            max: ["101".into(), "101".into(), "101".into()],
+        },
+        resolved_ids: Vec::new(),
+        status: crate::topology::RebindStatus::Unresolved,
+        status_message: None,
+    });
+    assert!(!p.physics.solid.boundaries.is_empty());
+    p.physics.solid.boundaries[0].named_selection_id = Some("ns_topo_missing".into());
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    run_study_with_mesh(p, None, tx, cancel);
+
+    let mut failed_msg = None;
+    while let Ok(msg) = rx.try_recv() {
+        if let SolverMsg::Failed { message } = msg {
+            failed_msg = Some(message);
+        }
+    }
+    let msg = failed_msg.expect("TopologyOptimization must fail closed on unresolved NamedSelection BC");
+    assert!(msg.contains("未解析"), "expected unresolved error, got: {msg}");
 }

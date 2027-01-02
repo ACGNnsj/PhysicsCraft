@@ -184,6 +184,7 @@ fn e2e_gmsh_parametric_meshing_step_cad_units_and_fem_solve() {
             h: "0".into(),
             t_inf: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
         HeatBc {
             id: 2,
@@ -193,6 +194,7 @@ fn e2e_gmsh_parametric_meshing_step_cad_units_and_fem_solve() {
             h: "0".into(),
             t_inf: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
     let features = resolve_features(&p, &params).unwrap();
@@ -254,6 +256,75 @@ fn e2e_gmsh_parametric_meshing_step_cad_units_and_fem_solve() {
     );
 }
 
+#[test]
+fn e2e_gmsh_step_preserves_native_volume_surface_curve_groups() {
+    let Some(gmsh_bin) = resolve_solver_or_skip("gmsh", find_gmsh_binary("")) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("gmsh_step_topo");
+    let step_geo = tmp.0.join("split_box.geo");
+    let step_file = tmp.0.join("split_box.step");
+    std::fs::write(
+        &step_geo,
+        format!(
+            "SetFactory(\"OpenCASCADE\");\n\
+             Geometry.OCCTargetUnit = \"M\";\n\
+             Box(1) = {{0, 0, 0, 0.05, 0.04, 0.03}};\n\
+             Box(2) = {{0.05, 0, 0, 0.05, 0.04, 0.03}};\n\
+             Coherence;\n\
+             Save \"{}\";\n",
+            step_file.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let st = std::process::Command::new(&gmsh_bin)
+        .args(["-0", step_geo.to_str().unwrap()])
+        .output()
+        .expect("run gmsh to create split-box STEP");
+    assert!(
+        st.status.success() && step_file.exists(),
+        "failed to create split-box STEP fixture: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    let p = box_project("0.10", "0.04", "0.03", PhysicsKind::HeatTransfer, MeshPreset::Coarser);
+    let params = evaluate_project_parameters(&p).0;
+    let cad_dir = tmp.0.join("cad_out");
+    std::fs::create_dir_all(&cad_dir).unwrap();
+    let cad_opts = GmshOptions {
+        gmsh_bin_override: gmsh_bin,
+        source: GmshSource::CadFile(step_file),
+        target_size: Some(0.02),
+        ..GmshOptions::default()
+    };
+    let (cad_mesh, _, _) =
+        run_gmsh_mesher(&p, &params, &cad_dir, &cad_opts).expect("real gmsh split STEP meshing failed");
+
+    let vols = cad_mesh.topology.entities_of_dim(crate::topology::EntityDim::Domain);
+    let surfs = cad_mesh.topology.entities_of_dim(crate::topology::EntityDim::Face);
+    let curves = cad_mesh.topology.entities_of_dim(crate::topology::EntityDim::Edge);
+    assert!(
+        vols.len() >= 2 && vols.iter().all(|v| v.signature.native_tag.is_some()),
+        "expected >= 2 native volumes from split STEP, got {}",
+        vols.len()
+    );
+    assert!(
+        surfs.len() >= 10 && surfs.iter().all(|s| s.signature.native_tag.is_some()),
+        "expected >= 10 native surfaces (including coplanar split faces), got {}",
+        surfs.len()
+    );
+    assert!(
+        !curves.is_empty() && curves.iter().all(|c| c.signature.native_tag.is_some()),
+        "expected native 1D curves from split STEP, got {}",
+        curves.len()
+    );
+    let sels = cad_mesh.topology.native_group_selections();
+    assert!(
+        !sels.is_empty(),
+        "native_group_selections should emit initial SelectionRule::NativeGroup entries"
+    );
+}
+
 fn run_calculix_e2e(
     ccx_bin: &str,
     case_dir: &std::path::Path,
@@ -307,10 +378,10 @@ fn e2e_calculix_uniaxial_tension_and_eigenfrequency_analytical() {
     let features = Arc::new(resolve_features(&p, &params).unwrap());
     let mesh = generate_mesh(&p, &params).unwrap();
     p.physics.solid.boundaries = vec![
-        SolidBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
-        SolidBc { id: 2, boundary: bnd_by_tag(&mesh, "-Y"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
-        SolidBc { id: 3, boundary: bnd_by_tag(&mesh, "-Z"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
-        SolidBc { id: 4, boundary: bnd_by_tag(&mesh, "+X"), kind: SolidBcKind::BoundaryLoad, values: [format!("{sigma}"), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
+        SolidBc { id: 2, boundary: bnd_by_tag(&mesh, "-Y"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None, named_selection_id: None },
+        SolidBc { id: 3, boundary: bnd_by_tag(&mesh, "-Z"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
+        SolidBc { id: 4, boundary: bnd_by_tag(&mesh, "+X"), kind: SolidBcKind::BoundaryLoad, values: [format!("{sigma}"), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
     ];
 
     let cases = run_calculix_e2e(&ccx_bin, &tmp.0.join("static"), &p, &params, &mesh, features, "static");
@@ -353,6 +424,7 @@ fn e2e_calculix_uniaxial_tension_and_eigenfrequency_analytical() {
         values: ["0".into(), "0".into(), "0".into()],
         mask: [true, true, true],
         selection: None,
+        named_selection_id: None,
     }];
     let eig_cases = run_calculix_e2e(&ccx_bin, &tmp.0.join("eigen"), &p_eig, &params_e, &mesh_e, features_e, "eigenfrequency");
     let f1 = eig_cases[0].result.eigenfrequency_hz.expect("eigenfrequency_hz missing");
@@ -455,12 +527,12 @@ fn e2e_openfoam_simplefoam_rans_and_pimplefoam_roundtrip() {
     let bx0 = bnd_by_tag(&mesh, "-X");
     let bx1 = bnd_by_tag(&mesh, "+X");
     p.physics.fluid.boundaries = vec![
-        FluidBc { id: 1, boundary: bx0, kind: FluidBcKind::Inlet, velocity: ["0.02".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 2, boundary: bx1, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 3, boundary: bnd_by_tag(&mesh, "-Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 4, boundary: bnd_by_tag(&mesh, "+Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 5, boundary: bnd_by_tag(&mesh, "-Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 6, boundary: bnd_by_tag(&mesh, "+Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 1, boundary: bx0, kind: FluidBcKind::Inlet, velocity: ["0.02".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 2, boundary: bx1, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 3, boundary: bnd_by_tag(&mesh, "-Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 4, boundary: bnd_by_tag(&mesh, "+Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 5, boundary: bnd_by_tag(&mesh, "-Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 6, boundary: bnd_by_tag(&mesh, "+Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
     ];
 
     let opts = OpenFoamOptions {
@@ -537,8 +609,8 @@ fn e2e_elmer_heat_matches_internal_if_installed() {
     let bx0 = bnd_by_tag(&mesh, "-X");
     let bx1 = bnd_by_tag(&mesh, "+X");
     p.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
-        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
     ];
     let opts = ElmerExportOptions::default();
     write_elmer_case_with_options(&p, &params, &mesh, &tmp.0, &opts)
@@ -649,6 +721,7 @@ fn e2e_calculix_oblique_roller_transform_and_nonlinear_k_matches_internal() {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
         SolidBc {
             id: 2,
@@ -657,6 +730,7 @@ fn e2e_calculix_oblique_roller_transform_and_nonlinear_k_matches_internal() {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
         SolidBc {
             id: 3,
@@ -665,6 +739,7 @@ fn e2e_calculix_oblique_roller_transform_and_nonlinear_k_matches_internal() {
             values: ["0".into(), "5e6".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
     ];
     let obl_dir = tmp.0.join("oblique");
@@ -720,11 +795,11 @@ fn e2e_calculix_oblique_roller_transform_and_nonlinear_k_matches_internal() {
     let features_nl = Arc::new(resolve_features(&p_nl, &params_nl).unwrap());
     let mesh_nl = generate_mesh(&p_nl, &params_nl).unwrap();
     p_nl.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bnd_by_tag(&mesh_nl, "-X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
-        HeatBc { id: 2, boundary: bnd_by_tag(&mesh_nl, "+X"), kind: HeatBcKind::Temperature, value: "500".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 1, boundary: bnd_by_tag(&mesh_nl, "-X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: bnd_by_tag(&mesh_nl, "+X"), kind: HeatBcKind::Temperature, value: "500".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
     ];
     p_nl.physics.solid.boundaries = vec![
-        SolidBc { id: 1, boundary: bnd_by_tag(&mesh_nl, "-X"), kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh_nl, "-X"), kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
     ];
     let nl_dir = tmp.0.join("nl_k");
     let ccx_nl = run_calculix_e2e(&ccx_bin, &nl_dir, &p_nl, &params_nl, &mesh_nl, features_nl.clone(), "nonlinear_k");
@@ -755,8 +830,8 @@ fn e2e_elmer_nonlinear_k_matc_joule_and_coupled_harmonic() {
     let features_k = resolve_features(&p_k, &params_k).unwrap();
     let mesh_k = generate_mesh(&p_k, &params_k).unwrap();
     p_k.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bnd_by_tag(&mesh_k, "-X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
-        HeatBc { id: 2, boundary: bnd_by_tag(&mesh_k, "+X"), kind: HeatBcKind::Temperature, value: "500".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 1, boundary: bnd_by_tag(&mesh_k, "-X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: bnd_by_tag(&mesh_k, "+X"), kind: HeatBcKind::Temperature, value: "500".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
     ];
     let dir_k = tmp.0.join("nl_k");
     let opts = ElmerExportOptions::default();
@@ -780,12 +855,12 @@ fn e2e_elmer_nonlinear_k_matc_joule_and_coupled_harmonic() {
     let features_jh = resolve_features(&p_jh, &params_jh).unwrap();
     let mesh_jh = generate_mesh(&p_jh, &params_jh).unwrap();
     p_jh.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bnd_by_tag(&mesh_jh, "-X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
-        HeatBc { id: 2, boundary: bnd_by_tag(&mesh_jh, "+X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 1, boundary: bnd_by_tag(&mesh_jh, "-X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: bnd_by_tag(&mesh_jh, "+X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
     ];
     p_jh.physics.current.boundaries = vec![
-        crate::model::CurrentBc { id: 1, boundary: bnd_by_tag(&mesh_jh, "-X"), kind: crate::model::CurrentBcKind::Ground, value: "0".into(), selection: None },
-        crate::model::CurrentBc { id: 2, boundary: bnd_by_tag(&mesh_jh, "+X"), kind: crate::model::CurrentBcKind::Potential, value: "0.25".into(), selection: None },
+        crate::model::CurrentBc { id: 1, boundary: bnd_by_tag(&mesh_jh, "-X"), kind: crate::model::CurrentBcKind::Ground, value: "0".into(), selection: None, named_selection_id: None },
+        crate::model::CurrentBc { id: 2, boundary: bnd_by_tag(&mesh_jh, "+X"), kind: crate::model::CurrentBcKind::Potential, value: "0.25".into(), selection: None, named_selection_id: None },
     ];
     let dir_jh = tmp.0.join("matc_jh");
     write_elmer_case_with_options(&p_jh, &params_jh, &mesh_jh, &dir_jh, &opts).unwrap();
@@ -830,12 +905,12 @@ fn e2e_elmer_nonlinear_k_matc_joule_and_coupled_harmonic() {
     let features_hf = resolve_features(&p_hf, &params_hf).unwrap();
     let mesh_hf = generate_mesh(&p_hf, &params_hf).unwrap();
     p_hf.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bnd_by_tag(&mesh_hf, "-X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
-        HeatBc { id: 2, boundary: bnd_by_tag(&mesh_hf, "+X"), kind: HeatBcKind::Temperature, value: "350".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 1, boundary: bnd_by_tag(&mesh_hf, "-X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: bnd_by_tag(&mesh_hf, "+X"), kind: HeatBcKind::Temperature, value: "350".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
     ];
     p_hf.physics.solid.boundaries = vec![
-        SolidBc { id: 1, boundary: bnd_by_tag(&mesh_hf, "-X"), kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-        SolidBc { id: 2, boundary: bnd_by_tag(&mesh_hf, "+X"), kind: SolidBcKind::BoundaryLoad, values: ["1e6".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh_hf, "-X"), kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+        SolidBc { id: 2, boundary: bnd_by_tag(&mesh_hf, "+X"), kind: SolidBcKind::BoundaryLoad, values: ["1e6".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
     ];
     let dir_hf = tmp.0.join("coupled_harm");
     write_elmer_case_with_options(&p_hf, &params_hf, &mesh_hf, &dir_hf, &opts).unwrap();
@@ -879,12 +954,12 @@ fn e2e_openfoam_fvoptions_body_force_reduces_duct_pressure_drop() {
     let features = Arc::new(resolve_features(&p, &params).unwrap());
     let mesh = generate_mesh(&p, &params).unwrap();
     p.physics.fluid.boundaries = vec![
-        FluidBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: FluidBcKind::Inlet, velocity: ["0.02".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 2, boundary: bnd_by_tag(&mesh, "+X"), kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 3, boundary: bnd_by_tag(&mesh, "-Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 4, boundary: bnd_by_tag(&mesh, "+Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 5, boundary: bnd_by_tag(&mesh, "-Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 6, boundary: bnd_by_tag(&mesh, "+Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: FluidBcKind::Inlet, velocity: ["0.02".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 2, boundary: bnd_by_tag(&mesh, "+X"), kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 3, boundary: bnd_by_tag(&mesh, "-Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 4, boundary: bnd_by_tag(&mesh, "+Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 5, boundary: bnd_by_tag(&mesh, "-Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 6, boundary: bnd_by_tag(&mesh, "+Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
     ];
     let opts = OpenFoamOptions {
         max_iterations: 60,
@@ -933,12 +1008,12 @@ fn e2e_openfoam_kepsilon_rans_and_symmetry_bc() {
     let bz0 = bnd_by_tag(&mesh, "-Z");
     let bz1 = bnd_by_tag(&mesh, "+Z");
     p.physics.fluid.boundaries = vec![
-        FluidBc { id: 1, boundary: bx0, kind: FluidBcKind::Inlet, velocity: ["0.5".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 2, boundary: bx1, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 3, boundary: by0, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 4, boundary: by1, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 5, boundary: bz0, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 6, boundary: bz1, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 1, boundary: bx0, kind: FluidBcKind::Inlet, velocity: ["0.5".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 2, boundary: bx1, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 3, boundary: by0, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 4, boundary: by1, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 5, boundary: bz0, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 6, boundary: bz1, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
     ];
     let opts_keps = OpenFoamOptions {
         turbulence: OpenFoamTurbulence::KEpsilon,
@@ -1000,16 +1075,16 @@ fn e2e_openfoam_cht_robin_convection_roundtrip() {
     let bx0 = bnd_by_tag(&mesh, "-X");
     let bx1 = bnd_by_tag(&mesh, "+X");
     p.physics.fluid.boundaries = vec![
-        FluidBc { id: 1, boundary: bx0, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 2, boundary: bx1, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 3, boundary: bnd_by_tag(&mesh, "-Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 4, boundary: bnd_by_tag(&mesh, "+Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 5, boundary: bnd_by_tag(&mesh, "-Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
-        FluidBc { id: 6, boundary: bnd_by_tag(&mesh, "+Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None },
+        FluidBc { id: 1, boundary: bx0, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 2, boundary: bx1, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 3, boundary: bnd_by_tag(&mesh, "-Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 4, boundary: bnd_by_tag(&mesh, "+Y"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 5, boundary: bnd_by_tag(&mesh, "-Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
+        FluidBc { id: 6, boundary: bnd_by_tag(&mesh, "+Z"), kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), selection: None, named_selection_id: None },
     ];
     p.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "350".into(), h: "0".into(), t_inf: "290".into(), selection: None },
-        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Convection, value: "0".into(), h: "20".into(), t_inf: "290".into(), selection: None },
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "350".into(), h: "0".into(), t_inf: "290".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Convection, value: "0".into(), h: "20".into(), t_inf: "290".into(), selection: None, named_selection_id: None },
     ];
     let opts = OpenFoamOptions {
         max_iterations: 200,
@@ -1057,8 +1132,8 @@ fn e2e_calculix_buckling_and_j2_plasticity_matches_internal() {
     let features_b = Arc::new(resolve_features(&p_buck, &params_b).unwrap());
     let mesh_b = generate_mesh(&p_buck, &params_b).unwrap();
     p_buck.physics.solid.boundaries = vec![
-        SolidBc { id: 1, boundary: bnd_by_tag(&mesh_b, "-X"), kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-        SolidBc { id: 2, boundary: bnd_by_tag(&mesh_b, "+X"), kind: SolidBcKind::BoundaryLoad, values: ["-1e6".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh_b, "-X"), kind: SolidBcKind::FixedConstraint, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+        SolidBc { id: 2, boundary: bnd_by_tag(&mesh_b, "+X"), kind: SolidBcKind::BoundaryLoad, values: ["-1e6".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
     ];
     let buck_dir = tmp.0.join("buckle");
     let ccx_buck = run_calculix_e2e(&ccx_bin, &buck_dir, &p_buck, &params_b, &mesh_b, features_b.clone(), "buckle");
@@ -1093,10 +1168,10 @@ fn e2e_calculix_buckling_and_j2_plasticity_matches_internal() {
     let mesh_p = generate_mesh(&p_pl, &params_p).unwrap();
     // Pure uniaxial tension (symmetry rollers on -X, -Y, -Z) avoids lateral clamping locking
     p_pl.physics.solid.boundaries = vec![
-        SolidBc { id: 1, boundary: bnd_by_tag(&mesh_p, "-X"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-        SolidBc { id: 2, boundary: bnd_by_tag(&mesh_p, "-Y"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-        SolidBc { id: 3, boundary: bnd_by_tag(&mesh_p, "-Z"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
-        SolidBc { id: 4, boundary: bnd_by_tag(&mesh_p, "+X"), kind: SolidBcKind::BoundaryLoad, values: ["240e6".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh_p, "-X"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+        SolidBc { id: 2, boundary: bnd_by_tag(&mesh_p, "-Y"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+        SolidBc { id: 3, boundary: bnd_by_tag(&mesh_p, "-Z"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
+        SolidBc { id: 4, boundary: bnd_by_tag(&mesh_p, "+X"), kind: SolidBcKind::BoundaryLoad, values: ["240e6".into(), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
     ];
     let pl_dir = tmp.0.join("plastic");
     let ccx_pl = run_calculix_e2e(&ccx_bin, &pl_dir, &p_pl, &params_p, &mesh_p, features_p.clone(), "j2_plastic");
@@ -1171,8 +1246,8 @@ fn e2e_elmer_mortar_assembly_and_electrostatics_matches_internal() {
     let b_left = boundary_by_extreme_x(&mesh_m, false);
     let b_right = boundary_by_extreme_x(&mesh_m, true);
     p_m.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: b_left, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
-        HeatBc { id: 2, boundary: b_right, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 1, boundary: b_left, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: b_right, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
     ];
     let dir_m = tmp.0.join("mortar");
     write_elmer_case_with_options(&p_m, &params_m, &mesh_m, &dir_m, &opts).unwrap();
@@ -1196,8 +1271,8 @@ fn e2e_elmer_mortar_assembly_and_electrostatics_matches_internal() {
     let features_es = resolve_features(&p_es, &params_es).unwrap();
     let mesh_es = generate_mesh(&p_es, &params_es).unwrap();
     p_es.physics.electro.boundaries = vec![
-        crate::model::ElectroBc { id: 1, boundary: bnd_by_tag(&mesh_es, "-X"), kind: crate::model::ElectroBcKind::Ground, value: "0".into(), selection: None },
-        crate::model::ElectroBc { id: 2, boundary: bnd_by_tag(&mesh_es, "+X"), kind: crate::model::ElectroBcKind::Potential, value: "100".into(), selection: None },
+        crate::model::ElectroBc { id: 1, boundary: bnd_by_tag(&mesh_es, "-X"), kind: crate::model::ElectroBcKind::Ground, value: "0".into(), selection: None, named_selection_id: None },
+        crate::model::ElectroBc { id: 2, boundary: bnd_by_tag(&mesh_es, "+X"), kind: crate::model::ElectroBcKind::Potential, value: "100".into(), selection: None, named_selection_id: None },
     ];
     let dir_es = tmp.0.join("statelec");
     write_elmer_case_with_options(&p_es, &params_es, &mesh_es, &dir_es, &opts).unwrap();
@@ -1278,8 +1353,8 @@ fn e2e_gmsh_form_union_fragment_multimaterial_conformal_solve() {
     let b_xmin = boundary_by_extreme_x(&mesh, false);
     let b_xmax = boundary_by_extreme_x(&mesh, true);
     p.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: b_xmin, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
-        HeatBc { id: 2, boundary: b_xmax, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 1, boundary: b_xmin, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: b_xmax, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
     ];
     let features = resolve_features(&p, &params).unwrap();
     let (sol, _, _) = solve_case(&p, &params, &mesh, &features, &AtomicBool::new(false), &mut |_, _, _| {}).unwrap();
@@ -1340,6 +1415,7 @@ fn e2e_gmsh_binary_and_tet10_roundtrip_and_fem_solve() {
             h: "0".into(),
             t_inf: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
         HeatBc {
             id: 2,
@@ -1349,6 +1425,7 @@ fn e2e_gmsh_binary_and_tet10_roundtrip_and_fem_solve() {
             h: "0".into(),
             t_inf: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
     let features = resolve_features(&p, &params).unwrap();
@@ -1395,6 +1472,7 @@ fn e2e_elmer_p2_510_solid_tension_matches_analytical() {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
         SolidBc {
             id: 2,
@@ -1403,6 +1481,7 @@ fn e2e_elmer_p2_510_solid_tension_matches_analytical() {
             values: ["1e7".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         },
     ];
 
@@ -1473,9 +1552,9 @@ fn e2e_calculix_2d_plane_stress_and_plane_strain_benchmarks() {
     let features = Arc::new(resolve_features(&p_ps, &params).unwrap());
     let mesh = generate_mesh(&p_ps, &params).unwrap();
     p_ps.physics.solid.boundaries = vec![
-        SolidBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None },
-        SolidBc { id: 2, boundary: bnd_by_tag(&mesh, "-Y"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None },
-        SolidBc { id: 3, boundary: bnd_by_tag(&mesh, "+X"), kind: SolidBcKind::BoundaryLoad, values: [format!("{sigma}"), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true, false, false], selection: None, named_selection_id: None },
+        SolidBc { id: 2, boundary: bnd_by_tag(&mesh, "-Y"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, true, false], selection: None, named_selection_id: None },
+        SolidBc { id: 3, boundary: bnd_by_tag(&mesh, "+X"), kind: SolidBcKind::BoundaryLoad, values: [format!("{sigma}"), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
     ];
 
     let ccx_ps = run_calculix_e2e(&ccx_bin, &tmp.0.join("plane_stress"), &p_ps, &params, &mesh, features.clone(), "CPS6");
@@ -1580,8 +1659,8 @@ fn e2e_calculix_axisymmetric_lame_heat_and_thermal_stress_benchmarks() {
     let features = Arc::new(resolve_features(&p_lame, &params).unwrap());
     let mesh = generate_mesh(&p_lame, &params).unwrap();
     p_lame.physics.solid.boundaries = vec![
-        SolidBc { id: 1, boundary: bnd_by_tag(&mesh, "-Z"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
-        SolidBc { id: 2, boundary: bnd_by_tag(&mesh, "-X"), kind: SolidBcKind::BoundaryLoad, values: [format!("{p_i}"), "0".into(), "0".into()], mask: [true, true, true], selection: None },
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh, "-Z"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
+        SolidBc { id: 2, boundary: bnd_by_tag(&mesh, "-X"), kind: SolidBcKind::BoundaryLoad, values: [format!("{p_i}"), "0".into(), "0".into()], mask: [true, true, true], selection: None, named_selection_id: None },
     ];
 
     let ccx_lame = run_calculix_e2e(&ccx_bin, &tmp.0.join("axi_lame"), &p_lame, &params, &mesh, features.clone(), "CAX6 Lame");
@@ -1620,8 +1699,8 @@ fn e2e_calculix_axisymmetric_lame_heat_and_thermal_stress_benchmarks() {
     let mut p_heat = make_axi_ring(PhysicsKind::HeatTransfer, ElementOrder::LinearP1);
     p_heat.physics.heat.axisymmetric = true;
     p_heat.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
-        HeatBc { id: 2, boundary: bnd_by_tag(&mesh, "+X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
+        HeatBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "293.15".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: bnd_by_tag(&mesh, "+X"), kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "293.15".into(), selection: None, named_selection_id: None },
     ];
     let ccx_heat = run_calculix_e2e(&ccx_bin, &tmp.0.join("axi_heat"), &p_heat, &params, &mesh, features.clone(), "CAX3 Heat");
     let t_ccx = ccx_heat[0].result.temperature.as_ref().unwrap();
@@ -1639,11 +1718,11 @@ fn e2e_calculix_axisymmetric_lame_heat_and_thermal_stress_benchmarks() {
     p_ts.physics.solid.formulation = SolidFormulation::Axisymmetric2D;
     p_ts.physics.solid.ref_temperature = "293.15".into();
     p_ts.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: HeatBcKind::Temperature, value: "393.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
-        HeatBc { id: 2, boundary: bnd_by_tag(&mesh, "+X"), kind: HeatBcKind::Temperature, value: "393.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None },
+        HeatBc { id: 1, boundary: bnd_by_tag(&mesh, "-X"), kind: HeatBcKind::Temperature, value: "393.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: bnd_by_tag(&mesh, "+X"), kind: HeatBcKind::Temperature, value: "393.15".into(), h: "0".into(), t_inf: "293.15".into(), selection: None, named_selection_id: None },
     ];
     p_ts.physics.solid.boundaries = vec![
-        SolidBc { id: 1, boundary: bnd_by_tag(&mesh, "-Z"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None },
+        SolidBc { id: 1, boundary: bnd_by_tag(&mesh, "-Z"), kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [false, false, true], selection: None, named_selection_id: None },
     ];
     let ccx_ts = run_calculix_e2e(&ccx_bin, &tmp.0.join("axi_ts"), &p_ts, &params, &mesh, features, "CAX6 ThermalStress");
     let d_ts = ccx_ts[0].result.displacement.as_ref().unwrap();
@@ -1685,8 +1764,8 @@ fn e2e_elmer_binary_vtu_matches_internal_if_installed() {
     let bx0 = bnd_by_tag(&mesh, "-X");
     let bx1 = bnd_by_tag(&mesh, "+X");
     p.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
-        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
     ];
     let opts = ElmerExportOptions {
         binary_vtu: true,
@@ -1753,8 +1832,8 @@ fn e2e_elmer_umfpack_matches_internal_if_installed() {
     let bx0 = bnd_by_tag(&mesh, "-X");
     let bx1 = bnd_by_tag(&mesh, "+X");
     p.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None },
-        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None },
+        HeatBc { id: 1, boundary: bx0, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
+        HeatBc { id: 2, boundary: bx1, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "0".into(), selection: None, named_selection_id: None },
     ];
     let opts = ElmerExportOptions {
         linear_solver: crate::model::ElmerLinearSolver::Umfpack,
@@ -1824,6 +1903,7 @@ fn e2e_elmer_multi_frequency_harmonic_sweep_if_installed() {
             kind: SolidBcKind::FixedConstraint,
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true; 3],
+            named_selection_id: None,
         },
         SolidBc {
             id: 2,
@@ -1832,6 +1912,7 @@ fn e2e_elmer_multi_frequency_harmonic_sweep_if_installed() {
             kind: SolidBcKind::BoundaryLoad,
             values: ["1e5".into(), "0".into(), "0".into()],
             mask: [true; 3],
+            named_selection_id: None,
         },
     ];
     let opts = ElmerExportOptions::default();
@@ -1897,6 +1978,7 @@ fn e2e_elmer_multi_segment_transient_if_installed() {
         h: "0".into(),
         t_inf: "0".into(),
         selection: None,
+        named_selection_id: None,
     }];
     let time = crate::sif::eval_elmer_transient_segments(&p.study.elmer_transient_segments, &params, 2)
         .unwrap();
@@ -2026,6 +2108,7 @@ fn e2e_elmer_mpi_parallel_mumps_and_iterative_match_serial() {
             h: "0".into(),
             t_inf: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
         HeatBc {
             id: 2,
@@ -2035,6 +2118,7 @@ fn e2e_elmer_mpi_parallel_mumps_and_iterative_match_serial() {
             h: "0".into(),
             t_inf: "0".into(),
             selection: None,
+            named_selection_id: None,
         },
     ];
 

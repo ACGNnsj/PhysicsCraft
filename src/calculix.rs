@@ -627,6 +627,8 @@ pub fn build_calculix_inp(
     options: &CalculixOptions,
 ) -> Result<String, String> {
     validate_calculix_project(project)?;
+    let resolved_project = project.with_resolved_selection_bcs(mesh, params)?;
+    let project = &resolved_project;
     let n_corner = mesh.nodes.len();
     let n_tets = mesh.tets.len();
     if n_corner == 0 || n_tets == 0 {
@@ -2546,6 +2548,7 @@ mod tests {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
             SolidBc {
                 id: 2,
@@ -2554,6 +2557,7 @@ mod tests {
                 values: ["1e6".into(), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let params = p.param_map();
@@ -2588,6 +2592,7 @@ mod tests {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
             SolidBc {
                 id: 2,
@@ -2596,6 +2601,7 @@ mod tests {
                 values: ["-1e5".into(), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let params = p.param_map();
@@ -2771,6 +2777,7 @@ mod tests {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         }];
         let err = build_calculix_inp(&p, &params, &mesh, &CalculixOptions::default()).unwrap_err();
         assert!(err.contains("辊支承"), "unexpected err: {err}");
@@ -2798,6 +2805,7 @@ mod tests {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         }];
         let inp_ob = build_calculix_inp(&p_ob, &params, &mesh_ob, &CalculixOptions::default())
             .expect("planar oblique roller should export via *TRANSFORM");
@@ -2831,6 +2839,7 @@ mod tests {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         });
         let err_shared = build_calculix_inp(&p_ob, &params, &mesh_ob, &CalculixOptions::default()).unwrap_err();
         assert!(err_shared.contains("轴对齐辊支承"), "unexpected shared-roller err: {err_shared}");
@@ -2848,6 +2857,7 @@ mod tests {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         }];
         let mut mesh2 = (*generate_mesh(&p2, &params).unwrap()).clone();
         p2.identity_pairs = vec![crate::model::IdentityPair {
@@ -2949,6 +2959,7 @@ mod tests {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         }];
         let params = p.param_map();
         let mesh = generate_mesh(&p, &params).unwrap();
@@ -3063,6 +3074,7 @@ mod tests {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
             SolidBc {
                 id: 2,
@@ -3071,6 +3083,7 @@ mod tests {
                 values: ["1e7".into(), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
             // -Z Roller (u_z = 0) is already satisfied by 2D plane assumption and ignored cleanly
             SolidBc {
@@ -3080,6 +3093,7 @@ mod tests {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [false, false, true],
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let opts = CalculixOptions::default();
@@ -3118,6 +3132,7 @@ mod tests {
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [false, false, true],
                 selection: None,
+                named_selection_id: None,
             },
             SolidBc {
                 id: 2,
@@ -3126,6 +3141,7 @@ mod tests {
                 values: ["1e6".into(), "0".into(), "0".into()],
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let inp_cax3 = build_calculix_inp(&p_axi, &params_axi, &mesh_axi, &opts).unwrap();
@@ -3152,6 +3168,7 @@ mod tests {
                 h: "0".into(),
                 t_inf: "293.15".into(),
                 selection: None,
+                named_selection_id: None,
             },
             HeatBc {
                 id: 2,
@@ -3161,6 +3178,7 @@ mod tests {
                 h: "25".into(),
                 t_inf: "300".into(),
                 selection: None,
+                named_selection_id: None,
             },
             HeatBc {
                 id: 3,
@@ -3170,6 +3188,7 @@ mod tests {
                 h: "0".into(),
                 t_inf: "293.15".into(),
                 selection: None,
+                named_selection_id: None,
             },
         ];
         let inp_heat = build_calculix_inp(&p_heat, &params_h, &mesh_h, &opts).unwrap();
@@ -3201,6 +3220,7 @@ mod tests {
             values: ["0".into(), "0".into(), "1e-4".into()],
             mask: [false, false, true],
             selection: None,
+            named_selection_id: None,
         }];
         assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
 
@@ -3211,6 +3231,7 @@ mod tests {
             values: ["0".into(), "0".into(), "1e5".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         }];
         assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
 
@@ -3247,6 +3268,7 @@ mod tests {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         }];
         assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
 
@@ -3257,6 +3279,7 @@ mod tests {
             values: ["0".into(), "0".into(), "1e5".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         }];
         assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
 
@@ -3270,6 +3293,7 @@ mod tests {
             h: "0".into(),
             t_inf: "293.15".into(),
             selection: None,
+            named_selection_id: None,
         }];
         assert!(build_calculix_inp(&p, &params, &mesh, &opts).is_err());
 
@@ -3304,6 +3328,7 @@ mod tests {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         }];
         let inp_thin = build_calculix_inp(&p_thin, &params_t, &mesh_t, &opts).unwrap();
         assert!(inp_thin.contains(&format!("*NSET, NSET=BND_{b_xmin_t}")));
@@ -3327,6 +3352,7 @@ mod tests {
             h: "0".into(),
             t_inf: "293.15".into(),
             selection: None,
+            named_selection_id: None,
         }];
         assert!(build_calculix_inp(&p, &params, &mixed_mesh, &opts).is_err());
 
@@ -3338,6 +3364,7 @@ mod tests {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         }];
         assert!(build_calculix_inp(&p, &params, &mixed_mesh, &opts).is_err());
     }

@@ -2,6 +2,9 @@
 
 use super::*;
 
+pub const MAX_NAMED_SELECTIONS: usize = 512;
+pub const MAX_SELECTION_ENTITIES: usize = 4096;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExternalConfig {
@@ -83,6 +86,7 @@ impl BoxSelectionDef {
             h: self.h.clone(),
             t_inf: self.t_inf.clone(),
             selection: Some(self.name.clone()),
+            named_selection_id: None,
         }
     }
 
@@ -255,29 +259,113 @@ impl NamedSelection {
                 }
             }
             SelectionRule::NativeGroup { tag, name } => {
-                let mut ids: Vec<u32> = topology
-                    .entities_of_dim(self.dim)
-                    .iter()
-                    .filter(|e| {
-                        let tag_ok = tag.is_some() && e.signature.native_tag == *tag;
-                        let name_ok =
-                            !name.is_empty() && e.signature.native_name.as_deref() == Some(name.as_str());
-                        tag_ok || name_ok
-                    })
-                    .map(|e| e.id)
-                    .collect();
-                ids.sort();
-                ids.dedup();
-                self.resolved_ids = ids;
-                if self.resolved_ids.is_empty() {
-                    self.status = RebindStatus::Unresolved;
-                    self.status_message = Some(format!(
-                        "原生分组 (tag={tag:?}, name=\"{name}\") 未匹配到任何拓扑实体"
-                    ));
-                } else {
-                    self.status = RebindStatus::Resolved;
-                    self.status_message = None;
+                let clean_name = name.trim();
+                let has_tag = tag.is_some();
+                let has_name = !clean_name.is_empty();
+                let entities = topology.entities_of_dim(self.dim);
+                let mut exact_ids = Vec::new();
+                let mut tag_ids = Vec::new();
+                let mut name_ids = Vec::new();
+
+                for e in entities {
+                    let groups = topology.entity_native_groups(e);
+                    let mut matched_exact = false;
+                    let mut matched_tag = false;
+                    let mut matched_name = false;
+                    for (g_tag, g_name) in groups {
+                        let t_ok = has_tag && g_tag == *tag;
+                        let n_ok = has_name && g_name == Some(clean_name);
+                        if t_ok {
+                            matched_tag = true;
+                        }
+                        if n_ok {
+                            matched_name = true;
+                        }
+                        if has_tag && has_name && t_ok && n_ok {
+                            matched_exact = true;
+                        }
+                    }
+                    if matched_exact {
+                        exact_ids.push(e.id);
+                    }
+                    if matched_tag {
+                        tag_ids.push(e.id);
+                    }
+                    if matched_name {
+                        name_ids.push(e.id);
+                    }
                 }
+
+                let finish = |mut ids: Vec<u32>,
+                              status: RebindStatus,
+                              msg: Option<String>|
+                 -> (Vec<u32>, RebindStatus, Option<String>) {
+                    ids.sort_unstable();
+                    ids.dedup();
+                    (ids, status, msg)
+                };
+
+                let (ids, status, msg) = match (has_tag, has_name) {
+                    (true, true) => {
+                        if !exact_ids.is_empty() {
+                            finish(exact_ids, RebindStatus::Resolved, None)
+                        } else if !tag_ids.is_empty() {
+                            finish(
+                                tag_ids,
+                                RebindStatus::Partial,
+                                Some(format!(
+                                    "原生分组标签 ({tag:?}) 匹配，但名称与 \"{clean_name}\" 不一致，请核对"
+                                )),
+                            )
+                        } else if !name_ids.is_empty() {
+                            finish(
+                                name_ids,
+                                RebindStatus::Partial,
+                                Some(format!(
+                                    "原生分组名称 (\"{clean_name}\") 匹配，但标签与 {tag:?} 不一致，请核对"
+                                )),
+                            )
+                        } else {
+                            finish(
+                                Vec::new(),
+                                RebindStatus::Unresolved,
+                                Some(format!(
+                                    "原生分组 (tag={tag:?}, name=\"{clean_name}\") 未匹配到任何拓扑实体"
+                                )),
+                            )
+                        }
+                    }
+                    (true, false) => {
+                        if !tag_ids.is_empty() {
+                            finish(tag_ids, RebindStatus::Resolved, None)
+                        } else {
+                            finish(
+                                Vec::new(),
+                                RebindStatus::Unresolved,
+                                Some(format!("原生分组 (tag={tag:?}) 未匹配到任何拓扑实体")),
+                            )
+                        }
+                    }
+                    (false, true) => {
+                        if !name_ids.is_empty() {
+                            finish(name_ids, RebindStatus::Resolved, None)
+                        } else {
+                            finish(
+                                Vec::new(),
+                                RebindStatus::Unresolved,
+                                Some(format!("原生分组 (name=\"{clean_name}\") 未匹配到任何拓扑实体")),
+                            )
+                        }
+                    }
+                    (false, false) => finish(
+                        Vec::new(),
+                        RebindStatus::Unresolved,
+                        Some("原生分组规则未指定标签或名称".into()),
+                    ),
+                };
+                self.resolved_ids = ids;
+                self.status = status;
+                self.status_message = msg;
             }
         }
     }
@@ -403,8 +491,9 @@ impl Project {
                             kind: CurrentBcKind::Ground,
                             value: "0".into(),
                             selection: eb.selection.clone(),
+                            named_selection_id: eb.named_selection_id.clone(),
                         });
-                        next_id += 1;
+                        next_id = next_id.saturating_add(1);
                     }
                     ElectroBcKind::Potential => {
                         p.physics.current.boundaries.push(CurrentBc {
@@ -413,8 +502,9 @@ impl Project {
                             kind: CurrentBcKind::Potential,
                             value: eb.value.clone(),
                             selection: eb.selection.clone(),
+                            named_selection_id: eb.named_selection_id.clone(),
                         });
-                        next_id += 1;
+                        next_id = next_id.saturating_add(1);
                     }
                     ElectroBcKind::SurfaceCharge => {}
                 }
@@ -431,13 +521,15 @@ impl Project {
                     kind: CurrentBcKind::Ground,
                     value: "0".into(),
                     selection: None,
+                    named_selection_id: None,
                 });
                 p.physics.current.boundaries.push(CurrentBc {
-                    id: next_id + 1,
+                    id: next_id.saturating_add(1),
                     boundary: 2,
                     kind: CurrentBcKind::Potential,
                     value: pot_val,
                     selection: None,
+                    named_selection_id: None,
                 });
             }
         }
@@ -445,8 +537,6 @@ impl Project {
         if p.schema_version <= 2 {
             p.migrate_legacy_selections();
         }
-        const MAX_NAMED_SELECTIONS: usize = 512;
-        const MAX_SELECTION_ENTITIES: usize = 4096;
         if p.named_selections.len() > MAX_NAMED_SELECTIONS {
             return Err(format!(
                 "命名选择集数量 ({}) 超过上限 ({MAX_NAMED_SELECTIONS})",
@@ -524,6 +614,285 @@ impl Project {
         }
     }
 
+    /// Merge native physical groups from `topology.native_group_selections()` into
+    /// `self.named_selections` idempotently (skipping duplicates by ID or `(dim, tag, name)`)
+    /// without exceeding `MAX_NAMED_SELECTIONS`.
+    pub fn sync_native_group_selections(&mut self, topology: &crate::topology::TopologyTable) {
+        let incoming = topology.native_group_selections();
+        if incoming.is_empty() {
+            return;
+        }
+        let mut used_ids: std::collections::HashSet<String> = self
+            .named_selections
+            .iter()
+            .map(|n| n.id.clone())
+            .collect();
+        let dangling_bc_ids: std::collections::HashSet<String> = self
+            .referenced_named_selection_ids()
+            .into_iter()
+            .filter(|id| !used_ids.contains(*id))
+            .map(str::to_owned)
+            .collect();
+        let mut existing_keys: std::collections::HashSet<(u8, Option<i64>, String)> = self
+            .named_selections
+            .iter()
+            .filter_map(|n| match &n.rule {
+                SelectionRule::NativeGroup { tag, name } => {
+                    Some((n.dim.as_u8(), *tag, name.trim().to_owned()))
+                }
+                _ => None,
+            })
+            .collect();
+
+        for mut ns in incoming {
+            if self.named_selections.len() >= MAX_NAMED_SELECTIONS {
+                break;
+            }
+            if used_ids.contains(&ns.id) {
+                continue;
+            }
+            if let SelectionRule::NativeGroup { tag, name } = &ns.rule {
+                let key = (ns.dim.as_u8(), *tag, name.trim().to_owned());
+                if existing_keys.contains(&key) {
+                    continue;
+                }
+                existing_keys.insert(key);
+            }
+            if dangling_bc_ids.contains(&ns.id) {
+                let base = ns.id.clone();
+                let mut suffix = 2usize;
+                loop {
+                    let candidate = format!("{base}_{suffix}");
+                    if !used_ids.contains(&candidate) && !dangling_bc_ids.contains(&candidate) {
+                        ns.id = candidate;
+                        break;
+                    }
+                    suffix = suffix.saturating_add(1);
+                }
+            }
+            used_ids.insert(ns.id.clone());
+            self.named_selections.push(ns);
+        }
+    }
+
+    /// Collect all `named_selection_id` values currently referenced by any physics BC.
+    pub fn referenced_named_selection_ids(&self) -> std::collections::HashSet<&str> {
+        let mut out = std::collections::HashSet::new();
+        for id in self
+            .physics
+            .heat
+            .boundaries
+            .iter()
+            .filter_map(|b| b.named_selection_id.as_deref())
+            .chain(
+                self.physics
+                    .electro
+                    .boundaries
+                    .iter()
+                    .filter_map(|b| b.named_selection_id.as_deref()),
+            )
+            .chain(
+                self.physics
+                    .current
+                    .boundaries
+                    .iter()
+                    .filter_map(|b| b.named_selection_id.as_deref()),
+            )
+            .chain(
+                self.physics
+                    .solid
+                    .boundaries
+                    .iter()
+                    .filter_map(|b| b.named_selection_id.as_deref()),
+            )
+            .chain(
+                self.physics
+                    .fluid
+                    .boundaries
+                    .iter()
+                    .filter_map(|b| b.named_selection_id.as_deref()),
+            )
+        {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                out.insert(trimmed);
+            }
+        }
+        out
+    }
+
+    /// Return `true` if any physics boundary condition currently binds to `ns_id`.
+    pub fn is_named_selection_bound(&self, ns_id: &str) -> bool {
+        let trimmed = ns_id.trim();
+        !trimmed.is_empty() && self.referenced_named_selection_ids().contains(trimmed)
+    }
+
+    /// Generate a unique stable ID for a new `NamedSelection`, never reusing an ID
+    /// still referenced by any physics boundary condition.
+    pub fn next_named_selection_id(&self) -> String {
+        let mut used = self.referenced_named_selection_ids();
+        for n in &self.named_selections {
+            used.insert(n.id.as_str());
+        }
+        let max_num = used
+            .iter()
+            .filter_map(|s| s.strip_prefix("ns_")?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        let mut idx = max_num
+            .checked_add(1)
+            .map(|n| n.max(self.named_selections.len().saturating_add(1)))
+            .unwrap_or(1);
+        loop {
+            let candidate = format!("ns_{idx}");
+            if !used.contains(candidate.as_str()) {
+                return candidate;
+            }
+            idx = idx.checked_add(1).unwrap_or(1);
+        }
+    }
+
+    /// Resolve all `NamedSelection`s against `mesh` and expand every active physics
+    /// boundary condition referencing `named_selection_id` into concrete boundary IDs.
+    ///
+    /// Fails closed with a clear error if any referenced `NamedSelection` is missing,
+    /// has an incompatible dimension (non-`Face` for surface BCs), is `Partial` or
+    /// `Unresolved`, or resolves to an empty entity set.
+    pub fn with_resolved_selection_bcs(
+        &self,
+        mesh: &crate::mesh::MeshData,
+        params: &HashMap<String, f64>,
+    ) -> Result<Project, String> {
+        self.with_resolved_selection_bcs_for_kind(self.physics.kind, mesh, params)
+    }
+
+    /// Same as [`Self::with_resolved_selection_bcs`], but expands BCs for an explicit
+    /// effective `PhysicsKind` (e.g. when Elmer export overrides the project's physics mode).
+    pub fn with_resolved_selection_bcs_for_kind(
+        &self,
+        kind: PhysicsKind,
+        mesh: &crate::mesh::MeshData,
+        params: &HashMap<String, f64>,
+    ) -> Result<Project, String> {
+        let mut resolved = self.clone();
+        resolved.resolve_named_selections(&mesh.topology, mesh.bbox, params);
+        let mut next_id = resolved.next_bc_id();
+
+        let ns_snapshot = resolved.named_selections.clone();
+        if kind.uses_heat() {
+            resolved.physics.heat.boundaries = expand_bc_list(
+                "传热",
+                &resolved.physics.heat.boundaries,
+                &ns_snapshot,
+                &mut next_id,
+                |b| (b.id, b.named_selection_id.as_deref()),
+                |b, id, bid| {
+                    b.id = id;
+                    b.boundary = bid;
+                    b.named_selection_id = None;
+                },
+            )?;
+        }
+        if kind == PhysicsKind::Electrostatics {
+            resolved.physics.electro.boundaries = expand_bc_list(
+                "静电场",
+                &resolved.physics.electro.boundaries,
+                &ns_snapshot,
+                &mut next_id,
+                |b| (b.id, b.named_selection_id.as_deref()),
+                |b, id, bid| {
+                    b.id = id;
+                    b.boundary = bid;
+                    b.named_selection_id = None;
+                },
+            )?;
+        }
+        if kind.uses_current() {
+            resolved.physics.current.boundaries = expand_bc_list(
+                "静电流场",
+                &resolved.physics.current.boundaries,
+                &ns_snapshot,
+                &mut next_id,
+                |b| (b.id, b.named_selection_id.as_deref()),
+                |b, id, bid| {
+                    b.id = id;
+                    b.boundary = bid;
+                    b.named_selection_id = None;
+                },
+            )?;
+        }
+        if kind.is_structural() {
+            resolved.physics.solid.boundaries = expand_bc_list(
+                "固体力学",
+                &resolved.physics.solid.boundaries,
+                &ns_snapshot,
+                &mut next_id,
+                |b| (b.id, b.named_selection_id.as_deref()),
+                |b, id, bid| {
+                    b.id = id;
+                    b.boundary = bid;
+                    b.named_selection_id = None;
+                },
+            )?;
+        }
+        if kind.uses_fluid() {
+            resolved.physics.fluid.boundaries = expand_bc_list(
+                "流体",
+                &resolved.physics.fluid.boundaries,
+                &ns_snapshot,
+                &mut next_id,
+                |b| (b.id, b.named_selection_id.as_deref()),
+                |b, id, bid| {
+                    b.id = id;
+                    b.boundary = bid;
+                    b.named_selection_id = None;
+                },
+            )?;
+        }
+        Ok(resolved)
+    }
+
+    /// Return diagnostic warnings for active physics BCs whose `NamedSelection`
+    /// binding is missing, wrong-dimension, `Partial`, or `Unresolved`.
+    pub fn validate_selection_bcs(&self) -> Vec<String> {
+        let mut issues = Vec::new();
+        let kind = self.physics.kind;
+        let check = |label: &str, bc_id: u32, ns_id: Option<&str>, out: &mut Vec<String>| {
+            let Some(id) = ns_id.map(str::trim).filter(|s| !s.is_empty()) else {
+                return;
+            };
+            if let Err(msg) = validate_surface_named_selection(label, bc_id, id, &self.named_selections) {
+                out.push(msg);
+            }
+        };
+        if kind.uses_heat() {
+            for b in &self.physics.heat.boundaries {
+                check("传热", b.id, b.named_selection_id.as_deref(), &mut issues);
+            }
+        }
+        if kind == PhysicsKind::Electrostatics {
+            for b in &self.physics.electro.boundaries {
+                check("静电场", b.id, b.named_selection_id.as_deref(), &mut issues);
+            }
+        }
+        if kind.uses_current() {
+            for b in &self.physics.current.boundaries {
+                check("静电流场", b.id, b.named_selection_id.as_deref(), &mut issues);
+            }
+        }
+        if kind.is_structural() {
+            for b in &self.physics.solid.boundaries {
+                check("固体力学", b.id, b.named_selection_id.as_deref(), &mut issues);
+            }
+        }
+        if kind.uses_fluid() {
+            for b in &self.physics.fluid.boundaries {
+                check("流体", b.id, b.named_selection_id.as_deref(), &mut issues);
+            }
+        }
+        issues
+    }
+
     /// Normalize untrusted numeric and count fields loaded from a `.pcraft` / JSON file
     /// so extreme values (e.g. `1e39` deserialized into `f32::INFINITY` or huge step counts)
     /// cannot poison rendering, bounding boxes, or resource allocation.
@@ -589,7 +958,6 @@ impl Project {
         }
         self.study.elmer_mpi_procs = self.study.elmer_mpi_procs.clamp(1, 64);
 
-        const MAX_SELECTION_ENTITIES: usize = 4096;
         for ns in &mut self.named_selections {
             ns.resolved_ids.truncate(MAX_SELECTION_ENTITIES);
             if let SelectionRule::ExplicitEntities { entities } = &mut ns.rule {
@@ -686,6 +1054,7 @@ impl Project {
                 kind: SolidBcKind::FixedConstraint,
                 values: ["0".into(), "0".into(), "0".into()],
                 mask: [true; 3],
+                named_selection_id: None,
             },
             SolidBc {
                 id: 2,
@@ -694,6 +1063,7 @@ impl Project {
                 kind: SolidBcKind::BoundaryLoad,
                 values: ["0".into(), "0".into(), "-1e4".into()],
                 mask: [true; 3],
+                named_selection_id: None,
             },
         ];
         p
@@ -729,12 +1099,12 @@ impl Project {
         }];
         p.physics.fluid.fluid_domains.clear();
         p.physics.fluid.boundaries = vec![
-            FluidBc { id: 1, boundary: 1, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.02".into(), "0".into(), "0".into()], pressure: "0".into() },
-            FluidBc { id: 2, boundary: 2, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-            FluidBc { id: 3, boundary: 3, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-            FluidBc { id: 4, boundary: 4, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-            FluidBc { id: 5, boundary: 5, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-            FluidBc { id: 6, boundary: 6, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 1, boundary: 1, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.02".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+            FluidBc { id: 2, boundary: 2, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+            FluidBc { id: 3, boundary: 3, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+            FluidBc { id: 4, boundary: 4, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+            FluidBc { id: 5, boundary: 5, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+            FluidBc { id: 6, boundary: 6, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
         ];
         p
     }
@@ -786,18 +1156,18 @@ impl Project {
         ];
         // Domain 1 boundaries: 7(-X), 8(+X), 9(-Y), 10(+Y), 11(-Z), 12(+Z)
         p.physics.fluid.boundaries = vec![
-            FluidBc { id: 1, boundary: 7, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.03".into(), "0".into(), "0".into()], pressure: "0".into() },
-            FluidBc { id: 2, boundary: 8, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-            FluidBc { id: 3, boundary: 9, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-            FluidBc { id: 4, boundary: 10, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
-            FluidBc { id: 5, boundary: 12, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into() },
+            FluidBc { id: 1, boundary: 7, selection: None, kind: FluidBcKind::Inlet, velocity: ["0.03".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+            FluidBc { id: 2, boundary: 8, selection: None, kind: FluidBcKind::Outlet, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+            FluidBc { id: 3, boundary: 9, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+            FluidBc { id: 4, boundary: 10, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
+            FluidBc { id: 5, boundary: 12, selection: None, kind: FluidBcKind::Wall, velocity: ["0".into(), "0".into(), "0".into()], pressure: "0".into(), named_selection_id: None },
         ];
         p.physics.heat.domain_sources = vec![
             DomainCondition { domain: 0, expression: "5e5".into() },
             DomainCondition { domain: 1, expression: "0".into() },
         ];
         p.physics.heat.boundaries = vec![
-            HeatBc { id: 1, boundary: 7, selection: None, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "10".into(), t_inf: "293.15".into() },
+            HeatBc { id: 1, boundary: 7, selection: None, kind: HeatBcKind::Temperature, value: "293.15".into(), h: "10".into(), t_inf: "293.15".into(), named_selection_id: None },
         ];
         p
     }
@@ -1013,7 +1383,7 @@ impl Project {
         for b in &self.physics.fluid.boundaries {
             max_id = max_id.max(b.id);
         }
-        max_id + 1
+        max_id.saturating_add(1)
     }
 
     /// Append sensible default boundary conditions for a domain (boundary ids
@@ -1032,6 +1402,7 @@ impl Project {
                     h: "h_conv".into(),
                     t_inf: "T_amb".into(),
                     selection: None,
+                    named_selection_id: None,
                 }
             } else {
                 HeatBc {
@@ -1042,6 +1413,7 @@ impl Project {
                     h: "h_conv".into(),
                     t_inf: "T_amb".into(),
                     selection: None,
+                    named_selection_id: None,
                 }
             };
             let id = self.next_bc_id();
@@ -1058,6 +1430,7 @@ impl Project {
                 kind,
                 value: value.into(),
                 selection: None,
+                named_selection_id: None,
             });
         }
         // Electric Currents: ground on -X, potential on +X, insulated elsewhere.
@@ -1069,6 +1442,7 @@ impl Project {
                 kind,
                 value: value.into(),
                 selection: None,
+                named_selection_id: None,
             });
         }
         // Solid Mechanics: fixed constraint on -X, downward traction on +X (cantilever default).
@@ -1080,6 +1454,7 @@ impl Project {
             values: ["0".into(), "0".into(), "0".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         });
         let id_load = self.next_bc_id();
         self.physics.solid.boundaries.push(SolidBc {
@@ -1089,6 +1464,7 @@ impl Project {
             values: ["0".into(), "0".into(), "-1e6".into()],
             mask: [true, true, true],
             selection: None,
+            named_selection_id: None,
         });
         // Laminar Flow: velocity inlet on -X, pressure outlet on +X, no-slip walls elsewhere.
         let id_in = self.next_bc_id();
@@ -1099,6 +1475,7 @@ impl Project {
             velocity: ["0.05".into(), "0".into(), "0".into()],
             pressure: "0".into(),
             selection: None,
+            named_selection_id: None,
         });
         let id_out = self.next_bc_id();
         self.physics.fluid.boundaries.push(FluidBc {
@@ -1108,6 +1485,7 @@ impl Project {
             velocity: ["0".into(), "0".into(), "0".into()],
             pressure: "0".into(),
             selection: None,
+            named_selection_id: None,
         });
         self.ensure_domain_conditions(domain + 1);
     }
@@ -1143,33 +1521,51 @@ impl Project {
         let base = (removed as u32) * 6;
         let lo = base + 1;
         let hi = base + 6;
-        self.physics.heat.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        let is_bound = |ns_id: &Option<String>| {
+            ns_id.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+        };
+        self.physics
+            .heat
+            .boundaries
+            .retain(|b| is_bound(&b.named_selection_id) || b.boundary < lo || b.boundary > hi);
         for b in &mut self.physics.heat.boundaries {
-            if b.boundary > hi {
+            if !is_bound(&b.named_selection_id) && b.boundary > hi {
                 b.boundary -= 6;
             }
         }
-        self.physics.electro.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        self.physics
+            .electro
+            .boundaries
+            .retain(|b| is_bound(&b.named_selection_id) || b.boundary < lo || b.boundary > hi);
         for b in &mut self.physics.electro.boundaries {
-            if b.boundary > hi {
+            if !is_bound(&b.named_selection_id) && b.boundary > hi {
                 b.boundary -= 6;
             }
         }
-        self.physics.current.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        self.physics
+            .current
+            .boundaries
+            .retain(|b| is_bound(&b.named_selection_id) || b.boundary < lo || b.boundary > hi);
         for b in &mut self.physics.current.boundaries {
-            if b.boundary > hi {
+            if !is_bound(&b.named_selection_id) && b.boundary > hi {
                 b.boundary -= 6;
             }
         }
-        self.physics.solid.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        self.physics
+            .solid
+            .boundaries
+            .retain(|b| is_bound(&b.named_selection_id) || b.boundary < lo || b.boundary > hi);
         for b in &mut self.physics.solid.boundaries {
-            if b.boundary > hi {
+            if !is_bound(&b.named_selection_id) && b.boundary > hi {
                 b.boundary -= 6;
             }
         }
-        self.physics.fluid.boundaries.retain(|b| b.boundary < lo || b.boundary > hi);
+        self.physics
+            .fluid
+            .boundaries
+            .retain(|b| is_bound(&b.named_selection_id) || b.boundary < lo || b.boundary > hi);
         for b in &mut self.physics.fluid.boundaries {
-            if b.boundary > hi {
+            if !is_bound(&b.named_selection_id) && b.boundary > hi {
                 b.boundary -= 6;
             }
         }
@@ -1344,6 +1740,75 @@ impl Project {
     }
 }
 
+fn validate_surface_named_selection<'a>(
+    physics_label: &str,
+    bc_id: u32,
+    ns_id: &str,
+    named_selections: &'a [NamedSelection],
+) -> Result<&'a NamedSelection, String> {
+    let Some(ns) = named_selections.iter().find(|n| n.id == ns_id) else {
+        return Err(format!(
+            "{physics_label}边界条件 #{bc_id} 引用的命名选择集 '{ns_id}' 不存在"
+        ));
+    };
+    if ns.dim != crate::topology::EntityDim::Face {
+        return Err(format!(
+            "{physics_label}边界条件 #{bc_id} 引用的命名选择集「{}」维度为 {}，表面边界条件需要面 (2D) 选择集",
+            ns.name,
+            ns.dim.label()
+        ));
+    }
+    if ns.status != crate::topology::RebindStatus::Resolved {
+        let diag = ns.status_message.as_deref().unwrap_or("无详细诊断");
+        return Err(format!(
+            "{physics_label}边界条件 #{bc_id} 引用的命名选择集「{}」状态为 {}（{diag}），已阻止静默使用错误边界",
+            ns.name,
+            ns.status.label()
+        ));
+    }
+    if ns.resolved_ids.is_empty() {
+        return Err(format!(
+            "{physics_label}边界条件 #{bc_id} 引用的命名选择集「{}」未解析到任何边界实体",
+            ns.name
+        ));
+    }
+    Ok(ns)
+}
+
+fn expand_bc_list<T: Clone>(
+    physics_label: &str,
+    list: &[T],
+    named_selections: &[NamedSelection],
+    next_id: &mut u32,
+    get_meta: impl Fn(&T) -> (u32, Option<&str>),
+    set_meta: impl Fn(&mut T, u32, u32),
+) -> Result<Vec<T>, String> {
+    let mut out = Vec::with_capacity(list.len());
+    for bc in list {
+        let (bc_id, ns_id_opt) = get_meta(bc);
+        let Some(ns_id) = ns_id_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+            out.push(bc.clone());
+            continue;
+        };
+        let ns = validate_surface_named_selection(physics_label, bc_id, ns_id, named_selections)?;
+        for (i, &bid) in ns.resolved_ids.iter().enumerate() {
+            let mut copy = bc.clone();
+            let copy_id = if i == 0 {
+                bc_id
+            } else {
+                let id = *next_id;
+                *next_id = next_id
+                    .checked_add(1)
+                    .ok_or_else(|| format!("{physics_label} 边界条件展开时 ID 超出 u32 上限"))?;
+                id
+            };
+            set_meta(&mut copy, copy_id, bid);
+            out.push(copy);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod schema_tests {
     use super::*;
@@ -1462,4 +1927,293 @@ mod schema_tests {
         let err = crate::geometry::resolve_features(&p_imp, &params).unwrap_err();
         assert!(err.contains("非有限"), "expected non-finite imported vertex error, got: {err}");
     }
+
+    #[test]
+    fn named_selection_bc_matches_explicit_fem_solution_and_fails_closed() {
+        use crate::fem::solve_case;
+        use crate::geometry::resolve_features;
+        use crate::mesh::generate_mesh;
+        use crate::topology::{EntityDim, EntityRef, RebindStatus};
+        use std::sync::atomic::AtomicBool;
+
+        // Baseline explicit-boundary project
+        let mut p_explicit = Project::demo();
+        p_explicit.physics.kind = PhysicsKind::HeatTransfer;
+        p_explicit.mesh.preset = MeshPreset::ExtremelyCoarse;
+        let params = p_explicit.param_map();
+        let features = resolve_features(&p_explicit, &params).unwrap();
+        let mesh = generate_mesh(&p_explicit, &params).unwrap();
+        assert!(p_explicit.physics.heat.boundaries.len() >= 2);
+        let cancel = AtomicBool::new(false);
+        let (res_explicit, _, _) =
+            solve_case(&p_explicit, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+
+        // Bind each HeatBc to a NamedSelection created from mesh.topology
+        let mut p_ns = p_explicit.clone();
+        p_ns.named_selections.clear();
+        for bc in &mut p_ns.physics.heat.boundaries {
+            let bid = bc.boundary;
+            let ent = mesh
+                .topology
+                .entity(EntityDim::Face, bid)
+                .expect("face entity should exist in topology");
+            let ns_id = format!("ns_face_{bid}");
+            p_ns.named_selections.push(NamedSelection {
+                id: ns_id.clone(),
+                name: format!("Face_{bid}"),
+                dim: EntityDim::Face,
+                rule: SelectionRule::ExplicitEntities {
+                    entities: vec![EntityRef {
+                        entity_id: Some(ent.id),
+                        signature: ent.signature.clone(),
+                    }],
+                },
+                resolved_ids: Vec::new(),
+                status: RebindStatus::Unresolved,
+                status_message: None,
+            });
+            // Intentionally set wrong explicit boundary id to prove NS resolution takes over
+            bc.boundary = 9999;
+            bc.named_selection_id = Some(ns_id);
+        }
+
+        let (res_ns, _, _) =
+            solve_case(&p_ns, &params, &mesh, &features, &cancel, &mut |_, _, _| {}).unwrap();
+        assert_eq!(res_explicit.values.len(), res_ns.values.len());
+        let max_diff = res_explicit
+            .values
+            .iter()
+            .zip(res_ns.values.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_diff < 1e-10,
+            "NamedSelection BC solution must match explicit BC solution, max_diff={max_diff}"
+        );
+
+        // Missing NamedSelection ID must fail closed
+        let mut p_missing = p_ns.clone();
+        p_missing.physics.heat.boundaries[0].named_selection_id = Some("ns_does_not_exist".into());
+        let err = solve_case(&p_missing, &params, &mesh, &features, &cancel, &mut |_, _, _| {})
+            .unwrap_err();
+        assert!(err.contains("不存在"), "expected missing NS error, got: {err}");
+
+        // Wrong-dimension NamedSelection (Domain bound to surface HeatBc) must fail closed
+        let mut p_wrong_dim = p_ns.clone();
+        let dom_ent = &mesh.topology.domains[0];
+        p_wrong_dim.named_selections.push(NamedSelection {
+            id: "ns_dom_wrong".into(),
+            name: "WrongDimDomain".into(),
+            dim: EntityDim::Domain,
+            rule: SelectionRule::ExplicitEntities {
+                entities: vec![EntityRef {
+                    entity_id: Some(dom_ent.id),
+                    signature: dom_ent.signature.clone(),
+                }],
+            },
+            resolved_ids: Vec::new(),
+            status: RebindStatus::Unresolved,
+            status_message: None,
+        });
+        p_wrong_dim.physics.heat.boundaries[0].named_selection_id = Some("ns_dom_wrong".into());
+        let err = solve_case(&p_wrong_dim, &params, &mesh, &features, &cancel, &mut |_, _, _| {})
+            .unwrap_err();
+        assert!(err.contains("维度为"), "expected wrong-dimension error, got: {err}");
+
+        // Unresolved NamedSelection (empty/far-away bounding box) must fail closed
+        let mut p_unres = p_ns.clone();
+        p_unres.named_selections.push(NamedSelection {
+            id: "ns_far_box".into(),
+            name: "FarBox".into(),
+            dim: EntityDim::Face,
+            rule: SelectionRule::BoundingBox {
+                min: ["100".into(), "100".into(), "100".into()],
+                max: ["101".into(), "101".into(), "101".into()],
+            },
+            resolved_ids: Vec::new(),
+            status: RebindStatus::Unresolved,
+            status_message: None,
+        });
+        p_unres.physics.heat.boundaries[0].named_selection_id = Some("ns_far_box".into());
+        let err = solve_case(&p_unres, &params, &mesh, &features, &cancel, &mut |_, _, _| {})
+            .unwrap_err();
+        assert!(err.contains("未解析"), "expected unresolved error, got: {err}");
+
+        // External exporter (Elmer SIF) must also fail closed on unresolved NamedSelection
+        let elmer_opts = crate::sif::ElmerExportOptions::default();
+        let err = crate::sif::build_sif_text_with_options(&p_unres, &params, &mesh, &elmer_opts)
+            .unwrap_err();
+        assert!(err.contains("未解析"), "expected Elmer SIF unresolved error, got: {err}");
+
+        // Round-trip JSON with named_selection_id preserves binding
+        let json = p_ns.to_json().unwrap();
+        let reloaded = Project::from_json(&json).unwrap();
+        assert!(reloaded.physics.heat.boundaries[0].named_selection_id.is_some());
+    }
+
+    #[test]
+    fn test_sync_native_group_selections_idempotent() {
+        let msh = r#"$MeshFormat
+4.1 0 8
+$EndMeshFormat
+$PhysicalNames
+2
+2 20 "InletFace"
+3 10 "SolidBody"
+$EndPhysicalNames
+$Entities
+0 0 1 1
+1 0 0 0 1 1 1 1 20 0
+1 0 0 0 1 1 1 1 10 0
+$EndEntities
+$Nodes
+1 4 1 4
+3 1 0 4
+1
+2
+3
+4
+0 0 0
+1 0 0
+0 1 0
+0 0 1
+$EndNodes
+$Elements
+2 5 1 5
+2 1 2 4
+1 1 2 3
+2 1 2 4
+3 1 3 4
+4 2 3 4
+3 1 4 1
+5 1 2 3 4
+$EndElements
+"#;
+        let mesh = crate::mesh_import::parse_gmsh_msh(msh, MeshPreset::Coarser, 35.0)
+            .expect("parse msh4");
+        let mut p = Project::demo();
+        p.named_selections.clear();
+        p.sync_native_group_selections(&mesh.topology);
+        let first_count = p.named_selections.len();
+        assert!(first_count >= 2, "expected native volume and surface selections, got {first_count}");
+        assert!(p.named_selections.iter().any(|n| n.name == "SolidBody"));
+        assert!(p.named_selections.iter().any(|n| n.name == "InletFace"));
+
+        // Calling again must be idempotent
+        p.sync_native_group_selections(&mesh.topology);
+        assert_eq!(p.named_selections.len(), first_count);
+
+        // Must never exceed MAX_NAMED_SELECTIONS
+        let mut p_full = Project::demo();
+        p_full.named_selections = (0..MAX_NAMED_SELECTIONS)
+            .map(|i| NamedSelection {
+                id: format!("existing_{i}"),
+                name: format!("E_{i}"),
+                dim: crate::topology::EntityDim::Face,
+                rule: SelectionRule::NativeGroup { tag: Some(i as i64 + 1000), name: format!("E_{i}") },
+                resolved_ids: Vec::new(),
+                status: crate::topology::RebindStatus::Unresolved,
+                status_message: None,
+            })
+            .collect();
+        p_full.sync_native_group_selections(&mesh.topology);
+        assert_eq!(p_full.named_selections.len(), MAX_NAMED_SELECTIONS);
+    }
+
+    #[test]
+    fn next_named_selection_id_handles_usize_max_without_hanging() {
+        let mut p = Project::demo();
+        p.named_selections.push(NamedSelection {
+            id: format!("ns_{}", usize::MAX),
+            name: "Extreme".into(),
+            dim: crate::topology::EntityDim::Face,
+            rule: SelectionRule::ExplicitEntities { entities: Vec::new() },
+            resolved_ids: Vec::new(),
+            status: crate::topology::RebindStatus::Unresolved,
+            status_message: None,
+        });
+        let next = p.next_named_selection_id();
+        assert_eq!(next, "ns_1", "must wrap to first free slot instead of hanging on usize::MAX");
+    }
+
+    #[test]
+    fn remove_domain_preserves_named_selection_bound_bcs() {
+        let mut p = Project::demo();
+        p.add_domain_defaults(1);
+        p.physics.heat.boundaries.push(HeatBc {
+            id: 999,
+            boundary: 1, // placeholder lies in removed domain 0 range 1..=6
+            kind: HeatBcKind::Temperature,
+            value: "400".into(),
+            h: "10".into(),
+            t_inf: "293.15".into(),
+            selection: None,
+            named_selection_id: Some("ns_domain_b".into()),
+        });
+        p.remove_domain(0);
+        let kept = p
+            .physics
+            .heat
+            .boundaries
+            .iter()
+            .find(|b| b.id == 999)
+            .expect("bound BC must survive removal of unrelated domain");
+        assert_eq!(kept.named_selection_id.as_deref(), Some("ns_domain_b"));
+        assert_eq!(kept.boundary, 1, "bound BC placeholder boundary must not be shifted");
+    }
+
+    #[test]
+    fn next_named_selection_id_never_reuses_id_referenced_by_bc() {
+        let mut p = Project::demo();
+        p.named_selections.clear();
+        p.physics.heat.boundaries[0].named_selection_id = Some("ns_1".into());
+        let next = p.next_named_selection_id();
+        assert_ne!(next, "ns_1", "must not reuse ID still referenced by a physics BC");
+        assert_eq!(next, "ns_2");
+    }
+
+        #[test]
+        fn sync_native_group_selections_does_not_hijack_dangling_bc_id() {
+            let mut project = Project::demo_heatsink_cht();
+            project.named_selections.clear();
+            project.physics.heat.boundaries = vec![HeatBc {
+                id: 1,
+                boundary: 1,
+                kind: HeatBcKind::Temperature,
+                value: "350".into(),
+                h: "10".into(),
+                t_inf: "300".into(),
+                selection: None,
+                named_selection_id: Some("ns_native_surf_20".into()),
+            }];
+            let mut topo = crate::topology::TopologyTable::default();
+            topo.faces.push(crate::topology::PersistentEntity {
+                id: 1,
+                dim: crate::topology::EntityDim::Face,
+                name: "Outlet".into(),
+                signature: crate::topology::GeometricSignature {
+                    dim: crate::topology::EntityDim::Face,
+                    measure: 1.0,
+                    centroid: [0.0, 0.0, 0.0],
+                    direction: Some([0.0, 0.0, 1.0]),
+                    bbox_min: [0.0, 0.0, 0.0],
+                    bbox_max: [1.0, 1.0, 0.0],
+                    native_tag: Some(20),
+                    native_name: Some("Outlet".into()),
+                    invalid_geometry: false,
+                },
+                members: vec![0],
+            });
+            project.sync_native_group_selections(&topo);
+            assert_eq!(project.named_selections.len(), 1);
+            assert_ne!(
+                project.named_selections[0].id, "ns_native_surf_20",
+                "dangling BC reference must not be silently hijacked by newly synced native group"
+            );
+            assert_eq!(project.named_selections[0].name, "Outlet");
+            // Calling sync again must remain idempotent via existing_keys.
+            project.sync_native_group_selections(&topo);
+            assert_eq!(project.named_selections.len(), 1);
+        }
+
 }

@@ -55,10 +55,56 @@ impl WorkbenchApp {
         }
     }
 
+    pub(crate) fn bc_applies_to_boundary(
+        boundary: u32,
+        named_selection_id: Option<&str>,
+        named_selections: &[crate::model::NamedSelection],
+        bid: u32,
+    ) -> bool {
+        if let Some(ns_id) = named_selection_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return named_selections
+                .iter()
+                .find(|n| n.id == ns_id)
+                .is_some_and(|ns| {
+                    ns.dim == crate::topology::EntityDim::Face
+                        && !ns.resolved_ids.is_empty()
+                        && ns.resolved_ids.contains(&bid)
+                });
+        }
+        boundary == bid
+    }
+
+    /// Whether a boundary condition should appear in the interactive BC editor for `bid`.
+    /// Unlike `bc_applies_to_boundary` (strictly fail-closed for summaries), broken
+    /// named-selection bindings (missing, non-Face, or empty `resolved_ids`) stay accessible
+    /// on their stored `boundary` (or on face 1 if `boundary` is out of range for `max_bnd`)
+    /// so the user can rebind or remove them.
+    pub(crate) fn bc_editable_on_boundary(
+        boundary: u32,
+        named_selection_id: Option<&str>,
+        named_selections: &[crate::model::NamedSelection],
+        bid: u32,
+        max_bnd: u32,
+    ) -> bool {
+        if Self::bc_applies_to_boundary(boundary, named_selection_id, named_selections, bid) {
+            return true;
+        }
+        if let Some(ns_id) = named_selection_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let is_valid = named_selections.iter().find(|n| n.id == ns_id).is_some_and(|ns| {
+                ns.dim == crate::topology::EntityDim::Face && !ns.resolved_ids.is_empty()
+            });
+            if !is_valid {
+                return boundary == bid
+                    || (bid == 1 && max_bnd > 0 && (boundary == 0 || boundary > max_bnd));
+            }
+        }
+        false
+    }
+
     pub(super) fn bc_summary(&self, bid: u32) -> (String, bool) {
         match self.project.physics.kind {
             PhysicsKind::HeatTransfer => {
-                let list: Vec<&HeatBc> = self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid).collect();
+                let list: Vec<&HeatBc> = self.project.physics.heat.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)).collect();
                 if list.is_empty() {
                     ("默认（绝热）".to_owned(), false)
                 } else {
@@ -74,7 +120,7 @@ impl WorkbenchApp {
                 }
             }
             PhysicsKind::Electrostatics => {
-                let list: Vec<&ElectroBc> = self.project.physics.electro.boundaries.iter().filter(|b| b.boundary == bid).collect();
+                let list: Vec<&ElectroBc> = self.project.physics.electro.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)).collect();
                 if list.is_empty() {
                     ("默认（零电荷）".to_owned(), false)
                 } else {
@@ -90,7 +136,7 @@ impl WorkbenchApp {
                 }
             }
             PhysicsKind::ElectricCurrents => {
-                let list: Vec<&CurrentBc> = self.project.physics.current.boundaries.iter().filter(|b| b.boundary == bid).collect();
+                let list: Vec<&CurrentBc> = self.project.physics.current.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)).collect();
                 if list.is_empty() {
                     ("默认（电绝缘）".to_owned(), false)
                 } else {
@@ -107,14 +153,14 @@ impl WorkbenchApp {
             }
             PhysicsKind::JouleHeating => {
                 let mut parts = Vec::new();
-                for b in self.project.physics.current.boundaries.iter().filter(|b| b.boundary == bid) {
+                for b in self.project.physics.current.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                     parts.push(match b.kind {
                         CurrentBcKind::Ground => "接地 V=0".to_owned(),
                         CurrentBcKind::Potential => format!("V={}", b.value),
                         CurrentBcKind::NormalCurrentDensity => format!("Jn={}", b.value),
                     });
                 }
-                for b in self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid) {
+                for b in self.project.physics.heat.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                     parts.push(match b.kind {
                         HeatBcKind::Temperature => format!("T={}", b.value),
                         HeatBcKind::HeatFlux => format!("q={}", b.value),
@@ -133,7 +179,7 @@ impl WorkbenchApp {
                 let mut parts = Vec::new();
                 let pk = self.project.physics.kind;
                 if pk.uses_current() {
-                    for b in self.project.physics.current.boundaries.iter().filter(|b| b.boundary == bid) {
+                    for b in self.project.physics.current.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                         parts.push(match b.kind {
                             CurrentBcKind::Ground => "V=0".to_owned(),
                             CurrentBcKind::Potential => format!("V={}", b.value),
@@ -142,7 +188,7 @@ impl WorkbenchApp {
                     }
                 }
                 if pk.uses_heat() {
-                    for b in self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid) {
+                    for b in self.project.physics.heat.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                         parts.push(match b.kind {
                             HeatBcKind::Temperature => format!("T={}", b.value),
                             HeatBcKind::HeatFlux => format!("q={}", b.value),
@@ -150,7 +196,7 @@ impl WorkbenchApp {
                         });
                     }
                 }
-                for b in self.project.physics.solid.boundaries.iter().filter(|b| b.boundary == bid) {
+                for b in self.project.physics.solid.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                     parts.push(match b.kind {
                         SolidBcKind::FixedConstraint => "固定约束 u=0".to_owned(),
                         SolidBcKind::PrescribedDisplacement => format_prescribed_disp_summary(&b.values, &b.mask),
@@ -171,7 +217,7 @@ impl WorkbenchApp {
             }
             PhysicsKind::LaminarFlow | PhysicsKind::ConjugateHeatTransfer => {
                 let mut parts = Vec::new();
-                for b in self.project.physics.fluid.boundaries.iter().filter(|b| b.boundary == bid) {
+                for b in self.project.physics.fluid.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                     parts.push(match b.kind {
                         FluidBcKind::Wall => "无滑移壁面 u=0".to_owned(),
                         FluidBcKind::Inlet => format!("入口 u=({},{},{})", b.velocity[0], b.velocity[1], b.velocity[2]),
@@ -180,7 +226,7 @@ impl WorkbenchApp {
                     });
                 }
                 if self.project.physics.kind == PhysicsKind::ConjugateHeatTransfer {
-                    for b in self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid) {
+                    for b in self.project.physics.heat.boundaries.iter().filter(|b| Self::bc_applies_to_boundary(b.boundary, b.named_selection_id.as_deref(), &self.project.named_selections, bid)) {
                         parts.push(match b.kind {
                             HeatBcKind::Temperature => format!("T={}", b.value),
                             HeatBcKind::HeatFlux => format!("q={}", b.value),
@@ -613,6 +659,98 @@ impl WorkbenchApp {
         }
     }
 
+    fn named_selection_picker(
+        ui: &mut egui::Ui,
+        pal: &Palette,
+        salt: (&str, u32, usize),
+        selections: &[crate::model::NamedSelection],
+        current_id: &mut Option<String>,
+        bc_boundary: &mut u32,
+        current_bid: u32,
+    ) -> bool {
+        let mut changed = false;
+        let face_sels: Vec<&crate::model::NamedSelection> = selections
+            .iter()
+            .filter(|s| s.dim == crate::topology::EntityDim::Face)
+            .collect();
+        let active_sel = current_id
+            .as_deref()
+            .and_then(|id| selections.iter().find(|s| s.id == id));
+        let selected_text = match (current_id.as_deref(), active_sel) {
+            (None, _) | (Some(""), _) => "显式边界编号（兼容）".to_owned(),
+            (Some(_), Some(ns)) if ns.dim != crate::topology::EntityDim::Face => {
+                format!("{} ({} · 维度不符 ⚠)", ns.name, ns.dim.label())
+            }
+            (Some(_), Some(ns)) => {
+                let warn = if ns.status != crate::topology::RebindStatus::Resolved
+                    || ns.resolved_ids.is_empty()
+                {
+                    " ⚠"
+                } else {
+                    ""
+                };
+                format!("{} ({}){}", ns.name, ns.resolved_ids.len(), warn)
+            }
+            (Some(missing), None) => format!("缺失: {missing} ⚠"),
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("选择集").size(11.5).color(pal.text_muted));
+            egui::ComboBox::from_id_salt(salt)
+                .selected_text(selected_text)
+                .width(175.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(current_id.is_none(), "显式边界编号（兼容）").clicked()
+                        && current_id.is_some()
+                    {
+                        *current_id = None;
+                        *bc_boundary = current_bid;
+                        changed = true;
+                    }
+                    for ns in face_sels {
+                        let is_sel = current_id.as_deref() == Some(ns.id.as_str());
+                        let tag = match ns.status {
+                            crate::topology::RebindStatus::Resolved => "已解析",
+                            crate::topology::RebindStatus::Partial => "部分⚠",
+                            crate::topology::RebindStatus::Unresolved => "未解析⚠",
+                        };
+                        let lbl = format!("{} ({} 面 · {tag})", ns.name, ns.resolved_ids.len());
+                        if ui.selectable_label(is_sel, lbl).clicked() && !is_sel {
+                            *current_id = Some(ns.id.clone());
+                            changed = true;
+                        }
+                    }
+                });
+        });
+        if let Some(id) = current_id.as_deref().filter(|s| !s.is_empty()) {
+            match active_sel {
+                Some(ns) if ns.dim != crate::topology::EntityDim::Face => {
+                    ui.colored_label(
+                        pal.error,
+                        format!(
+                            "⚠ 选择集「{}」维度为「{}」（边界面条件仅支持「面」维度），求解将被阻止",
+                            ns.name,
+                            ns.dim.label()
+                        ),
+                    );
+                }
+                Some(ns)
+                    if ns.status == crate::topology::RebindStatus::Resolved
+                        && !ns.resolved_ids.is_empty() => {}
+                Some(ns) => {
+                    let diag = ns.status_message.as_deref().unwrap_or("无详细诊断");
+                    ui.colored_label(
+                        if ns.status == crate::topology::RebindStatus::Partial { pal.warning } else { pal.error },
+                        format!("⚠ 选择集「{}」{}：{diag}", ns.name, ns.status.label()),
+                    );
+                }
+                None => {
+                    ui.colored_label(pal.error, format!("⚠ 引用的命名选择集 '{id}' 不存在，求解将被阻止"));
+                }
+            }
+        }
+        changed
+    }
+
     pub(super) fn heat_bc_editor(
         &mut self,
         ui: &mut egui::Ui,
@@ -621,7 +759,25 @@ impl WorkbenchApp {
         params: &HashMap<String, f64>,
         sample: Option<[f64; 3]>,
     ) {
-        let mut drafts: Vec<HeatBc> = self.project.physics.heat.boundaries.iter().filter(|b| b.boundary == bid).cloned().collect();
+        let mut drafts: Vec<HeatBc> = self
+            .project
+            .physics
+            .heat
+            .boundaries
+            .iter()
+            .filter(|b| {
+                let max_bnd = self.mesh.as_ref().map_or(0, |m| m.boundaries.len() as u32);
+                Self::bc_editable_on_boundary(
+                    b.boundary,
+                    b.named_selection_id.as_deref(),
+                    &self.project.named_selections,
+                    bid,
+                    max_bnd,
+                )
+            })
+            .cloned()
+            .collect();
+        let matched_ids: std::collections::HashSet<u32> = drafts.iter().map(|b| b.id).collect();
         let next_id = self
             .project
             .physics
@@ -649,6 +805,9 @@ impl WorkbenchApp {
                         }
                     });
                 });
+                if Self::named_selection_picker(ui, pal, ("hbc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id, &mut bc.boundary, bid) {
+                    changed = true;
+                }
                 let resp = egui::ComboBox::from_id_salt(("hbc_kind", bid, di))
                     .selected_text(bc.kind.label())
                     .width(150.0)
@@ -708,11 +867,11 @@ impl WorkbenchApp {
                 HeatBcKind::HeatFlux => ("1000".to_owned(), default_h.clone(), default_tinf.clone()),
                 HeatBcKind::Convection => ("0".to_owned(), default_h, default_tinf),
             };
-            drafts.push(HeatBc { id: next_id, boundary: bid, kind: k, value, h, t_inf, selection: None });
+            drafts.push(HeatBc { id: next_id, boundary: bid, kind: k, value, h, t_inf, selection: None, named_selection_id: None });
             changed = true;
         }
         if changed {
-            self.project.physics.heat.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.heat.boundaries.retain(|b| !matched_ids.contains(&b.id));
             self.project.physics.heat.boundaries.extend(drafts);
             self.solution = None;
             self.live_convergence.clear();
@@ -728,7 +887,25 @@ impl WorkbenchApp {
         params: &HashMap<String, f64>,
         sample: Option<[f64; 3]>,
     ) {
-        let mut drafts: Vec<ElectroBc> = self.project.physics.electro.boundaries.iter().filter(|b| b.boundary == bid).cloned().collect();
+        let mut drafts: Vec<ElectroBc> = self
+            .project
+            .physics
+            .electro
+            .boundaries
+            .iter()
+            .filter(|b| {
+                let max_bnd = self.mesh.as_ref().map_or(0, |m| m.boundaries.len() as u32);
+                Self::bc_editable_on_boundary(
+                    b.boundary,
+                    b.named_selection_id.as_deref(),
+                    &self.project.named_selections,
+                    bid,
+                    max_bnd,
+                )
+            })
+            .cloned()
+            .collect();
+        let matched_ids: std::collections::HashSet<u32> = drafts.iter().map(|b| b.id).collect();
         let next_id = self
             .project
             .physics
@@ -756,6 +933,9 @@ impl WorkbenchApp {
                         }
                     });
                 });
+                if Self::named_selection_picker(ui, pal, ("ebc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id, &mut bc.boundary, bid) {
+                    changed = true;
+                }
                 let resp = egui::ComboBox::from_id_salt(("ebc_kind", bid, di))
                     .selected_text(bc.kind.label())
                     .width(170.0)
@@ -810,11 +990,11 @@ impl WorkbenchApp {
                 ElectroBcKind::Potential => if params.contains_key("V0") { "V0".to_owned() } else { "10".to_owned() },
                 ElectroBcKind::SurfaceCharge => "1e-6".to_owned(),
             };
-            drafts.push(ElectroBc { id: next_id, boundary: bid, kind: k, value, selection: None });
+            drafts.push(ElectroBc { id: next_id, boundary: bid, kind: k, value, selection: None, named_selection_id: None });
             changed = true;
         }
         if changed {
-            self.project.physics.electro.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.electro.boundaries.retain(|b| !matched_ids.contains(&b.id));
             self.project.physics.electro.boundaries.extend(drafts);
             self.solution = None;
             self.live_convergence.clear();
@@ -830,7 +1010,25 @@ impl WorkbenchApp {
         params: &HashMap<String, f64>,
         sample: Option<[f64; 3]>,
     ) {
-        let mut drafts: Vec<CurrentBc> = self.project.physics.current.boundaries.iter().filter(|b| b.boundary == bid).cloned().collect();
+        let mut drafts: Vec<CurrentBc> = self
+            .project
+            .physics
+            .current
+            .boundaries
+            .iter()
+            .filter(|b| {
+                let max_bnd = self.mesh.as_ref().map_or(0, |m| m.boundaries.len() as u32);
+                Self::bc_editable_on_boundary(
+                    b.boundary,
+                    b.named_selection_id.as_deref(),
+                    &self.project.named_selections,
+                    bid,
+                    max_bnd,
+                )
+            })
+            .cloned()
+            .collect();
+        let matched_ids: std::collections::HashSet<u32> = drafts.iter().map(|b| b.id).collect();
         let next_id = self.project.next_bc_id();
         if drafts.is_empty() {
             hint_card(ui, pal, "该边界当前为默认条件（电绝缘，J·n = 0）。可添加接地、固定电势或法向电流密度。");
@@ -848,6 +1046,9 @@ impl WorkbenchApp {
                         }
                     });
                 });
+                if Self::named_selection_picker(ui, pal, ("cbc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id, &mut bc.boundary, bid) {
+                    changed = true;
+                }
                 let resp = egui::ComboBox::from_id_salt(("cbc_kind", bid, di))
                     .selected_text(bc.kind.label())
                     .width(170.0)
@@ -902,11 +1103,11 @@ impl WorkbenchApp {
                 CurrentBcKind::Potential => if params.contains_key("V0") { "V0".to_owned() } else { "10".to_owned() },
                 CurrentBcKind::NormalCurrentDensity => "1e4".to_owned(),
             };
-            drafts.push(CurrentBc { id: next_id, boundary: bid, kind: k, value, selection: None });
+            drafts.push(CurrentBc { id: next_id, boundary: bid, kind: k, value, selection: None, named_selection_id: None });
             changed = true;
         }
         if changed {
-            self.project.physics.current.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.current.boundaries.retain(|b| !matched_ids.contains(&b.id));
             self.project.physics.current.boundaries.extend(drafts);
             self.solution = None;
             self.live_convergence.clear();
@@ -933,9 +1134,19 @@ impl WorkbenchApp {
             .fluid
             .boundaries
             .iter()
-            .filter(|b| b.boundary == bid)
+            .filter(|b| {
+                let max_bnd = self.mesh.as_ref().map_or(0, |m| m.boundaries.len() as u32);
+                Self::bc_editable_on_boundary(
+                    b.boundary,
+                    b.named_selection_id.as_deref(),
+                    &self.project.named_selections,
+                    bid,
+                    max_bnd,
+                )
+            })
             .cloned()
             .collect();
+        let matched_ids: std::collections::HashSet<u32> = drafts.iter().map(|b| b.id).collect();
         let next_id = self.project.next_bc_id();
         if drafts.is_empty() {
             hint_card(ui, pal, "该边界当前默认无滑移壁面（u = 0）。可显式添加速度入口、压力出口、壁面或对称面。");
@@ -953,6 +1164,9 @@ impl WorkbenchApp {
                         }
                     });
                 });
+                if Self::named_selection_picker(ui, pal, ("fbc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id, &mut bc.boundary, bid) {
+                    changed = true;
+                }
                 let resp = egui::ComboBox::from_id_salt(("fbc_kind", bid, di))
                     .selected_text(bc.kind.label())
                     .width(175.0)
@@ -1018,11 +1232,12 @@ impl WorkbenchApp {
                 kind: k,
                 velocity: ["0.01".to_owned(), "0".to_owned(), "0".to_owned()],
                 pressure: "0".to_owned(),
+                named_selection_id: None,
             });
             changed = true;
         }
         if changed {
-            self.project.physics.fluid.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.fluid.boundaries.retain(|b| !matched_ids.contains(&b.id));
             self.project.physics.fluid.boundaries.extend(drafts);
             self.solution = None;
             self.invalidate_results();
@@ -1043,9 +1258,19 @@ impl WorkbenchApp {
             .solid
             .boundaries
             .iter()
-            .filter(|b| b.boundary == bid)
+            .filter(|b| {
+                let max_bnd = self.mesh.as_ref().map_or(0, |m| m.boundaries.len() as u32);
+                Self::bc_editable_on_boundary(
+                    b.boundary,
+                    b.named_selection_id.as_deref(),
+                    &self.project.named_selections,
+                    bid,
+                    max_bnd,
+                )
+            })
             .cloned()
             .collect();
+        let matched_ids: std::collections::HashSet<u32> = drafts.iter().map(|b| b.id).collect();
         let next_id = self.project.next_bc_id();
         if drafts.is_empty() {
             hint_card(ui, pal, "该边界当前为自由表面（t = 0）。可添加固定约束、指定位移、边界载荷或辊支承。");
@@ -1063,6 +1288,9 @@ impl WorkbenchApp {
                         }
                     });
                 });
+                if Self::named_selection_picker(ui, pal, ("sbc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id, &mut bc.boundary, bid) {
+                    changed = true;
+                }
                 let resp = egui::ComboBox::from_id_salt(("sbc_kind", bid, di))
                     .selected_text(bc.kind.label())
                     .width(175.0)
@@ -1143,11 +1371,12 @@ impl WorkbenchApp {
                 values: default_vals,
                 mask: [true, true, true],
                 selection: None,
+                named_selection_id: None,
             });
             changed = true;
         }
         if changed {
-            self.project.physics.solid.boundaries.retain(|b| b.boundary != bid);
+            self.project.physics.solid.boundaries.retain(|b| !matched_ids.contains(&b.id));
             self.project.physics.solid.boundaries.extend(drafts);
             self.solution = None;
             self.live_convergence.clear();
@@ -1155,4 +1384,66 @@ impl WorkbenchApp {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorkbenchApp;
+    use crate::model::{NamedSelection, SelectionRule};
+    use crate::topology::{EntityDim, RebindStatus};
+
+    #[test]
+    fn bc_applies_to_boundary_fails_closed_when_selection_deleted_unresolved_or_wrong_dim() {
+        let unresolved = NamedSelection {
+            id: "ns_1".into(),
+            name: "EmptyFaces".into(),
+            dim: EntityDim::Face,
+            rule: SelectionRule::ExplicitEntities { entities: vec![] },
+            resolved_ids: vec![],
+            status: RebindStatus::Unresolved,
+            status_message: None,
+        };
+        let wrong_dim = NamedSelection {
+            id: "ns_2".into(),
+            name: "DomainSel".into(),
+            dim: EntityDim::Domain,
+            rule: SelectionRule::ExplicitEntities { entities: vec![] },
+            resolved_ids: vec![3],
+            status: RebindStatus::Resolved,
+            status_message: None,
+        };
+        let valid = NamedSelection {
+            id: "ns_3".into(),
+            name: "InletFaces".into(),
+            dim: EntityDim::Face,
+            rule: SelectionRule::ExplicitEntities { entities: vec![] },
+            resolved_ids: vec![5],
+            status: RebindStatus::Resolved,
+            status_message: None,
+        };
+
+        let sels = vec![unresolved, wrong_dim, valid];
+
+        // Deleted selection must NOT fall back to stored boundary == 3.
+        assert!(!WorkbenchApp::bc_applies_to_boundary(3, Some("ns_deleted"), &sels, 3));
+        // Unresolved Face selection must NOT fall back to stored boundary == 3.
+        assert!(!WorkbenchApp::bc_applies_to_boundary(3, Some("ns_1"), &sels, 3));
+        // Wrong-dimension selection must NOT fall back to stored boundary == 3.
+        assert!(!WorkbenchApp::bc_applies_to_boundary(3, Some("ns_2"), &sels, 3));
+        // Valid Face selection matches resolved_ids (5), not stored placeholder (3).
+        assert!(WorkbenchApp::bc_applies_to_boundary(3, Some("ns_3"), &sels, 5));
+        assert!(!WorkbenchApp::bc_applies_to_boundary(3, Some("ns_3"), &sels, 3));
+        // Direct boundary BC (no named_selection_id) still matches stored boundary.
+        assert!(WorkbenchApp::bc_applies_to_boundary(3, None, &sels, 3));
+
+        // Editor visibility: broken bindings remain reachable on their stored boundary (or face 1 if out of range),
+        // while valid bindings only appear on their resolved faces.
+        assert!(WorkbenchApp::bc_editable_on_boundary(3, Some("ns_deleted"), &sels, 3, 6));
+        assert!(!WorkbenchApp::bc_editable_on_boundary(3, Some("ns_deleted"), &sels, 4, 6));
+        assert!(WorkbenchApp::bc_editable_on_boundary(99, Some("ns_deleted"), &sels, 1, 6));
+        assert!(WorkbenchApp::bc_editable_on_boundary(3, Some("ns_1"), &sels, 3, 6));
+        assert!(WorkbenchApp::bc_editable_on_boundary(3, Some("ns_2"), &sels, 3, 6));
+        assert!(WorkbenchApp::bc_editable_on_boundary(3, Some("ns_3"), &sels, 5, 6));
+        assert!(!WorkbenchApp::bc_editable_on_boundary(3, Some("ns_3"), &sels, 3, 6));
+    }
 }

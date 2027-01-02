@@ -118,6 +118,8 @@ pub fn write_job_file(
     features: &[ResolvedFeature],
     path: &Path,
 ) -> Result<PathBuf, String> {
+    let resolved_project = project.with_resolved_selection_bcs(mesh, params)?;
+    let project = &resolved_project;
     let abs_job = if path.is_absolute() {
         path.to_path_buf()
     } else {

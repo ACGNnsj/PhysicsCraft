@@ -1559,6 +1559,8 @@ pub fn solve_case(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    let resolved_project = project.with_resolved_selection_bcs(mesh, params)?;
+    let project = &resolved_project;
     if project.physics.kind == PhysicsKind::LaminarFlow {
         return fluid::solve_laminar_flow_steady(project, params, mesh, features, cancel, progress);
     }
@@ -2016,6 +2018,13 @@ pub fn run_study_with_mesh(
         let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "瞬态求解网格", initial_mesh.as_ref(), &tx) else {
             return;
         };
+        let project = match project.with_resolved_selection_bcs(&mesh, &params) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+                return;
+            }
+        };
         let max_iter = project.study.max_iterations.clamp(10, 50_000);
         let mut ec_unconverged = false;
         let mut unconverged_steps: Vec<String> = Vec::new();
@@ -2090,6 +2099,13 @@ pub fn run_study_with_mesh(
         let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "特征频率网格", initial_mesh.as_ref(), &tx) else {
             return;
         };
+        let project = match project.with_resolved_selection_bcs(&mesh, &params) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+                return;
+            }
+        };
         match solve_eigenfrequency_cases(&project, &params, &mesh, &features, &cancel, |idx, _total, sol| {
             let f_hz = sol.result.eigenfrequency_hz.unwrap_or(0.0);
             let _ = tx.send(SolverMsg::Log(format!(
@@ -2116,6 +2132,13 @@ pub fn run_study_with_mesh(
     if project.study.kind == crate::model::StudyKind::FrequencyDomain {
         let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "频域扫频网格", initial_mesh.as_ref(), &tx) else {
             return;
+        };
+        let project = match project.with_resolved_selection_bcs(&mesh, &params) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+                return;
+            }
         };
         match freq::solve_frequency_domain_cases(&project, &params, &mesh, &features, &cancel, |idx, total, sol| {
             let f_hz = sol.result.frequency_hz.unwrap_or(0.0);
@@ -2146,6 +2169,13 @@ pub fn run_study_with_mesh(
         let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "线性屈曲网格", initial_mesh.as_ref(), &tx) else {
             return;
         };
+        let project = match project.with_resolved_selection_bcs(&mesh, &params) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+                return;
+            }
+        };
         match buckling::solve_linear_buckling_cases(&project, &params, &mesh, &features, &cancel, |idx, total, sol| {
             let lam = sol.result.buckling_factor.unwrap_or(0.0);
             let _ = tx.send(SolverMsg::Log(format!(
@@ -2173,6 +2203,13 @@ pub fn run_study_with_mesh(
     if project.study.kind == crate::model::StudyKind::TopologyOptimization {
         let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "拓扑优化网格", initial_mesh.as_ref(), &tx) else {
             return;
+        };
+        let project = match project.with_resolved_selection_bcs(&mesh, &params) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+                return;
+            }
         };
         let max_opt = project.study.topo_max_iter.clamp(3, 100);
         match topology::solve_topology_optimization(

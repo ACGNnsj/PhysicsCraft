@@ -58,6 +58,9 @@ impl WorkbenchApp {
                     if let Some(ip) = &pairs {
                         p.sync_identity_pairs(ip.clone());
                     }
+                    if has_import {
+                        p.sync_native_group_selections(&mesh.topology);
+                    }
                     p.mesh.show_wireframe = true;
                     p.resolve_named_selections(&mesh.topology, mesh.bbox, &self.params);
                 });
@@ -70,7 +73,7 @@ impl WorkbenchApp {
                 self.live_convergence.clear();
                 self.selected_boundary = None;
                 let max_bnd = self.mesh.as_ref().map(|m| m.boundaries.len() as u32).unwrap_or(0);
-                self.gmsh_bnds_need_review = !self.out_of_range_boundary_ids(max_bnd).is_empty();
+                self.gmsh_bnds_need_review = self.has_invalid_boundary_conditions(max_bnd);
                 self.invalidate_results();
                 let pair_note = if self.project.geometry_finalization == crate::model::GeometryFinalization::FormAssembly {
                     format!("，检测到 {pair_count} 个装配一致对")
@@ -628,6 +631,7 @@ impl WorkbenchApp {
                     } else {
                         // CAD-imported Gmsh mesh changes the user's active mesh path (kept undoable).
                         self.project.mesh.imported_mesh_path = msh_path.to_string_lossy().into_owned();
+                        self.project.sync_native_group_selections(&mesh.topology);
                         self.project.resolve_named_selections(&mesh.topology, mesh.bbox, &self.params);
                     }
                     self.set_mesh(mesh);
@@ -644,13 +648,11 @@ impl WorkbenchApp {
                         format!("Gmsh 网格划分完成并加载: {n_nodes} 节点 / {n_tets} 四面体"),
                     );
                     self.log_selection_warnings();
-                    let bad_bnds = self.out_of_range_boundary_ids(n_bnds as u32);
-                    if !bad_bnds.is_empty() {
+                    if let Some(reason) = self.format_invalid_boundary_reason(n_bnds as u32) {
                         self.gmsh_bnds_need_review = true;
-                        let ids = bad_bnds.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
                         let src_lbl = if self.gmsh_launched_parametric { "Gmsh 参数化网格" } else { "导入的 CAD 网格" };
                         let err_msg = format!(
-                            "警告：{src_lbl}共有 {n_bnds} 个边界面组（1..={n_bnds}），但当前激活物理场存在越界边界条件编号 [{ids}]；求解已暂时拦截，请修正或删除这些边界条件后再求解。"
+                            "警告：{src_lbl}共有 {n_bnds} 个边界面组（1..={n_bnds}），但当前激活物理场存在{reason}；求解已暂时拦截，请修正或删除这些边界条件后再求解。"
                         );
                         self.gmsh_log.push(err_msg.clone());
                         self.push_log(LogLevel::Error, err_msg);

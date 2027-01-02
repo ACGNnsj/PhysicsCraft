@@ -912,6 +912,9 @@ fn prepare_params_and_mesh(
         geometry::resolve_features(project, params)?
     };
     let mesh = mesh::generate_mesh(project, params)?;
+    if has_import {
+        project.sync_native_group_selections(&mesh.topology);
+    }
     project.resolve_named_selections(&mesh.topology, mesh.bbox, params);
     if has_import && features.len() < mesh.domains.len() {
         for dom in &mesh.domains[features.len()..] {
@@ -1438,8 +1441,12 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<ValidateSummaryJson, Stri
     let mut project = load_solve_project(&load_args)?;
     let params = validate_project_params(&project)?;
     let mesh = mesh::generate_mesh(&project, &params)?;
+    if !project.mesh.imported_mesh_path.trim().is_empty() {
+        project.sync_native_group_selections(&mesh.topology);
+    }
     project.resolve_named_selections(&mesh.topology, mesh.bbox, &params);
-    let selection_warnings = collect_selection_warnings(&project);
+    let mut selection_warnings = collect_selection_warnings(&project);
+    selection_warnings.extend(project.validate_selection_bcs());
     let mesh_quality = crate::mesh_quality::evaluate_mesh(&mesh).to_summary_json();
     Ok(ValidateSummaryJson {
         project_name: project.name,

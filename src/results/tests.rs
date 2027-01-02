@@ -222,8 +222,8 @@ fn derived_values_volume_surface_flux_and_csv_match_analytical() {
     }];
     p.physics.current.domain_sources.clear();
     p.physics.current.boundaries = vec![
-        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
-        CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into(), named_selection_id: None },
+        CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "10".into(), named_selection_id: None },
     ];
     let params = p.param_map();
     let features = resolve_features(&p, &params).unwrap();
@@ -378,8 +378,8 @@ fn derived_values_form_assembly_excludes_internal_contact_faces() {
         .unwrap()
         .id;
     p.physics.current.boundaries = vec![
-        CurrentBc { id: 1, boundary: left_bid, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
-        CurrentBc { id: 2, boundary: right_bid, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+        CurrentBc { id: 1, boundary: left_bid, selection: None, kind: CurrentBcKind::Ground, value: "0".into(), named_selection_id: None },
+        CurrentBc { id: 2, boundary: right_bid, selection: None, kind: CurrentBcKind::Potential, value: "10".into(), named_selection_id: None },
     ];
     let cancel = AtomicBool::new(false);
     let (res, stats, conv) =
@@ -459,8 +459,8 @@ fn derived_values_form_assembly_excludes_internal_contact_faces() {
         .unwrap()
         .id;
     p2.physics.current.boundaries = vec![
-        CurrentBc { id: 1, boundary: left_bid2, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
-        CurrentBc { id: 2, boundary: right_bid2, selection: None, kind: CurrentBcKind::Potential, value: "10".into() },
+        CurrentBc { id: 1, boundary: left_bid2, selection: None, kind: CurrentBcKind::Ground, value: "0".into(), named_selection_id: None },
+        CurrentBc { id: 2, boundary: right_bid2, selection: None, kind: CurrentBcKind::Potential, value: "10".into(), named_selection_id: None },
     ];
     let (res2, stats2, conv2) =
         solve_case(&p2, &params2, &mesh2, &features2, &cancel, &mut |_, _, _| {}).unwrap();
@@ -527,12 +527,12 @@ fn derived_nodal_flux_and_vector_arrows_match_analytical() {
     p.physics.heat.domain_sources.clear();
     p.physics.current.domain_sources.clear();
     p.physics.current.boundaries = vec![
-        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into() },
-        CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "0.001".into() },
+        CurrentBc { id: 1, boundary: 1, selection: None, kind: CurrentBcKind::Ground, value: "0".into(), named_selection_id: None },
+        CurrentBc { id: 2, boundary: 2, selection: None, kind: CurrentBcKind::Potential, value: "0.001".into(), named_selection_id: None },
     ];
     p.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: 1, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "10".into(), t_inf: "293.15".into() },
-        HeatBc { id: 2, boundary: 2, selection: None, kind: HeatBcKind::Temperature, value: "400".into(), h: "10".into(), t_inf: "293.15".into() },
+        HeatBc { id: 1, boundary: 1, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "10".into(), t_inf: "293.15".into(), named_selection_id: None },
+        HeatBc { id: 2, boundary: 2, selection: None, kind: HeatBcKind::Temperature, value: "400".into(), h: "10".into(), t_inf: "293.15".into(), named_selection_id: None },
     ];
     let params = p.param_map();
     let features = resolve_features(&p, &params).unwrap();
@@ -602,10 +602,10 @@ fn deformed_mesh_solid_quantities_and_surface_traction_work() {
     let mesh = generate_mesh(&p, &params).unwrap();
     let bid = |tag: &str| mesh.boundaries.iter().find(|b| b.name.contains(tag)).unwrap().id;
     p.physics.solid.boundaries = vec![
-        SolidBc { id: 1, boundary: bid("-X"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
-        SolidBc { id: 2, boundary: bid("-Y"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
-        SolidBc { id: 3, boundary: bid("-Z"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3] },
-        SolidBc { id: 4, boundary: bid("+X"), selection: None, kind: SolidBcKind::BoundaryLoad, values: ["1e8".into(), "0".into(), "0".into()], mask: [true; 3] },
+        SolidBc { id: 1, boundary: bid("-X"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3], named_selection_id: None },
+        SolidBc { id: 2, boundary: bid("-Y"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3], named_selection_id: None },
+        SolidBc { id: 3, boundary: bid("-Z"), selection: None, kind: SolidBcKind::Roller, values: ["0".into(), "0".into(), "0".into()], mask: [true; 3], named_selection_id: None },
+        SolidBc { id: 4, boundary: bid("+X"), selection: None, kind: SolidBcKind::BoundaryLoad, values: ["1e8".into(), "0".into(), "0".into()], mask: [true; 3], named_selection_id: None },
     ];
     let cancel = AtomicBool::new(false);
     let (res, stats, conv) =
@@ -725,8 +725,8 @@ fn isosurface_marching_tetrahedra_and_thin_plate_streamlines_work() {
     let bz_lo = tmesh.boundaries.iter().find(|b| b.name.contains("-Z")).unwrap().id;
     let bz_hi = tmesh.boundaries.iter().find(|b| b.name.contains("+Z")).unwrap().id;
     thin.physics.heat.boundaries = vec![
-        HeatBc { id: 1, boundary: bz_lo, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into() },
-        HeatBc { id: 2, boundary: bz_hi, selection: None, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "300".into() },
+        HeatBc { id: 1, boundary: bz_lo, selection: None, kind: HeatBcKind::Temperature, value: "300".into(), h: "0".into(), t_inf: "300".into(), named_selection_id: None },
+        HeatBc { id: 2, boundary: bz_hi, selection: None, kind: HeatBcKind::Temperature, value: "400".into(), h: "0".into(), t_inf: "300".into(), named_selection_id: None },
     ];
     let cancel = AtomicBool::new(false);
     let (tres, tstats, tconv) =

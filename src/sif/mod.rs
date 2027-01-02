@@ -1332,6 +1332,8 @@ fn validate_and_prepare_elmer_case(
     if mesh.nodes.is_empty() || mesh.tets.is_empty() {
         return Err("网格为空：请先生成网格再导出 Elmer 案例".to_owned());
     }
+    let resolved_project = project.with_resolved_selection_bcs_for_kind(resolved.as_physics_kind(), mesh, params)?;
+    let project = &resolved_project;
     validate_elmer_materials(project, params, mesh, resolved)?;
     validate_elmer_identity_pairs(project, mesh)?;
     let mortar_plan = plan_elmer_mortar(project, mesh, resolved)?;

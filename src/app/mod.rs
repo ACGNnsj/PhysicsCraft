@@ -5,12 +5,14 @@ mod bottom;
 mod dialogs;
 mod graphics;
 mod history;
+mod picking;
 mod ribbon;
 mod settings;
 mod settings_advanced;
 mod sketch_ui;
 mod settings_physics;
 mod settings_results;
+mod settings_selections;
 mod solve;
 mod tree;
 mod widgets;
@@ -117,6 +119,8 @@ pub enum Selection {
     EquationView,
     CoordSystems,
     IdentityPairs,
+    NamedSelections,
+    NamedSelection(usize),
     MaterialLibrary,
     Geometry,
     GeometryFeature(usize),
@@ -136,6 +140,8 @@ impl Selection {
             Selection::EquationView => "方程视图",
             Selection::CoordSystems => "坐标系",
             Selection::IdentityPairs => "一致对",
+            Selection::NamedSelections => "命名选择集",
+            Selection::NamedSelection(_) => "命名选择集",
             Selection::MaterialLibrary => "材料库",
             Selection::Geometry => "几何",
             Selection::GeometryFeature(_) => "几何图元",
@@ -332,6 +338,7 @@ pub struct SceneCache {
     pub clip_active: bool,
     pub clip_plane: Option<(ClipAxis, f32, Bounds)>,
     pub display_bbox: Option<Bounds>,
+    pub raw_topology_transformed: bool,
     pub wire_color: [f32; 4],
     pub highlight: f32,
 }
@@ -354,6 +361,7 @@ impl Default for SceneCache {
             clip_active: false,
             clip_plane: None,
             display_bbox: None,
+            raw_topology_transformed: false,
             wire_color: [1.0, 1.0, 1.0, 0.3],
             highlight: 0.0,
         }
@@ -476,6 +484,11 @@ pub struct WorkbenchApp {
     pub start_time: Instant,
     pub selected_boundary: Option<u32>,
     pub selected_domain: Option<usize>,
+    pub pick_mode: crate::topology::EntityDim,
+    pub picked_entities: Vec<u32>,
+    pub hovered_entity: Option<u32>,
+    pub new_ns_name: String,
+    pub target_ns_idx: usize,
     pub scene_rev: u64,
     pub result_cache_rev: u64,
     pub scene_cache: SceneCache,
@@ -665,6 +678,11 @@ impl WorkbenchApp {
             start_time: Instant::now(),
             selected_boundary: None,
             selected_domain: None,
+            pick_mode: crate::topology::EntityDim::Face,
+            picked_entities: Vec::new(),
+            hovered_entity: None,
+            new_ns_name: String::new(),
+            target_ns_idx: 0,
             scene_rev: 1,
             result_cache_rev: 0,
             scene_cache: SceneCache::default(),
@@ -1104,7 +1122,15 @@ impl WorkbenchApp {
             Selection::Results(ResultView::PlotGroup(i)) if i >= self.project.results.plot_groups.len() => {
                 self.selection = Selection::Results(ResultView::Surface);
             }
+            Selection::NamedSelection(i) if i >= self.project.named_selections.len() => {
+                self.selection = Selection::NamedSelections;
+            }
             _ => {}
+        }
+        if self.project.named_selections.is_empty() {
+            self.target_ns_idx = 0;
+        } else {
+            self.target_ns_idx = self.target_ns_idx.min(self.project.named_selections.len() - 1);
         }
         if self.selected_domain.is_some_and(|d| d >= self.project.geometry.len()) {
             self.selected_domain = None;
@@ -1137,6 +1163,8 @@ impl WorkbenchApp {
         }
 
         self.solution = None;
+        self.picked_entities.clear();
+        self.hovered_entity = None;
         self.live_convergence.clear();
         self.transient_playing = false;
         self.deform_anim_playing = false;
@@ -1146,7 +1174,7 @@ impl WorkbenchApp {
         self.gmsh_bnds_need_review = self
             .mesh
             .as_ref()
-            .is_some_and(|m| !self.out_of_range_boundary_ids(m.boundaries.len() as u32).is_empty());
+            .is_some_and(|m| self.has_invalid_boundary_conditions(m.boundaries.len() as u32));
         self.invalidate_results();
         // Keep baseline aligned if recompute_model normalized domain conditions.
         self.history.absorb_restored(&self.project);
@@ -1158,11 +1186,15 @@ impl WorkbenchApp {
 
     pub fn set_mesh(&mut self, mesh: Arc<MeshData>) {
         self.mesh_quality.bump_mesh_revision();
+        self.picked_entities.clear();
+        self.hovered_entity = None;
         self.mesh = Some(mesh);
     }
 
     pub fn clear_mesh(&mut self) {
         self.mesh_quality.bump_mesh_revision();
+        self.picked_entities.clear();
+        self.hovered_entity = None;
         self.mesh = None;
     }
 
@@ -1565,6 +1597,7 @@ impl WorkbenchApp {
         let mut clip_active = false;
         let mut clip_plane: Option<(ClipAxis, f32, Bounds)> = None;
         let mut display_bbox: Option<Bounds> = None;
+        let mut raw_topology_transformed = false;
         let mut mode = DisplayMode::Geometry;
         let mut highlight = 0.0f32;
         let mut used_solution = false;
@@ -1662,6 +1695,7 @@ impl WorkbenchApp {
                 };
                 let revolve_3d_active = self.project.physics.is_axisymmetric_active()
                     && results.axisym_revolve_3d;
+                raw_topology_transformed = deform_active || revolve_3d_active;
                 let disp_pair = if deform_active {
                     disp_ref.map(|d| (d, eff_deform_scale))
                 } else {
@@ -1962,6 +1996,7 @@ impl WorkbenchApp {
             clip_active,
             clip_plane,
             display_bbox,
+            raw_topology_transformed,
             wire_color,
             highlight,
         };
@@ -2071,7 +2106,7 @@ impl WorkbenchApp {
         )
     }
 
-    pub(super) fn out_of_range_boundary_ids(&self, max_bnd: u32) -> Vec<u32> {
+    pub(super) fn invalid_boundary_diagnostics(&self, max_bnd: u32) -> (Vec<u32>, Vec<String>) {
         use crate::model::PhysicsKind;
         let kind = self.project.physics.kind;
         let check_heat = matches!(
@@ -2100,45 +2135,89 @@ impl WorkbenchApp {
             PhysicsKind::LaminarFlow | PhysicsKind::ConjugateHeatTransfer
         );
 
-        let mut bad = Vec::new();
+        let mut bad_ids = Vec::new();
+        let mut bad_selections = Vec::new();
+        let mut check_bc = |boundary: u32, named_selection_id: Option<&str>| {
+            if let Some(ns_id) = named_selection_id.map(str::trim).filter(|s| !s.is_empty()) {
+                match self.project.named_selections.iter().find(|n| n.id == ns_id) {
+                    Some(ns)
+                        if ns.dim == crate::topology::EntityDim::Face
+                            && !ns.resolved_ids.is_empty() =>
+                    {
+                        for &bid in &ns.resolved_ids {
+                            if bid == 0 || bid > max_bnd {
+                                bad_ids.push(bid);
+                            }
+                        }
+                    }
+                    Some(ns) if ns.dim != crate::topology::EntityDim::Face => {
+                        bad_selections.push(format!("{}（维度为{}）", ns.name, ns.dim.label()));
+                    }
+                    Some(ns) => {
+                        bad_selections.push(format!("{}（未解析）", ns.name));
+                    }
+                    None => {
+                        bad_selections.push(format!("{ns_id}（已删除/缺失）"));
+                    }
+                }
+                return;
+            }
+            if boundary == 0 || boundary > max_bnd {
+                bad_ids.push(boundary);
+            }
+        };
         if check_heat {
             for bc in &self.project.physics.heat.boundaries {
-                if bc.boundary == 0 || bc.boundary > max_bnd {
-                    bad.push(bc.boundary);
-                }
+                check_bc(bc.boundary, bc.named_selection_id.as_deref());
             }
         }
         if check_electro {
             for bc in &self.project.physics.electro.boundaries {
-                if bc.boundary == 0 || bc.boundary > max_bnd {
-                    bad.push(bc.boundary);
-                }
+                check_bc(bc.boundary, bc.named_selection_id.as_deref());
             }
         }
         if check_current {
             for bc in &self.project.physics.current.boundaries {
-                if bc.boundary == 0 || bc.boundary > max_bnd {
-                    bad.push(bc.boundary);
-                }
+                check_bc(bc.boundary, bc.named_selection_id.as_deref());
             }
         }
         if check_solid {
             for bc in &self.project.physics.solid.boundaries {
-                if bc.boundary == 0 || bc.boundary > max_bnd {
-                    bad.push(bc.boundary);
-                }
+                check_bc(bc.boundary, bc.named_selection_id.as_deref());
             }
         }
         if check_fluid {
             for bc in &self.project.physics.fluid.boundaries {
-                if bc.boundary == 0 || bc.boundary > max_bnd {
-                    bad.push(bc.boundary);
-                }
+                check_bc(bc.boundary, bc.named_selection_id.as_deref());
             }
         }
-        bad.sort_unstable();
-        bad.dedup();
-        bad
+        bad_ids.sort_unstable();
+        bad_ids.dedup();
+        bad_selections.sort();
+        bad_selections.dedup();
+        (bad_ids, bad_selections)
+    }
+
+    pub(super) fn has_invalid_boundary_conditions(&self, max_bnd: u32) -> bool {
+        let (bad_ids, bad_sels) = self.invalid_boundary_diagnostics(max_bnd);
+        !bad_ids.is_empty() || !bad_sels.is_empty()
+    }
+
+    pub(super) fn format_invalid_boundary_reason(&self, max_bnd: u32) -> Option<String> {
+        let (bad_ids, bad_sels) = self.invalid_boundary_diagnostics(max_bnd);
+        let mut parts = Vec::new();
+        if !bad_ids.is_empty() {
+            let ids = bad_ids.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+            parts.push(format!("超出当前边界面组范围 (1..={max_bnd}) 的越界编号 [{ids}]"));
+        }
+        if !bad_sels.is_empty() {
+            parts.push(format!("失效的命名选择集 [{}]", bad_sels.join("、")));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("，以及"))
+        }
     }
 
     fn check_gmsh_boundaries_before_solve(&mut self) -> bool {
@@ -2146,17 +2225,13 @@ impl WorkbenchApp {
             return true;
         }
         let max_bnd = self.mesh.as_ref().map(|m| m.boundaries.len() as u32).unwrap_or(0);
-        let bad = self.out_of_range_boundary_ids(max_bnd);
-        if bad.is_empty() {
+        let Some(reason) = self.format_invalid_boundary_reason(max_bnd) else {
             self.gmsh_bnds_need_review = false;
             return true;
-        }
-        let ids = bad.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ");
+        };
         self.push_log(
             LogLevel::Error,
-            format!(
-                "无法求解：切换为 Gmsh 网格后，物理场边界条件包含超出当前边界面组范围 (1..={max_bnd}) 的失效编号 [{ids}]，请先修正或删除这些边界条件。"
-            ),
+            format!("无法求解：物理场边界条件包含{reason}，请先修正或删除这些边界条件。"),
         );
         false
     }

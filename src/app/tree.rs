@@ -472,6 +472,44 @@ impl WorkbenchApp {
                 }
             }
         }
+        // Named Selections section
+        let ns_open = is_expanded(&self.expanded, "named_selections");
+        let ns_count = self.project.named_selections.len();
+        let has_warn = self.project.named_selections.iter().any(|n| n.status != crate::topology::RebindStatus::Resolved);
+        let ns_badge = format!("{ns_count}");
+        let ns_badge_color = if has_warn { pal.warning } else { pal.text_muted };
+        let out = tree_row(
+            ui, pal, 1, Icon::Boundary, if has_warn { pal.warning } else { pal.accent }, "命名选择集",
+            self.selection == Selection::NamedSelections, Some(ns_open), Some((&ns_badge, ns_badge_color)), None,
+        );
+        if out.arrow_clicked {
+            toggle_set(&mut self.expanded, "named_selections");
+        } else if out.clicked {
+            self.expanded.insert("named_selections".into());
+            self.select_node(Selection::NamedSelections, RibbonTab::Definitions);
+        }
+        if ns_open {
+            let items: Vec<(usize, String, crate::topology::RebindStatus)> = self
+                .project
+                .named_selections
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (i, n.name.clone(), n.status))
+                .collect();
+            for (i, name, status) in items {
+                let (btxt, bcol) = match status {
+                    crate::topology::RebindStatus::Resolved => ("已解析", pal.success),
+                    crate::topology::RebindStatus::Partial => ("部分", pal.warning),
+                    crate::topology::RebindStatus::Unresolved => ("未解析", pal.error),
+                };
+                if tree_row(
+                    ui, pal, 2, Icon::Boundary, bcol, &name,
+                    self.selection == Selection::NamedSelection(i), None, Some((btxt, bcol)), None,
+                ).clicked {
+                    self.select_node(Selection::NamedSelection(i), RibbonTab::Definitions);
+                }
+            }
+        }
     }
 
     fn tree_materials_section(&mut self, ui: &mut egui::Ui, pal: &Palette) {
@@ -928,6 +966,10 @@ impl WorkbenchApp {
             for p in &self.project.identity_pairs {
                 entries.push((p.name.clone(), Icon::Layout, pal.cat_blue, Selection::IdentityPairs, RibbonTab::Definitions, Some("pairs"), None));
             }
+        }
+        entries.push(("命名选择集".into(), Icon::Boundary, pal.accent, Selection::NamedSelections, RibbonTab::Definitions, Some("named_selections"), Some(format!("{}", self.project.named_selections.len()))));
+        for (i, ns) in self.project.named_selections.iter().enumerate() {
+            entries.push((ns.name.clone(), Icon::Boundary, pal.accent, Selection::NamedSelection(i), RibbonTab::Definitions, Some("named_selections"), Some(ns.id.clone())));
         }
         for (i, ds) in self.project.results.datasets.iter().enumerate() {
             entries.push((ds.name.clone(), Icon::Library, pal.cat_purple, Selection::Results(ResultView::Dataset(i)), RibbonTab::Results, Some("results_datasets"), Some(ds.id.clone())));

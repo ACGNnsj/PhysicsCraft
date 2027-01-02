@@ -10,28 +10,15 @@ use eframe::egui::{
 };
 use glam::Vec3;
 
-fn ray_triangle(origin: Vec3, dir: Vec3, p0: Vec3, p1: Vec3, p2: Vec3) -> Option<f32> {
-    let e1 = p1 - p0;
-    let e2 = p2 - p0;
-    let pvec = dir.cross(e2);
-    let det = e1.dot(pvec);
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let inv = 1.0 / det;
-    let tvec = origin - p0;
-    let u = tvec.dot(pvec) * inv;
-    if !(0.0..=1.0).contains(&u) {
-        return None;
-    }
-    let qvec = tvec.cross(e1);
-    let v = dir.dot(qvec) * inv;
-    if v < 0.0 || u + v > 1.0 {
-        return None;
-    }
-    let t = e2.dot(qvec) * inv;
-    if t > 0.0 { Some(t) } else { None }
-}
+use super::picking::{
+    clip_segment_to_plane, clip_triangle_to_plane, entity_ref_from_topology, pick_domain_or_face, pick_edge_screen,
+    pick_vertex_screen, point_clipped, toggle_entity_selection, PickedEntity, EDGE_PICK_RADIUS_PX,
+    VERTEX_PICK_RADIUS_PX,
+};
+use crate::model::{
+    NamedSelection, SelectionRule, MAX_NAMED_SELECTIONS, MAX_SELECTION_ENTITIES,
+};
+use crate::topology::{EntityDim, RebindStatus};
 
 fn overlay_button(
     ui: &mut egui::Ui,
@@ -193,39 +180,64 @@ impl WorkbenchApp {
                 } else {
                     Rect::NOTHING
                 };
+                let pick_bar_rect = Rect::from_min_size(
+                    Pos2::new(rect.left() + 10.0, rect.top() + 48.0),
+                    Vec2::new(
+                        if self.picked_entities.is_empty() { 156.0 } else { 324.0 },
+                        26.0,
+                    ),
+                );
                 let over_overlay = |pos: Pos2| {
                     reset_rect.contains(pos)
                         || wire_rect.contains(pos)
                         || preset_rects.iter().any(|r| r.contains(pos))
                         || slider_rect.contains(pos)
+                        || pick_bar_rect.contains(pos)
                 };
 
                 // Camera + picking input.
                 let pointer_pos = response.interact_pointer_pos();
-                if response.dragged_by(egui::PointerButton::Primary) && !pointer_pos.map(over_overlay).unwrap_or(false) {
+                let dragging = response.dragged_by(egui::PointerButton::Primary)
+                    || response.dragged_by(egui::PointerButton::Middle)
+                    || response.dragged_by(egui::PointerButton::Secondary);
+                if response.dragged_by(egui::PointerButton::Primary) && !pointer_pos.is_some_and(over_overlay) {
                     let d = response.drag_delta();
                     self.camera.orbit(d.x, d.y);
                 }
                 if (response.dragged_by(egui::PointerButton::Middle) || response.dragged_by(egui::PointerButton::Secondary))
-                    && !pointer_pos.map(over_overlay).unwrap_or(false)
+                    && !pointer_pos.is_some_and(over_overlay)
                 {
                     let d = response.drag_delta();
                     self.camera.pan(d.x, d.y, rect.height());
                 }
-                if response.hovered() && !pointer_pos.map(over_overlay).unwrap_or(false) {
+                if response.hovered() && !pointer_pos.is_some_and(over_overlay) {
                     let scroll = ui.input(|i| i.smooth_scroll_delta.y);
                     if scroll.abs() > 0.01 {
                         self.camera.zoom(scroll);
                     }
+                    if !dragging {
+                        if let Some(hover_pos) = ui.input(|i| i.pointer.hover_pos()) {
+                            if !over_overlay(hover_pos) {
+                                self.update_hover_at(hover_pos, rect, aspect);
+                            } else {
+                                self.hovered_entity = None;
+                            }
+                        }
+                    } else {
+                        self.hovered_entity = None;
+                    }
+                } else {
+                    self.hovered_entity = None;
                 }
                 if response.clicked_by(egui::PointerButton::Primary) {
                     if let Some(pos) = response.interact_pointer_pos() {
                         if !over_overlay(pos) {
-                            self.pick_at(pos, rect, aspect);
+                            let multi = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
+                            self.pick_at(pos, rect, aspect, multi);
                         }
                     }
                 }
-                if response.double_clicked() && !pointer_pos.map(over_overlay).unwrap_or(false) {
+                if response.double_clicked() && !pointer_pos.is_some_and(over_overlay) {
                     self.fit_view();
                 }
                 if !ctx.egui_wants_keyboard_input() && response.hovered() {
@@ -262,58 +274,524 @@ impl WorkbenchApp {
             });
     }
 
-    fn pick_at(&mut self, pos: Pos2, rect: Rect, aspect: f32) {
-        let ndc_x = 2.0 * (pos.x - rect.left()) / rect.width() - 1.0;
-        let ndc_y = 1.0 - 2.0 * (pos.y - rect.top()) / rect.height();
-        let (origin, dir) = self.camera.ray(ndc_x, ndc_y, aspect);
-        if dir.length_squared() < 0.5 {
-            return;
+    fn pick_entity_at(&self, pos: Pos2, rect: Rect, aspect: f32) -> Option<PickedEntity> {
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return None;
         }
-        let uniforms = self.frame_uniforms(aspect);
-        let clip_on = uniforms.clip_enabled;
-        let cn = Vec3::from_array(uniforms.clip_normal);
-        let cd = uniforms.clip_d;
-        let mut best: Option<(f32, u32, u32)> = None;
-        for tri in &self.scene_cache.tris {
-            let p0 = Vec3::from_array(tri.p[0]);
-            let p1 = Vec3::from_array(tri.p[1]);
-            let p2 = Vec3::from_array(tri.p[2]);
-            if clip_on {
-                let c = (p0 + p1 + p2) / 3.0;
-                if c.dot(cn) > cd + 1e-5 {
-                    continue;
-                }
+        match self.pick_mode {
+            EntityDim::Domain | EntityDim::Face => {
+                let ndc_x = 2.0 * (pos.x - rect.left()) / rect.width() - 1.0;
+                let ndc_y = 1.0 - 2.0 * (pos.y - rect.top()) / rect.height();
+                let (origin, dir) = self.camera.ray(ndc_x, ndc_y, aspect);
+                let uniforms = self.frame_uniforms(aspect);
+                let clip = uniforms
+                    .clip_enabled
+                    .then_some((Vec3::from_array(uniforms.clip_normal), uniforms.clip_d));
+                pick_domain_or_face(origin, dir, &self.scene_cache.tris, clip, self.pick_mode)
             }
-            if let Some(t) = ray_triangle(origin, dir, p0, p1, p2) {
-                if best.map(|(bt, _, _)| t < bt).unwrap_or(true) {
-                    best = Some((t, tri.boundary_id, tri.domain));
+            EntityDim::Edge => {
+                if self.scene_cache.raw_topology_transformed {
+                    return None;
                 }
+                let mesh = self.mesh.as_ref()?;
+                let cursor = [pos.x, pos.y];
+                let ndc_x = 2.0 * (pos.x - rect.left()) / rect.width() - 1.0;
+                let ndc_y = 1.0 - 2.0 * (pos.y - rect.top()) / rect.height();
+                let ray = self.camera.ray(ndc_x, ndc_y, aspect);
+                let uniforms = self.frame_uniforms(aspect);
+                let clip = uniforms
+                    .clip_enabled
+                    .then_some((Vec3::from_array(uniforms.clip_normal), uniforms.clip_d));
+                let eye = self.camera.eye();
+                let id = pick_edge_screen(
+                    cursor,
+                    mesh,
+                    |w| self.camera.project(w, rect, aspect).map(|p| [p.x, p.y]),
+                    EDGE_PICK_RADIUS_PX,
+                    clip,
+                    Some(ray),
+                    Some((eye, &self.scene_cache.tris)),
+                )?;
+                Some(PickedEntity { id, boundary_id: 0, domain: 0 })
+            }
+            EntityDim::Vertex => {
+                if self.scene_cache.raw_topology_transformed {
+                    return None;
+                }
+                let mesh = self.mesh.as_ref()?;
+                let cursor = [pos.x, pos.y];
+                let uniforms = self.frame_uniforms(aspect);
+                let clip = uniforms
+                    .clip_enabled
+                    .then_some((Vec3::from_array(uniforms.clip_normal), uniforms.clip_d));
+                let eye = self.camera.eye();
+                let id = pick_vertex_screen(
+                    cursor,
+                    mesh,
+                    |w| self.camera.project(w, rect, aspect).map(|p| [p.x, p.y]),
+                    VERTEX_PICK_RADIUS_PX,
+                    clip,
+                    Some((eye, &self.scene_cache.tris)),
+                )?;
+                Some(PickedEntity { id, boundary_id: 0, domain: 0 })
             }
         }
-        match best {
-            Some((_t, bid, dom)) if bid > 0 => {
-                self.selected_boundary = Some(bid);
-                self.selected_domain = Some(dom as usize);
-                let name = self
-                    .preview
-                    .as_ref()
-                    .and_then(|p| p.boundaries.iter().find(|b| b.id == bid))
-                    .map(|b| b.name.clone())
-                    .or_else(|| {
-                        self.features
-                            .get(dom as usize)
-                            .map(|f| boundary_name(&f.shape, dom as usize, bin_of_boundary(bid)))
-                    })
-                    .unwrap_or_else(|| format!("边界 {bid}"));
-                self.push_log(LogLevel::Info, format!("拾取: {name}（边界 {bid}）"));
+    }
+
+    fn update_hover_at(&mut self, pos: Pos2, rect: Rect, aspect: f32) {
+        self.hovered_entity = self.pick_entity_at(pos, rect, aspect).map(|hit| hit.id);
+    }
+
+    fn pick_at(&mut self, pos: Pos2, rect: Rect, aspect: f32, multi: bool) {
+        let hit = self.pick_entity_at(pos, rect, aspect);
+        let was_selected = hit.is_some_and(|h| self.picked_entities.contains(&h.id));
+        toggle_entity_selection(&mut self.picked_entities, hit.map(|h| h.id), multi);
+        let deselected = multi && was_selected;
+        match (self.pick_mode, hit) {
+            (EntityDim::Face, Some(PickedEntity { boundary_id: bid, domain: dom, .. })) if bid > 0 => {
+                if deselected {
+                    self.selected_boundary = self.picked_entities.last().copied();
+                    self.selected_domain = self.selected_boundary.and_then(|rem_bid| {
+                        self.mesh
+                            .as_ref()
+                            .and_then(|m| m.boundaries.iter().find(|b| b.id == rem_bid).map(|b| b.domain))
+                            .or_else(|| {
+                                self.scene_cache
+                                    .tris
+                                    .iter()
+                                    .find(|t| t.boundary_id == rem_bid)
+                                    .map(|t| t.domain as usize)
+                            })
+                    });
+                    self.push_log(
+                        LogLevel::Info,
+                        format!("取消拾取面: 边界 {bid}（剩余选中 {} 个）", self.picked_entities.len()),
+                    );
+                } else {
+                    self.selected_boundary = Some(bid);
+                    self.selected_domain = Some(dom as usize);
+                    let name = self
+                        .preview
+                        .as_ref()
+                        .and_then(|p| p.boundaries.iter().find(|b| b.id == bid))
+                        .map(|b| b.name.clone())
+                        .or_else(|| {
+                            self.features
+                                .get(dom as usize)
+                                .map(|f| boundary_name(&f.shape, dom as usize, bin_of_boundary(bid)))
+                        })
+                        .unwrap_or_else(|| format!("边界 {bid}"));
+                    self.push_log(
+                        LogLevel::Info,
+                        format!("拾取面: {name}（边界 {bid}，共选中 {} 个）", self.picked_entities.len()),
+                    );
+                }
                 self.invalidate_results();
             }
+            (EntityDim::Domain, Some(PickedEntity { id, domain: dom, .. })) => {
+                if deselected {
+                    self.selected_domain = self
+                        .picked_entities
+                        .last()
+                        .map(|&rem| rem.saturating_sub(1) as usize);
+                    self.push_log(
+                        LogLevel::Info,
+                        format!("取消拾取域: #{id}（剩余选中 {} 个）", self.picked_entities.len()),
+                    );
+                } else {
+                    self.selected_domain = Some(dom as usize);
+                    self.push_log(
+                        LogLevel::Info,
+                        format!("拾取域: #{id}（共选中 {} 个）", self.picked_entities.len()),
+                    );
+                }
+                self.invalidate_results();
+            }
+            (EntityDim::Edge, Some(PickedEntity { id, .. })) => {
+                self.push_log(
+                    LogLevel::Info,
+                    format!("拾取边: #{id}（共选中 {} 个）", self.picked_entities.len()),
+                );
+            }
+            (EntityDim::Vertex, Some(PickedEntity { id, .. })) => {
+                self.push_log(
+                    LogLevel::Info,
+                    format!("拾取点: #{id}（共选中 {} 个）", self.picked_entities.len()),
+                );
+            }
             _ => {
-                if self.selected_boundary.is_some() {
+                if !multi && self.selected_boundary.is_some() {
                     self.selected_boundary = None;
                     self.invalidate_results();
                 }
             }
+        }
+    }
+
+    pub(super) fn create_named_selection_from_picked(&mut self) {
+        if self.picked_entities.is_empty() {
+            return;
+        }
+        if self.project.named_selections.len() >= MAX_NAMED_SELECTIONS {
+            self.push_log(
+                LogLevel::Warn,
+                format!("命名选择集数量已达上限 ({MAX_NAMED_SELECTIONS})，无法继续新建"),
+            );
+            return;
+        }
+        let dim = self.pick_mode;
+        let entities: Vec<_> = match self.mesh.as_ref() {
+            Some(m) => self
+                .picked_entities
+                .iter()
+                .filter_map(|&id| entity_ref_from_topology(&m.topology, dim, id))
+                .collect(),
+            None => Vec::new(),
+        };
+        if entities.is_empty() {
+            self.push_log(LogLevel::Warn, "请先生成网格以获取持久拓扑签名，再创建命名选择集");
+            return;
+        }
+        if entities.len() > MAX_SELECTION_ENTITIES {
+            self.push_log(
+                LogLevel::Warn,
+                format!(
+                    "选中实体数量 ({}) 超过单个选择集上限 ({MAX_SELECTION_ENTITIES})",
+                    entities.len()
+                ),
+            );
+            return;
+        }
+        let mut resolved_ids: Vec<u32> = entities.iter().filter_map(|e| e.entity_id).collect();
+        resolved_ids.sort_unstable();
+        resolved_ids.dedup();
+        let custom_name = self.new_ns_name.trim().to_owned();
+        let id = self.project.next_named_selection_id();
+        let created_name = if custom_name.is_empty() {
+            format!(
+                "{}_{}",
+                match dim {
+                    EntityDim::Domain => "域选择",
+                    EntityDim::Face => "面选择",
+                    EntityDim::Edge => "边选择",
+                    EntityDim::Vertex => "点选择",
+                },
+                self.project.named_selections.len() + 1
+            )
+        } else {
+            custom_name
+        };
+        self.project.named_selections.push(NamedSelection {
+            id,
+            name: created_name.clone(),
+            dim,
+            rule: SelectionRule::ExplicitEntities { entities },
+            resolved_ids,
+            status: RebindStatus::Resolved,
+            status_message: None,
+        });
+        let created_idx = self.project.named_selections.len() - 1;
+        self.new_ns_name.clear();
+        self.target_ns_idx = created_idx;
+        self.selection = Selection::NamedSelection(created_idx);
+        self.push_log(LogLevel::Success, format!("已从视口选中创建命名选择集「{created_name}」"));
+    }
+
+    pub(super) fn append_picked_to_existing_ns(&mut self, ns_idx: usize) {
+        if self.picked_entities.is_empty() {
+            return;
+        }
+        let dim = self.pick_mode;
+        let Some(mesh) = self.mesh.as_ref() else {
+            self.push_log(LogLevel::Warn, "请先生成网格以获取持久拓扑签名");
+            return;
+        };
+        let new_refs: Vec<_> = self
+            .picked_entities
+            .iter()
+            .filter_map(|&id| entity_ref_from_topology(&mesh.topology, dim, id))
+            .collect();
+        if new_refs.is_empty() {
+            return;
+        }
+        let topo = mesh.topology.clone();
+        let bbox = mesh.bbox;
+        let params = self.params.clone();
+        let ns_id_bound = self
+            .project
+            .named_selections
+            .get(ns_idx)
+            .map(|n| n.id.clone());
+        let Some(ns) = self.project.named_selections.get_mut(ns_idx) else {
+            return;
+        };
+        if ns.dim != dim {
+            let err = format!(
+                "维度不匹配：命名选择集「{}」为 {}，当前拾取为 {}",
+                ns.name,
+                ns.dim.label(),
+                dim.label()
+            );
+            self.push_log(LogLevel::Warn, err);
+            return;
+        }
+        let mut next_entities: Vec<_> = match &ns.rule {
+            SelectionRule::ExplicitEntities { entities } => entities.clone(),
+            _ => ns
+                .resolved_ids
+                .iter()
+                .filter_map(|&id| entity_ref_from_topology(&topo, dim, id))
+                .collect(),
+        };
+        for r in new_refs {
+            if !next_entities.iter().any(|e| e.entity_id == r.entity_id) {
+                next_entities.push(r);
+            }
+        }
+        if next_entities.len() > MAX_SELECTION_ENTITIES {
+            self.push_log(
+                LogLevel::Warn,
+                format!(
+                    "追加后实体数量 ({}) 超过单个选择集上限 ({MAX_SELECTION_ENTITIES})",
+                    next_entities.len()
+                ),
+            );
+            return;
+        }
+        ns.rule = SelectionRule::ExplicitEntities {
+            entities: next_entities,
+        };
+        let diag = topo.bbox_diagonal(bbox);
+        ns.resolve(&topo, &params, diag, &crate::topology::RebindConfig::default());
+        if ns_id_bound.as_deref().is_some_and(|id| self.project.is_named_selection_bound(id)) {
+            self.solution = None;
+            self.live_convergence.clear();
+            self.invalidate_results();
+        }
+        self.push_log(LogLevel::Success, "已将当前视口选中实体追加到命名选择集");
+    }
+
+    fn paint_pick_toolbar(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let pal = self.pal;
+        let top = rect.top() + 48.0;
+        let left = rect.left() + 10.0;
+        let modes = [
+            (EntityDim::Domain, "域", "拾取 3D 域"),
+            (EntityDim::Face, "面", "拾取 2D 边界面"),
+            (EntityDim::Edge, "边", "拾取 1D 拓扑边"),
+            (EntityDim::Vertex, "点", "拾取 0D 拓扑顶点"),
+        ];
+        let mut x = left;
+        for (dim, label, tip) in modes {
+            let r = Rect::from_min_size(Pos2::new(x, top), Vec2::new(34.0, 24.0));
+            let active = self.pick_mode == dim;
+            let resp = ui
+                .interact(r, egui::Id::new(("vp_pick_mode", dim.as_u8())), Sense::click())
+                .on_hover_text(tip)
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let fill = if active {
+                pal.accent_dim
+            } else if resp.hovered() {
+                pal.hover_bg
+            } else {
+                pal.overlay_bg
+            };
+            let p = ui.painter();
+            p.rect_filled(r, CornerRadius::same(5), fill);
+            p.rect_stroke(
+                r.shrink(0.5),
+                CornerRadius::same(5),
+                Stroke::new(1.0, if active || resp.hovered() { pal.accent } else { pal.overlay_stroke }),
+                StrokeKind::Inside,
+            );
+            p.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(11.5),
+                if active { pal.accent } else { pal.text },
+            );
+            if resp.clicked() && self.pick_mode != dim {
+                let leaving_face = self.pick_mode == EntityDim::Face;
+                self.pick_mode = dim;
+                self.picked_entities.clear();
+                self.hovered_entity = None;
+                if leaving_face && self.selected_boundary.is_some() {
+                    self.selected_boundary = None;
+                    self.invalidate_results();
+                }
+            }
+            x += 38.0;
+        }
+        if !self.picked_entities.is_empty() {
+            let count_txt = format!("已选 {}", self.picked_entities.len());
+            let cr = Rect::from_min_size(Pos2::new(x + 4.0, top), Vec2::new(48.0, 24.0));
+            ui.painter().rect_filled(cr, CornerRadius::same(5), pal.overlay_bg);
+            ui.painter().text(cr.center(), Align2::CENTER_CENTER, count_txt, FontId::proportional(11.0), pal.accent);
+            x += 56.0;
+
+            let new_r = Rect::from_min_size(Pos2::new(x, top), Vec2::new(70.0, 24.0));
+            let new_resp = ui
+                .interact(new_r, egui::Id::new("vp_pick_create_ns"), Sense::click())
+                .on_hover_text("将当前选中实体创建为新的命名选择集")
+                .on_hover_cursor(CursorIcon::PointingHand);
+            ui.painter().rect_filled(
+                new_r,
+                CornerRadius::same(5),
+                if new_resp.hovered() { pal.accent_dim } else { pal.overlay_bg },
+            );
+            ui.painter().rect_stroke(
+                new_r.shrink(0.5),
+                CornerRadius::same(5),
+                Stroke::new(1.0, pal.accent),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(new_r.center(), Align2::CENTER_CENTER, "+选择集", FontId::proportional(11.0), pal.accent);
+            if new_resp.clicked() {
+                self.create_named_selection_from_picked();
+            }
+            x += 74.0;
+
+            let clr_r = Rect::from_min_size(Pos2::new(x, top), Vec2::new(38.0, 24.0));
+            let clr_resp = ui
+                .interact(clr_r, egui::Id::new("vp_pick_clear"), Sense::click())
+                .on_hover_text("清空当前视口选择")
+                .on_hover_cursor(CursorIcon::PointingHand);
+            ui.painter().rect_filled(
+                clr_r,
+                CornerRadius::same(5),
+                if clr_resp.hovered() { pal.hover_bg } else { pal.overlay_bg },
+            );
+            ui.painter().text(clr_r.center(), Align2::CENTER_CENTER, "清空", FontId::proportional(11.0), pal.text_muted);
+            if clr_resp.clicked() {
+                self.picked_entities.clear();
+                self.selected_boundary = None;
+                self.invalidate_results();
+            }
+        }
+    }
+
+    fn paint_entity_highlights(&self, painter: &egui::Painter, rect: Rect, aspect: f32) {
+        let Some(mesh) = self.mesh.as_ref() else {
+            return;
+        };
+        let uniforms = self.frame_uniforms(aspect);
+        let clip = uniforms
+            .clip_enabled
+            .then_some((Vec3::from_array(uniforms.clip_normal), uniforms.clip_d));
+        let sel_color = Color32::from_rgb(0, 210, 255);
+        let hov_color = Color32::from_rgb(255, 190, 40);
+        let draw_set = |ids: &[u32], color: Color32, width: f32, radius: f32| {
+            match self.pick_mode {
+                EntityDim::Edge => {
+                    if self.scene_cache.raw_topology_transformed {
+                        return;
+                    }
+                    for seg in &mesh.topology.edge_segments {
+                        if !ids.contains(&seg.edge_id) {
+                            continue;
+                        }
+                        let (Some(&na), Some(&nb)) = (
+                            mesh.nodes.get(seg.nodes[0] as usize),
+                            mesh.nodes.get(seg.nodes[1] as usize),
+                        ) else {
+                            continue;
+                        };
+                        let raw_a = Vec3::new(na[0] as f32, na[1] as f32, na[2] as f32);
+                        let raw_b = Vec3::new(nb[0] as f32, nb[1] as f32, nb[2] as f32);
+                        let Some((pa, pb)) = clip_segment_to_plane(raw_a, raw_b, clip) else {
+                            continue;
+                        };
+                        if let (Some(sa), Some(sb)) = (
+                            self.camera.project(pa, rect, aspect),
+                            self.camera.project(pb, rect, aspect),
+                        ) {
+                            painter.line_segment([sa, sb], Stroke::new(width, color));
+                        }
+                    }
+                }
+                EntityDim::Vertex => {
+                    if self.scene_cache.raw_topology_transformed {
+                        return;
+                    }
+                    for v in &mesh.topology.vertices {
+                        if !ids.contains(&v.id) {
+                            continue;
+                        }
+                        let Some(&ni) = v.members.first() else {
+                            continue;
+                        };
+                        let Some(&n) = mesh.nodes.get(ni as usize) else {
+                            continue;
+                        };
+                        let p = Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32);
+                        if point_clipped(p, clip) {
+                            continue;
+                        }
+                        if let Some(sp) = self.camera.project(p, rect, aspect) {
+                            painter.circle_filled(sp, radius, color);
+                            painter.circle_stroke(sp, radius + 1.0, Stroke::new(1.0, Color32::BLACK));
+                        }
+                    }
+                }
+                EntityDim::Face => {
+                    let fill = with_alpha(color, 72);
+                    let stroke = Stroke::new(width * 0.4, with_alpha(color, 130));
+                    for tri in &self.scene_cache.tris {
+                        if tri.boundary_id == 0 || !ids.contains(&tri.boundary_id) {
+                            continue;
+                        }
+                        let poly = clip_triangle_to_plane(
+                            Vec3::from_array(tri.p[0]),
+                            Vec3::from_array(tri.p[1]),
+                            Vec3::from_array(tri.p[2]),
+                            clip,
+                        );
+                        if poly.len() < 3 {
+                            continue;
+                        }
+                        let projected: Option<Vec<egui::Pos2>> = poly
+                            .into_iter()
+                            .map(|v| self.camera.project(v, rect, aspect))
+                            .collect();
+                        if let Some(pts) = projected {
+                            painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
+                        }
+                    }
+                }
+                EntityDim::Domain => {
+                    let fill = with_alpha(color, 55);
+                    for tri in &self.scene_cache.tris {
+                        if tri.boundary_id == 0 || !ids.contains(&(tri.domain + 1)) {
+                            continue;
+                        }
+                        let poly = clip_triangle_to_plane(
+                            Vec3::from_array(tri.p[0]),
+                            Vec3::from_array(tri.p[1]),
+                            Vec3::from_array(tri.p[2]),
+                            clip,
+                        );
+                        if poly.len() < 3 {
+                            continue;
+                        }
+                        let projected: Option<Vec<egui::Pos2>> = poly
+                            .into_iter()
+                            .map(|v| self.camera.project(v, rect, aspect))
+                            .collect();
+                        if let Some(pts) = projected {
+                            painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
+                        }
+                    }
+                }
+            }
+        };
+        if let Some(hid) = self.hovered_entity {
+            if !self.picked_entities.contains(&hid) {
+                draw_set(&[hid], hov_color, 2.8, 5.5);
+            }
+        }
+        if !self.picked_entities.is_empty() {
+            draw_set(&self.picked_entities, sel_color, 3.6, 6.5);
         }
     }
 
@@ -646,7 +1124,9 @@ impl WorkbenchApp {
         let painter = ui.painter_at(rect);
         let ctx = ui.ctx().clone();
 
+        self.paint_entity_highlights(&painter, rect, aspect);
         self.paint_mode_and_error_pills(&painter, rect);
+        self.paint_pick_toolbar(ui, rect);
         self.paint_overlay_controls(ui, &ctx, reset_rect, wire_rect, preset_rects);
         self.paint_solving_banner(&painter, rect);
         self.paint_colorbar_overlay(&painter, rect);
@@ -658,7 +1138,7 @@ impl WorkbenchApp {
         if slider_rect != Rect::NOTHING {
             self.paint_clip_slider_overlay(ui, &ctx, &painter, slider_rect);
         } else if rect.height() > 220.0 {
-            let hint = "左键旋转 · 中键/右键平移 · 滚轮缩放 · 单击拾取边界 · F 归位";
+            let hint = "左键旋转 · 中/右键平移 · 滚轮缩放 · 单击拾取 / Shift+单击多选 · F 归位";
             let g = painter.layout_no_wrap(hint.to_owned(), FontId::proportional(11.0), pal.text_muted);
             let hr = Rect::from_min_size(
                 Pos2::new(rect.center().x - g.size().x * 0.5 - 8.0, rect.bottom() - 27.0),

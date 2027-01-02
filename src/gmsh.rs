@@ -487,6 +487,36 @@ impl<'a> GeoBuilder<'a> {
     }
 }
 
+/// Emit explicit Gmsh `Physical Volume`, `Physical Surface`, and `Physical Curve` groups
+/// preserving every native OpenCASCADE entity tag (and deterministic human-readable name).
+/// Each loop is guarded by `#arr[] > 0` to avoid Gmsh `For i In {0:-1}` edge cases.
+fn emit_cad_physical_groups(buf: &mut String) {
+    buf.push_str(
+        "// Preserve native OpenCASCADE volumes, surfaces, and curves as explicit physical groups\n\
+pc_vols[] = Volume{:};\n\
+If (#pc_vols[] > 0)\n\
+  For pc_i In {0:#pc_vols[]-1}\n\
+    pc_vt = pc_vols[pc_i];\n\
+    Physical Volume(Sprintf(\"Volume_%.0f\", pc_vt), pc_vt) = {pc_vt};\n\
+  EndFor\n\
+EndIf\n\
+pc_surfs[] = Surface{:};\n\
+If (#pc_surfs[] > 0)\n\
+  For pc_i In {0:#pc_surfs[]-1}\n\
+    pc_st = pc_surfs[pc_i];\n\
+    Physical Surface(Sprintf(\"Surface_%.0f\", pc_st), pc_st) = {pc_st};\n\
+  EndFor\n\
+EndIf\n\
+pc_curves[] = Curve{:};\n\
+If (#pc_curves[] > 0)\n\
+  For pc_i In {0:#pc_curves[]-1}\n\
+    pc_ct = pc_curves[pc_i];\n\
+    Physical Curve(Sprintf(\"Curve_%.0f\", pc_ct), pc_ct) = {pc_ct};\n\
+  EndFor\n\
+EndIf\n",
+    );
+}
+
 /// Build an OpenCASCADE `.geo` script for either parametric project geometry or a STEP/IGES CAD file.
 pub fn build_gmsh_geo(
     project: &Project,
@@ -527,7 +557,7 @@ pub fn build_gmsh_geo(
             if project.geometry_finalization == GeometryFinalization::FormUnion {
                 buf.push_str("vols[] = Volume{:};\nIf (#vols[] > 1)\n  BooleanFragments{ Volume{:}; Delete; }{}\nEndIf\n");
             }
-            buf.push_str("Physical Volume(\"CAD_Domain\") = {Volume{:}};\n");
+            emit_cad_physical_groups(&mut buf);
             if let Some(h) = options.target_size {
                 let _ = writeln!(buf, "Mesh.CharacteristicLengthMin = {:.8e};", h * 0.4);
                 let _ = writeln!(buf, "Mesh.CharacteristicLengthMax = {:.8e};", h);
@@ -1197,20 +1227,40 @@ mod tests {
         let p = Project::demo();
         let params = p.param_map();
 
+        let step_path = std::env::temp_dir().join("bracket.step");
         let opts_ok = GmshOptions {
-            source: GmshSource::CadFile(PathBuf::from("/tmp/bracket.step")),
+            source: GmshSource::CadFile(step_path.clone()),
             target_size: Some(0.005),
             ..GmshOptions::default()
         };
         let geo = build_gmsh_geo(&p, &params, &opts_ok).unwrap();
         let unit_pos = geo.find("Geometry.OCCTargetUnit = \"M\";").expect("missing OCCTargetUnit");
-        let shape_pos = geo.find("ShapeFromFile(\"/tmp/bracket.step\")").expect("missing ShapeFromFile");
+        let step_str = step_path.to_string_lossy().replace('\\', "/");
+        let shape_pos = geo.find(&format!("ShapeFromFile(\"{step_str}\")")).expect("missing ShapeFromFile");
         assert!(unit_pos < shape_pos);
         assert!(geo.contains("vols[] = Volume{:};\nIf (#vols[] > 1)"));
+        assert!(!geo.contains("Physical Volume(\"CAD_Domain\")"), "must not collapse all CAD volumes into one group");
+        assert!(geo.contains("If (#pc_vols[] > 0)"), "must guard volume loop against empty list");
+        assert!(geo.contains("Physical Volume(Sprintf(\"Volume_%.0f\", pc_vt), pc_vt) = {pc_vt};"));
+        assert!(geo.contains("If (#pc_surfs[] > 0)"), "must guard surface loop against empty list");
+        assert!(geo.contains("Physical Surface(Sprintf(\"Surface_%.0f\", pc_st), pc_st) = {pc_st};"));
+        assert!(geo.contains("If (#pc_curves[] > 0)"), "must guard curve loop against empty list");
+        assert!(geo.contains("Physical Curve(Sprintf(\"Curve_%.0f\", pc_ct), pc_ct) = {pc_ct};"));
         assert!(geo.contains("Mesh.CharacteristicLengthMax = 5.00000000e-3;"));
 
+        let brep_path = std::env::temp_dir().join("housing.brep");
+        let opts_brep = GmshOptions {
+            source: GmshSource::CadFile(brep_path.clone()),
+            ..GmshOptions::default()
+        };
+        let geo_brep = build_gmsh_geo(&p, &params, &opts_brep).unwrap();
+        let brep_str = brep_path.to_string_lossy().replace('\\', "/");
+        assert!(geo_brep.contains(&format!("ShapeFromFile(\"{brep_str}\")")));
+        assert!(geo_brep.contains("Physical Surface(Sprintf(\"Surface_%.0f\", pc_st), pc_st) = {pc_st};"));
+        assert!(geo_brep.contains("Physical Curve(Sprintf(\"Curve_%.0f\", pc_ct), pc_ct) = {pc_ct};"));
+
         let opts_bad = GmshOptions {
-            source: GmshSource::CadFile(PathBuf::from("/tmp/model.obj")),
+            source: GmshSource::CadFile(std::env::temp_dir().join("model.obj")),
             ..GmshOptions::default()
         };
         assert!(build_gmsh_geo(&p, &params, &opts_bad).is_err());

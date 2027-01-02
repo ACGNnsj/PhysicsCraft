@@ -158,6 +158,7 @@ fn icon_for_selection(sel: Selection) -> Icon {
         Selection::EquationView => Icon::Info,
         Selection::CoordSystems => Icon::Layout,
         Selection::IdentityPairs => Icon::Layout,
+        Selection::NamedSelections | Selection::NamedSelection(_) => Icon::Boundary,
         Selection::MaterialLibrary => Icon::Library,
         Selection::Geometry => Icon::Cube,
         Selection::GeometryFeature(_) => Icon::Cube,
@@ -199,6 +200,8 @@ impl WorkbenchApp {
                             Selection::EquationView => self.settings_equation_view(ui, &pal),
                             Selection::CoordSystems => self.settings_coord_systems(ui, &pal),
                             Selection::IdentityPairs => self.settings_identity_pairs(ui, &pal),
+                            Selection::NamedSelections => self.settings_named_selections(ui, &pal, None),
+                            Selection::NamedSelection(i) => self.settings_named_selections(ui, &pal, Some(i)),
                             Selection::MaterialLibrary => self.settings_material_library(ui, &pal),
                             Selection::Geometry => self.settings_geometry(ui, &pal),
                             Selection::GeometryFeature(i) => self.settings_geometry_feature(ui, &pal, i),
@@ -221,6 +224,16 @@ impl WorkbenchApp {
             Selection::EquationView => ("方程视图".into(), "全局定义 · 控制方程与已代入的模型数据".into()),
             Selection::CoordSystems => ("坐标系".into(), "全局定义 · 局部坐标系（原点与绕 Z 旋转角）".into()),
             Selection::IdentityPairs => ("一致对 (Identity Pairs)".into(), "组件定义 · 形成装配接触面连续性（内部求解器 / Elmer Mortar BC）".into()),
+            Selection::NamedSelections => ("命名选择集 (Named Selections)".into(), "组件定义 · 域 / 面 / 边 / 点持久拓扑选择与签名重绑定".into()),
+            Selection::NamedSelection(i) => {
+                let name = self
+                    .project
+                    .named_selections
+                    .get(i)
+                    .map(|n| n.name.clone())
+                    .unwrap_or_else(|| "命名选择集".into());
+                (name, "组件定义 · 持久拓扑选择集".into())
+            }
             Selection::MaterialLibrary => ("材料库".into(), "全局定义 · 内置材料".into()),
             Selection::Geometry => ("几何 1".into(), "组件 1 · 参数化图元".into()),
             Selection::GeometryFeature(i) => {
