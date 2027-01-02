@@ -544,7 +544,8 @@ pub struct ResultsConfig {
 }
 
 pub const ANIM_MIN_FPS: u16 = 1;
-pub const ANIM_MAX_FPS: u16 = 60;
+/// Capped at 50 FPS so GIF frame delays stay >= 2 centiseconds (20 ms).
+pub const ANIM_MAX_FPS: u16 = 50;
 pub const ANIM_DEFAULT_FPS: u16 = 12;
 pub const ANIM_MAX_LOOP_COUNT: u16 = 100;
 pub const ANIM_MIN_RES_SCALE: f32 = 0.25;
@@ -613,7 +614,7 @@ pub struct AnimationExportConfig {
     pub format: AnimationFormat,
     #[serde(default)]
     pub source: AnimationFrameSource,
-    /// Target frames per second (`1..=60`).
+    /// Target frames per second (`1..=50`, GIF 20 ms minimum delay).
     #[serde(default = "default_anim_fps")]
     pub fps: u16,
     /// GIF loop count: `0` = infinite loop, `1..=100` = finite repeat count.
@@ -929,6 +930,30 @@ impl ResultsConfig {
             }
         }
         None
+    }
+
+    /// Read the canonical `dset1` solution dataset's bound case index, if present.
+    pub fn dset1_case_index(&self) -> Option<usize> {
+        self.datasets.iter().find_map(|d| {
+            if d.id == "dset1" {
+                if let DatasetKind::Solution { case_index } = d.kind {
+                    return Some(case_index);
+                }
+            }
+            None
+        })
+    }
+
+    /// Restore `active_case` and `dset1`'s bound case index independently.
+    pub fn restore_legacy_and_dset1_case(&mut self, active_case: usize, dset1_case: Option<usize>) {
+        self.active_case = active_case;
+        if let Some(target_idx) = dset1_case {
+            if let Some(ds) = self.datasets.iter_mut().find(|d| d.id == "dset1") {
+                if let DatasetKind::Solution { case_index } = &mut ds.kind {
+                    *case_index = target_idx;
+                }
+            }
+        }
     }
 
     /// Update only the legacy active case and the canonical `dset1` solution dataset.

@@ -14,7 +14,8 @@ use image::{AnimationDecoder, Delay, ExtendedColorType, Frame, ImageEncoder, Rgb
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Upper bound on encoded frame width/height (stays safely within GIF's 16-bit header).
 pub const MAX_ANIMATION_DIM: u32 = 8192;
@@ -84,10 +85,13 @@ impl RgbaFrame {
         if (scale - 1.0).abs() < 1e-4 {
             return Ok(self.clone());
         }
-        let target_w = ((self.width as f32) * scale)
+        let max_w_scale = MAX_ANIMATION_DIM as f32 / self.width as f32;
+        let max_h_scale = MAX_ANIMATION_DIM as f32 / self.height as f32;
+        let eff_scale = scale.min(max_w_scale).min(max_h_scale);
+        let target_w = ((self.width as f32) * eff_scale)
             .round()
             .clamp(1.0, MAX_ANIMATION_DIM as f32) as u32;
-        let target_h = ((self.height as f32) * scale)
+        let target_h = ((self.height as f32) * eff_scale)
             .round()
             .clamp(1.0, MAX_ANIMATION_DIM as f32) as u32;
         self.resize_exact(target_w, target_h)
@@ -153,20 +157,21 @@ pub struct AnimationSourceAvailability {
 
 impl AnimationSourceAvailability {
     pub fn from_solution(
-        study_kind: StudyKind,
+        _study_kind: StudyKind,
         is_transient: bool,
         case_count: usize,
         has_displacement: bool,
     ) -> Self {
-        let transient_steps = if (is_transient || study_kind == StudyKind::Transient) && case_count > 0
-        {
+        // Use the solved solution's `is_transient` flag rather than the live editable
+        // `project.study.kind`, so switching study type before re-solving cannot
+        // misclassify an existing parametric sweep as transient steps.
+        let transient_steps = if is_transient && case_count > 0 {
             Some(case_count)
         } else {
             None
         };
         let harmonic_phase = has_displacement && case_count > 0;
-        let parametric_sweep = if !is_transient && study_kind != StudyKind::Transient && case_count >= 2
-        {
+        let parametric_sweep = if !is_transient && case_count >= 2 {
             Some(case_count)
         } else {
             None
@@ -281,9 +286,76 @@ fn gif_repeat(loop_count: u16) -> Repeat {
     }
 }
 
-fn gif_frame_delay(fps: u16) -> Delay {
-    // GIF delays are stored in 10ms (centisecond) ticks; round to nearest >= 20ms or exact 1000/fps.
-    Delay::from_numer_denom_ms(1000, fps as u32)
+/// Compute frame `frame_idx`'s GIF delay (in centiseconds, `>= 2` = 20 ms) from the
+/// difference between rounded cumulative timestamps so average FPS stays accurate
+/// even when `100 / fps` is not an integer.
+fn gif_frame_delay_for_index(fps: u16, frame_idx: usize) -> Delay {
+    let fps_u64 = (fps.max(1)) as u64;
+    let i = frame_idx as u64;
+    let t0_cs = (i * 100 + fps_u64 / 2) / fps_u64;
+    let t1_cs = ((i + 1) * 100 + fps_u64 / 2) / fps_u64;
+    let delay_cs = t1_cs.saturating_sub(t0_cs).max(2).min(u16::MAX as u64);
+    Delay::from_numer_denom_ms((delay_cs * 10) as u32, 1)
+}
+
+#[derive(Clone)]
+struct WriteErrorState {
+    failed: Arc<AtomicBool>,
+    first_err: Arc<Mutex<Option<String>>>,
+}
+
+impl WriteErrorState {
+    fn new() -> Self {
+        Self {
+            failed: Arc::new(AtomicBool::new(false)),
+            first_err: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn record(&self, err: &std::io::Error) {
+        if !self.failed.swap(true, Ordering::SeqCst) {
+            if let Ok(mut guard) = self.first_err.lock() {
+                *guard = Some(err.to_string());
+            }
+        }
+    }
+
+    fn take_error(&self) -> Option<String> {
+        if self.failed.load(Ordering::SeqCst) {
+            let msg = self
+                .first_err
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_else(|| "未知 I/O 错误".to_owned());
+            Some(msg)
+        } else {
+            None
+        }
+    }
+}
+
+struct ErrFlagWriter<W> {
+    inner: W,
+    state: WriteErrorState,
+}
+
+impl<W: Write> Write for ErrFlagWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let res = self.inner.write(buf);
+        if let Err(ref e) = res {
+            self.state.record(e);
+        }
+        res
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let res = self.inner.flush();
+        if let Err(ref e) = res {
+            self.state.record(e);
+        }
+        res
+    }
 }
 
 /// Encode an in-memory sequence of RGBA frames into a native GIF byte buffer.
@@ -321,11 +393,10 @@ pub fn encode_gif_bytes(
         encoder
             .set_repeat(gif_repeat(loop_count))
             .map_err(|e| format!("设置 GIF 循环头失败: {e}"))?;
-        let delay = gif_frame_delay(fps);
         for (idx, f) in frames.iter().enumerate() {
             let img = RgbaImage::from_raw(f.width, f.height, f.rgba.clone())
                 .ok_or_else(|| format!("第 {idx} 帧 RGBA 构造失败"))?;
-            let gif_frame = Frame::from_parts(img, 0, 0, delay);
+            let gif_frame = Frame::from_parts(img, 0, 0, gif_frame_delay_for_index(fps, idx));
             encoder
                 .encode_frame(gif_frame)
                 .map_err(|e| format!("编码第 {idx} 帧 GIF 失败: {e}"))?;
@@ -407,38 +478,23 @@ fn unique_temp_path(target: &Path) -> PathBuf {
 }
 
 fn atomic_replace(temp_path: &Path, target_path: &Path) -> Result<(), String> {
-    match fs::rename(temp_path, target_path) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            // On Windows, `fs::rename` fails if `target_path` already exists.
-            if target_path.exists() {
-                if let Err(rm_err) = fs::remove_file(target_path) {
-                    return Err(format!(
-                        "无法替换目标文件 {}: {first_err}（清理旧文件失败: {rm_err}）",
-                        target_path.display()
-                    ));
-                }
-                fs::rename(temp_path, target_path).map_err(|e| {
-                    format!(
-                        "无法重命名临时文件至 {}: {e}",
-                        target_path.display()
-                    )
-                })
-            } else {
-                Err(format!(
-                    "无法重命名临时文件至 {}: {first_err}",
-                    target_path.display()
-                ))
-            }
-        }
-    }
+    // `std::fs::rename` atomically replaces an existing destination on POSIX and Windows
+    // without deleting the existing file on failure.
+    fs::rename(temp_path, target_path).map_err(|e| {
+        format!(
+            "无法重命名临时文件至 {}: {e}",
+            target_path.display()
+        )
+    })
 }
 
 enum WriterBackend {
     Gif {
         target_path: PathBuf,
         temp_path: PathBuf,
-        encoder: Option<GifEncoder<BufWriter<File>>>,
+        encoder: Option<GifEncoder<BufWriter<ErrFlagWriter<File>>>>,
+        err_state: WriteErrorState,
+        sync_handle: File,
         fps: u16,
     },
     PngSequence {
@@ -488,7 +544,18 @@ impl AnimationWriter {
             .create_new(true)
             .open(&temp_path)
             .map_err(|e| format!("无法创建临时 GIF 文件 {}: {e}", temp_path.display()))?;
-        let mut encoder = GifEncoder::new_with_speed(BufWriter::new(file), 10);
+        let sync_handle = file
+            .try_clone()
+            .map_err(|e| {
+                let _ = fs::remove_file(&temp_path);
+                format!("无法复制临时 GIF 文件句柄 {}: {e}", temp_path.display())
+            })?;
+        let err_state = WriteErrorState::new();
+        let tracked = ErrFlagWriter {
+            inner: file,
+            state: err_state.clone(),
+        };
+        let mut encoder = GifEncoder::new_with_speed(BufWriter::new(tracked), 10);
         if let Err(e) = encoder.set_repeat(gif_repeat(loop_count)) {
             drop(encoder);
             let _ = fs::remove_file(&temp_path);
@@ -499,6 +566,8 @@ impl AnimationWriter {
                 target_path,
                 temp_path,
                 encoder: Some(encoder),
+                err_state,
+                sync_handle,
                 fps,
             },
             resolution_scale,
@@ -517,15 +586,22 @@ impl AnimationWriter {
                 "分辨率倍率 ({resolution_scale}) 必须位于 {ANIM_MIN_RES_SCALE}..={ANIM_MAX_RES_SCALE} 之间"
             ));
         }
-        let created_dir = !target_dir.exists();
-        if created_dir {
-            fs::create_dir_all(&target_dir)
-                .map_err(|e| format!("无法创建 PNG 输出目录 {}: {e}", target_dir.display()))?;
+        if let Some(parent) = target_dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("无法创建父目录 {}: {e}", parent.display()))?;
+            }
         }
+        fs::create_dir(&target_dir).map_err(|e| {
+            format!(
+                "无法独占创建 PNG 输出目录 {}: {e}",
+                target_dir.display()
+            )
+        })?;
         Ok(Self {
             backend: WriterBackend::PngSequence {
                 target_dir,
-                created_dir,
+                created_dir: true,
                 written_files: Vec::new(),
             },
             resolution_scale,
@@ -556,7 +632,7 @@ impl AnimationWriter {
                     .ok_or_else(|| "GIF 编码器已关闭".to_owned())?;
                 let img = RgbaImage::from_raw(prepared.width, prepared.height, prepared.rgba)
                     .ok_or_else(|| format!("第 {frame_idx} 帧 RGBA 构造失败"))?;
-                let gif_frame = Frame::from_parts(img, 0, 0, gif_frame_delay(*fps));
+                let gif_frame = Frame::from_parts(img, 0, 0, gif_frame_delay_for_index(*fps, frame_idx));
                 enc.encode_frame(gif_frame)
                     .map_err(|e| format!("写入第 {frame_idx} 帧 GIF 失败: {e}"))?;
             }
@@ -569,16 +645,17 @@ impl AnimationWriter {
                 let target_file = target_dir.join(format!("frame_{frame_idx:03}.png"));
                 let tmp = unique_temp_path(&target_file);
                 let write_res = (|| -> Result<(), String> {
-                    let mut f = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&tmp)
-                        .map_err(|e| format!("无法创建临时 PNG 文件 {}: {e}", tmp.display()))?;
-                    f.write_all(&png_bytes)
-                        .map_err(|e| format!("写入 PNG 数据失败: {e}"))?;
-                    f.flush()
-                        .map_err(|e| format!("刷新 PNG 文件失败: {e}"))?;
-                    drop(f);
+                    {
+                        let mut f = OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&tmp)
+                            .map_err(|e| format!("无法创建临时 PNG 文件 {}: {e}", tmp.display()))?;
+                        f.write_all(&png_bytes)
+                            .map_err(|e| format!("写入 PNG 数据失败: {e}"))?;
+                        f.flush()
+                            .map_err(|e| format!("刷新 PNG 文件失败: {e}"))?;
+                    }
                     atomic_replace(&tmp, &target_file)
                 })();
                 if let Err(e) = write_res {
@@ -606,11 +683,25 @@ impl AnimationWriter {
                 target_path,
                 temp_path,
                 encoder,
+                err_state,
+                sync_handle,
                 ..
             } => {
                 // Dropping the encoder writes the GIF trailer (0x3B) and flushes BufWriter.
+                // Check `err_state` and call `sync_all()` so write/flush errors during Drop
+                // fail closed instead of publishing a truncated GIF.
                 if let Some(enc) = encoder.take() {
                     drop(enc);
+                }
+                if let Some(io_err) = err_state.take_error() {
+                    let _ = fs::remove_file(&*temp_path);
+                    self.finalized = true;
+                    return Err(format!("GIF 尾字节或刷盘写入失败: {io_err}"));
+                }
+                if let Err(e) = sync_handle.sync_all() {
+                    let _ = fs::remove_file(&*temp_path);
+                    self.finalized = true;
+                    return Err(format!("GIF 落盘同步失败: {e}"));
                 }
                 if let Err(e) = atomic_replace(temp_path, target_path) {
                     let _ = fs::remove_file(&*temp_path);
@@ -748,7 +839,7 @@ mod tests {
         let f2 = make_solid_frame(12, 16, [0, 255, 0, 255]);
         assert!(encode_gif_bytes(&[], 12, 0).is_err());
         assert!(encode_gif_bytes(&[f1.clone()], 0, 0).is_err());
-        assert!(encode_gif_bytes(&[f1.clone()], 61, 0).is_err());
+        assert!(encode_gif_bytes(&[f1.clone()], 51, 0).is_err());
         assert!(encode_gif_bytes(&[f1.clone()], 12, 101).is_err());
         assert!(encode_gif_bytes(&[f1.clone(), f2], 12, 0).is_err());
         assert!(f1.scaled(0.1).is_err());
@@ -759,8 +850,11 @@ mod tests {
 
     #[test]
     fn atomic_writer_gif_and_png_finish_and_abort_cleanup() {
-        let base = std::env::temp_dir().join(format!(
-            "physicscraft_anim_test_{}_{}",
+        let target_root = PathBuf::from(
+            std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| std::ffi::OsString::from("target")),
+        );
+        let base = target_root.join(format!(
+            "test_anim_{}_{}",
             std::process::id(),
             TEMP_NONCE.fetch_add(1, Ordering::Relaxed)
         ));
@@ -855,5 +949,75 @@ mod tests {
         assert_eq!(plan.total_frames, 7);
         assert!(resolve_animation_frame_plan(&cfg, StudyKind::Parametric, false, 1, false).is_err());
         assert!(resolve_animation_frame_plan(&cfg, StudyKind::Transient, true, 7, false).is_err());
+    }
+
+    #[test]
+    fn gif_cumulative_delays_preserve_24_30_and_50_fps() {
+        let f1 = make_solid_frame(4, 4, [255, 0, 0, 255]);
+        let f2 = make_solid_frame(4, 4, [0, 0, 255, 255]);
+        for (fps, n_frames, expected_total_cs) in [(24u16, 24usize, 100u32), (30, 30, 100), (50, 10, 20)] {
+            let frames: Vec<RgbaFrame> = (0..n_frames)
+                .map(|i| if i % 2 == 0 { f1.clone() } else { f2.clone() })
+                .collect();
+            let bytes = encode_gif_bytes(&frames, fps, 0).expect("encode gif");
+            let meta = inspect_gif_bytes(&bytes).expect("inspect gif");
+            assert_eq!(meta.frame_count, n_frames);
+            assert!(meta.frame_delays_cs.iter().all(|&d| d >= 2));
+            let sum_cs: u32 = meta.frame_delays_cs.iter().map(|&d| d as u32).sum();
+            assert_eq!(sum_cs, expected_total_cs, "fps={fps} delays={:?}", meta.frame_delays_cs);
+        }
+        assert!(encode_gif_bytes(&[f1], 51, 0).is_err());
+    }
+
+    #[test]
+    fn scaled_preserves_aspect_ratio_and_source_uses_solved_transient_flag() {
+        // 4500x2000 @ 2.0x would exceed 8192 on width; both axes must scale uniformly.
+        let wide = RgbaFrame {
+            width: 4500,
+            height: 2000,
+            rgba: vec![0u8; 4500 * 2000 * 4],
+        };
+        let scaled = wide.scaled(2.0).expect("uniform clamp scale");
+        assert_eq!(scaled.width, 8192);
+        let orig_ratio = 4500.0_f64 / 2000.0_f64;
+        let scaled_ratio = scaled.width as f64 / scaled.height as f64;
+        assert!((orig_ratio - scaled_ratio).abs() < 0.01);
+
+        // Changing project.study.kind to Transient without re-solving must NOT reclassify
+        // a non-transient parametric sweep as transient steps.
+        let avail = AnimationSourceAvailability::from_solution(
+            StudyKind::Transient,
+            false,
+            7,
+            false,
+        );
+        assert_eq!(avail.transient_steps, None);
+        assert_eq!(avail.parametric_sweep, Some(7));
+    }
+
+    #[test]
+    fn atomic_replace_preserves_target_and_png_dir_must_be_exclusive() {
+        let target_root = PathBuf::from(
+            std::env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| std::ffi::OsString::from("target")),
+        );
+        let base = target_root.join(format!(
+            "test_anim_excl_{}_{}",
+            std::process::id(),
+            TEMP_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&base).expect("create test base");
+        let existing = base.join("keep.gif");
+        fs::write(&existing, b"EXISTING").expect("seed existing");
+        let missing = base.join("does_not_exist.tmp");
+        assert!(atomic_replace(&missing, &existing).is_err());
+        assert_eq!(fs::read(&existing).unwrap(), b"EXISTING");
+
+        let occupied = base.join("occupied_png");
+        fs::create_dir_all(&occupied).expect("create occupied dir");
+        fs::write(occupied.join("frame_000.png"), b"OLD_FRAME").expect("seed frame");
+        assert!(AnimationWriter::new_png_sequence(occupied.clone(), 1.0).is_err());
+        assert_eq!(fs::read(occupied.join("frame_000.png")).unwrap(), b"OLD_FRAME");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

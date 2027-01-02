@@ -1402,6 +1402,10 @@ impl WorkbenchApp {
             return;
         }
         let pal = self.pal;
+        // Exclude the interactive animation bar (and any export controls) from captured frames.
+        if self.frame_export.is_some() {
+            return;
+        }
         let bar_w = (rect.width() - 40.0).clamp(320.0, 520.0);
         let bar_h = 30.0;
         let bottom_offset = if has_clip_slider { 82.0 } else { 36.0 };

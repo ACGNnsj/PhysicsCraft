@@ -80,6 +80,13 @@ impl WorkbenchApp {
     }
 
     pub fn action_save_project(&mut self, save_as: bool) {
+        if self.frame_export.is_some() {
+            self.push_log(
+                LogLevel::Warn,
+                "正在导出动画，请等待完成或先取消后再保存工程（避免写入临时导出状态）",
+            );
+            return;
+        }
         let path = if !save_as {
             self.project_path.clone()
         } else {

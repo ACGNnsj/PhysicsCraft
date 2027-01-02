@@ -414,17 +414,21 @@ pub struct ScreenshotState {
 pub struct FrameExportRestoreState {
     pub active_case: usize,
     pub legacy_case: usize,
+    pub dset1_case: Option<usize>,
     pub deform_enabled: bool,
     pub deform_anim_active: bool,
     pub deform_anim_playing: bool,
     pub deform_anim_phase: f32,
     pub deform_anim_case_ptr: usize,
     pub transient_playing: bool,
+    pub active_click_eval: Option<ClickEvalRecord>,
+    pub click_eval_history: Vec<ClickEvalRecord>,
 }
 
 pub struct FrameExportState {
     pub config: crate::model::AnimationExportConfig,
     pub source: crate::model::AnimationFrameSource,
+    pub solution_generation: u64,
     pub output_path: PathBuf,
     pub writer: Option<crate::results::AnimationWriter>,
     pub total_frames: usize,
@@ -2945,6 +2949,7 @@ impl eframe::App for WorkbenchApp {
         }
         if self.frame_export.is_some() {
             self.frame_export_tick(&ctx);
+            self.last_viewport_rect = None;
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
         if self.deform_anim_active || self.deform_anim_playing {
@@ -3000,6 +3005,54 @@ impl eframe::App for WorkbenchApp {
         }
 
         self.ui_ribbon(ui);
+        if let Some((cur, total, fmt, src)) = self
+            .frame_export
+            .as_ref()
+            .map(|f| (f.current_frame, f.total_frames, f.config.format, f.source))
+        {
+            let mut cancel_export = false;
+            egui::Panel::bottom("frame_export_status_panel")
+                .exact_size(28.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(self.pal.ribbon_bg)
+                        .inner_margin(egui::Margin::symmetric(10, 4)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let shown = cur.min(total);
+                        let frac = if total > 0 {
+                            (shown as f32 / total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "正在导出 {} · {} ({shown}/{total})",
+                                fmt.label(),
+                                src.label()
+                            ))
+                            .size(12.0)
+                            .strong()
+                            .color(self.pal.accent),
+                        );
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_width(180.0)
+                                .animate(true),
+                        );
+                        if ui
+                            .button(RichText::new("取消导出").size(11.5).color(self.pal.error))
+                            .clicked()
+                        {
+                            cancel_export = true;
+                        }
+                    });
+                });
+            if cancel_export {
+                self.cancel_frame_export();
+            }
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(self.pal.window_bg).inner_margin(0.0))

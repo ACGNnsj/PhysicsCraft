@@ -536,7 +536,7 @@ impl WorkbenchApp {
                 group(ui, pal, "操作", |ui| {
                     btn(ui, Icon::Mesh, "生成网格", !busy, true, false, "一键生成 3D 四面体网格并在视口显示线框", RibbonAction::GenerateMesh);
                     btn(ui, Icon::Open, "导入网格", !busy, false, false, "导入外部 Gmsh (.msh) 或 STL (.stl) 3D 网格并自动分组边界面", RibbonAction::ImportMesh);
-                    btn(ui, Icon::Mesh, "Gmsh / STEP", !busy, false, false, "使用外部 Gmsh 划分参数化几何或导入 STEP/IGES CAD 文件", RibbonAction::OpenGmsh);
+                    btn(ui, Icon::Mesh, "Gmsh / STEP", !solving && self.frame_export.is_none(), false, false, "使用外部 Gmsh 划分参数化几何或导入 STEP/IGES CAD 文件", RibbonAction::OpenGmsh);
                     btn(ui, Icon::Wireframe, "线框", true, false, self.project.mesh.show_wireframe, "显示 / 隐藏线框叠加", RibbonAction::ToggleWireframe);
                     btn(ui, Icon::Info, "网格设置", true, false, false, "打开网格设置面板", RibbonAction::OpenMesh);
                 });
