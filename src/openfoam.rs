@@ -163,6 +163,7 @@ pub fn find_openfoam_solver(solver_name: &str, override_path: &str) -> Result<St
 
 /// Validate project compatibility with OpenFOAM export.
 pub fn validate_openfoam_project(project: &Project) -> Result<(), String> {
+    crate::external::validate_external_backend_preflight(crate::external::ExternalBackend::OpenFoam, project)?;
     use crate::external::{format_unsupported_error, ExternalBackend};
     let _ = openfoam_solver_name(project.physics.kind, project.study.kind)?;
     if project.study.kind == StudyKind::Transient {
@@ -1609,6 +1610,8 @@ fn read_openfoam_results_cancellable(
             param_value: if study == StudyKind::Transient { Some(t_val) } else { None },
             param_values: Vec::new(),
             case_label: label,
+            step_index: None,
+            step_label: None,
             mesh: Arc::clone(mesh),
             features: Arc::clone(features),
             result: res,

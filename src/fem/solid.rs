@@ -1358,6 +1358,21 @@ pub(super) fn solve_thermo_mechanical_steady(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    solve_thermo_mechanical_steady_with_history(
+        project, params, mesh, features, None, cancel, progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_thermo_mechanical_steady_with_history(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    plastic_history: Option<&mut Option<plasticity::PlasticHistory>>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let start = Instant::now();
     let mut extra_iters = 0usize;
     let mut pre_converged = true;
@@ -1436,13 +1451,14 @@ pub(super) fn solve_thermo_mechanical_steady(
     extra_iters += t_stats.iterations;
     pre_converged &= t_stats.converged;
 
-    let (mut u_res, mut u_stats, u_conv) = solve_solid_steady(
+    let (mut u_res, mut u_stats, u_conv) = solve_solid_steady_with_history(
         project,
         params,
         mesh,
         features,
         Some(&t_res.values),
         v_arc,
+        plastic_history,
         cancel,
         progress,
     )?;
@@ -1757,6 +1773,21 @@ pub fn solve_eigenfrequency_cases(
     mesh: &Arc<MeshData>,
     features: &[ResolvedFeature],
     cancel: &AtomicBool,
+    on_mode: impl FnMut(usize, usize, Arc<CaseSolution>),
+) -> Result<Vec<Arc<CaseSolution>>, String> {
+    solve_eigenfrequency_cases_with_prestress(project, params, mesh, features, None, cancel, on_mode)
+}
+
+/// Solve an Eigenfrequency study, optionally adding geometric stiffness `K_G(σ₀)` from a
+/// preceding static pre-stress step (`(K₀ + K_G)φ = ω²Mφ`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_eigenfrequency_cases_with_prestress(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &Arc<MeshData>,
+    features: &[ResolvedFeature],
+    prestress: Option<(&[[f64; 3]], Option<&[f64]>)>,
+    cancel: &AtomicBool,
     mut on_mode: impl FnMut(usize, usize, Arc<CaseSolution>),
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
     let formulation = project.physics.solid.formulation;
@@ -1786,6 +1817,12 @@ pub fn solve_eigenfrequency_cases(
     let mat_exprs = parse_solid_materials(project)?;
 
     let use_p2 = p2::uses_p2(project);
+    if use_p2 && prestress.is_some() {
+        return Err(
+            "预应力特征频率分析（Stationary → Eigenfrequency）当前仅支持一阶 P1 单元，请在网格设置中切换为一阶线性单元"
+                .to_owned(),
+        );
+    }
     let (p2_mesh_opt, sys, mass_triplets) = if use_p2 {
         let (p2_mesh, p2_sys) = p2::assemble_solid_p2_system(
             project, params, mesh, features, &mat_exprs, None, None, cancel,
@@ -1797,7 +1834,28 @@ pub fn solve_eigenfrequency_cases(
         let p2_mass = p2::assemble_solid_p2_mass_triplets(project, params, mesh, features, &p2_mesh, cancel)?;
         (Some(p2_mesh), p2_sys, p2_mass)
     } else {
-        let p1_sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, None, cancel)?;
+        let mut p1_sys = assemble_solid_system(project, params, mesh, features, &mat_exprs, None, cancel)?;
+        if let Some((disp0, temp_opt)) = prestress.filter(|(u0, _)| u0.len() == n) {
+            let thermal_owned = if let Some(temp) = temp_opt.filter(|t| t.len() == n) {
+                let t_ref = expr::eval(&project.physics.solid.ref_temperature, params)
+                    .map_err(|e| format!("参考温度 T_ref '{}': {e}", project.physics.solid.ref_temperature))?;
+                let alpha_exprs = parse_solid_cte(project)?;
+                Some((temp, t_ref, alpha_exprs))
+            } else {
+                None
+            };
+            let thermal_ref = thermal_owned.as_ref().map(|(t, tr, a)| (*t, *tr, a.as_slice()));
+            let (kg_triplets, _) = super::buckling::assemble_geometric_stiffness_triplets(
+                formulation,
+                mesh,
+                disp0,
+                &mat_exprs,
+                thermal_ref,
+                features,
+                params,
+            )?;
+            p1_sys.triplets.extend(kg_triplets);
+        }
         if sigma == 0.0 {
             validate_solid_rigid_body_constraints_for_formulation(
                 formulation,
@@ -2017,6 +2075,13 @@ pub fn solve_eigenfrequency_cases(
     let mut out = Vec::with_capacity(n_modes);
 
     for m_idx in 0..n_modes {
+        if prestress.is_some() && lambdas[m_idx] < -1e-6 {
+            return Err(format!(
+                "预应力模态分析第 {} 阶检测到负特征值（λ = {:.3e} < 0），结构在当前压应力下已进入屈曲失稳状态；请减小预载荷或改用线性屈曲分析",
+                m_idx + 1,
+                lambdas[m_idx]
+            ));
+        }
         let lam = lambdas[m_idx].max(0.0);
         let freq_hz = lam.sqrt() / (2.0 * std::f64::consts::PI);
         let full_vec;
@@ -2081,6 +2146,8 @@ pub fn solve_eigenfrequency_cases(
             param_values: Vec::new(),
             physics: project.physics.kind,
             case_label: format!("模态 {} ({:.2} Hz)", m_idx + 1, freq_hz),
+            step_index: None,
+            step_label: None,
         });
         on_mode(m_idx, n_modes, sol.clone());
         out.push(sol);

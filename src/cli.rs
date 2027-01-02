@@ -69,6 +69,11 @@ pub struct SolveArgs {
     pub linear_solver: Option<LinearSolverKind>,
     pub nonlinear_solver: Option<NonlinearSolverKind>,
     pub coupling: Option<CouplingStrategy>,
+    pub aux_sweep_param: Option<String>,
+    pub aux_sweep_values: Option<String>,
+    pub aux_sweep_keep_intermediate: bool,
+    pub aux_sweep_no_substep: bool,
+    pub aux_sweep_min_ratio: Option<String>,
     pub solver_bin: String,
     pub work_dir: Option<PathBuf>,
     pub params: Vec<(String, String)>,
@@ -98,10 +103,15 @@ impl Default for SolveArgs {
             linear_solver: None,
             nonlinear_solver: None,
             coupling: None,
-            solver_bin: Default::default(),
+            aux_sweep_param: None,
+            aux_sweep_values: None,
+            aux_sweep_keep_intermediate: false,
+            aux_sweep_no_substep: false,
+            aux_sweep_min_ratio: None,
+            solver_bin: String::default(),
             work_dir: None,
-            params: Default::default(),
-            local_sizes: Default::default(),
+            params: Vec::default(),
+            local_sizes: Vec::default(),
             curvature_elements: None,
             curvature_min_size: None,
             case_index: None,
@@ -176,6 +186,13 @@ GUI 选项:
   --library <id>               直接加载内置案例库模型（与 <project.json> 二选一）
   --backend <name>             求解后端: internal (默认) | elmer | calculix | openfoam
   --linear-solver <name>       内置线性求解器: cg | gmres | ldlt | lu | auto
+  --nonlinear-solver <name>    非线性求解策略: picard | newton | auto
+  --coupling <name>            多物理场耦合策略: segregated | fully-coupled
+  --aux-sweep-param <NAME>     启用辅助扫描/载荷延拓并指定延拓参数名
+  --aux-sweep-values <LIST>    辅助扫描目标值序列（如 0.2,0.5,1.0 或 range(0.1,0.1,1.0)）
+  --aux-sweep-keep-intermediate 保留辅助扫描所有收敛中间步结果
+  --aux-sweep-no-substep       禁用辅助扫描未收敛自动子步折半回退
+  --aux-sweep-min-ratio <R>    辅助扫描自动子步最小步长比 (1e-6..=1.0)
   --solver-bin <path>          外部求解器可执行文件或安装目录覆盖路径
   --work-dir <dir>             外部求解器临时工作目录
   --param <NAME=EXPR>          覆盖或新增全局参数（可重复指定）
@@ -321,6 +338,26 @@ fn parse_solve_args(args: &[String]) -> Result<SolveArgs, String> {
             }
             "--coupling" => {
                 out.coupling = Some(CouplingStrategy::parse_cli(&take_val("--coupling")?)?);
+            }
+            "--aux-sweep-param" => out.aux_sweep_param = Some(take_val("--aux-sweep-param")?),
+            "--aux-sweep-values" => out.aux_sweep_values = Some(take_val("--aux-sweep-values")?),
+            "--aux-sweep-keep-intermediate" => out.aux_sweep_keep_intermediate = true,
+            "--aux-sweep-no-substep" => out.aux_sweep_no_substep = true,
+            "--aux-sweep-min-ratio" => {
+                let raw = take_val("--aux-sweep-min-ratio")?;
+                let parsed = raw
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("无效的 --aux-sweep-min-ratio 数值: '{raw}'"))?;
+                if !parsed.is_finite()
+                    || !(crate::fem::MIN_AUX_STEP_RATIO..=1.0).contains(&parsed)
+                {
+                    return Err(format!(
+                        "--aux-sweep-min-ratio 必须在 {}..=1.0 范围内，收到 '{raw}'",
+                        crate::fem::MIN_AUX_STEP_RATIO
+                    ));
+                }
+                out.aux_sweep_min_ratio = Some(raw);
             }
             "--solver-bin" => out.solver_bin = take_val("--solver-bin")?,
             "--work-dir" => out.work_dir = Some(PathBuf::from(take_val("--work-dir")?)),
@@ -681,8 +718,20 @@ pub struct SolveSummaryJson {
     pub selection_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_quality: Option<crate::mesh_quality::MeshQualitySummaryJson>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<StepSummaryJson>,
     pub cases: Vec<CaseSummaryJson>,
     pub exports: Vec<ExportRecordJson>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct StepSummaryJson {
+    pub step_index: usize,
+    pub label: String,
+    pub dataset_id: String,
+    pub case_count: usize,
+    pub last_case_index: usize,
+    pub all_converged: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -695,6 +744,10 @@ pub struct ParamValueJson {
 pub struct CaseSummaryJson {
     pub index: usize,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_label: Option<String>,
     pub param_value: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_values: Vec<ParamValueJson>,
@@ -1000,6 +1053,7 @@ fn finalize_non_converged_abort(
             convergence_warnings: warnings,
             selection_warnings,
             mesh_quality,
+            steps: Vec::new(),
             cases: Vec::new(),
             exports,
         };
@@ -1233,12 +1287,13 @@ fn run_external_solve(
     args: &SolveArgs,
 ) -> Result<(CollectOutcome, Arc<mesh::MeshData>), String> {
     let _sigint_guard = crate::external::SigintCancelGuard::install();
-    let backend_tag = match args.backend {
-        SolverBackend::Elmer => "elmer",
-        SolverBackend::Calculix => "calculix",
-        SolverBackend::OpenFoam => "openfoam",
+    let (backend_tag, ext_backend) = match args.backend {
+        SolverBackend::Elmer => ("elmer", crate::external::ExternalBackend::Elmer),
+        SolverBackend::Calculix => ("calculix", crate::external::ExternalBackend::CalculiX),
+        SolverBackend::OpenFoam => ("openfoam", crate::external::ExternalBackend::OpenFoam),
         SolverBackend::Internal => unreachable!(),
     };
+    crate::external::validate_external_backend_preflight(ext_backend, project)?;
     let base_work_dir = resolve_work_dir(args, backend_tag);
 
     if project.study.kind != StudyKind::Parametric {
@@ -1434,6 +1489,27 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     if let Some(c) = args.coupling {
         project.study.nonlinear.coupling = c;
     }
+    if let Some(ref p_name) = args.aux_sweep_param {
+        project.study.aux_sweep.enabled = true;
+        project.study.aux_sweep.parameter.clone_from(p_name);
+    }
+    if let Some(ref vals) = args.aux_sweep_values {
+        project.study.aux_sweep.enabled = true;
+        project.study.aux_sweep.values.clone_from(vals);
+    }
+    if args.aux_sweep_keep_intermediate {
+        project.study.aux_sweep.keep_intermediate_steps = true;
+    }
+    if args.aux_sweep_no_substep {
+        project.study.aux_sweep.auto_substep = false;
+    }
+    if let Some(ref min_r) = args.aux_sweep_min_ratio {
+        let parsed = min_r
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("无效的 --aux-sweep-min-ratio 数值: '{min_r}'"))?;
+        project.study.aux_sweep.min_step_ratio = parsed;
+    }
     let params = validate_project_params(&project)?;
     let mut exports = Vec::new();
 
@@ -1486,6 +1562,37 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
     }
     let selection_warnings = collect_selection_warnings(&project);
 
+    let mut step_last_cases: Vec<(usize, String, usize)> = Vec::new();
+    let mut step_summaries: Vec<StepSummaryJson> = Vec::new();
+    for (ci, c) in cases.iter().enumerate() {
+        if let Some(si) = c.step_index {
+            let label = c
+                .step_label
+                .clone()
+                .unwrap_or_else(|| format!("步骤 {}", si + 1));
+            if let Some(entry) = step_last_cases.iter_mut().find(|(idx, _, _)| *idx == si) {
+                entry.2 = ci;
+            } else {
+                step_last_cases.push((si, label.clone(), ci));
+            }
+            if let Some(ss) = step_summaries.iter_mut().find(|s| s.step_index == si) {
+                ss.case_count += 1;
+                ss.last_case_index = ci;
+                ss.all_converged &= c.stats.converged;
+            } else {
+                step_summaries.push(StepSummaryJson {
+                    step_index: si,
+                    label,
+                    dataset_id: format!("dset_step{}", si + 1),
+                    case_count: 1,
+                    last_case_index: ci,
+                    all_converged: c.stats.converged,
+                });
+            }
+        }
+    }
+    project.sync_step_datasets(&step_last_cases);
+
     validate_postproc_expressions(&project, &params, &cases)?;
 
     let case_summaries: Vec<CaseSummaryJson> = cases
@@ -1536,6 +1643,7 @@ pub fn execute_solve(args: &SolveArgs) -> Result<SolveSummaryJson, String> {
         convergence_warnings,
         selection_warnings,
         mesh_quality: Some(mesh_quality),
+        steps: step_summaries,
         cases: case_summaries,
         exports,
     };
@@ -1765,6 +1873,8 @@ fn summarize_case(
     Ok(CaseSummaryJson {
         index,
         label: case.case_label.clone(),
+        step_index: case.step_index,
+        step_label: case.step_label.clone(),
         param_value: case.param_value.and_then(finite_opt),
         param_values: case
             .param_values

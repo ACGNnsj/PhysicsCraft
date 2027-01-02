@@ -100,6 +100,52 @@ pub fn format_unsupported_error(
     }
 }
 
+/// Honest pre-flight guard before spawning any external solver backend (Elmer / CalculiX / OpenFOAM).
+/// Rejects built-in-only study capabilities (multi-step chains, auxiliary continuation sweeps,
+/// and monolithic fully-coupled built-in Newton coupling) with a clear actionable error.
+pub fn validate_external_backend_preflight(
+    backend: ExternalBackend,
+    project: &Project,
+) -> Result<(), String> {
+    if !project.study.steps.is_empty() {
+        if project.study.enabled_steps().is_empty() {
+            return Err(format!(
+                "多研究步列表非空但未启用任何研究步；请启用研究步并改用内置求解器，或清空多研究步列表以继续使用 {}。",
+                backend.label()
+            ));
+        }
+        return Err(format_unsupported_error(
+            backend,
+            "多研究步串联（Multi-Step Study）与跨步场传递（也可清空多研究步列表以继续使用当前外部后端）",
+            &["内置求解器"],
+        ));
+    }
+    if project.study.aux_sweep.enabled {
+        return Err(format_unsupported_error(
+            backend,
+            "非线性辅助扫描 / 载荷延拓（Auxiliary Sweep）（也可关闭辅助扫描以继续使用当前外部后端）",
+            &["内置求解器"],
+        ));
+    }
+    let is_coupled_physics = matches!(
+        project.physics.kind,
+        PhysicsKind::JouleHeating
+            | PhysicsKind::ConjugateHeatTransfer
+            | PhysicsKind::ThermalStress
+            | PhysicsKind::ElectroThermalStress
+    );
+    if is_coupled_physics
+        && project.study.nonlinear.coupling == crate::model::CouplingStrategy::FullyCoupled
+    {
+        return Err(format_unsupported_error(
+            backend,
+            "内置全耦合单块非线性求解（FullyCoupled）（也可切换为分离式 Segregated 以继续使用当前外部后端）",
+            &["内置求解器"],
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -898,6 +944,8 @@ pub fn parse_external_result_json(
         param_values: Vec::new(),
         physics,
         case_label: "外部求解器".to_owned(),
+        step_index: None,
+        step_label: None,
     })
 }
 

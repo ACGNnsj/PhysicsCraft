@@ -26,7 +26,7 @@ use std::time::Instant;
 /// Assemble the 3D geometric (initial stress) stiffness matrix K_G(σ₀) on P1 tetrahedra.
 /// Returns `(triplets, max_abs_entry)`.
 #[allow(clippy::too_many_arguments)]
-fn assemble_geometric_stiffness_triplets(
+pub(super) fn assemble_geometric_stiffness_triplets(
     formulation: SolidFormulation,
     mesh: &MeshData,
     disp0: &[[f64; 3]],
@@ -200,6 +200,21 @@ pub fn solve_linear_buckling_cases(
     mesh: &Arc<MeshData>,
     features: &[ResolvedFeature],
     cancel: &AtomicBool,
+    on_mode: impl FnMut(usize, usize, Arc<CaseSolution>),
+) -> Result<Vec<Arc<CaseSolution>>, String> {
+    solve_linear_buckling_cases_with_preload(project, params, mesh, features, None, cancel, on_mode)
+}
+
+/// Solve a Linear Buckling eigenvalue study, optionally reusing a pre-solved static displacement
+/// and thermal/electric field from a preceding study step (`Stationary -> LinearBuckling`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_linear_buckling_cases_with_preload(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &Arc<MeshData>,
+    features: &[ResolvedFeature],
+    preload: Option<(&[[f64; 3]], Option<&[f64]>, Option<Arc<Vec<f64>>>)>,
+    cancel: &AtomicBool,
     mut on_mode: impl FnMut(usize, usize, Arc<CaseSolution>),
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
     if !project.physics.kind.is_structural() {
@@ -225,9 +240,12 @@ pub fn solve_linear_buckling_cases(
     let max_iter = project.study.max_iterations.clamp(50, 50_000);
     let mat_exprs = parse_solid_materials(project)?;
 
-    // Optional coupled thermal / electro-thermal pre-stress field (honoring nonlinear temp coeffs & convergence).
-    let (temp_opt, pot_opt) =
-        solve_coupled_thermal_presolve(project, params, mesh, features, "线性屈曲", cancel)?;
+    // Optional coupled thermal / electro-thermal pre-stress field (reusing previous step when provided).
+    let (temp_opt, pot_opt) = if let Some((_, preload_temp, preload_pot)) = preload.as_ref() {
+        (preload_temp.map(|t| t.to_vec()), preload_pot.clone())
+    } else {
+        solve_coupled_thermal_presolve(project, params, mesh, features, "线性屈曲", cancel)?
+    };
 
     let thermal_owned = if let Some(ref temp) = temp_opt {
         let t_ref = expr::eval(&project.physics.solid.ref_temperature, params)
@@ -257,27 +275,32 @@ pub fn solve_linear_buckling_cases(
     let dirichlet_nodes = dof - free_dofs;
     let mut k_mat = Csr::from_triplets(dof, sys.triplets.clone())?;
     let nnz = k_mat.values.len();
-    let mut rhs0 = sys.rhs.clone();
-    k_mat.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut rhs0);
+    let disp0 = if let Some((u0_pre, _, _)) = preload.filter(|(u0, _, _)| u0.len() == n) {
+        u0_pre.to_vec()
+    } else {
+        let mut rhs0 = sys.rhs.clone();
+        k_mat.apply_dirichlet(&sys.is_dirichlet, &sys.dir_value, &mut rhs0);
 
-    let (u0_flat, _, pre_converged) = solve_cg_block3(
-        &k_mat,
-        &rhs0,
-        &sys.is_dirichlet,
-        &sys.dir_value,
-        tol,
-        max_iter,
-        cancel,
-        &mut |_, _, _| {},
-    )?;
-    if !pre_converged {
-        return Err("线性屈曲预应力静力求解未收敛，请检查约束或增大最大迭代次数".to_owned());
-    }
+        let (u0_flat, _, pre_converged) = solve_cg_block3(
+            &k_mat,
+            &rhs0,
+            &sys.is_dirichlet,
+            &sys.dir_value,
+            tol,
+            max_iter,
+            cancel,
+            &mut |_, _, _| {},
+        )?;
+        if !pre_converged {
+            return Err("线性屈曲预应力静力求解未收敛，请检查约束或增大最大迭代次数".to_owned());
+        }
 
-    let mut disp0 = Vec::with_capacity(n);
-    for i in 0..n {
-        disp0.push([u0_flat[3 * i], u0_flat[3 * i + 1], u0_flat[3 * i + 2]]);
-    }
+        let mut d0 = Vec::with_capacity(n);
+        for i in 0..n {
+            d0.push([u0_flat[3 * i], u0_flat[3 * i + 1], u0_flat[3 * i + 2]]);
+        }
+        d0
+    };
 
     // Step 2: Assemble geometric stiffness K_G(σ₀), apply 2D extrusion reduction if applicable,
     // and zero Dirichlet rows/cols.
@@ -526,6 +549,8 @@ pub fn solve_linear_buckling_cases(
             param_values: Vec::new(),
             physics: project.physics.kind,
             case_label: label,
+            step_index: None,
+            step_label: None,
         });
         on_mode(mi, total_modes, case.clone());
         out.push(case);

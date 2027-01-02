@@ -918,6 +918,28 @@ impl Project {
     /// cannot poison rendering, bounding boxes, or resource allocation.
     pub fn sanitize_loaded(&mut self) {
         self.study.nonlinear.sanitize();
+        self.study.aux_sweep.sanitize();
+        self.study.steps.truncate(MAX_STUDY_STEPS);
+        let mut seen_step_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        let mut next_step_id = self
+            .study
+            .steps
+            .iter()
+            .map(|st| st.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1);
+        for st in &mut self.study.steps {
+            if st.id == 0 || !seen_step_ids.insert(st.id) {
+                while !seen_step_ids.insert(next_step_id) {
+                    next_step_id = next_step_id.saturating_add(1);
+                }
+                st.id = next_step_id;
+                next_step_id = next_step_id.saturating_add(1);
+            }
+            st.sanitize();
+        }
         self.mesh.feature_angle_deg = if self.mesh.feature_angle_deg.is_finite() {
             self.mesh.feature_angle_deg.clamp(1.0, 89.0)
         } else {
@@ -2658,5 +2680,43 @@ $EndElements
         assert!(legacy.results.filter_rescale_colorbar);
         assert!(!legacy.results.derived_values[0].filter_enabled);
         assert!(legacy.results.derived_values[0].filter_expr.is_empty());
+    }
+}
+
+impl Project {
+    /// Synchronize per-step named datasets (`dset_step1`, `dset_step2`, ...) for a completed
+    /// multi-step study while binding `dset1` to the final active step's last case index.
+    pub fn sync_step_datasets(&mut self, step_last_cases: &[(usize, String, usize)]) {
+        self.results.datasets.retain(|d| !d.id.starts_with("dset_step"));
+        if step_last_cases.is_empty() {
+            return;
+        }
+        let final_case_idx = step_last_cases.last().map(|(_, _, idx)| *idx).unwrap_or(0);
+        if let Some(d1) = self.results.datasets.iter_mut().find(|d| d.id == "dset1") {
+            if let DatasetKind::Solution { case_index } = &mut d1.kind {
+                *case_index = final_case_idx;
+            }
+        }
+        let insert_pos = self
+            .results
+            .datasets
+            .iter()
+            .position(|d| d.id == "dset1")
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        for (offset, (step_idx, step_name, last_case_idx)) in step_last_cases.iter().enumerate() {
+            let id = format!("dset_step{}", step_idx + 1);
+            let name = format!("步骤 {}：{}", step_idx + 1, step_name);
+            self.results.datasets.insert(
+                insert_pos + offset,
+                DatasetDef {
+                    id,
+                    name,
+                    kind: DatasetKind::Solution {
+                        case_index: *last_case_idx,
+                    },
+                },
+            );
+        }
     }
 }

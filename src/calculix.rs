@@ -111,6 +111,7 @@ fn calculix_dim_mode(project: &Project) -> CalculixDimMode {
 
 /// Validate that the project's physics and study type are supported by CalculiX.
 pub fn validate_calculix_project(project: &Project) -> Result<(), String> {
+    crate::external::validate_external_backend_preflight(crate::external::ExternalBackend::CalculiX, project)?;
     use crate::external::{format_unsupported_error, supporting_backends_for, ExternalBackend};
     match project.physics.kind {
         PhysicsKind::HeatTransfer | PhysicsKind::SolidMechanics | PhysicsKind::ThermalStress => {}
@@ -2319,6 +2320,8 @@ pub fn build_solutions_from_frd(
             param_value: param_val,
             param_values: Vec::new(),
             case_label: label,
+            step_index: None,
+            step_label: None,
             mesh: Arc::clone(mesh),
             features: Arc::clone(features),
             result: field_res,

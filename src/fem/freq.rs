@@ -498,6 +498,8 @@ pub fn solve_frequency_domain_cases(
             param_values: Vec::new(),
             physics: project.physics.kind,
             case_label: format!("频率 {:.2} Hz", f_hz),
+            step_index: None,
+            step_label: None,
         });
         on_step(idx, total, sol.clone());
         out.push(sol);
