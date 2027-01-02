@@ -2207,3 +2207,180 @@ fn e2e_elmer_mpi_parallel_mumps_and_iterative_match_serial() {
         "MPI×2 Iterative diverged from serial reference: max |ΔT| = {iter_max_diff:.3e} K"
     );
 }
+
+#[test]
+fn e2e_gmsh_local_size_field_and_curvature_refinement() {
+    let Some(gmsh_bin) = resolve_solver_or_skip("gmsh", find_gmsh_binary("")) else {
+        return;
+    };
+    let tmp = TempDirGuard::new("gmsh_local_curv");
+
+    // 1. Box with local size control on -X face (h_min = 0.004, dist_max = 0.04)
+    let mut p = box_project("0.20", "0.08", "0.04", PhysicsKind::HeatTransfer, MeshPreset::Coarser);
+    p.named_selections.push(crate::model::NamedSelection {
+        id: "ns_left".into(),
+        name: "LeftFace".into(),
+        dim: crate::topology::EntityDim::Face,
+        rule: crate::model::SelectionRule::BoundingBox {
+            min: ["-0.105".into(), "-0.05".into(), "-0.03".into()],
+            max: ["-0.095".into(), "0.05".into(), "0.03".into()],
+        },
+        resolved_ids: Vec::new(),
+        status: crate::topology::RebindStatus::Unresolved,
+        status_message: None,
+    });
+    p.mesh.local_size_rules.push(crate::model::LocalSizeRule {
+        id: "lsr_left".into(),
+        name: "LeftFaceFine".into(),
+        enabled: true,
+        target: crate::model::LocalSizeTarget::NamedSelection {
+            selection_id: "ns_left".into(),
+        },
+        h_min: 0.004,
+        dist_max: 0.04,
+    });
+    let params = evaluate_project_parameters(&p).0;
+    let opts = GmshOptions {
+        source: GmshSource::ParametricGeometry,
+        target_size: Some(0.025),
+        feature_angle_deg: 35.0,
+        gmsh_bin_override: gmsh_bin.clone(),
+        binary_msh: false,
+        element_order: 1,
+        reference_topology: None,
+    };
+    let (m_local, _msh_path, _logs) =
+        run_gmsh_mesher(&p, &params, &tmp.0.join("box_local"), &opts).unwrap();
+
+    let avg_edge = |m: &crate::mesh::MeshData, x_pred: fn(f64) -> bool| -> f64 {
+        let mut sum = 0.0;
+        let mut cnt = 0usize;
+        for &t in &m.tets {
+            let p0 = glam::DVec3::from_array(m.nodes[t[0] as usize]);
+            let p1 = glam::DVec3::from_array(m.nodes[t[1] as usize]);
+            let p2 = glam::DVec3::from_array(m.nodes[t[2] as usize]);
+            let p3 = glam::DVec3::from_array(m.nodes[t[3] as usize]);
+            let cx = (p0.x + p1.x + p2.x + p3.x) * 0.25;
+            if x_pred(cx) {
+                let lmax = p0
+                    .distance(p1)
+                    .max(p0.distance(p2))
+                    .max(p0.distance(p3))
+                    .max(p1.distance(p2))
+                    .max(p1.distance(p3))
+                    .max(p2.distance(p3));
+                sum += lmax;
+                cnt += 1;
+            }
+        }
+        assert!(cnt > 0, "expected tets in sampled region");
+        sum / cnt as f64
+    };
+    let near_h = avg_edge(&m_local, |x| x < -0.07);
+    let far_h = avg_edge(&m_local, |x| x > 0.04);
+    assert!(
+        near_h < far_h * 0.65,
+        "Gmsh near-field edge {near_h:.5} should be < 0.65 * far-field {far_h:.5}"
+    );
+    let rep_local = crate::mesh_quality::evaluate_mesh(&m_local);
+    assert_eq!(rep_local.inverted_count, 0);
+    assert!(rep_local.scaled_jacobian.min > 0.15);
+    p.resolve_named_selections(&m_local.topology, m_local.bbox, &params);
+    assert_eq!(p.named_selections[0].status, crate::topology::RebindStatus::Resolved);
+
+    // 2. Cylinder curvature refinement comparison
+    let mut p_cyl = Project::blank();
+    p_cyl.mesh.preset = MeshPreset::Coarser;
+    p_cyl.geometry = vec![crate::model::GeometryFeature {
+        name: "Cyl".into(),
+        kind: crate::model::GeometryKind::Cylinder {
+            radius: "0.04".into(),
+            height: "0.10".into(),
+        },
+        position: ["0".into(), "0".into(), "0".into()],
+        material: 0,
+    }];
+    let (m_cyl_base, _, _) =
+        run_gmsh_mesher(&p_cyl, &std::collections::HashMap::new(), &tmp.0.join("cyl_base"), &opts)
+            .unwrap();
+    p_cyl.mesh.curvature_refinement = crate::model::CurvatureRefinement {
+        enabled: true,
+        elements_per_2pi: 36,
+        min_size: 0.002,
+    };
+    let (m_cyl_curv, _, _) =
+        run_gmsh_mesher(&p_cyl, &std::collections::HashMap::new(), &tmp.0.join("cyl_curv"), &opts)
+            .unwrap();
+    assert!(
+        m_cyl_curv.tets.len() * 10 > m_cyl_base.tets.len() * 11,
+        "Gmsh curvature refinement should noticeably refine cylinder tets ({} vs {})",
+        m_cyl_curv.tets.len(),
+        m_cyl_base.tets.len()
+    );
+    let rep_curv = crate::mesh_quality::evaluate_mesh(&m_cyl_curv);
+    assert_eq!(rep_curv.inverted_count, 0);
+    assert!(
+        rep_curv.scaled_jacobian.min > 0.15,
+        "Gmsh curvature-refined cylinder min SJ {:.3} too low",
+        rep_curv.scaled_jacobian.min
+    );
+
+    // 3. CadFile + target_size: None + local size rule (exercises dynamic BoundingBox Volume{pc_vols[]} in real Gmsh)
+    let step_geo = tmp.0.join("make_cad_lsr.geo");
+    let step_file = tmp.0.join("cad_lsr.step");
+    std::fs::write(
+        &step_geo,
+        format!(
+            "SetFactory(\"OpenCASCADE\");\nGeometry.OCCTargetUnit = \"MM\";\nBox(1) = {{0, 0, 0, 100, 50, 20}};\nSave \"{}\";\n",
+            step_file.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let st = std::process::Command::new(&gmsh_bin)
+        .args(["-0", step_geo.to_str().unwrap()])
+        .output()
+        .expect("run gmsh to create STEP fixture for local size test");
+    assert!(st.status.success() && step_file.exists());
+
+    let mut p_cad = Project::blank();
+    p_cad.mesh.preset = MeshPreset::Coarser;
+    p_cad.named_selections.push(crate::model::NamedSelection {
+        id: "ns_cad_left".into(),
+        name: "CadLeft".into(),
+        dim: crate::topology::EntityDim::Face,
+        rule: crate::model::SelectionRule::BoundingBox {
+            min: ["-0.005".into(), "-0.005".into(), "-0.005".into()],
+            max: ["0.005".into(), "0.055".into(), "0.025".into()],
+        },
+        resolved_ids: Vec::new(),
+        status: crate::topology::RebindStatus::Unresolved,
+        status_message: None,
+    });
+    p_cad.mesh.local_size_rules = vec![crate::model::LocalSizeRule {
+        id: "lsr_cad_e2e".into(),
+        name: "CadLeftFine".into(),
+        enabled: true,
+        target: crate::model::LocalSizeTarget::NamedSelection {
+            selection_id: "ns_cad_left".into(),
+        },
+        h_min: 0.004,
+        dist_max: 0.025,
+    }];
+    let cad_opts = GmshOptions {
+        gmsh_bin_override: gmsh_bin,
+        source: GmshSource::CadFile(step_file),
+        target_size: None,
+        ..GmshOptions::default()
+    };
+    let (m_cad, _, _) = run_gmsh_mesher(
+        &p_cad,
+        &std::collections::HashMap::new(),
+        &tmp.0.join("cad_lsr_out"),
+        &cad_opts,
+    )
+    .expect("real gmsh CadFile + target_size=None + local size rule must succeed");
+    assert!(!m_cad.tets.is_empty());
+    let rep_cad = crate::mesh_quality::evaluate_mesh(&m_cad);
+    assert_eq!(rep_cad.inverted_count, 0);
+    assert!(rep_cad.scaled_jacobian.min > 0.15);
+}

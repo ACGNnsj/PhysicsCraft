@@ -136,10 +136,8 @@ impl WorkbenchApp {
                     ns.status_message = Some("规则已修改，请生成网格后重新解析".into());
                 }
             }
-            if ns_id.as_deref().is_some_and(|id| self.project.is_named_selection_bound(id)) {
-                self.solution = None;
-                self.live_convergence.clear();
-                self.invalidate_results();
+            if let Some(id) = ns_id.as_deref() {
+                self.on_bound_named_selection_mutated(id);
             }
         }
         if let Some(idx) = pending.dup {
@@ -170,13 +168,11 @@ impl WorkbenchApp {
                 }
                 self.selection = Selection::NamedSelections;
                 if was_bound {
-                    self.solution = None;
-                    self.live_convergence.clear();
-                    self.invalidate_results();
+                    self.on_bound_named_selection_mutated(&removed.id);
                     self.push_log(
                         LogLevel::Warn,
                         format!(
-                            "已删除命名选择集「{}」({})，但仍有物理边界条件引用该选择集，请在边界条件中重新绑定",
+                            "已删除命名选择集「{}」({})，但仍有物理边界条件或局部尺寸规则引用该选择集，请重新绑定",
                             removed.name, removed.id
                         ),
                     );
@@ -260,10 +256,8 @@ impl WorkbenchApp {
             ns.status = RebindStatus::Unresolved;
             ns.status_message = Some("选择集为空".into());
         }
-        if ns_id.as_deref().is_some_and(|id| self.project.is_named_selection_bound(id)) {
-            self.solution = None;
-            self.live_convergence.clear();
-            self.invalidate_results();
+        if let Some(id) = ns_id.as_deref() {
+            self.on_bound_named_selection_mutated(id);
         }
         self.push_log(LogLevel::Info, "已从命名选择集中移除视口选中实体");
     }

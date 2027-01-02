@@ -66,6 +66,9 @@ pub struct SolveArgs {
     pub solver_bin: String,
     pub work_dir: Option<PathBuf>,
     pub params: Vec<(String, String)>,
+    pub local_sizes: Vec<String>,
+    pub curvature_elements: Option<u32>,
+    pub curvature_min_size: Option<String>,
     pub case_index: Option<usize>,
     pub export_vtu: Option<PathBuf>,
     pub export_pvd: Option<PathBuf>,
@@ -89,6 +92,9 @@ impl Default for SolveArgs {
             solver_bin: String::new(),
             work_dir: None,
             params: Vec::new(),
+            local_sizes: Vec::new(),
+            curvature_elements: None,
+            curvature_min_size: None,
             case_index: None,
             export_vtu: None,
             export_pvd: None,
@@ -110,6 +116,9 @@ pub struct ValidateArgs {
     pub project_file: Option<PathBuf>,
     pub library_id: Option<String>,
     pub params: Vec<(String, String)>,
+    pub local_sizes: Vec<String>,
+    pub curvature_elements: Option<u32>,
+    pub curvature_min_size: Option<String>,
     pub json: bool,
 }
 
@@ -160,6 +169,9 @@ GUI 选项:
   --solver-bin <path>          外部求解器可执行文件或安装目录覆盖路径
   --work-dir <dir>             外部求解器临时工作目录
   --param <NAME=EXPR>          覆盖或新增全局参数（可重复指定）
+  --local-size <SPEC>          添加局部尺寸规则 <face|edge|vertex|ns>:<id>:<h_min>:<dist_max>（可重复）
+  --curvature-elements <N>     启用曲率自适应加密并设置每 2π 弧度单元数 (4..=256)
+  --curvature-min-size <H>     设置曲率自适应加密最小尺寸下限 [m]（需配合启用曲率加密）
   --case <index>               单工况导出使用的 0 基索引（默认最后一个工况）
   --export-vtu <file.vtu>      导出所选工况的 VTU 场文件
   --export-pvd <dir>           导出全部工况为 ParaView PVD + VTU 序列
@@ -293,6 +305,37 @@ fn parse_solve_args(args: &[String]) -> Result<SolveArgs, String> {
             "--solver-bin" => out.solver_bin = take_val("--solver-bin")?,
             "--work-dir" => out.work_dir = Some(PathBuf::from(take_val("--work-dir")?)),
             "--param" => out.params.push(parse_param_assignment(&take_val("--param")?)?),
+            "--local-size" => {
+                let raw = take_val("--local-size")?;
+                parse_local_size_spec(&raw)?;
+                out.local_sizes.push(raw);
+            }
+            "--curvature-elements" => {
+                let raw = take_val("--curvature-elements")?;
+                let n: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("--curvature-elements 需要正整数，收到 `{raw}`"))?;
+                if n < crate::model::MIN_CURVATURE_ELEMENTS_PER_2PI
+                    || n > crate::model::MAX_CURVATURE_ELEMENTS_PER_2PI
+                {
+                    return Err(format!(
+                        "--curvature-elements 必须在 {}..={} 范围内，收到 {n}",
+                        crate::model::MIN_CURVATURE_ELEMENTS_PER_2PI,
+                        crate::model::MAX_CURVATURE_ELEMENTS_PER_2PI
+                    ));
+                }
+                out.curvature_elements = Some(n);
+            }
+            "--curvature-min-size" => {
+                let raw = take_val("--curvature-min-size")?;
+                let v: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("--curvature-min-size 需要正浮点数，收到 `{raw}`"))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("--curvature-min-size 必须为正有限数，收到 `{raw}`"));
+                }
+                out.curvature_min_size = Some(raw);
+            }
             "--case" => {
                 let raw = take_val("--case")?;
                 let parsed: usize = raw
@@ -378,6 +421,37 @@ fn parse_validate_args(args: &[String]) -> Result<ValidateArgs, String> {
         match flag {
             "--library" => out.library_id = Some(take_val("--library")?),
             "--param" => out.params.push(parse_param_assignment(&take_val("--param")?)?),
+            "--local-size" => {
+                let raw = take_val("--local-size")?;
+                parse_local_size_spec(&raw)?;
+                out.local_sizes.push(raw);
+            }
+            "--curvature-elements" => {
+                let raw = take_val("--curvature-elements")?;
+                let n: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("--curvature-elements 需要正整数，收到 `{raw}`"))?;
+                if n < crate::model::MIN_CURVATURE_ELEMENTS_PER_2PI
+                    || n > crate::model::MAX_CURVATURE_ELEMENTS_PER_2PI
+                {
+                    return Err(format!(
+                        "--curvature-elements 必须在 {}..={} 范围内，收到 {n}",
+                        crate::model::MIN_CURVATURE_ELEMENTS_PER_2PI,
+                        crate::model::MAX_CURVATURE_ELEMENTS_PER_2PI
+                    ));
+                }
+                out.curvature_elements = Some(n);
+            }
+            "--curvature-min-size" => {
+                let raw = take_val("--curvature-min-size")?;
+                let v: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("--curvature-min-size 需要正浮点数，收到 `{raw}`"))?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err(format!("--curvature-min-size 必须为正有限数，收到 `{raw}`"));
+                }
+                out.curvature_min_size = Some(raw);
+            }
             "--json" => {
                 if inline_val.is_some() {
                     return Err("`--json` 为开关选项，不接受 `=` 取值".to_owned());
@@ -704,7 +778,97 @@ fn load_solve_project(args: &SolveArgs) -> Result<Project, String> {
             });
         }
     }
+    for spec in &args.local_sizes {
+        let mut rule = parse_local_size_spec(spec)?;
+        rule.id = project.mesh.next_local_size_rule_id();
+        project.mesh.local_size_rules.push(rule);
+    }
+    if let Some(n) = args.curvature_elements {
+        project.mesh.curvature_refinement.enabled = true;
+        project.mesh.curvature_refinement.elements_per_2pi = n;
+    }
+    if let Some(ms_raw) = &args.curvature_min_size {
+        if !project.mesh.curvature_refinement.enabled {
+            return Err(
+                "--curvature-min-size 需要同时指定 --curvature-elements 或在工程中已启用曲率自适应加密"
+                    .to_owned(),
+            );
+        }
+        let ms: f64 = ms_raw
+            .parse()
+            .map_err(|_| format!("无效的 --curvature-min-size `{ms_raw}`"))?;
+        project.mesh.curvature_refinement.min_size = ms;
+    }
+    project.mesh.validate_local_sizing(&project.named_selections)?;
     Ok(project)
+}
+
+/// Parse `--local-size <face|edge|vertex|ns>:<id>:<h_min>:<dist_max>`.
+/// Splits `kind` from the left and `h_min:dist_max` from the right so legacy `selection_id`
+/// values containing `:` remain intact.
+fn parse_local_size_spec(spec: &str) -> Result<crate::model::LocalSizeRule, String> {
+    let fmt_err = || {
+        format!(
+            "--local-size 格式应为 <face|edge|vertex|ns>:<id>:<h_min>:<dist_max>，收到 `{spec}`"
+        )
+    };
+    let (kind_raw, rest) = spec.split_once(':').ok_or_else(fmt_err)?;
+    let (id_and_h, dist_raw) = rest.rsplit_once(':').ok_or_else(fmt_err)?;
+    let (id_raw, h_raw) = id_and_h.rsplit_once(':').ok_or_else(fmt_err)?;
+    let kind = kind_raw.trim().to_ascii_lowercase();
+    let id_str = id_raw.trim();
+    let h_min: f64 = h_raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("--local-size h_min 无效: `{h_raw}`"))?;
+    let dist_max: f64 = dist_raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("--local-size dist_max 无效: `{dist_raw}`"))?;
+    if !h_min.is_finite() || h_min <= 0.0 {
+        return Err(format!("--local-size h_min 必须为正有限数，收到 `{h_raw}`"));
+    }
+    if !dist_max.is_finite() || dist_max <= 0.0 {
+        return Err(format!("--local-size dist_max 必须为正有限数，收到 `{dist_raw}`"));
+    }
+    let target = match kind.as_str() {
+        "ns" | "selection" => {
+            if id_str.is_empty() {
+                return Err("--local-size 命名选择集 ID 不能为空".to_owned());
+            }
+            crate::model::LocalSizeTarget::NamedSelection {
+                selection_id: id_str.to_owned(),
+            }
+        }
+        "face" | "edge" | "vertex" => {
+            let dim = match kind.as_str() {
+                "face" => crate::topology::EntityDim::Face,
+                "edge" => crate::topology::EntityDim::Edge,
+                "vertex" => crate::topology::EntityDim::Vertex,
+                _ => unreachable!(),
+            };
+            let entity_id: u32 = id_str
+                .parse()
+                .map_err(|_| format!("--local-size 实体 ID 必须为正整数，收到 `{id_str}`"))?;
+            if entity_id == 0 {
+                return Err("--local-size 实体 ID 必须 >= 1".to_owned());
+            }
+            crate::model::LocalSizeTarget::Entity { dim, entity_id }
+        }
+        other => {
+            return Err(format!(
+                "--local-size 目标类型不支持 `{other}`（支持 face | edge | vertex | ns）"
+            ));
+        }
+    };
+    Ok(crate::model::LocalSizeRule {
+        id: String::new(),
+        name: format!("CLI {kind}:{id_str}"),
+        enabled: true,
+        target,
+        h_min,
+        dist_max,
+    })
 }
 
 fn find_library_entry(id: &str) -> Result<&'static AppLibraryEntry, String> {
@@ -1436,6 +1600,9 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<ValidateSummaryJson, Stri
         project_file: args.project_file.clone(),
         library_id: args.library_id.clone(),
         params: args.params.clone(),
+        local_sizes: args.local_sizes.clone(),
+        curvature_elements: args.curvature_elements,
+        curvature_min_size: args.curvature_min_size.clone(),
         ..Default::default()
     };
     let mut project = load_solve_project(&load_args)?;
@@ -2003,4 +2170,85 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn cli_parses_local_size_and_curvature_flags_and_validates() {
+        let ok = parse_solve_args(&[
+            "--library".into(),
+            "heat-block".into(),
+            "--local-size".into(),
+            "face:1:0.008:0.025".into(),
+            "--curvature-elements".into(),
+            "16".into(),
+            "--curvature-min-size".into(),
+            "0.002".into(),
+        ])
+        .unwrap();
+        assert_eq!(ok.local_sizes.len(), 1);
+        assert_eq!(ok.curvature_elements, Some(16));
+        assert_eq!(ok.curvature_min_size.as_deref(), Some("0.002"));
+        let colon_ns = parse_local_size_spec("ns:ns_box:hot:0.005:0.02").unwrap();
+        assert_eq!(
+            colon_ns.target,
+            crate::model::LocalSizeTarget::NamedSelection {
+                selection_id: "ns_box:hot".into()
+            }
+        );
+        let lonely_ms = SolveArgs {
+            library_id: Some("heat-block".into()),
+            curvature_min_size: Some("0.003".into()),
+            ..SolveArgs::default()
+        };
+        assert!(load_solve_project(&lonely_ms).is_err());
+
+        // Reject invalid local-size and curvature inputs
+        assert!(parse_solve_args(&[
+            "--library".into(),
+            "heat-block".into(),
+            "--local-size".into(),
+            "face:1:-0.01:0.02".into(),
+        ])
+        .is_err());
+        assert!(parse_solve_args(&[
+            "--library".into(),
+            "heat-block".into(),
+            "--local-size".into(),
+            "domain:1:0.01:0.02".into(),
+        ])
+        .is_err());
+        assert!(parse_solve_args(&[
+            "--library".into(),
+            "heat-block".into(),
+            "--curvature-elements".into(),
+            "0".into(),
+        ])
+        .is_err());
+        assert!(parse_solve_args(&[
+            "--library".into(),
+            "heat-block".into(),
+            "--curvature-min-size".into(),
+            "NaN".into(),
+        ])
+        .is_err());
+
+        // End-to-end validate with local size flag refines mesh cleanly
+        let base_val = execute_validate(&ValidateArgs {
+            library_id: Some("heat-block".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let ref_val = execute_validate(&ValidateArgs {
+            library_id: Some("heat-block".into()),
+            local_sizes: vec!["face:1:0.006:0.025".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            ref_val.tets > base_val.tets,
+            "CLI --local-size should refine mesh ({} vs {})",
+            ref_val.tets,
+            base_val.tets
+        );
+        assert_eq!(ref_val.mesh_quality.inverted_count, 0);
+    }
 }

@@ -437,6 +437,31 @@ impl MeshQualityViewState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshSig {
+    pub preset: crate::model::MeshPreset,
+    pub feature_angle_bits: u64,
+    pub domain_factors: Vec<(usize, u64)>,
+    pub local_rules: Vec<(String, bool, crate::model::LocalSizeTarget, u64, u64)>,
+    /// Snapshot of `(selection_id, serialized (dim, rule))` for every `NamedSelection`
+    /// referenced by a local size rule so edits to the selection invalidate mesh state.
+    pub referenced_ns_specs: Vec<(String, Option<String>)>,
+    pub curvature: (bool, u32, u64),
+}
+
+impl Default for MeshSig {
+    fn default() -> Self {
+        Self {
+            preset: crate::model::MeshPreset::Normal,
+            feature_angle_bits: 35.0_f64.to_bits(),
+            domain_factors: Vec::new(),
+            local_rules: Vec::new(),
+            referenced_ns_specs: Vec::new(),
+            curvature: (false, 12, 0.002_f64.to_bits()),
+        }
+    }
+}
+
 pub struct WorkbenchApp {
     pub project: Project,
     pub history: history::UndoHistory,
@@ -615,7 +640,7 @@ pub struct WorkbenchApp {
     pub gmsh_launched_parametric: bool,
     pub project_rev: u64,
     pub gmsh_bnds_need_review: bool,
-    pub gmsh_launch_mesh_sig: (crate::model::MeshPreset, u64, Vec<(usize, u64)>),
+    pub gmsh_launch_mesh_sig: MeshSig,
 }
 
 impl WorkbenchApp {
@@ -816,7 +841,7 @@ impl WorkbenchApp {
             gmsh_launched_parametric: false,
             project_rev: 1,
             gmsh_bnds_need_review: false,
-            gmsh_launch_mesh_sig: (crate::model::MeshPreset::Normal, 35.0_f64.to_bits(), Vec::new()),
+            gmsh_launch_mesh_sig: MeshSig::default(),
         };
 
         app.push_log(LogLevel::Info, format!("界面字体: {}", app.font_desc));
@@ -2091,7 +2116,7 @@ impl WorkbenchApp {
         }
     }
 
-    pub(super) fn current_mesh_sig(&self) -> (crate::model::MeshPreset, u64, Vec<(usize, u64)>) {
+    pub(super) fn current_mesh_sig(&self) -> MeshSig {
         let factors = self
             .project
             .mesh
@@ -2099,11 +2124,52 @@ impl WorkbenchApp {
             .iter()
             .map(|&(d, f)| (d, f.to_bits()))
             .collect();
-        (
-            self.project.mesh.preset,
-            self.project.mesh.feature_angle_deg.to_bits(),
-            factors,
-        )
+        let local_rules = self
+            .project
+            .mesh
+            .local_size_rules
+            .iter()
+            .map(|r| (r.id.clone(), r.enabled, r.target.clone(), r.h_min.to_bits(), r.dist_max.to_bits()))
+            .collect();
+        let referenced_ns_specs = self
+            .project
+            .mesh
+            .local_size_rules
+            .iter()
+            .filter_map(|r| match &r.target {
+                crate::model::LocalSizeTarget::NamedSelection { selection_id } => {
+                    let sid = selection_id.trim();
+                    let spec = self
+                        .project
+                        .named_selections
+                        .iter()
+                        .find(|n| n.id == sid)
+                        .and_then(|n| serde_json::to_string(&(n.dim, &n.rule)).ok());
+                    Some((sid.to_owned(), spec))
+                }
+                crate::model::LocalSizeTarget::Entity { .. } => None,
+            })
+            .collect();
+        let cr = &self.project.mesh.curvature_refinement;
+        MeshSig {
+            preset: self.project.mesh.preset,
+            feature_angle_bits: self.project.mesh.feature_angle_deg.to_bits(),
+            domain_factors: factors,
+            local_rules,
+            referenced_ns_specs,
+            curvature: (cr.enabled, cr.elements_per_2pi, cr.min_size.to_bits()),
+        }
+    }
+
+    pub(super) fn on_bound_named_selection_mutated(&mut self, ns_id: &str) {
+        if self.project.is_named_selection_used_by_local_sizing(ns_id) && self.mesh.is_some() {
+            self.mesh_stale = true;
+        }
+        if self.project.is_named_selection_bound(ns_id) {
+            self.solution = None;
+            self.live_convergence.clear();
+            self.invalidate_results();
+        }
     }
 
     pub(super) fn invalid_boundary_diagnostics(&self, max_bnd: u32) -> (Vec<u32>, Vec<String>) {

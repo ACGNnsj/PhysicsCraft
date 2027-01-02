@@ -420,6 +420,7 @@ impl MeshBuilder {
 
 /// Generate a 3D tetrahedral mesh for the project using the configured preset.
 pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result<Arc<MeshData>, String> {
+    project.mesh.validate_local_sizing(&project.named_selections)?;
     let imported = project.mesh.imported_mesh_path.trim();
     if !imported.is_empty() {
         let mut mesh = crate::mesh_import::import_mesh_file(
@@ -434,6 +435,19 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
                 .map(|g| g.material)
                 .unwrap_or(0);
             dom.material = if mat_idx < project.materials.len() { mat_idx } else { 0 };
+        }
+        if project.mesh.has_active_local_refinement() {
+            let import_ms = mesh.generation_ms;
+            let (refined, _) = crate::amr::refine_mesh_by_size_field(
+                &mesh,
+                project,
+                params,
+                &[],
+                crate::amr::DEFAULT_LOCAL_REFINE_MAX_PASSES,
+                crate::amr::DEFAULT_LOCAL_REFINE_MAX_TETS,
+            )?;
+            mesh = Arc::unwrap_or_clone(refined);
+            mesh.generation_ms += import_ms;
         }
         populate_imported_identity_pairs(&mut mesh, project, params);
         return Ok(Arc::new(mesh));
@@ -614,7 +628,7 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
         project.mesh.feature_angle_deg as f64,
     );
     let ms = start.elapsed().as_secs_f64() * 1000.0;
-    Ok(Arc::new(MeshData {
+    let base_mesh = MeshData {
         nodes: b.nodes,
         tets: b.tets,
         tet_domain: b.tet_domain,
@@ -629,7 +643,37 @@ pub fn generate_mesh(project: &Project, params: &HashMap<String, f64>) -> Result
         identity_pairs,
         contact_tol,
         topology,
-    }))
+    };
+
+    if project.mesh.has_active_local_refinement() {
+        let (mut refined_arc, stats) = crate::amr::refine_mesh_by_size_field(
+            &base_mesh,
+            project,
+            params,
+            &features,
+            crate::amr::DEFAULT_LOCAL_REFINE_MAX_PASSES,
+            crate::amr::DEFAULT_LOCAL_REFINE_MAX_TETS,
+        )?;
+        if stats.passes_executed > 0 {
+            if let Some(refined) = Arc::get_mut(&mut refined_arc) {
+                refined.generation_ms = start.elapsed().as_secs_f64() * 1000.0;
+                if project.geometry_finalization == GeometryFinalization::FormAssembly && features.len() > 1 {
+                    refined.identity_pairs = detect_identity_pairs(
+                        &refined.nodes,
+                        &refined.tets,
+                        &refined.boundary_faces,
+                        &features,
+                        &project.identity_pairs,
+                        project.identity_pairs_initialized,
+                        contact_tol,
+                    );
+                }
+            }
+        }
+        return Ok(refined_arc);
+    }
+
+    Ok(Arc::new(base_mesh))
 }
 
 fn divisions(extent: f64, h: f64, max_div: usize) -> usize {
