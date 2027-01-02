@@ -4715,9 +4715,16 @@ fn elmer_export_expands_named_selection_bcs_for_overridden_physics_mode() {
         !deck.contains("Target Boundaries(1) = 99"),
         "stale stored boundary 99 must be replaced by expanded NamedSelection faces"
     );
-    assert!(
-        deck.contains("Target Boundaries(1) = 1\n") && deck.contains("Target Boundaries(1) = 2\n"),
-        "expanded NamedSelection must apply Temperature BC to both faces 1 and 2"
-    );
-    assert!(deck.contains("Temperature = Real 350.000000000"));
+    for bid in [1, 2] {
+        let target = format!("Target Boundaries(1) = {bid}\n");
+        let block = deck
+            .split_once(&target)
+            .and_then(|(_, rest)| rest.split_once("\nEnd"))
+            .map(|(clauses, _)| clauses)
+            .unwrap_or_else(|| panic!("missing boundary block for face {bid}"));
+        assert!(
+            block.contains("Temperature = Real 350.000000000"),
+            "expanded NamedSelection must apply Temperature BC to face {bid}"
+        );
+    }
 }

@@ -48,21 +48,39 @@ fn map_nodes_2(raw: &[usize], lut: &HashMap<usize, u32>) -> Option<[u32; 2]> {
 
 fn build_native_curve_groups(
     curve_edge_tags: &HashMap<[u32; 2], i64>,
+    curve_extra_tags: &HashMap<[u32; 2], Vec<i64>>,
     phys_names: &HashMap<(u8, i64), String>,
 ) -> Vec<NativeCurveGroup> {
     if curve_edge_tags.is_empty() {
         return Vec::new();
     }
-    let mut grouped: BTreeMap<i64, Vec<[u32; 2]>> = BTreeMap::new();
+    // Partition curve segments by their complete physical membership `(primary_tag, sorted_extras)`
+    // so segments sharing a primary tag with different secondary memberships stay distinct edges.
+    let mut grouped: BTreeMap<(i64, Vec<i64>), Vec<[u32; 2]>> = BTreeMap::new();
     for (&seg, &tag) in curve_edge_tags {
-        grouped.entry(tag).or_default().push(seg);
+        let mut extras: Vec<i64> = curve_extra_tags
+            .get(&seg)
+            .map(|v| v.iter().copied().filter(|&t| t != tag).collect())
+            .unwrap_or_default();
+        extras.sort_unstable();
+        extras.dedup();
+        grouped.entry((tag, extras)).or_default().push(seg);
     }
     grouped
         .into_iter()
-        .map(|(tag, mut segments)| {
+        .map(|((tag, extras), mut segments)| {
             segments.sort_unstable();
             let name = phys_names.get(&(1, tag)).cloned();
-            NativeCurveGroup { tag, name, segments }
+            let extra_groups = extras
+                .into_iter()
+                .map(|t| (t, phys_names.get(&(1, t)).cloned()))
+                .collect();
+            NativeCurveGroup {
+                tag,
+                name,
+                segments,
+                extra_groups,
+            }
         })
         .collect()
 }
@@ -1148,19 +1166,7 @@ fn parse_msh4_binary_elements(
         }
         let mut node_buf = vec![0usize; n_nodes];
         let etag = entity_tag as usize;
-        let group_key_idx: usize = if elem_type == 4 || elem_type == 11 {
-            let group_key: (u8, Vec<usize>) = match entities.volumes.get(&etag) {
-                Some(ptags) if !ptags.is_empty() => (0u8, ptags.clone()),
-                _ => (1u8, vec![etag]),
-            };
-            *key_intern.entry(group_key.clone()).or_insert_with(|| {
-                let idx = unique_keys.len();
-                unique_keys.push(group_key);
-                idx
-            })
-        } else {
-            usize::MAX
-        };
+        let mut group_key_idx: Option<usize> = None;
         let (surf_tag, surf_is_phys, surf_extras): (usize, bool, Vec<i64>) =
             match entities.surfaces.get(&etag) {
                 Some(ptags) if !ptags.is_empty() => (
@@ -1181,8 +1187,19 @@ fn parse_msh4_binary_elements(
                     return Err("Gmsh v4 二进制二阶四面体单元（类型 11）引用了不存在的节点编号".to_owned());
                 }
                 if let Some(tet) = map_nodes_4(&node_buf[..4], id_to_idx) {
+                    let kidx = *group_key_idx.get_or_insert_with(|| {
+                        let group_key: (u8, Vec<usize>) = match entities.volumes.get(&etag) {
+                            Some(ptags) if !ptags.is_empty() => (0u8, ptags.clone()),
+                            _ => (1u8, vec![etag]),
+                        };
+                        *key_intern.entry(group_key.clone()).or_insert_with(|| {
+                            let idx = unique_keys.len();
+                            unique_keys.push(group_key);
+                            idx
+                        })
+                    });
                     tets.push(tet);
-                    tet_key_indices.push(group_key_idx);
+                    tet_key_indices.push(kidx);
                 }
             } else if elem_type == 2 || elem_type == 9 {
                 if elem_type == 9 && node_buf.iter().any(|id| !id_to_idx.contains_key(id)) {
@@ -1640,19 +1657,7 @@ fn parse_msh4_elements(
         if cursor.saturating_add(count) > lines.len() {
             return Err("Gmsh v4 单元块数据被截断".to_owned());
         }
-        let group_key_idx: usize = if elem_type == 4 || elem_type == 11 {
-            let group_key: (u8, Vec<usize>) = match entities.volumes.get(&entity_tag) {
-                Some(ptags) if !ptags.is_empty() => (0u8, ptags.clone()),
-                _ => (1u8, vec![entity_tag]),
-            };
-            *key_intern.entry(group_key.clone()).or_insert_with(|| {
-                let idx = unique_keys.len();
-                unique_keys.push(group_key);
-                idx
-            })
-        } else {
-            usize::MAX
-        };
+        let mut group_key_idx: Option<usize> = None;
         let (surf_tag, surf_is_phys, surf_extras): (usize, bool, Vec<i64>) =
             match entities.surfaces.get(&entity_tag) {
                 Some(ptags) if !ptags.is_empty() => (
@@ -1671,8 +1676,19 @@ fn parse_msh4_elements(
             cursor += 1;
             if elem_type == 4 && nums.len() >= 5 {
                 if let Some(tet) = map_nodes_4(&nums[1..5], id_to_idx) {
+                    let kidx = *group_key_idx.get_or_insert_with(|| {
+                        let group_key: (u8, Vec<usize>) = match entities.volumes.get(&entity_tag) {
+                            Some(ptags) if !ptags.is_empty() => (0u8, ptags.clone()),
+                            _ => (1u8, vec![entity_tag]),
+                        };
+                        *key_intern.entry(group_key.clone()).or_insert_with(|| {
+                            let idx = unique_keys.len();
+                            unique_keys.push(group_key);
+                            idx
+                        })
+                    });
                     tets.push(tet);
-                    tet_key_indices.push(group_key_idx);
+                    tet_key_indices.push(kidx);
                 }
             } else if elem_type == 11 {
                 if nums.len() < 11 {
@@ -1682,8 +1698,19 @@ fn parse_msh4_elements(
                     return Err("Gmsh v4 二阶四面体单元（类型 11）引用了不存在的节点编号".to_owned());
                 }
                 if let Some(tet) = map_nodes_4(&nums[1..5], id_to_idx) {
+                    let kidx = *group_key_idx.get_or_insert_with(|| {
+                        let group_key: (u8, Vec<usize>) = match entities.volumes.get(&entity_tag) {
+                            Some(ptags) if !ptags.is_empty() => (0u8, ptags.clone()),
+                            _ => (1u8, vec![entity_tag]),
+                        };
+                        *key_intern.entry(group_key.clone()).or_insert_with(|| {
+                            let idx = unique_keys.len();
+                            unique_keys.push(group_key);
+                            idx
+                        })
+                    });
                     tets.push(tet);
-                    tet_key_indices.push(group_key_idx);
+                    tet_key_indices.push(kidx);
                 }
             } else if elem_type == 2 && nums.len() >= 4 {
                 if let (Some(tri), Ok(st_u32)) = (map_nodes_3(&nums[1..4], id_to_idx), u32::try_from(surf_tag)) {
@@ -2148,7 +2175,7 @@ fn build_mesh_data(
     let locator = TetLocator::build(&nodes, &clean_tets, bbox);
     let contact_tol = ((bbox.max - bbox.min).length() * 1e-4).max(1e-7);
 
-    let native_curves = build_native_curve_groups(effective_curve_tags, &phys.names);
+    let native_curves = build_native_curve_groups(effective_curve_tags, effective_curve_extra, &phys.names);
     let mut topology = crate::topology::TopologyTable::extract_with_native_curves(
         &nodes,
         &clean_tets,
@@ -2181,35 +2208,7 @@ fn build_mesh_data(
                 .insert((crate::topology::EntityDim::Face, bid), entries);
         }
     }
-    if !effective_curve_extra.is_empty() {
-        for e in &topology.edges {
-            if e.signature.native_tag.is_none() {
-                continue;
-            }
-            let mut merged_tags: Vec<i64> = Vec::new();
-            for &si in &e.members {
-                if let Some(seg) = topology.edge_segments.get(si as usize) {
-                    let ckey = canon_edge(seg.nodes[0], seg.nodes[1]);
-                    if let Some(tags) = effective_curve_extra.get(&ckey) {
-                        for &t in tags {
-                            if Some(t) != e.signature.native_tag && !merged_tags.contains(&t) {
-                                merged_tags.push(t);
-                            }
-                        }
-                    }
-                }
-            }
-            if !merged_tags.is_empty() {
-                let entries: Vec<(i64, Option<String>)> = merged_tags
-                    .into_iter()
-                    .map(|t| (t, phys.names.get(&(1, t)).cloned()))
-                    .collect();
-                topology
-                    .extra_native_groups
-                    .insert((crate::topology::EntityDim::Edge, e.id), entries);
-            }
-        }
-    }
+
     Ok(MeshData {
         nodes,
         tets: clean_tets,
@@ -3543,6 +3542,59 @@ $EndElements
         let names = parse_physical_names_bytes(&bytes);
         assert_eq!(names.get(&(2, 10)).map(String::as_str), Some("FirstGroup"));
         assert_eq!(names.get(&(2, 11)).map(String::as_str), Some("SecondGroup"));
+    }
+
+
+    #[test]
+    fn msh4_overlapping_curve_partitions_do_not_bleed_secondary_tag() {
+        let msh = "\
+$MeshFormat
+4.1 0 8
+$EndMeshFormat
+$PhysicalNames
+3
+1 10 \"PrimaryCurve\"
+1 20 \"SubCurve\"
+3 30 \"Vol\"
+$EndPhysicalNames
+$Entities
+0 2 0 1
+1 0 0 0 1 0 0 2 10 20 0
+2 1 0 0 2 0 0 1 10 0
+1 0 0 0 2 1 1 1 30 0
+$EndEntities
+$Nodes
+1 5 1 5
+3 1 0 5
+1
+2
+3
+4
+5
+0 0 0
+1 0 0
+2 0 0
+1 1 0
+1 0 1
+$EndNodes
+$Elements
+3 4 1 4
+1 1 1 1
+1 1 2
+1 2 1 1
+2 2 3
+3 1 4 2
+3 1 2 4 5
+4 2 3 4 5
+$EndElements
+";
+        let mesh = parse_gmsh_msh(msh, MeshPreset::Coarser, 35.0).expect("parse overlapping curves");
+        let sels = mesh.topology.native_group_selections();
+        let primary = sels.iter().find(|s| s.name == "PrimaryCurve").expect("PrimaryCurve");
+        let sub = sels.iter().find(|s| s.name == "SubCurve").expect("SubCurve");
+        assert_eq!(primary.resolved_ids.len(), 2, "PrimaryCurve must contain both curve partitions");
+        assert_eq!(sub.resolved_ids.len(), 1, "SubCurve must contain only the [10, 20] partition, not the [10]-only segment");
+        assert!(primary.resolved_ids.contains(&sub.resolved_ids[0]));
     }
 
 }

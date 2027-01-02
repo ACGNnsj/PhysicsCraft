@@ -11,7 +11,7 @@ use eframe::egui::{
 use glam::Vec3;
 
 use super::picking::{
-    clip_segment_to_plane, entity_ref_from_topology, pick_domain_or_face, pick_edge_screen,
+    clip_segment_to_plane, clip_triangle_to_plane, entity_ref_from_topology, pick_domain_or_face, pick_edge_screen,
     pick_vertex_screen, point_clipped, toggle_entity_selection, PickedEntity, EDGE_PICK_RADIUS_PX,
     VERTEX_PICK_RADIUS_PX,
 };
@@ -741,17 +741,21 @@ impl WorkbenchApp {
                         if tri.boundary_id == 0 || !ids.contains(&tri.boundary_id) {
                             continue;
                         }
-                        let v0 = Vec3::from_array(tri.p[0]);
-                        let v1 = Vec3::from_array(tri.p[1]);
-                        let v2 = Vec3::from_array(tri.p[2]);
-                        if point_clipped((v0 + v1 + v2) / 3.0, clip) {
+                        let poly = clip_triangle_to_plane(
+                            Vec3::from_array(tri.p[0]),
+                            Vec3::from_array(tri.p[1]),
+                            Vec3::from_array(tri.p[2]),
+                            clip,
+                        );
+                        if poly.len() < 3 {
                             continue;
                         }
-                        let p0 = self.camera.project(v0, rect, aspect);
-                        let p1 = self.camera.project(v1, rect, aspect);
-                        let p2 = self.camera.project(v2, rect, aspect);
-                        if let (Some(a), Some(b), Some(c)) = (p0, p1, p2) {
-                            painter.add(egui::Shape::convex_polygon(vec![a, b, c], fill, stroke));
+                        let projected: Option<Vec<egui::Pos2>> = poly
+                            .into_iter()
+                            .map(|v| self.camera.project(v, rect, aspect))
+                            .collect();
+                        if let Some(pts) = projected {
+                            painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
                         }
                     }
                 }
@@ -761,17 +765,21 @@ impl WorkbenchApp {
                         if tri.boundary_id == 0 || !ids.contains(&(tri.domain + 1)) {
                             continue;
                         }
-                        let v0 = Vec3::from_array(tri.p[0]);
-                        let v1 = Vec3::from_array(tri.p[1]);
-                        let v2 = Vec3::from_array(tri.p[2]);
-                        if point_clipped((v0 + v1 + v2) / 3.0, clip) {
+                        let poly = clip_triangle_to_plane(
+                            Vec3::from_array(tri.p[0]),
+                            Vec3::from_array(tri.p[1]),
+                            Vec3::from_array(tri.p[2]),
+                            clip,
+                        );
+                        if poly.len() < 3 {
                             continue;
                         }
-                        let p0 = self.camera.project(v0, rect, aspect);
-                        let p1 = self.camera.project(v1, rect, aspect);
-                        let p2 = self.camera.project(v2, rect, aspect);
-                        if let (Some(a), Some(b), Some(c)) = (p0, p1, p2) {
-                            painter.add(egui::Shape::convex_polygon(vec![a, b, c], fill, Stroke::NONE));
+                        let projected: Option<Vec<egui::Pos2>> = poly
+                            .into_iter()
+                            .map(|v| self.camera.project(v, rect, aspect))
+                            .collect();
+                        if let Some(pts) = projected {
+                            painter.add(egui::Shape::convex_polygon(pts, fill, Stroke::NONE));
                         }
                     }
                 }

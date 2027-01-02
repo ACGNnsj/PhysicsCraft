@@ -627,6 +627,12 @@ impl Project {
             .iter()
             .map(|n| n.id.clone())
             .collect();
+        let dangling_bc_ids: std::collections::HashSet<String> = self
+            .referenced_named_selection_ids()
+            .into_iter()
+            .filter(|id| !used_ids.contains(*id))
+            .map(str::to_owned)
+            .collect();
         let mut existing_keys: std::collections::HashSet<(u8, Option<i64>, String)> = self
             .named_selections
             .iter()
@@ -638,7 +644,7 @@ impl Project {
             })
             .collect();
 
-        for ns in incoming {
+        for mut ns in incoming {
             if self.named_selections.len() >= MAX_NAMED_SELECTIONS {
                 break;
             }
@@ -651,6 +657,18 @@ impl Project {
                     continue;
                 }
                 existing_keys.insert(key);
+            }
+            if dangling_bc_ids.contains(&ns.id) {
+                let base = ns.id.clone();
+                let mut suffix = 2usize;
+                loop {
+                    let candidate = format!("{base}_{suffix}");
+                    if !used_ids.contains(&candidate) && !dangling_bc_ids.contains(&candidate) {
+                        ns.id = candidate;
+                        break;
+                    }
+                    suffix = suffix.saturating_add(1);
+                }
             }
             used_ids.insert(ns.id.clone());
             self.named_selections.push(ns);
@@ -2153,4 +2171,49 @@ $EndElements
         assert_ne!(next, "ns_1", "must not reuse ID still referenced by a physics BC");
         assert_eq!(next, "ns_2");
     }
+
+        #[test]
+        fn sync_native_group_selections_does_not_hijack_dangling_bc_id() {
+            let mut project = Project::demo_heatsink_cht();
+            project.named_selections.clear();
+            project.physics.heat.boundaries = vec![HeatBc {
+                id: 1,
+                boundary: 1,
+                kind: HeatBcKind::Temperature,
+                value: "350".into(),
+                h: "10".into(),
+                t_inf: "300".into(),
+                selection: None,
+                named_selection_id: Some("ns_native_surf_20".into()),
+            }];
+            let mut topo = crate::topology::TopologyTable::default();
+            topo.faces.push(crate::topology::PersistentEntity {
+                id: 1,
+                dim: crate::topology::EntityDim::Face,
+                name: "Outlet".into(),
+                signature: crate::topology::GeometricSignature {
+                    dim: crate::topology::EntityDim::Face,
+                    measure: 1.0,
+                    centroid: [0.0, 0.0, 0.0],
+                    direction: Some([0.0, 0.0, 1.0]),
+                    bbox_min: [0.0, 0.0, 0.0],
+                    bbox_max: [1.0, 1.0, 0.0],
+                    native_tag: Some(20),
+                    native_name: Some("Outlet".into()),
+                    invalid_geometry: false,
+                },
+                members: vec![0],
+            });
+            project.sync_native_group_selections(&topo);
+            assert_eq!(project.named_selections.len(), 1);
+            assert_ne!(
+                project.named_selections[0].id, "ns_native_surf_20",
+                "dangling BC reference must not be silently hijacked by newly synced native group"
+            );
+            assert_eq!(project.named_selections[0].name, "Outlet");
+            // Calling sync again must remain idempotent via existing_keys.
+            project.sync_native_group_selections(&topo);
+            assert_eq!(project.named_selections.len(), 1);
+        }
+
 }

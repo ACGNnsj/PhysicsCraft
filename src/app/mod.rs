@@ -2138,14 +2138,18 @@ impl WorkbenchApp {
         let mut bad = Vec::new();
         let mut check_bc = |boundary: u32, named_selection_id: Option<&str>| {
             if let Some(ns_id) = named_selection_id.map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some(ns) = self.project.named_selections.iter().find(|n| n.id == ns_id) {
-                    if ns.dim == crate::topology::EntityDim::Face {
+                match self.project.named_selections.iter().find(|n| n.id == ns_id) {
+                    Some(ns)
+                        if ns.dim == crate::topology::EntityDim::Face
+                            && !ns.resolved_ids.is_empty() =>
+                    {
                         for &bid in &ns.resolved_ids {
                             if bid == 0 || bid > max_bnd {
                                 bad.push(bid);
                             }
                         }
                     }
+                    _ => bad.push(boundary),
                 }
                 return;
             }

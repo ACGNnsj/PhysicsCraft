@@ -107,6 +107,7 @@ pub struct NativeCurveGroup {
     pub tag: i64,
     pub name: Option<String>,
     pub segments: Vec<[u32; 2]>,
+    pub extra_groups: Vec<(i64, Option<String>)>,
 }
 
 /// Complete 4-level persistent topology table for a mesh.
@@ -306,11 +307,13 @@ impl TopologyTable {
 
         let dom_entities = extract_domains(nodes, tets, tet_domain, domains);
         let face_entities = extract_faces(nodes, boundary_faces, boundaries);
-        let (edge_entities, edge_segments, vertex_entities) = if native_curves.is_empty() {
-            extract_edges_and_vertices(nodes, boundary_faces, angle_rad)
-        } else {
-            extract_native_edges_and_vertices(nodes, boundary_faces, native_curves, angle_rad)
-        };
+        let (edge_entities, edge_segments, vertex_entities, extra_native_groups) =
+            if native_curves.is_empty() {
+                let (e, s, v) = extract_edges_and_vertices(nodes, boundary_faces, angle_rad);
+                (e, s, v, BTreeMap::new())
+            } else {
+                extract_native_edges_and_vertices(nodes, boundary_faces, native_curves, angle_rad)
+            };
 
         Self {
             feature_angle_deg: angle_deg,
@@ -319,7 +322,7 @@ impl TopologyTable {
             edges: edge_entities,
             vertices: vertex_entities,
             edge_segments,
-            extra_native_groups: BTreeMap::new(),
+            extra_native_groups,
         }
     }
 
@@ -426,10 +429,16 @@ impl TopologyTable {
                 .filter_map(|&si| self.edge_segments.get(si as usize).map(|seg| seg.nodes))
                 .collect();
             if !segments.is_empty() {
+                let extra_groups = self
+                    .extra_native_groups
+                    .get(&(EntityDim::Edge, e.id))
+                    .cloned()
+                    .unwrap_or_default();
                 out.push(NativeCurveGroup {
                     tag,
                     name: e.signature.native_name.clone(),
                     segments,
+                    extra_groups,
                 });
             }
         }
@@ -1219,9 +1228,16 @@ fn extract_native_edges_and_vertices(
     boundary_faces: &[BoundaryFace],
     native_curves: &[NativeCurveGroup],
     feature_angle_rad: f64,
-) -> (Vec<PersistentEntity>, Vec<TopologyEdgeSegment>, Vec<PersistentEntity>) {
+) -> (
+    Vec<PersistentEntity>,
+    Vec<TopologyEdgeSegment>,
+    Vec<PersistentEntity>,
+    BTreeMap<(EntityDim, u32), Vec<(i64, Option<String>)>>,
+) {
     let cos_thresh = feature_angle_rad.cos();
     let mut edge_entities = Vec::with_capacity(native_curves.len());
+    let mut extra_native_groups: BTreeMap<(EntityDim, u32), Vec<(i64, Option<String>)>> =
+        BTreeMap::new();
     let mut edge_segments = Vec::new();
     let mut all_segs: Vec<(EdgeKey, SeamLabel)> = Vec::new();
     let mut node_adj: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
@@ -1317,6 +1333,9 @@ fn extract_native_edges_and_vertices(
             },
             members,
         });
+        if !group.extra_groups.is_empty() {
+            extra_native_groups.insert((EntityDim::Edge, edge_id), group.extra_groups.clone());
+        }
     }
 
     // Layer uncovered feature edges from boundary faces so partial native 1D curves
@@ -1402,7 +1421,7 @@ fn extract_native_edges_and_vertices(
         });
     }
 
-    (edge_entities, edge_segments, vertex_entities)
+    (edge_entities, edge_segments, vertex_entities, extra_native_groups)
 }
 
 #[cfg(test)]

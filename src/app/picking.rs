@@ -85,9 +85,10 @@ pub struct PickedEntity {
 /// All visible triangles participate in the closest-hit `t` comparison BEFORE suppressing
 /// non-selectable synthetic triangles (`boundary_id == 0`), so occluded faces behind a
 /// synthetic or cap triangle cannot be accidentally picked through it.
-/// Return `true` if `p` is cut away by the active clip plane (`p·n > d`).
+/// Return `true` if `p` is cut away by the active clip plane (`p·n > d`),
+/// matching `viewport.wgsl` without a fixed world-space visibility band.
 pub fn point_clipped(p: Vec3, clip_plane: Option<(Vec3, f32)>) -> bool {
-    clip_plane.is_some_and(|(cn, cd)| p.dot(cn) > cd + 1e-5)
+    clip_plane.is_some_and(|(cn, cd)| p.dot(cn) > cd)
 }
 
 /// Clip a 3D line segment `[a, b]` against the visible half-space `p·n <= d`.
@@ -101,24 +102,72 @@ pub fn clip_segment_to_plane(
     };
     let da = a.dot(cn) - cd;
     let db = b.dot(cn) - cd;
-    const EPS: f32 = 1e-5;
-    if da > EPS && db > EPS {
+    if da > 0.0 && db > 0.0 {
         return None;
     }
-    if da <= EPS && db <= EPS {
+    if da <= 0.0 && db <= 0.0 {
         return Some((a, b));
     }
     let denom = da - db;
-    if !denom.is_finite() || denom.abs() < 1e-12 {
+    if !denom.is_finite() || denom.abs() < 1e-20 {
         return None;
     }
     let t = (da / denom).clamp(0.0, 1.0);
     let mid = a + (b - a) * t;
-    if da > EPS {
+    if da > 0.0 {
         Some((mid, b))
     } else {
         Some((a, mid))
     }
+}
+
+/// Clip a 3D triangle `[v0, v1, v2]` against the visible half-space `p·n <= d`
+/// using Sutherland-Hodgman clipping, returning 0, 3, or 4 vertices.
+pub fn clip_triangle_to_plane(
+    v0: Vec3,
+    v1: Vec3,
+    v2: Vec3,
+    clip_plane: Option<(Vec3, f32)>,
+) -> Vec<Vec3> {
+    let Some((cn, cd)) = clip_plane else {
+        return vec![v0, v1, v2];
+    };
+    let verts = [v0, v1, v2];
+    let dists = [
+        v0.dot(cn) - cd,
+        v1.dot(cn) - cd,
+        v2.dot(cn) - cd,
+    ];
+    let mut out: Vec<Vec3> = Vec::with_capacity(4);
+    let push_unique = |out: &mut Vec<Vec3>, pt: Vec3| {
+        if out.last().is_none_or(|prev| prev.distance_squared(pt) > 1e-24) {
+            out.push(pt);
+        }
+    };
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        let (a, b) = (verts[i], verts[j]);
+        let (da, db) = (dists[i], dists[j]);
+        let a_in = da <= 0.0;
+        let b_in = db <= 0.0;
+        if a_in {
+            push_unique(&mut out, a);
+        }
+        if a_in != b_in {
+            let denom = da - db;
+            if denom.is_finite() && denom.abs() >= 1e-20 {
+                let t = (da / denom).clamp(0.0, 1.0);
+                push_unique(&mut out, a + (b - a) * t);
+            }
+        }
+    }
+    if out.len() > 1 && out.first().unwrap().distance_squared(*out.last().unwrap()) <= 1e-24 {
+        out.pop();
+    }
+    if out.len() < 3 {
+        out.clear();
+    }
+    out
 }
 
 /// Closest point on 3D segment `[a, b]` to a perspective camera ray `(ray_origin, ray_dir)`.
@@ -547,6 +596,41 @@ mod tests {
             ),
             "micro-scale occluder must block target behind it"
         );
+    }
+
+
+    #[test]
+    fn test_microscale_clip_plane_and_triangle_polygon_clipping() {
+        let clip = Some((Vec3::X, 0.0));
+        // Point 5e-6 beyond clip plane must be clipped (matching shader), not accepted.
+        assert!(point_clipped(Vec3::new(5e-6, 0.0, 0.0), clip));
+        assert!(!point_clipped(Vec3::new(-5e-6, 0.0, 0.0), clip));
+        assert!(!point_clipped(Vec3::new(0.0, 0.0, 0.0), clip));
+
+        // Triangle (-2, -1, 0), (1, -1, 0), (0, 2, 0) straddling x <= 0 clips to a quad with all x <= 0.
+        let poly = clip_triangle_to_plane(
+            Vec3::new(-2.0, -1.0, 0.0),
+            Vec3::new(1.0, -1.0, 0.0),
+            Vec3::new(0.0, 2.0, 0.0),
+            clip,
+        );
+        assert_eq!(poly.len(), 3, "vertex at x=0 and one clipped vertex at x=1 yields a 3-vertex clipped triangle");
+        for p in &poly {
+            assert!(p.x <= 1e-6, "clipped vertex must lie in retained half-space, got x={}", p.x);
+        }
+
+        // Triangle (-2, -1, 0), (2, -1, 0), (2, 1, 0) has 1 vertex in, 2 out -> 3 vertices;
+        // Triangle (-2, -1, 0), (-2, 1, 0), (2, 0, 0) has 2 vertices in, 1 out -> 4-vertex quad.
+        let quad = clip_triangle_to_plane(
+            Vec3::new(-2.0, -1.0, 0.0),
+            Vec3::new(-2.0, 1.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.0),
+            clip,
+        );
+        assert_eq!(quad.len(), 4);
+        for p in &quad {
+            assert!(p.x <= 1e-6);
+        }
     }
 
 }

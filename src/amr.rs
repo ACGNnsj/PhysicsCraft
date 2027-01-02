@@ -200,8 +200,10 @@ fn split_bface_across_edge(bf: &BoundaryFace, e: (u32, u32), mid: u32) -> Option
     ))
 }
 
+type NativeCurveMeta = (i64, Option<String>, Vec<(i64, Option<String>)>);
+
 fn curve_meta_and_segs_into_groups(
-    curve_meta: Vec<(i64, Option<String>)>,
+    curve_meta: Vec<NativeCurveMeta>,
     curve_segs: Vec<Option<(usize, [u32; 2])>>,
 ) -> Vec<crate::topology::NativeCurveGroup> {
     if curve_meta.is_empty() {
@@ -216,11 +218,16 @@ fn curve_meta_and_segs_into_groups(
     curve_meta
         .into_iter()
         .zip(grouped)
-        .filter_map(|((tag, name), segments)| {
+        .filter_map(|((tag, name, extra_groups), segments)| {
             if segments.is_empty() {
                 None
             } else {
-                Some(crate::topology::NativeCurveGroup { tag, name, segments })
+                Some(crate::topology::NativeCurveGroup {
+                    tag,
+                    name,
+                    segments,
+                    extra_groups,
+                })
             }
         })
         .collect()
@@ -234,7 +241,7 @@ struct LebState {
     edge_tets: HashMap<(u32, u32), Vec<usize>>,
     edge_bfaces: HashMap<(u32, u32), Vec<usize>>,
     curve_segs: Vec<Option<(usize, [u32; 2])>>,
-    curve_meta: Vec<(i64, Option<String>)>,
+    curve_meta: Vec<NativeCurveMeta>,
     edge_curve_segs: HashMap<(u32, u32), Vec<usize>>,
     active_tets: usize,
 }
@@ -264,7 +271,7 @@ impl LebState {
         let mut edge_curve_segs: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
         for group in native_groups {
             let gidx = curve_meta.len();
-            curve_meta.push((group.tag, group.name));
+            curve_meta.push((group.tag, group.name, group.extra_groups));
             for seg in group.segments {
                 let sidx = curve_segs.len();
                 curve_segs.push(Some((gidx, seg)));
@@ -556,25 +563,7 @@ pub fn refine_mesh_adaptive(
                     }
                 }
                 crate::topology::EntityDim::Edge => {
-                    if let Some(old_tag) = mesh
-                        .topology
-                        .entity(dim, old_id)
-                        .and_then(|e| e.signature.native_tag)
-                    {
-                        for new_e in &topology.edges {
-                            if new_e.signature.native_tag == Some(old_tag) {
-                                let entry = topology
-                                    .extra_native_groups
-                                    .entry((dim, new_e.id))
-                                    .or_default();
-                                for g in extras {
-                                    if !entry.contains(g) {
-                                        entry.push(g.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    // Preserved per-partition via `NativeCurveGroup.extra_groups` during extraction.
                 }
                 crate::topology::EntityDim::Vertex => {
                     if let Some(old_tag) = mesh

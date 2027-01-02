@@ -74,6 +74,33 @@ impl WorkbenchApp {
         boundary == bid
     }
 
+    /// Whether a boundary condition should appear in the interactive BC editor for `bid`.
+    /// Unlike `bc_applies_to_boundary` (strictly fail-closed for summaries), broken
+    /// named-selection bindings (missing, non-Face, or empty `resolved_ids`) stay accessible
+    /// on their stored `boundary` (or on face 1 if `boundary` is out of range for `max_bnd`)
+    /// so the user can rebind or remove them.
+    pub(crate) fn bc_editable_on_boundary(
+        boundary: u32,
+        named_selection_id: Option<&str>,
+        named_selections: &[crate::model::NamedSelection],
+        bid: u32,
+        max_bnd: u32,
+    ) -> bool {
+        if Self::bc_applies_to_boundary(boundary, named_selection_id, named_selections, bid) {
+            return true;
+        }
+        if let Some(ns_id) = named_selection_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let is_valid = named_selections.iter().find(|n| n.id == ns_id).is_some_and(|ns| {
+                ns.dim == crate::topology::EntityDim::Face && !ns.resolved_ids.is_empty()
+            });
+            if !is_valid {
+                return boundary == bid
+                    || (bid == 1 && max_bnd > 0 && (boundary == 0 || boundary > max_bnd));
+            }
+        }
+        false
+    }
+
     pub(super) fn bc_summary(&self, bid: u32) -> (String, bool) {
         match self.project.physics.kind {
             PhysicsKind::HeatTransfer => {
@@ -638,6 +665,8 @@ impl WorkbenchApp {
         salt: (&str, u32, usize),
         selections: &[crate::model::NamedSelection],
         current_id: &mut Option<String>,
+        bc_boundary: &mut u32,
+        current_bid: u32,
     ) -> bool {
         let mut changed = false;
         let face_sels: Vec<&crate::model::NamedSelection> = selections
@@ -669,6 +698,7 @@ impl WorkbenchApp {
                         && current_id.is_some()
                     {
                         *current_id = None;
+                        *bc_boundary = current_bid;
                         changed = true;
                     }
                     for ns in face_sels {
@@ -719,11 +749,13 @@ impl WorkbenchApp {
             .boundaries
             .iter()
             .filter(|b| {
-                Self::bc_applies_to_boundary(
+                let max_bnd = self.mesh.as_ref().map_or(0, |m| m.boundaries.len() as u32);
+                Self::bc_editable_on_boundary(
                     b.boundary,
                     b.named_selection_id.as_deref(),
                     &self.project.named_selections,
                     bid,
+                    max_bnd,
                 )
             })
             .cloned()
@@ -756,7 +788,7 @@ impl WorkbenchApp {
                         }
                     });
                 });
-                if Self::named_selection_picker(ui, pal, ("hbc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id) {
+                if Self::named_selection_picker(ui, pal, ("hbc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id, &mut bc.boundary, bid) {
                     changed = true;
                 }
                 let resp = egui::ComboBox::from_id_salt(("hbc_kind", bid, di))
@@ -845,11 +877,13 @@ impl WorkbenchApp {
             .boundaries
             .iter()
             .filter(|b| {
-                Self::bc_applies_to_boundary(
+                let max_bnd = self.mesh.as_ref().map_or(0, |m| m.boundaries.len() as u32);
+                Self::bc_editable_on_boundary(
                     b.boundary,
                     b.named_selection_id.as_deref(),
                     &self.project.named_selections,
                     bid,
+                    max_bnd,
                 )
             })
             .cloned()
@@ -882,7 +916,7 @@ impl WorkbenchApp {
                         }
                     });
                 });
-                if Self::named_selection_picker(ui, pal, ("ebc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id) {
+                if Self::named_selection_picker(ui, pal, ("ebc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id, &mut bc.boundary, bid) {
                     changed = true;
                 }
                 let resp = egui::ComboBox::from_id_salt(("ebc_kind", bid, di))
@@ -966,11 +1000,13 @@ impl WorkbenchApp {
             .boundaries
             .iter()
             .filter(|b| {
-                Self::bc_applies_to_boundary(
+                let max_bnd = self.mesh.as_ref().map_or(0, |m| m.boundaries.len() as u32);
+                Self::bc_editable_on_boundary(
                     b.boundary,
                     b.named_selection_id.as_deref(),
                     &self.project.named_selections,
                     bid,
+                    max_bnd,
                 )
             })
             .cloned()
@@ -993,7 +1029,7 @@ impl WorkbenchApp {
                         }
                     });
                 });
-                if Self::named_selection_picker(ui, pal, ("cbc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id) {
+                if Self::named_selection_picker(ui, pal, ("cbc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id, &mut bc.boundary, bid) {
                     changed = true;
                 }
                 let resp = egui::ComboBox::from_id_salt(("cbc_kind", bid, di))
@@ -1082,11 +1118,13 @@ impl WorkbenchApp {
             .boundaries
             .iter()
             .filter(|b| {
-                Self::bc_applies_to_boundary(
+                let max_bnd = self.mesh.as_ref().map_or(0, |m| m.boundaries.len() as u32);
+                Self::bc_editable_on_boundary(
                     b.boundary,
                     b.named_selection_id.as_deref(),
                     &self.project.named_selections,
                     bid,
+                    max_bnd,
                 )
             })
             .cloned()
@@ -1109,7 +1147,7 @@ impl WorkbenchApp {
                         }
                     });
                 });
-                if Self::named_selection_picker(ui, pal, ("fbc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id) {
+                if Self::named_selection_picker(ui, pal, ("fbc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id, &mut bc.boundary, bid) {
                     changed = true;
                 }
                 let resp = egui::ComboBox::from_id_salt(("fbc_kind", bid, di))
@@ -1204,11 +1242,13 @@ impl WorkbenchApp {
             .boundaries
             .iter()
             .filter(|b| {
-                Self::bc_applies_to_boundary(
+                let max_bnd = self.mesh.as_ref().map_or(0, |m| m.boundaries.len() as u32);
+                Self::bc_editable_on_boundary(
                     b.boundary,
                     b.named_selection_id.as_deref(),
                     &self.project.named_selections,
                     bid,
+                    max_bnd,
                 )
             })
             .cloned()
@@ -1231,7 +1271,7 @@ impl WorkbenchApp {
                         }
                     });
                 });
-                if Self::named_selection_picker(ui, pal, ("sbc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id) {
+                if Self::named_selection_picker(ui, pal, ("sbc_ns", bid, di), &self.project.named_selections, &mut bc.named_selection_id, &mut bc.boundary, bid) {
                     changed = true;
                 }
                 let resp = egui::ComboBox::from_id_salt(("sbc_kind", bid, di))
@@ -1378,5 +1418,15 @@ mod tests {
         assert!(!WorkbenchApp::bc_applies_to_boundary(3, Some("ns_3"), &sels, 3));
         // Direct boundary BC (no named_selection_id) still matches stored boundary.
         assert!(WorkbenchApp::bc_applies_to_boundary(3, None, &sels, 3));
+
+        // Editor visibility: broken bindings remain reachable on their stored boundary (or face 1 if out of range),
+        // while valid bindings only appear on their resolved faces.
+        assert!(WorkbenchApp::bc_editable_on_boundary(3, Some("ns_deleted"), &sels, 3, 6));
+        assert!(!WorkbenchApp::bc_editable_on_boundary(3, Some("ns_deleted"), &sels, 4, 6));
+        assert!(WorkbenchApp::bc_editable_on_boundary(99, Some("ns_deleted"), &sels, 1, 6));
+        assert!(WorkbenchApp::bc_editable_on_boundary(3, Some("ns_1"), &sels, 3, 6));
+        assert!(WorkbenchApp::bc_editable_on_boundary(3, Some("ns_2"), &sels, 3, 6));
+        assert!(WorkbenchApp::bc_editable_on_boundary(3, Some("ns_3"), &sels, 5, 6));
+        assert!(!WorkbenchApp::bc_editable_on_boundary(3, Some("ns_3"), &sels, 3, 6));
     }
 }
