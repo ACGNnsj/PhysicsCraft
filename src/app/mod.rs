@@ -1754,6 +1754,8 @@ impl WorkbenchApp {
         }
         if self.solution.as_ref().map(|s| s.active_case) != prev_case {
             self.clear_click_eval_history();
+        } else {
+            self.active_click_eval = None;
         }
         self.invalidate_results();
     }
@@ -3101,7 +3103,7 @@ fn accumulate_clipped_tri_scalar_minmax(
             continue;
         }
         let denom = dist[j] - dist[i];
-        if !denom.is_finite() || denom.abs() <= f32::EPSILON {
+        if !denom.is_finite() || denom == 0.0 {
             continue;
         }
         let frac = (-dist[i] / denom).clamp(0.0, 1.0);
@@ -3240,5 +3242,25 @@ mod clip_filter_side_tests {
         let (lo, hi) = neg.rescaled_range.expect("expected rescaled range");
         assert!((lo - 0.25).abs() < 1e-6, "lo={lo}");
         assert!((hi - 1.0).abs() < 1e-6, "hi={hi}");
+
+        // Microscale crossing edge (< f32::EPSILON) must still interpolate visible extrema.
+        let micro = SurfaceTri {
+            p: [[0.0, 0.0, 0.0], [1e-7, 0.0, 0.0], [1e-7, 1e-7, 0.0]],
+            n: [[0.0, 0.0, 1.0]; 3],
+            color: [1.0; 3],
+            scalar: [0.0, 10.0, 10.0],
+            boundary_id: 1,
+            domain: 1,
+        };
+        let micro_cache = compute_clip_side_filter_cache(
+            &[micro.clone()],
+            &[micro],
+            Vec3::X,
+            5e-8,
+            true,
+        );
+        let (mlo, mhi) = micro_cache.rescaled_range.expect("expected microscale range");
+        assert!((mlo - 0.0).abs() < 1e-5, "mlo={mlo}");
+        assert!((mhi - 5.0).abs() < 1e-4, "mhi={mhi}");
     }
 }
