@@ -906,15 +906,15 @@ impl WorkbenchApp {
 
     fn paint_mode_and_error_pills(&self, painter: &egui::Painter, rect: Rect) {
         let pal = self.pal;
-        if self.scene_cache.tris.is_empty() && !self.solving {
+        let visible_filter_empty = self.solution_active()
+            && self.project.results.filter_enabled
+            && self.effective_filter_stats().is_some_and(|s| s.kept == 0);
+        if (self.scene_cache.tris.is_empty() || visible_filter_empty) && !self.solving {
             let empty_msg = if self.solution_active() && self.filter_eval_error.is_some() {
                 "条件过滤表达式求值失败（请检查左侧结果设置）"
             } else if self.solution_active() && self.plot_eval_error.is_some() {
                 "后处理表达式求值失败（请检查左侧结果设置）"
-            } else if self.solution_active()
-                && self.project.results.filter_enabled
-                && self.scene_cache.filter_stats.is_some_and(|s| s.kept == 0)
-            {
+            } else if visible_filter_empty {
                 "条件过滤命中为空（0 个面片满足当前过滤条件）"
             } else if self.mesh.is_some()
                 && !self.solution_active()
@@ -1041,7 +1041,8 @@ impl WorkbenchApp {
             }
         };
         let pal = self.pal;
-        let (vmin, vmax, cm) = (self.scene_cache.vmin, self.scene_cache.vmax, self.project.results.colormap);
+        let (vmin, vmax) = self.effective_scalar_range();
+        let cm = self.project.results.colormap;
         let panel_w = 116.0f32;
         let bar_h = (rect.height() - 176.0).clamp(130.0, 300.0);
         let panel_h = bar_h + 58.0;
@@ -1090,7 +1091,7 @@ impl WorkbenchApp {
             );
         }
         if !quality_mode {
-            if let Some(stats) = self.scene_cache.filter_stats {
+            if let Some(stats) = self.effective_filter_stats() {
                 let pct = stats.ratio() * 100.0;
                 let badge = Rect::from_min_size(
                     Pos2::new(panel.left(), panel.bottom() + 6.0),

@@ -797,7 +797,7 @@ impl WorkbenchApp {
                         "过滤后自动重标色标范围",
                     )
                     .changed();
-                if let Some(stats) = self.scene_cache.filter_stats {
+                if let Some(stats) = self.effective_filter_stats() {
                     let pct = stats.ratio() * 100.0;
                     let col = if stats.kept == 0 { pal.warning } else { pal.accent };
                     ui.label(

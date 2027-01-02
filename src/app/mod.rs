@@ -345,6 +345,16 @@ pub struct SceneCache {
     pub wire_color: [f32; 4],
     pub highlight: f32,
     pub filter_stats: Option<FilterStats>,
+    /// Precomputed camera-side `(stats, rescaled_range)` for `[+normal, -normal]` when
+    /// both `clip_active` and `filter_enabled` are active, keeping both halves in `tris`.
+    pub filter_clip_sides: Option<[ClipSideFilterCache; 2]>,
+}
+
+/// Per-camera-side filter hit statistics and optional rescaled scalar range under clipping.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipSideFilterCache {
+    pub stats: FilterStats,
+    pub rescaled_range: Option<(f32, f32)>,
 }
 
 /// Single 3D viewport click-to-evaluate record (#84).
@@ -387,6 +397,7 @@ impl Default for SceneCache {
             wire_color: [1.0, 1.0, 1.0, 0.3],
             highlight: 0.0,
             filter_stats: None,
+            filter_clip_sides: None,
         }
     }
 }
@@ -2032,6 +2043,7 @@ impl WorkbenchApp {
         let mut highlight = 0.0f32;
         let mut used_solution = false;
         let mut filter_stats: Option<FilterStats> = None;
+        let mut filter_clip_sides: Option<[ClipSideFilterCache; 2]> = None;
 
         if sol_active {
             if let Some((pg_mode, case, eff_params, precomputed_slice)) = self.resolve_3d_plot_scene(&results) {
@@ -2285,16 +2297,34 @@ impl WorkbenchApp {
                     ) {
                         Ok((kept_tris, stats)) => {
                             self.filter_eval_error = None;
+                            if clip_active {
+                                if let Some((pl, bbox)) = clip_plane {
+                                    if !bbox.is_empty() {
+                                        let pos = compute_clip_side_filter_cache(
+                                            &tris,
+                                            &kept_tris,
+                                            pl.normal.as_vec3(),
+                                            pl.d as f32,
+                                            results.filter_rescale_colorbar,
+                                        );
+                                        let neg = compute_clip_side_filter_cache(
+                                            &tris,
+                                            &kept_tris,
+                                            (-pl.normal).as_vec3(),
+                                            (-pl.d) as f32,
+                                            results.filter_rescale_colorbar,
+                                        );
+                                        filter_clip_sides = Some([pos, neg]);
+                                    }
+                                }
+                            }
                             tris = kept_tris;
                             filter_stats = Some(stats);
-                            if results.filter_rescale_colorbar {
+                            if filter_clip_sides.is_none() && results.filter_rescale_colorbar {
                                 if let Some((lo, hi)) = tris_scalar_minmax(&tris) {
-                                    vmin = lo;
-                                    vmax = hi;
-                                    if (vmax - vmin).abs() < 1e-9 {
-                                        vmin -= 0.5;
-                                        vmax += 0.5;
-                                    }
+                                    let (nlo, nhi) = normalize_scalar_range(lo, hi);
+                                    vmin = nlo;
+                                    vmax = nhi;
                                 }
                             }
                         }
@@ -2456,6 +2486,7 @@ impl WorkbenchApp {
             wire_color,
             highlight,
             filter_stats,
+            filter_clip_sides,
         };
         if anim_only {
             self.result_cache_rev = self.scene_rev;
@@ -2477,6 +2508,46 @@ impl WorkbenchApp {
         Some(plane.oriented_for_camera(self.camera.eye(), bbox.center()))
     }
 
+    fn active_clip_side_index(&self) -> Option<usize> {
+        if !self.scene_cache.clip_active {
+            return None;
+        }
+        let (plane, bbox) = self.scene_cache.clip_plane?;
+        if bbox.is_empty() {
+            return None;
+        }
+        let eye = self.camera.eye();
+        let eye_d = glam::DVec3::new(eye.x as f64, eye.y as f64, eye.z as f64);
+        Some(usize::from((eye_d - bbox.center()).dot(plane.normal) < 0.0))
+    }
+
+    /// Filter hit statistics for the currently visible half-space when clipping is active,
+    /// falling back to the full-scene filter statistics otherwise.
+    pub fn effective_filter_stats(&self) -> Option<FilterStats> {
+        if let (Some(sides), Some(idx)) = (
+            self.scene_cache.filter_clip_sides,
+            self.active_clip_side_index(),
+        ) {
+            Some(sides[idx].stats)
+        } else {
+            self.scene_cache.filter_stats
+        }
+    }
+
+    /// Effective scalar colorbar `(vmin, vmax)` for the currently visible half-space when
+    /// clipping + filter colorbar rescaling are both active.
+    pub fn effective_scalar_range(&self) -> (f32, f32) {
+        if let (Some(sides), Some(idx)) = (
+            self.scene_cache.filter_clip_sides,
+            self.active_clip_side_index(),
+        ) {
+            if let Some((lo, hi)) = sides[idx].rescaled_range {
+                return (lo, hi);
+            }
+        }
+        (self.scene_cache.vmin, self.scene_cache.vmax)
+    }
+
     /// Build the wgpu frame uniforms from the current camera, clip plane and scene.
     pub fn frame_uniforms(&self, aspect: f32) -> FrameUniforms {
         let eye = self.camera.eye();
@@ -2487,6 +2558,7 @@ impl WorkbenchApp {
             Some((n, d)) => (true, [n.x, n.y, n.z], d),
             None => (false, [1.0f32, 0.0, 0.0], 0.0f32),
         };
+        let (vmin, vmax) = self.effective_scalar_range();
         FrameUniforms {
             view_proj: self.camera.view_proj(aspect).to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z],
@@ -2496,8 +2568,8 @@ impl WorkbenchApp {
             clip_enabled: active,
             selected_boundary: self.selected_boundary.unwrap_or(0),
             contour: self.scene_cache.contour,
-            vmin: self.scene_cache.vmin,
-            vmax: self.scene_cache.vmax,
+            vmin,
+            vmax,
             colormap: self.project.results.colormap.gpu_id(),
             highlight_strength: self.scene_cache.highlight,
             // Alpha carries the dark-theme flag for the viewport background shader.
@@ -2973,3 +3045,124 @@ impl eframe::App for WorkbenchApp {
     }
 }
 
+fn tri_visible_in_clip(tri: &SurfaceTri, cn: Vec3, cd: f32) -> bool {
+    tri.boundary_id == 0
+        || Vec3::from_array(tri.p[0]).dot(cn) <= cd
+        || Vec3::from_array(tri.p[1]).dot(cn) <= cd
+        || Vec3::from_array(tri.p[2]).dot(cn) <= cd
+}
+
+fn normalize_scalar_range(mut lo: f32, mut hi: f32) -> (f32, f32) {
+    if (hi - lo).abs() < 1e-9 {
+        lo -= 0.5;
+        hi += 0.5;
+    }
+    (lo, hi)
+}
+
+fn compute_clip_side_filter_cache(
+    all_tris: &[SurfaceTri],
+    kept_tris: &[SurfaceTri],
+    cn: Vec3,
+    cd: f32,
+    rescale_colorbar: bool,
+) -> ClipSideFilterCache {
+    let total = all_tris
+        .iter()
+        .filter(|t| tri_visible_in_clip(t, cn, cd))
+        .count();
+    let mut kept = 0usize;
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for t in kept_tris {
+        if !tri_visible_in_clip(t, cn, cd) {
+            continue;
+        }
+        kept += 1;
+        if rescale_colorbar {
+            for &s in &t.scalar {
+                if s.is_finite() {
+                    lo = lo.min(s);
+                    hi = hi.max(s);
+                }
+            }
+        }
+    }
+    let rescaled_range = if rescale_colorbar && lo.is_finite() && hi.is_finite() {
+        Some(normalize_scalar_range(lo, hi))
+    } else {
+        None
+    };
+    ClipSideFilterCache {
+        stats: FilterStats { kept, total },
+        rescaled_range,
+    }
+}
+
+#[cfg(test)]
+mod clip_filter_side_tests {
+    use super::*;
+
+    fn mk_tri(x: f32, scalar: f32, boundary_id: u32) -> SurfaceTri {
+        SurfaceTri {
+            p: [[x, 0.0, 0.0], [x, 1.0, 0.0], [x, 0.0, 1.0]],
+            n: [[1.0, 0.0, 0.0]; 3],
+            color: [1.0; 3],
+            scalar: [scalar, scalar, scalar],
+            boundary_id,
+            domain: 1,
+        }
+    }
+
+    #[test]
+    fn clip_side_filter_cache_separates_halves_and_exempts_slice() {
+        let neg_lo = mk_tri(0.2, 100.0, 1);
+        let neg_hi = mk_tri(0.4, 200.0, 1);
+        let pos_lo = mk_tri(0.6, 500.0, 2);
+        let pos_hi = mk_tri(0.8, 900.0, 2);
+        let slice = mk_tri(0.5, 350.0, 0);
+
+        let all_tris = vec![
+            neg_lo.clone(),
+            neg_hi,
+            pos_lo,
+            pos_hi.clone(),
+            slice.clone(),
+        ];
+        // Suppose expression kept neg_lo, pos_hi, and slice.
+        let kept_tris = vec![neg_lo, pos_hi, slice];
+
+        // Plane x = 0.5 with +X normal keeps x <= 0.5 (neg_lo, neg_hi, slice).
+        let pos_side = compute_clip_side_filter_cache(
+            &all_tris,
+            &kept_tris,
+            Vec3::X,
+            0.5,
+            true,
+        );
+        assert_eq!(pos_side.stats, FilterStats { kept: 2, total: 3 });
+        assert_eq!(pos_side.rescaled_range, Some((100.0, 350.0)));
+
+        // Flipped -X normal keeps x >= 0.5 (pos_lo, pos_hi, slice).
+        let neg_side = compute_clip_side_filter_cache(
+            &all_tris,
+            &kept_tris,
+            -Vec3::X,
+            -0.5,
+            true,
+        );
+        assert_eq!(neg_side.stats, FilterStats { kept: 2, total: 3 });
+        assert_eq!(neg_side.rescaled_range, Some((350.0, 900.0)));
+
+        // With rescale disabled, range stays None while stats still track visible side.
+        let no_rescale = compute_clip_side_filter_cache(
+            &all_tris,
+            &kept_tris,
+            Vec3::X,
+            0.5,
+            false,
+        );
+        assert_eq!(no_rescale.stats, FilterStats { kept: 2, total: 3 });
+        assert_eq!(no_rescale.rescaled_range, None);
+    }
+}
