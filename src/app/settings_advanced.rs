@@ -315,6 +315,240 @@ impl WorkbenchApp {
         )
         .on_hover_text("导出或运行 ElmerSolver 时写入 Linear System Abort Not Converged = True/False，避免未收敛结果被静默接受。");
         self.ui_elmer_solver_controls(ui, pal);
+        ui.add_space(6.0);
+        self.ui_aux_sweep_controls(ui, pal);
+        ui.add_space(6.0);
+        self.ui_multi_step_controls(ui, pal);
+    }
+
+    /// Render nonlinear load continuation (Auxiliary Sweep) controls (#93).
+    pub(super) fn ui_aux_sweep_controls(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        ui.separator();
+        ui.label(
+            RichText::new("辅助扫描 / 非线性载荷延拓")
+                .size(12.0)
+                .strong()
+                .color(pal.text),
+        );
+        ui.checkbox(
+            &mut self.project.study.aux_sweep.enabled,
+            "启用辅助延拓（热启动 + 自动子步回退）",
+        )
+        .on_hover_text(
+            "沿给定参数序列逐步递进求解，将前一步收敛场（含塑性历史）作为下一步初值；与外层参数扫描正交组合。",
+        );
+        if !self.project.study.aux_sweep.enabled {
+            return;
+        }
+        let param_names: Vec<String> = self
+            .project
+            .parameters
+            .iter()
+            .map(|p| p.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .collect();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("延拓参数").size(11.5).color(pal.text_muted));
+            if !param_names.is_empty() {
+                egui::ComboBox::from_id_salt("aux_sweep_param_combo")
+                    .selected_text(if self.project.study.aux_sweep.parameter.trim().is_empty() {
+                        "选择参数..."
+                    } else {
+                        self.project.study.aux_sweep.parameter.as_str()
+                    })
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for name in &param_names {
+                            ui.selectable_value(
+                                &mut self.project.study.aux_sweep.parameter,
+                                name.clone(),
+                                name,
+                            );
+                        }
+                    });
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.project.study.aux_sweep.parameter)
+                    .desired_width(90.0)
+                    .hint_text("参数名"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("目标值序列").size(11.5).color(pal.text_muted));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.project.study.aux_sweep.values)
+                    .desired_width(180.0)
+                    .hint_text("0.2, 0.5, 1.0 或 range(0.1,0.1,1.0)"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.checkbox(
+                &mut self.project.study.aux_sweep.auto_substep,
+                "自动子步折半回退",
+            );
+            if self.project.study.aux_sweep.auto_substep {
+                ui.label(RichText::new("最小步长比").size(11.5).color(pal.text_muted));
+                ui.add(
+                    egui::DragValue::new(&mut self.project.study.aux_sweep.min_step_ratio)
+                        .range(1e-6..=1.0)
+                        .speed(1e-3),
+                );
+            }
+        });
+        ui.checkbox(
+            &mut self.project.study.aux_sweep.keep_intermediate_steps,
+            "保留所有收敛中间步结果（默认仅保留末步）",
+        );
+    }
+
+    /// Render Multi-Step Study sequential chain editor (#94).
+    pub(super) fn ui_multi_step_controls(&mut self, ui: &mut egui::Ui, pal: &Palette) {
+        use crate::model::{PhysicsKind, StudyKind, StudyStepConfig};
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("多研究步串联 (Multi-Step)")
+                    .size(12.0)
+                    .strong()
+                    .color(pal.text),
+            );
+            if ui.small_button("+ 添加研究步").clicked() {
+                if self.project.study.steps.is_empty() {
+                    let first_kind = self.project.study.kind;
+                    self.project.study.steps.push(StudyStepConfig {
+                        id: 1,
+                        name: format!("步骤 1：{}", first_kind.label()),
+                        kind: first_kind,
+                        ..Default::default()
+                    });
+                    let second_kind = match first_kind {
+                        StudyKind::Stationary => StudyKind::Eigenfrequency,
+                        _ => StudyKind::Stationary,
+                    };
+                    self.project.study.steps.push(StudyStepConfig {
+                        id: 2,
+                        name: format!("步骤 2：{}", second_kind.label()),
+                        kind: second_kind,
+                        ..Default::default()
+                    });
+                } else {
+                    let next_id = self
+                        .project
+                        .study
+                        .steps
+                        .iter()
+                        .map(|s| s.id)
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    let idx = self.project.study.steps.len() + 1;
+                    self.project.study.steps.push(StudyStepConfig {
+                        id: next_id,
+                        name: format!("步骤 {idx}：稳态"),
+                        kind: StudyKind::Stationary,
+                        ..Default::default()
+                    });
+                }
+            }
+            if !self.project.study.steps.is_empty() && ui.small_button("清空(回退单步)").clicked() {
+                self.project.study.steps.clear();
+            }
+        });
+        if self.project.study.steps.is_empty() {
+            ui.label(
+                RichText::new("未配置多研究步时按当前单步研究执行；添加后可串联稳态→模态/瞬态/屈曲/跨物理场。")
+                    .size(10.5)
+                    .color(pal.text_faint),
+            );
+            return;
+        }
+
+        let mut swap_action: Option<(usize, usize)> = None;
+        let mut remove_idx: Option<usize> = None;
+        let step_count = self.project.study.steps.len();
+
+        for idx in 0..step_count {
+            let step = &mut self.project.study.steps[idx];
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut step.enabled, "");
+                    ui.label(RichText::new(format!("#{}", idx + 1)).strong().size(11.5));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut step.name)
+                            .id_salt(format!("step_name_{}", step.id))
+                            .desired_width(120.0),
+                    );
+                    if idx > 0 && ui.small_button("↑").clicked() {
+                        swap_action = Some((idx, idx - 1));
+                    }
+                    if idx + 1 < step_count && ui.small_button("↓").clicked() {
+                        swap_action = Some((idx, idx + 1));
+                    }
+                    if ui.small_button("×").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("类型").size(11.0).color(pal.text_muted));
+                    egui::ComboBox::from_id_salt(format!("step_kind_{}", step.id))
+                        .selected_text(step.kind.label())
+                        .width(100.0)
+                        .show_ui(ui, |ui| {
+                            for k in [
+                                StudyKind::Stationary,
+                                StudyKind::Eigenfrequency,
+                                StudyKind::Transient,
+                                StudyKind::LinearBuckling,
+                                StudyKind::FrequencyDomain,
+                                StudyKind::TopologyOptimization,
+                            ] {
+                                ui.selectable_value(&mut step.kind, k, k.label());
+                            }
+                        });
+                    ui.label(RichText::new("物理场").size(11.0).color(pal.text_muted));
+                    let phys_txt = step
+                        .physics_override
+                        .map(|p| p.label())
+                        .unwrap_or("沿用全局");
+                    egui::ComboBox::from_id_salt(format!("step_phys_{}", step.id))
+                        .selected_text(phys_txt)
+                        .width(110.0)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut step.physics_override, None, "沿用全局");
+                            for pk in &[
+                                PhysicsKind::HeatTransfer,
+                                PhysicsKind::Electrostatics,
+                                PhysicsKind::ElectricCurrents,
+                                PhysicsKind::JouleHeating,
+                                PhysicsKind::SolidMechanics,
+                                PhysicsKind::ThermalStress,
+                                PhysicsKind::ElectroThermalStress,
+                                PhysicsKind::LaminarFlow,
+                                PhysicsKind::ConjugateHeatTransfer,
+                            ] {
+                                ui.selectable_value(
+                                    &mut step.physics_override,
+                                    Some(*pk),
+                                    pk.label(),
+                                );
+                            }
+                        });
+                });
+                ui.checkbox(&mut step.inherit_prev_step, "继承前步收敛场（预应力 / 初值 / 跨物理场传递）");
+            });
+        }
+
+        if let Some((a, b)) = swap_action {
+            self.project.study.steps.swap(a, b);
+        }
+        if let Some(rm) = remove_idx {
+            self.project.study.steps.remove(rm);
+        }
+        ui.label(
+            RichText::new("求解完成后将自动注册分步数据集 dset_step1..N，dset1 默认绑定最后一步。")
+                .size(10.5)
+                .color(pal.text_faint),
+        );
     }
 
     /// Render Elmer linear solver strategy (BiCGStab+ILU0 vs UMFPACK) and Newton line search controls.

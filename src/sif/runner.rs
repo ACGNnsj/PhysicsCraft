@@ -2436,6 +2436,8 @@ impl ElmerPostContext {
             param_values: Vec::new(),
             physics: self.display_physics,
             case_label,
+            step_index: None,
+            step_label: None,
         };
         let _ = tx.send(SolverMsg::CaseDone {
             index,

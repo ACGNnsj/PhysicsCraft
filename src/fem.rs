@@ -18,6 +18,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub mod buckling;
+mod continuation;
+mod multistep;
 pub mod direct;
 pub mod topology;
 pub mod transient;
@@ -174,6 +176,10 @@ pub struct CaseSolution {
     pub param_values: Vec<(String, f64)>,
     pub physics: PhysicsKind,
     pub case_label: String,
+    /// Optional 0-based multi-step study index (None for legacy single-step studies).
+    pub step_index: Option<usize>,
+    /// Optional multi-step study display label.
+    pub step_label: Option<String>,
 }
 
 impl CaseSolution {
@@ -1702,16 +1708,60 @@ pub fn solve_case(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    solve_case_with_initial(project, params, mesh, features, None, None, cancel, progress)
+}
+
+/// Solve a single steady-state case with optional warm-start initial field and plastic history.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_case_with_initial(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    init: Option<&FieldResult>,
+    plastic_history: Option<&mut Option<plasticity::PlasticHistory>>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let resolved_project = project.with_resolved_selection_bcs(mesh, params)?;
     let project = &resolved_project;
+    let n_nodes = mesh.nodes.len();
     if project.physics.kind == PhysicsKind::LaminarFlow {
-        return fluid::solve_laminar_flow_steady(project, params, mesh, features, cancel, progress);
+        let init_flow = init.and_then(|r| fluid::pack_flow_state(r, n_nodes));
+        return fluid::solve_laminar_flow_steady_with_init(
+            project,
+            params,
+            mesh,
+            features,
+            init_flow.as_deref(),
+            cancel,
+            progress,
+        );
     }
     if project.physics.kind == PhysicsKind::ConjugateHeatTransfer {
-        return fluid::solve_conjugate_heat_steady(project, params, mesh, features, cancel, progress);
+        let init_flow = init.and_then(|r| fluid::pack_flow_state(r, n_nodes));
+        return fluid::solve_conjugate_heat_steady_with_init(
+            project,
+            params,
+            mesh,
+            features,
+            init_flow.as_deref(),
+            cancel,
+            progress,
+        );
     }
     if project.physics.kind == PhysicsKind::SolidMechanics {
-        return solve_solid_steady(project, params, mesh, features, None, None, cancel, progress);
+        return solve_solid_steady_with_history(
+            project,
+            params,
+            mesh,
+            features,
+            None,
+            None,
+            plastic_history,
+            cancel,
+            progress,
+        );
     }
     if matches!(
         project.physics.kind,
@@ -1728,8 +1778,16 @@ pub fn solve_case(
                         .to_owned(),
                 );
             }
-            return newton::solve_joule_fully_coupled_newton(
-                project, params, mesh, features, &nl_coeffs, cancel, progress,
+            let init_vt = init.and_then(|r| {
+                let v0 = r.secondary_values.as_deref()?;
+                if v0.len() == n_nodes && r.values.len() == n_nodes {
+                    Some((v0.as_slice(), r.values.as_slice()))
+                } else {
+                    None
+                }
+            });
+            return newton::solve_joule_fully_coupled_newton_with_init(
+                project, params, mesh, features, &nl_coeffs, init_vt, cancel, progress,
             );
         }
         if has_nonlinear_coeffs(&nl_coeffs, PhysicsKind::JouleHeating)
@@ -1772,8 +1830,9 @@ pub fn solve_case(
             || newton::heat_expr_has_temp_dependence(project, features))
     {
         if project.study.nonlinear.kind == NonlinearSolverKind::DampedNewton {
-            return newton::solve_heat_nonlinear_newton(
-                project, params, mesh, features, None, &nl_coeffs, cancel, progress,
+            let init_t = init.and_then(|r| (r.values.len() == n_nodes).then_some(r.values.as_slice()));
+            return newton::solve_heat_nonlinear_newton_with_init(
+                project, params, mesh, features, None, &nl_coeffs, init_t, cancel, progress,
             );
         }
         return solve_heat_nonlinear_picard(project, params, mesh, features, None, &nl_coeffs, cancel, progress);
@@ -2272,6 +2331,10 @@ pub fn run_study_with_mesh(
         });
         return;
     }
+    if !project.study.steps.is_empty() {
+        multistep::run_multi_step_study(&project, &params, initial_mesh.as_ref(), &tx, &cancel);
+        return;
+    }
     let mut cases: Vec<(Option<f64>, Vec<(String, f64)>, HashMap<String, f64>, String)> = Vec::new();
     if project.study.kind == crate::model::StudyKind::Transient {
         let Some((features, mesh)) = prepare_mesh_for_study(&project, &params, "瞬态求解网格", initial_mesh.as_ref(), &tx) else {
@@ -2541,7 +2604,24 @@ pub fn run_study_with_mesh(
             }
         }
     }
+    let aux_spec = if project.study.aux_sweep.enabled {
+        let outer_names: Vec<String> = cases
+            .first()
+            .map(|(_, pv, _, _)| pv.iter().map(|(k, _)| k.clone()).collect())
+            .unwrap_or_default();
+        match continuation::validate_auxiliary_sweep(&project, &params, &outer_names) {
+            Ok(spec) => Some(spec),
+            Err(e) => {
+                let _ = tx.send(SolverMsg::Failed { message: e });
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
     let total = cases.len();
+    let mut emitted_cases = 0usize;
     for (idx, (param_value, param_values, case_params, case_label)) in cases.into_iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             let _ = tx.send(SolverMsg::Cancelled);
@@ -2569,6 +2649,73 @@ pub fn run_study_with_mesh(
             });
         };
         let mut cur_mesh = mesh;
+        if let Some(ref spec) = aux_spec {
+            let mut log_cb = |msg: String| {
+                let _ = tx.send(SolverMsg::Log(msg));
+            };
+            match continuation::run_auxiliary_continuation(
+                &project,
+                &param_values,
+                spec,
+                &cur_mesh,
+                &features,
+                &cancel,
+                &mut log_cb,
+                &mut progress_cb,
+            ) {
+                Ok(mut step_outputs) => {
+                    let features_arc = Arc::new(features);
+                    let to_emit: Vec<continuation::ContinuationStepOutput> =
+                        if spec.keep_intermediate_steps {
+                            step_outputs
+                        } else {
+                            step_outputs.pop().into_iter().collect()
+                        };
+                    for step_out in to_emit {
+                        let mut out_pv = param_values.clone();
+                        out_pv.push((step_out.param_name.clone(), step_out.param_value));
+                        let out_label = if param_values.is_empty() {
+                            format!("{} = {}", step_out.param_name, fmt_num(step_out.param_value))
+                        } else {
+                            format!(
+                                "{}, {} = {}",
+                                case_label,
+                                step_out.param_name,
+                                fmt_num(step_out.param_value)
+                            )
+                        };
+                        let out_pv_scalar = param_value.or(Some(step_out.param_value));
+                        let solution = CaseSolution {
+                            mesh: cur_mesh.clone(),
+                            features: features_arc.clone(),
+                            result: step_out.result,
+                            stats: step_out.stats,
+                            convergence: step_out.convergence,
+                            param_value: out_pv_scalar,
+                            param_values: out_pv,
+                            physics: project.physics.kind,
+                            case_label: out_label,
+                            step_index: None,
+                            step_label: None,
+                        };
+                        let _ = tx.send(SolverMsg::CaseDone {
+                            index: emitted_cases,
+                            solution: Arc::new(solution),
+                        });
+                        emitted_cases += 1;
+                    }
+                    continue;
+                }
+                Err(e) if e == CANCELLED_MSG => {
+                    let _ = tx.send(SolverMsg::Cancelled);
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(SolverMsg::Failed { message: e });
+                    return;
+                }
+            }
+        }
         let mut solved = solve_case(&project, &case_params, &cur_mesh, &features, &cancel, &mut progress_cb);
         if project.mesh.amr_enabled {
             let max_passes = project.mesh.amr_max_passes.clamp(1, 3);
@@ -2627,8 +2774,11 @@ pub fn run_study_with_mesh(
                     param_values,
                     physics: project.physics.kind,
                     case_label,
+                    step_index: None,
+                    step_label: None,
                 };
-                let _ = tx.send(SolverMsg::CaseDone { index: idx, solution: Arc::new(solution) });
+                let _ = tx.send(SolverMsg::CaseDone { index: emitted_cases, solution: Arc::new(solution) });
+                emitted_cases += 1;
             }
             Err(e) => {
                 if e == CANCELLED_MSG {
@@ -2640,7 +2790,7 @@ pub fn run_study_with_mesh(
             }
         }
     }
-    let _ = tx.send(SolverMsg::Finished { cases: total });
+    let _ = tx.send(SolverMsg::Finished { cases: emitted_cases });
 }
 
 
@@ -2649,3 +2799,5 @@ pub fn run_study_with_mesh(
 pub(crate) mod benchmarks;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wave3_tests;

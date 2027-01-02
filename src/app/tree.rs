@@ -692,6 +692,35 @@ impl WorkbenchApp {
             self.select_node(Selection::Study, RibbonTab::Study);
         }
         if study_open {
+            if !self.project.study.steps.is_empty() {
+                let mut clicked_study_step = false;
+                for (si, step) in self.project.study.steps.iter().enumerate() {
+                    let s_name = if step.name.trim().is_empty() {
+                        format!("步骤 {}：{}", si + 1, step.kind.label())
+                    } else {
+                        format!("步骤 {}：{}", si + 1, step.name.trim())
+                    };
+                    let s_icon = match step.kind {
+                        StudyKind::Stationary => Icon::Solve,
+                        StudyKind::Parametric | StudyKind::FrequencyDomain => Icon::Sweep,
+                        _ => Icon::Study,
+                    };
+                    let badge = if !step.enabled {
+                        Some(("停用", pal.text_faint))
+                    } else if let Some(pk) = step.physics_override {
+                        Some((pk.label(), pal.text_muted))
+                    } else {
+                        None
+                    };
+                    let out = tree_row(ui, pal, 1, s_icon, pal.cat_cyan, &s_name, false, None, badge, None);
+                    if out.clicked {
+                        clicked_study_step = true;
+                    }
+                }
+                if clicked_study_step {
+                    self.select_node(Selection::Study, RibbonTab::Study);
+                }
+            } else {
             let label = match kind {
                 StudyKind::Stationary => "步骤 1：稳态".to_owned(),
                 StudyKind::Parametric => format!(
@@ -719,6 +748,7 @@ impl WorkbenchApp {
             let out = tree_row(ui, pal, 1, icon, pal.cat_cyan, &label, false, None, None, None);
             if out.clicked {
                 self.select_node(Selection::Study, RibbonTab::Study);
+            }
             }
         }
 

@@ -291,6 +291,13 @@ impl WorkbenchApp {
             );
             return;
         }
+        if let Err(msg) = crate::external::validate_external_backend_preflight(
+            crate::external::ExternalBackend::Elmer,
+            &self.project,
+        ) {
+            self.push_log(LogLevel::Error, msg);
+            return;
+        }
         if self.toolchain_deploying == Some(crate::toolchain::ToolchainKind::Elmer) {
             self.push_log(LogLevel::Warn, "Elmer 便携工具链正在部署中，请等待部署完成后再启动求解");
             return;
@@ -384,6 +391,13 @@ impl WorkbenchApp {
             );
             return;
         }
+        if let Err(msg) = crate::external::validate_external_backend_preflight(
+            crate::external::ExternalBackend::CalculiX,
+            &self.project,
+        ) {
+            self.push_log(LogLevel::Error, msg);
+            return;
+        }
         let solver = match crate::calculix::find_calculix_solver(&self.calculix_bin) {
             Ok(p) => p,
             Err(e) => {
@@ -471,6 +485,13 @@ impl WorkbenchApp {
                 LogLevel::Error,
                 "GUI 暂不支持 OpenFOAM 外部参数化多工况扫描；请切换至内置求解器，或使用 CLI（physiccraft solve --backend openfoam）执行多参数扫描",
             );
+            return;
+        }
+        if let Err(msg) = crate::external::validate_external_backend_preflight(
+            crate::external::ExternalBackend::OpenFoam,
+            &self.project,
+        ) {
+            self.push_log(LogLevel::Error, msg);
             return;
         }
         let solver_name = match crate::openfoam::openfoam_solver_name(
@@ -861,7 +882,39 @@ impl WorkbenchApp {
                 self.solving = false;
                 self.solve_is_external = false;
                 self.solver_rx = None;
-                if cases > 1 {
+                let mut step_last_cases: Vec<(usize, String, usize)> = Vec::new();
+                if let Some(ref sol) = self.solution {
+                    for (ci, c) in sol.cases.iter().enumerate() {
+                        if let Some(si) = c.step_index {
+                            let label = c
+                                .step_label
+                                .clone()
+                                .unwrap_or_else(|| format!("步骤 {}", si + 1));
+                            if let Some(entry) = step_last_cases.iter_mut().find(|(idx, _, _)| *idx == si) {
+                                entry.2 = ci;
+                            } else {
+                                step_last_cases.push((si, label, ci));
+                            }
+                        }
+                    }
+                }
+                let is_multi_step = !step_last_cases.is_empty();
+                if is_multi_step {
+                    self.project.sync_step_datasets(&step_last_cases);
+                    let ds_list: Vec<String> = step_last_cases
+                        .iter()
+                        .map(|(si, lbl, _)| format!("dset_step{}({})", si + 1, lbl))
+                        .collect();
+                    self.push_log(
+                        LogLevel::Success,
+                        format!(
+                            "多研究步求解完成：共 {} 个研究步、{} 个工况；已注册分步数据集：{}（dset1 已绑定末步）",
+                            step_last_cases.len(),
+                            cases,
+                            ds_list.join("、")
+                        ),
+                    );
+                } else if cases > 1 {
                     let is_transient = self.solution.as_ref().map(|s| s.is_transient).unwrap_or(false);
                     if is_transient {
                         let steps = cases.saturating_sub(1);

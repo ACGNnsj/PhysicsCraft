@@ -1609,6 +1609,8 @@ fn read_openfoam_results_cancellable(
             param_value: if study == StudyKind::Transient { Some(t_val) } else { None },
             param_values: Vec::new(),
             case_label: label,
+            step_index: None,
+            step_label: None,
             mesh: Arc::clone(mesh),
             features: Arc::clone(features),
             result: res,

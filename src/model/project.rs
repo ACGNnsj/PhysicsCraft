@@ -2660,3 +2660,41 @@ $EndElements
         assert!(legacy.results.derived_values[0].filter_expr.is_empty());
     }
 }
+
+impl Project {
+    /// Synchronize per-step named datasets (`dset_step1`, `dset_step2`, ...) for a completed
+    /// multi-step study while binding `dset1` to the final active step's last case index.
+    pub fn sync_step_datasets(&mut self, step_last_cases: &[(usize, String, usize)]) {
+        self.results.datasets.retain(|d| !d.id.starts_with("dset_step"));
+        if step_last_cases.is_empty() {
+            return;
+        }
+        let final_case_idx = step_last_cases.last().map(|(_, _, idx)| *idx).unwrap_or(0);
+        if let Some(d1) = self.results.datasets.iter_mut().find(|d| d.id == "dset1") {
+            if let DatasetKind::Solution { case_index } = &mut d1.kind {
+                *case_index = final_case_idx;
+            }
+        }
+        let insert_pos = self
+            .results
+            .datasets
+            .iter()
+            .position(|d| d.id == "dset1")
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        for (offset, (step_idx, step_name, last_case_idx)) in step_last_cases.iter().enumerate() {
+            let id = format!("dset_step{}", step_idx + 1);
+            let name = format!("步骤 {}：{}", step_idx + 1, step_name);
+            self.results.datasets.insert(
+                insert_pos + offset,
+                DatasetDef {
+                    id,
+                    name,
+                    kind: DatasetKind::Solution {
+                        case_index: *last_case_idx,
+                    },
+                },
+            );
+        }
+    }
+}

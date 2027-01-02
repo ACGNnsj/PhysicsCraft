@@ -1068,6 +1068,8 @@ mod tests {
         assert!(stats.converged);
         let case = crate::fem::CaseSolution {
             case_label: "plane_stress".into(),
+            step_index: None,
+            step_label: None,
             param_value: None,
             param_values: Vec::new(),
             physics: PhysicsKind::SolidMechanics,
@@ -1209,6 +1211,8 @@ mod tests {
 
         let case = crate::fem::CaseSolution {
             case_label: "axi_heat".into(),
+            step_index: None,
+            step_label: None,
             param_value: None,
             param_values: Vec::new(),
             physics: p.physics.kind,
@@ -1351,6 +1355,8 @@ mod tests {
         assert!(stats_l.converged);
         let case_l = crate::fem::CaseSolution {
             case_label: "axi_lame".into(),
+            step_index: None,
+            step_label: None,
             param_value: None,
             param_values: Vec::new(),
             physics: p_lame.physics.kind,
@@ -1415,6 +1421,8 @@ mod tests {
         assert!(stats_a.converged);
         let case_a = crate::fem::CaseSolution {
             case_label: "axi_axial".into(),
+            step_index: None,
+            step_label: None,
             param_value: None,
             param_values: Vec::new(),
             physics: p_ax.physics.kind,
@@ -1548,6 +1556,8 @@ mod tests {
         let dummy_field = crate::fem::FieldResult::from_values(vec![300.0; mesh_m.nodes.len()], PhysicsKind::HeatTransfer).unwrap();
         let case_m = crate::fem::CaseSolution {
             case_label: "staggered_y".into(),
+            step_index: None,
+            step_label: None,
             param_value: None,
             param_values: Vec::new(),
             physics: PhysicsKind::HeatTransfer,
@@ -2197,6 +2207,8 @@ mod tests {
             param_values: Vec::new(),
             physics: p_ps.physics.kind,
             case_label: "ps_j2".into(),
+            step_index: None,
+            step_label: None,
         };
         let flux_ps = evaluate_derived_values(&flux_def, &p_ps, &params, &ps_case);
         let f_j2 = flux_ps[0].value.expect("Internal J2 elastoplastic surface flux must succeed");
@@ -2277,6 +2289,8 @@ mod tests {
             param_values: Vec::new(),
             physics: p_axi.physics.kind,
             case_label: "axi_below_py".into(),
+            step_index: None,
+            step_label: None,
         };
         let axi_flux_def = vec![DerivedValueDef {
             id: "f_axi".into(),
@@ -2356,6 +2370,8 @@ mod tests {
             param_values: Vec::new(),
             physics: p_axi.physics.kind,
             case_label: "axi_yielded".into(),
+            step_index: None,
+            step_label: None,
         };
         let flux_yielded_axi = evaluate_derived_values(&axi_flux_def, &p_axi, &pr_axi, &yielded_axi_case);
         assert!(
@@ -2429,6 +2445,8 @@ mod tests {
             param_values: Vec::new(),
             physics: p_beam.physics.kind,
             case_label: "ps_p2".into(),
+            step_index: None,
+            step_label: None,
         };
         let flux_p2_def = vec![DerivedValueDef {
             id: "f_p2".into(),
@@ -2757,6 +2775,8 @@ mod tests {
             param_values: Vec::new(),
             physics: p_loc.physics.kind,
             case_label: "p2_snapshot".into(),
+            step_index: None,
+            step_label: None,
         };
         let flux_def = vec![DerivedValueDef {
             id: "f_snap".into(),
@@ -2969,6 +2989,8 @@ mod tests {
             param_values: Vec::new(),
             physics: p_axi.physics.kind,
             case_label: "axi_p2_flux".into(),
+            step_index: None,
+            step_label: None,
         };
         let axi_flux_def = vec![DerivedValueDef {
             id: "f_axi_p2".into(),

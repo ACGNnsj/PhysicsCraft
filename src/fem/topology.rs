@@ -676,6 +676,8 @@ pub fn solve_topology_optimization(
         param_value: Some(final_compliance),
         param_values: Vec::new(),
         case_label: format!("拓扑优化 (Vf={:.0}%, c={:.3e} J)", final_vf * 100.0, final_compliance),
+        step_index: None,
+        step_label: None,
         mesh: Arc::clone(mesh),
         features: Arc::new(features.to_vec()),
         result,

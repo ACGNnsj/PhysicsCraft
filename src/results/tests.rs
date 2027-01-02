@@ -89,6 +89,8 @@ fn dataset_and_plot_group_decoupling_works() {
         param_values: Vec::new(),
         physics: project.physics.kind,
         case_label: "稳态".into(),
+        step_index: None,
+        step_label: None,
     });
     let cases = vec![case];
     let source = DatasetSource {
@@ -246,6 +248,8 @@ fn derived_values_volume_surface_flux_and_csv_match_analytical() {
         param_values: Vec::new(),
         physics: PhysicsKind::ElectricCurrents,
         case_label: "稳态".into(),
+        step_index: None,
+        step_label: None,
     });
 
     let defs = vec![
@@ -420,6 +424,8 @@ fn derived_values_form_assembly_excludes_internal_contact_faces() {
         param_values: Vec::new(),
         physics: PhysicsKind::ElectricCurrents,
         case_label: "稳态".into(),
+        step_index: None,
+        step_label: None,
     });
 
     let defs = vec![DerivedValueDef {
@@ -505,6 +511,8 @@ fn derived_values_form_assembly_excludes_internal_contact_faces() {
         param_values: Vec::new(),
         physics: PhysicsKind::ElectricCurrents,
         case_label: "稳态".into(),
+        step_index: None,
+        step_label: None,
     });
     let evals2 = evaluate_derived_values(&defs, &p2, &params2, &case2);
     let area2 = evals2[0].measure.unwrap();
@@ -584,6 +592,8 @@ fn derived_nodal_flux_and_vector_arrows_match_analytical() {
         param_values: Vec::new(),
         physics: PhysicsKind::JouleHeating,
         case_label: "稳态".into(),
+        step_index: None,
+        step_label: None,
     };
 
     let (v_vals, v_lbl, v_unit) =
@@ -673,6 +683,8 @@ fn deformed_mesh_solid_quantities_and_surface_traction_work() {
         param_values: Vec::new(),
         physics: PhysicsKind::SolidMechanics,
         case_label: "稳态".into(),
+        step_index: None,
+        step_label: None,
     };
     let (vm_vals, vm_lbl, vm_unit) =
         compute_plot_nodal_values(&case, &p, &params, PlotQuantity::VonMisesStress).unwrap();
@@ -781,6 +793,8 @@ fn isosurface_marching_tetrahedra_and_thin_plate_streamlines_work() {
         param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "稳态".into(),
+        step_index: None,
+        step_label: None,
     };
     let thin_sl = build_streamline_segments(&tcase, &thin, &tparams, ColormapKind::Viridis, 12, 40).unwrap();
     assert!(!thin_sl.is_empty(), "expected non-empty streamlines in thin plate");
@@ -1057,6 +1071,8 @@ fn cutplane_dataset_matches_revolved_axisymmetric_bounds_and_csv_export() {
         param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "axisym".into(),
+        step_index: None,
+        step_label: None,
     });
     let datasets = vec![
         DatasetDef {
@@ -1173,6 +1189,8 @@ fn axisymmetric_revolved_vector_arrows_preserve_meridian_geometry_and_deform() {
         param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "axisym_heat".into(),
+        step_index: None,
+        step_label: None,
     };
 
     // 1. 270-deg cutaway thermal flux arrows
@@ -1264,6 +1282,8 @@ fn axisymmetric_revolved_vector_arrows_preserve_meridian_geometry_and_deform() {
         param_values: Vec::new(),
         physics: PhysicsKind::SolidMechanics,
         case_label: "axisym_solid".into(),
+        step_index: None,
+        step_label: None,
     };
     let def_segs = build_axisymmetric_revolved_vector_arrows(
         &sol_case,
@@ -1354,6 +1374,8 @@ fn axisymmetric_revolved_streamlines_follow_meridians_and_respect_cutaway() {
         param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "axisym_stream".into(),
+        step_index: None,
+        step_label: None,
     };
 
     let segs_270 = build_axisymmetric_revolved_streamline_segments(
@@ -1753,6 +1775,8 @@ fn custom_expression_nodal_cutline_point_probe_and_derived_values() {
         param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "base".into(),
+        step_index: None,
+        step_label: None,
     });
 
     // 1. Custom expression nodal evaluation with relational/logical ops + user function + grad_mag
@@ -1975,6 +1999,8 @@ fn custom_expression_axisymmetric_2pi_r_integral() {
         param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "axi".into(),
+        step_index: None,
+        step_label: None,
     });
     let defs = vec![DerivedValueDef {
         id: "dv_axi".into(),
@@ -2132,6 +2158,8 @@ fn arbitrary_cut_plane_45_degree_area_interpolation_deformed_and_axisym() {
         param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "cube".into(),
+        step_index: None,
+        step_label: None,
     });
     let datasets = vec![
         DatasetDef {
@@ -2250,6 +2278,8 @@ fn cutplane_custom_field_csv_and_nonlinear_probe_consistency() {
         param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
         case_label: "稳态".into(),
+        step_index: None,
+        step_label: None,
     });
 
     // 1. CutPlane + custom_field + CSV export preserves custom label & empty unit, fails closed on mismatch
@@ -2636,6 +2666,8 @@ fn conditional_filter_3d_surface_slice_deformed_and_fail_closed() {
     fr.displacement = Some(Arc::new(disp.clone()));
     let case = CaseSolution {
         case_label: "test".into(),
+        step_index: None,
+        step_label: None,
         param_value: None,
         param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
@@ -2779,6 +2811,8 @@ fn conditional_filter_derived_values_analytical_axisym_scoped_singularity_and_em
     let values: Vec<f64> = mesh.nodes.iter().map(|p| 300.0 + 100.0 * p[2]).collect();
     let case = CaseSolution {
         case_label: "axi".into(),
+        step_index: None,
+        step_label: None,
         param_value: None,
         param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,
@@ -2943,6 +2977,8 @@ fn conditional_filter_round2_deformed_multi_tet_non_dyadic_nan_and_fail_closed_s
     res.displacement = Some(Arc::new(disp.clone()));
     let case = CaseSolution {
         case_label: "r2".into(),
+        step_index: None,
+        step_label: None,
         param_value: None,
         param_values: Vec::new(),
         physics: PhysicsKind::HeatTransfer,

@@ -2285,6 +2285,147 @@ pub struct ElmerTransientSegment {
     pub output_interval: u32,
 }
 
+fn default_min_step_ratio() -> f64 {
+    0.0625
+}
+
+/// Nonlinear load / parameter continuation (Auxiliary Sweep) configuration for stationary/nonlinear studies.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuxiliarySweepConfig {
+    /// Enable warm-start load/parameter continuation.
+    pub enabled: bool,
+    /// Name of the project parameter to ramp/continue (must exist in `project.parameters`).
+    pub parameter: String,
+    /// Ordered continuation parameter values (comma/semicolon-separated or `range(start, step, end)`).
+    pub values: String,
+    /// Automatically halve the parameter increment on nonlinear non-convergence.
+    #[serde(default = "default_true")]
+    pub auto_substep: bool,
+    /// Minimum allowed sub-step ratio relative to the target increment (clamped to `[1e-4, 0.5]`).
+    #[serde(default = "default_min_step_ratio")]
+    pub min_step_ratio: f64,
+    /// Keep all converged intermediate continuation steps in the result table (default false = final step only).
+    #[serde(default)]
+    pub keep_intermediate_steps: bool,
+}
+
+impl Default for AuxiliarySweepConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            parameter: String::new(),
+            values: String::new(),
+            auto_substep: true,
+            min_step_ratio: default_min_step_ratio(),
+            keep_intermediate_steps: false,
+        }
+    }
+}
+
+impl AuxiliarySweepConfig {
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.parameter.trim().is_empty() && !self.values.trim().is_empty()
+    }
+}
+
+/// Single step in an ordered Multi-Step Study chain.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StudyStepConfig {
+    pub id: u32,
+    pub name: String,
+    pub kind: StudyKind,
+    /// Optional physics override for cross-physics sequential chains (e.g., HeatTransfer -> SolidMechanics).
+    #[serde(default)]
+    pub physics_override: Option<PhysicsKind>,
+    /// Whether this step is active in execution.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Whether to inherit the converged field / state from the preceding enabled step.
+    #[serde(default = "default_true")]
+    pub inherit_prev_step: bool,
+    /// Optional step-local nonlinear solver override.
+    #[serde(default)]
+    pub nonlinear_override: Option<NonlinearSolverConfig>,
+    /// Optional step-local auxiliary sweep override.
+    #[serde(default)]
+    pub aux_sweep_override: Option<AuxiliarySweepConfig>,
+    /// Optional step-local transient time step override.
+    #[serde(default)]
+    pub time_step: Option<String>,
+    /// Optional step-local transient step count override.
+    #[serde(default)]
+    pub time_steps: Option<u32>,
+    /// Optional step-local eigenfrequency mode count override.
+    #[serde(default)]
+    pub eigen_modes: Option<u32>,
+    /// Optional step-local linear buckling mode count override.
+    #[serde(default)]
+    pub buckling_modes: Option<u32>,
+}
+
+impl Default for StudyStepConfig {
+    fn default() -> Self {
+        Self {
+            id: 1,
+            name: "稳态".into(),
+            kind: StudyKind::Stationary,
+            physics_override: None,
+            enabled: true,
+            inherit_prev_step: true,
+            nonlinear_override: None,
+            aux_sweep_override: None,
+            time_step: None,
+            time_steps: None,
+            eigen_modes: None,
+            buckling_modes: None,
+        }
+    }
+}
+
+impl StudyStepConfig {
+    pub fn new(id: u32, kind: StudyKind) -> Self {
+        Self {
+            id,
+            name: kind.label().to_owned(),
+            kind,
+            ..Self::default()
+        }
+    }
+
+    /// Materialize a step-scoped `Project` clone applying this step's study/physics/solver overrides.
+    pub fn apply_to_project(&self, base: &Project) -> Project {
+        let mut p = base.clone();
+        p.study.kind = self.kind;
+        p.study.steps.clear();
+        if let Some(pk) = self.physics_override {
+            p.physics.kind = pk;
+        }
+        if let Some(nl) = &self.nonlinear_override {
+            p.study.nonlinear = nl.clone();
+        }
+        if let Some(aux) = &self.aux_sweep_override {
+            p.study.aux_sweep = aux.clone();
+        }
+        if let Some(dt) = &self.time_step {
+            if !dt.trim().is_empty() {
+                p.study.time_step = dt.clone();
+            }
+        }
+        if let Some(n_steps) = self.time_steps {
+            p.study.time_steps = n_steps.max(1);
+        }
+        if let Some(n_modes) = self.eigen_modes {
+            p.study.eigen_modes = n_modes.clamp(1, 20);
+        }
+        if let Some(n_bmodes) = self.buckling_modes {
+            p.study.buckling_modes = n_bmodes.clamp(1, 20);
+        }
+        p
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StudyConfig {
@@ -2347,6 +2488,12 @@ pub struct StudyConfig {
     /// Unified nonlinear solver and multiphysics coupling configuration.
     #[serde(default)]
     pub nonlinear: NonlinearSolverConfig,
+    /// Optional nonlinear load / parameter continuation (Auxiliary Sweep) configuration.
+    #[serde(default)]
+    pub aux_sweep: AuxiliarySweepConfig,
+    /// Ordered multi-step study chain; when empty, falls back to legacy single-step `kind`.
+    #[serde(default)]
+    pub steps: Vec<StudyStepConfig>,
     /// Target material volume fraction (0.05..0.99) for SIMP topology optimization.
     #[serde(default = "default_topo_vol_frac")]
     pub topo_vol_frac: String,
@@ -2416,6 +2563,8 @@ impl Default for StudyConfig {
             buckling_modes: default_buckling_modes(),
             linear_solver: LinearSolverKind::IterativeCg,
             nonlinear: NonlinearSolverConfig::default(),
+            aux_sweep: AuxiliarySweepConfig::default(),
+            steps: Vec::new(),
             topo_vol_frac: default_topo_vol_frac(),
             topo_penalty: default_topo_penalty(),
             topo_filter_radius: String::new(),
@@ -2433,6 +2582,18 @@ impl Default for StudyConfig {
     }
 }
 
+
+impl StudyConfig {
+    /// Return all enabled steps in execution order (empty if legacy single-step mode).
+    pub fn enabled_steps(&self) -> Vec<&StudyStepConfig> {
+        self.steps.iter().filter(|s| s.enabled).collect()
+    }
+
+    /// True when the study is configured with an active ordered multi-step sequence.
+    pub fn has_active_multi_steps(&self) -> bool {
+        !self.steps.is_empty() && self.steps.iter().any(|s| s.enabled)
+    }
+}
 
 pub mod library;
 mod project;

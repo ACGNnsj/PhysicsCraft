@@ -100,6 +100,37 @@ pub fn format_unsupported_error(
     }
 }
 
+/// Honest pre-flight guard before spawning any external solver backend (Elmer / CalculiX / OpenFOAM).
+/// Rejects built-in-only study capabilities (multi-step chains, auxiliary continuation sweeps,
+/// and monolithic fully-coupled built-in Newton coupling) with a clear actionable error.
+pub fn validate_external_backend_preflight(
+    backend: ExternalBackend,
+    project: &Project,
+) -> Result<(), String> {
+    if !project.study.steps.is_empty() {
+        return Err(format_unsupported_error(
+            backend,
+            "多研究步串联（Multi-Step Study）与跨步场传递",
+            &["内置求解器"],
+        ));
+    }
+    if project.study.aux_sweep.enabled {
+        return Err(format_unsupported_error(
+            backend,
+            "非线性辅助扫描 / 载荷延拓（Auxiliary Sweep）与自动子步回退",
+            &["内置求解器"],
+        ));
+    }
+    if project.study.nonlinear.coupling == crate::model::CouplingStrategy::FullyCoupled {
+        return Err(format_unsupported_error(
+            backend,
+            "内置全耦合单块非线性求解（FullyCoupled）",
+            &["内置求解器"],
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_parent(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -898,6 +929,8 @@ pub fn parse_external_result_json(
         param_values: Vec::new(),
         physics,
         case_label: "外部求解器".to_owned(),
+        step_index: None,
+        step_label: None,
     })
 }
 

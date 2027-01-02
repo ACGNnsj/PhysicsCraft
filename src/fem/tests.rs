@@ -853,6 +853,8 @@ fn thermal_stress_free_expansion_and_constrained_bar_match_analytical() {
         param_values: Vec::new(),
         physics: PhysicsKind::ThermalStress,
         case_label: "稳态".into(),
+        step_index: None,
+        step_label: None,
     };
     let dv = DerivedValueDef {
         id: "dv1".into(),
@@ -925,6 +927,8 @@ fn electro_thermal_stress_three_way_coupling_works() {
         param_values: Vec::new(),
         physics: PhysicsKind::ElectroThermalStress,
         case_label: "稳态".into(),
+        step_index: None,
+        step_label: None,
     };
     let (t_vals, _, t_unit) =
         crate::results::compute_plot_nodal_values(&case, &p, &params, PlotQuantity::Temperature).unwrap();
@@ -1327,6 +1331,8 @@ fn local_mesh_refinement_templates_and_html_report_export() {
         param_value: None,
         param_values: Vec::new(),
         case_label: "稳态".into(),
+        step_index: None,
+        step_label: None,
         mesh: Arc::clone(&mesh),
         features: Arc::new(feats),
         result: res,

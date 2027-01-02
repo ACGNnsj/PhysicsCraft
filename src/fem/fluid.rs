@@ -219,6 +219,28 @@ fn tet_geom_and_mat(
 }
 
 /// Solve 3D incompressible laminar Navier-Stokes using stabilized P1-P1 PSPG+SUPG Picard iteration.
+/// Pack a previous flow `FieldResult` into the `[u, v, w, p]` 4N state vector for warm-starting.
+pub(super) fn pack_flow_state(res: &FieldResult, n: usize) -> Option<Vec<f64>> {
+    let vel = res.velocity.as_ref()?;
+    if vel.len() != n {
+        return None;
+    }
+    let mut state = vec![0.0f64; 4 * n];
+    for i in 0..n {
+        state[i] = vel[i][0] as f64;
+        state[n + i] = vel[i][1] as f64;
+        state[2 * n + i] = vel[i][2] as f64;
+    }
+    if let Some(pres) = res.pressure.as_ref() {
+        if pres.len() == n {
+            for i in 0..n {
+                state[3 * n + i] = pres[i];
+            }
+        }
+    }
+    Some(state)
+}
+
 pub(super) fn solve_laminar_flow_steady(
     project: &Project,
     params: &HashMap<String, f64>,
@@ -227,8 +249,22 @@ pub(super) fn solve_laminar_flow_steady(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
-    let (res, stats, conv, _) =
-        solve_laminar_flow_impl(project, params, mesh, features, None, 0.0, None, cancel, on_progress)?;
+    solve_laminar_flow_steady_with_init(project, params, mesh, features, None, cancel, on_progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_laminar_flow_steady_with_init(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    init_state: Option<&[f64]>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    let (res, stats, conv, _) = solve_laminar_flow_impl(
+        project, params, mesh, features, init_state, 0.0, None, cancel, on_progress,
+    )?;
     Ok((res, stats, conv))
 }
 
@@ -975,6 +1011,19 @@ pub(super) fn solve_conjugate_heat_steady(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    solve_conjugate_heat_steady_with_init(project, params, mesh, features, None, cancel, on_progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_conjugate_heat_steady_with_init(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    init_flow: Option<&[f64]>,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     if project.study.nonlinear.coupling == CouplingStrategy::FullyCoupled {
         if project.study.nonlinear.kind == NonlinearSolverKind::Picard {
             return Err(
@@ -988,7 +1037,7 @@ pub(super) fn solve_conjugate_heat_steady(
     let nl_coeffs = super::parse_temp_coeffs_for_kind(project, params, PhysicsKind::ConjugateHeatTransfer)?;
     let has_nl = !nl_coeffs.is_empty();
     let (flow_res, mut flow_stats, mut conv) =
-        solve_laminar_flow_steady(project, params, mesh, features, cancel, &mut |_, _, _| {})?;
+        solve_laminar_flow_steady_with_init(project, params, mesh, features, init_flow, cancel, &mut |_, _, _| {})?;
     let vel = flow_res
         .velocity
         .clone()
@@ -2050,7 +2099,7 @@ fn solve_conjugate_heat_fully_coupled(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn solve_cht_energy_step(
+pub(super) fn solve_cht_energy_step(
     project: &Project,
     params: &HashMap<String, f64>,
     mesh: &MeshData,
@@ -2327,6 +2376,25 @@ pub(super) fn solve_fluid_transient_cases(
     steps: usize,
     t0: f64,
     cancel: &AtomicBool,
+    on_step: impl FnMut(usize, usize, Arc<CaseSolution>),
+    progress: impl FnMut(usize, usize, usize, f64, f64, f64),
+) -> Result<Vec<Arc<CaseSolution>>, String> {
+    solve_fluid_transient_cases_with_initial(
+        project, params, mesh, features, dt, steps, t0, None, cancel, on_step, progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_fluid_transient_cases_with_initial(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &Arc<MeshData>,
+    features: &[ResolvedFeature],
+    dt: f64,
+    steps: usize,
+    t0: f64,
+    init_field: Option<&FieldResult>,
+    cancel: &AtomicBool,
     mut on_step: impl FnMut(usize, usize, Arc<CaseSolution>),
     mut progress: impl FnMut(usize, usize, usize, f64, f64, f64),
 ) -> Result<Vec<Arc<CaseSolution>>, String> {
@@ -2345,22 +2413,46 @@ pub(super) fn solve_fluid_transient_cases(
 
     let nl_coeffs = super::parse_temp_coeffs_for_kind(project, params, kind)?;
     let has_nl_cht = kind == PhysicsKind::ConjugateHeatTransfer && !nl_coeffs.is_empty();
-    let mut prev_state = vec![0.0f64; 4 * n];
-    let mut prev_temp = vec![t0; n];
+    let mut prev_state = init_field
+        .and_then(|f| pack_flow_state(f, n))
+        .unwrap_or_else(|| vec![0.0f64; 4 * n]);
+    let mut prev_temp = init_field
+        .and_then(|f| {
+            f.temperature
+                .as_deref()
+                .filter(|t| t.len() == n)
+                .map(|t| t.to_vec())
+                .or_else(|| (f.values.len() == n && f.unit == "K").then(|| f.values.clone()))
+        })
+        .unwrap_or_else(|| vec![t0; n]);
+    let init_vel: Vec<[f64; 3]> = (0..n)
+        .map(|i| [prev_state[i], prev_state[n + i], prev_state[2 * n + i]])
+        .collect();
+    let init_pres: Vec<f64> = (0..n).map(|i| prev_state[3 * n + i]).collect();
+    let init_speed: Vec<f64> = (0..n)
+        .map(|i| {
+            let u = prev_state[i];
+            let v = prev_state[n + i];
+            let w = prev_state[2 * n + i];
+            (u * u + v * v + w * w).sqrt()
+        })
+        .collect();
 
     let mut res0 = if kind == PhysicsKind::ConjugateHeatTransfer {
         let mut r = FieldResult::from_values(prev_temp.clone(), kind)?;
         r.temperature = Some(Arc::new(prev_temp.clone()));
         r
     } else {
-        FieldResult::from_values(vec![0.0; n], kind)?
+        FieldResult::from_values(init_speed, kind)?
     };
-    res0.velocity = Some(Arc::new(vec![[0.0; 3]; n]));
-    res0.pressure = Some(Arc::new(vec![0.0; n]));
+    res0.velocity = Some(Arc::new(init_vel));
+    res0.pressure = Some(Arc::new(init_pres));
     let case0 = Arc::new(CaseSolution {
         param_value: Some(0.0),
         param_values: Vec::new(),
         case_label: "t = 0 s".to_owned(),
+        step_index: None,
+        step_label: None,
         mesh: Arc::clone(mesh),
         features: Arc::clone(&shared_features),
         result: res0,
@@ -2437,6 +2529,8 @@ pub(super) fn solve_fluid_transient_cases(
             param_value: Some(time_s),
             param_values: Vec::new(),
             case_label: format!("t = {} s", fmt_num(time_s)),
+            step_index: None,
+            step_label: None,
             mesh: Arc::clone(mesh),
             features: Arc::clone(&shared_features),
             result,

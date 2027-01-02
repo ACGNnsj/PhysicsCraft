@@ -664,6 +664,23 @@ pub(super) fn solve_heat_nonlinear_newton(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    solve_heat_nonlinear_newton_with_init(
+        project, params, mesh, features, extra_tet_source, coeffs, None, cancel, progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_heat_nonlinear_newton_with_init(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    extra_tet_source: Option<&[f64]>,
+    coeffs: &HashMap<usize, TempCoeffEntry>,
+    init_t: Option<&[f64]>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let start = Instant::now();
     let n = mesh.nodes.len();
     let nl_cfg = &project.study.nonlinear;
@@ -704,20 +721,24 @@ pub(super) fn solve_heat_nonlinear_newton(
 
     let has_t_expr = k_uses_t.values().any(|&v| v) || src_uses_t.iter().any(|&v| v);
     let warm_p = warm_start_params(params, has_t_expr);
-    let mut t_cur = match solve_single_steady(
-        project,
-        &warm_p,
-        mesh,
-        features,
-        PhysicsKind::HeatTransfer,
-        extra_tet_source,
-        None,
-        cancel,
-        &mut |_, _, _| {},
-    ) {
-        Ok((t0, _, _)) => t0.values,
-        Err(e) if e == CANCELLED_MSG => return Err(e),
-        Err(_) => vec![293.15; n],
+    let mut t_cur = if let Some(t0) = init_t.filter(|v| v.len() == n) {
+        t0.to_vec()
+    } else {
+        match solve_single_steady(
+            project,
+            &warm_p,
+            mesh,
+            features,
+            PhysicsKind::HeatTransfer,
+            extra_tet_source,
+            None,
+            cancel,
+            &mut |_, _, _| {},
+        ) {
+            Ok((t0, _, _)) => t0.values,
+            Err(e) if e == CANCELLED_MSG => return Err(e),
+            Err(_) => vec![293.15; n],
+        }
     };
     for i in 0..n {
         if bc.is_dir[i] {
@@ -1129,6 +1150,22 @@ pub(super) fn solve_joule_fully_coupled_newton(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(usize, f64, f64),
 ) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
+    solve_joule_fully_coupled_newton_with_init(
+        project, params, mesh, features, coeffs, None, cancel, progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_joule_fully_coupled_newton_with_init(
+    project: &Project,
+    params: &HashMap<String, f64>,
+    mesh: &MeshData,
+    features: &[ResolvedFeature],
+    coeffs: &HashMap<usize, TempCoeffEntry>,
+    init_vt: Option<(&[f64], &[f64])>,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(usize, f64, f64),
+) -> Result<(FieldResult, SolveStats, Vec<ConvergencePoint>), String> {
     let start = Instant::now();
     let n = mesh.nodes.len();
     let dof = 2 * n;
@@ -1204,6 +1241,12 @@ pub(super) fn solve_joule_fully_coupled_newton(
     let warm_p = warm_start_params(params, has_t_expr);
     let mut state = vec![0.0f64; dof];
     let mut total_lin_iters = 0usize;
+    if let Some((v0, t0)) = init_vt.filter(|(v, t)| v.len() == n && t.len() == n) {
+        for i in 0..n {
+            state[i] = if bc_v.is_dir[i] { bc_v.dir_val[i] } else { v0[i] };
+            state[n + i] = if bc_t.is_dir[i] { bc_t.dir_val[i] } else { t0[i] };
+        }
+    } else {
     match solve_single_steady(
         project,
         &warm_p,
@@ -1260,6 +1303,7 @@ pub(super) fn solve_joule_fully_coupled_newton(
                 state[n + i] = if bc_t.is_dir[i] { bc_t.dir_val[i] } else { 293.15 };
             }
         }
+    }
     }
 
     let ctx = JouleNewtonCtx {
